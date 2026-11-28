@@ -22,8 +22,8 @@ pub const LineIterator = struct {
             if (std.mem.eql(u8, name, "OBJECT")) continue;
             if (!std.mem.eql(u8, name, "TEXT_SET")) return error.InvalidTextSetHeader;
             const rest = raw[tokenizer.pos..];
-            const end = std.mem.indexOfScalar(u8, rest, '\n') orelse return .{ .remaining = raw[raw.len..] };
-            return .{ .remaining = rest[end + 1 ..] };
+            const end = std.mem.indexOfAny(u8, rest, "\r\n") orelse return .{ .remaining = raw[raw.len..] };
+            return .{ .remaining = rest[lineEndingEnd(rest, end)..] };
         }
         return error.MissingTextSetHeader;
     }
@@ -32,19 +32,24 @@ pub const LineIterator = struct {
     pub fn next(self: *LineIterator) ?Line {
         const remaining = self.remaining;
         if (remaining.len == 0) return null;
-        const newline = std.mem.indexOfScalar(u8, remaining, '\n');
-        const end = newline orelse remaining.len;
-        const next_start = if (newline != null) end + 1 else end;
+        const end = std.mem.indexOfAny(u8, remaining, "\r\n") orelse remaining.len;
+        const next_start = if (end < remaining.len) lineEndingEnd(remaining, end) else end;
         self.remaining = remaining[next_start..];
-        const text_end = if (newline != null and end > 0 and remaining[end - 1] == '\r') end - 1 else end;
-        const body = remaining[0..text_end];
+        const body = remaining[0..end];
         return .{
             .text = body,
-            .ending = remaining[text_end..next_start],
+            .ending = remaining[end..next_start],
             .is_translatable = isLineTranslatable(body),
         };
     }
 };
+
+/// Returns the offset after the LF, CR, or CRLF ending at the given start.
+fn lineEndingEnd(input: []const u8, start: usize) usize {
+    const next = start + 1;
+    if (input[start] == '\r' and next < input.len and input[next] == '\n') return next + 1;
+    return next;
+}
 
 /// Reports whether a line contains non-whitespace text outside complete tags.
 fn isLineTranslatable(line: []const u8) bool {
@@ -85,4 +90,19 @@ test "parse_text_set: identifies lines containing only tags or whitespace" {
     try std.testing.expect(!isLineTranslatable(" \t"));
     try std.testing.expect(isLineTranslatable("[NAME] speaks"));
     try std.testing.expect(isLineTranslatable("[incomplete"));
+}
+
+test "parse_text_set: preserves CR, LF, and CRLF line endings" {
+    const raw = "[OBJECT:TEXT_SET]\r[TEXT_SET:EXAMPLE]\rfirst\rsecond\r\nthird\nfourth";
+    const expected = [_]Line{
+        .{ .text = "first", .ending = "\r", .is_translatable = true },
+        .{ .text = "second", .ending = "\r\n", .is_translatable = true },
+        .{ .text = "third", .ending = "\n", .is_translatable = true },
+        .{ .text = "fourth", .ending = "", .is_translatable = true },
+    };
+    var lines = try LineIterator.init(raw);
+    for (expected) |line| {
+        try std.testing.expectEqualDeep(line, lines.next().?);
+    }
+    try std.testing.expect(lines.next() == null);
 }
