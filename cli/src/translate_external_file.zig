@@ -33,8 +33,8 @@ const CsvDictionaryIterator = struct {
     }
 };
 
-/// Translates one RAW file using a CSV dictionary with original, context, and translation columns.
-pub fn translateRawFile(
+/// Translates one RAW or TEXT_SET file using a CSV dictionary with original, context, and translation columns.
+pub fn translateExternalFile(
     io: std.Io,
     allocator: std.mem.Allocator,
     raw_path: []const u8,
@@ -53,7 +53,7 @@ pub fn translateRawFile(
     var dictionary = try Dictionary.loadFromIterator(allocator, &iterator);
     defer dictionary.deinit();
 
-    const translated = try df_translation_library.translate_raws.translateRawFile(
+    const translated = try df_translation_library.translate_external_file.translateExternalFile(
         allocator,
         raw,
         &dictionary,
