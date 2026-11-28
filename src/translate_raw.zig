@@ -229,6 +229,16 @@ test "translate_raw: getTranslatedTagFromPartialTranslation preserves the origin
     try std.testing.expectEqualStrings("[TAG:translated:description:123:111]", translated_tag);
 }
 
+/// Finds a nonempty translation, preferring the object context when available.
+fn findTranslation(dictionary: *const Dictionary, key: []const u8, context: ?[]const u8) !?[]const u8 {
+    if (context) |name| {
+        const contextual = try dictionary.get(.{ .original_string = key, .context = name }) orelse "";
+        if (contextual.len > 0) return contextual;
+    }
+    const value = try dictionary.get(.{ .original_string = key }) orelse "";
+    return if (value.len > 0) value else null;
+}
+
 /// Returns an owned translation of a tag, or null when no translation applies.
 ///
 /// First looks up the complete tag. For tags ending in non-translatable parts,
@@ -253,11 +263,7 @@ fn getTagTranslation(
     const first_part = tag[1..first_colon];
 
     // If full translation exists, return it. Otherwise, look for a partial translation.
-    var full_translation = try dictionary.get(.{ .original_string = tag, .context = context });
-    if (full_translation == null and context != null) {
-        full_translation = try dictionary.get(.{ .original_string = tag });
-    }
-    if (full_translation) |translation| {
+    if (try findTranslation(dictionary, tag, context)) |translation| {
         return try allocator.dupe(u8, translation);
     }
 
@@ -266,11 +272,7 @@ fn getTagTranslation(
     const partial_key = try getPartialKey(allocator, tag, last);
     defer allocator.free(partial_key);
 
-    var partial_translation = try dictionary.get(.{ .original_string = partial_key, .context = context });
-    if (partial_translation == null and context != null) {
-        partial_translation = try dictionary.get(.{ .original_string = partial_key });
-    }
-    const partial_value = partial_translation orelse return null;
+    const partial_value = try findTranslation(dictionary, partial_key, context) orelse return null;
 
     const translated_part_count = getPartialTranslationPartCount(partial_value) orelse return null;
     var translated_parts = TagPartsIterator{ .raw = partial_value };
@@ -327,4 +329,27 @@ test "translate_raw: translate tags with object context and context-free fallbac
     defer allocator.free(translated);
 
     try std.testing.expectEqualStrings(expected, translated);
+}
+
+test "translate_raw: skips empty translations and uses context-free fallbacks" {
+    const allocator = std.testing.allocator;
+    const Entry = struct { Dictionary.DictionaryKey, []const u8 };
+    const entries = [_]Entry{
+        .{ .{ .original_string = "[NAME:dwarf]" }, "" },
+        .{ .{ .original_string = "[WORD:axe]", .context = "CREATURE:DWARF" }, "" },
+        .{ .{ .original_string = "[WORD:axe]" }, "[WORD:translated]" },
+        .{ .{ .original_string = "[DESCRIPTION:text:123]" }, "" },
+        .{ .{ .original_string = "[DESCRIPTION:text:]", .context = "CREATURE:DWARF" }, "" },
+        .{ .{ .original_string = "[DESCRIPTION:text:]" }, "[DESCRIPTION:translated:]" },
+    };
+    var iterator = utils.ArrayIterator(Entry){ .entries = &entries };
+    var dictionary = try Dictionary.loadFromIterator(allocator, &iterator);
+    defer dictionary.deinit();
+
+    const header = "[OBJECT:CREATURE]\n[CREATURE:DWARF]\n";
+    const input = header ++ "[NAME:dwarf]\n[WORD:axe]\n[DESCRIPTION:text:123]\n";
+    const expected = header ++ "[NAME:dwarf]\n[WORD:translated]\n[DESCRIPTION:translated:123]\n";
+    const output = try translateRawFile(allocator, input, &dictionary);
+    defer allocator.free(output);
+    try std.testing.expectEqualStrings(expected, output);
 }
