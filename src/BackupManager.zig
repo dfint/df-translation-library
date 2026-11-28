@@ -74,11 +74,6 @@ pub fn restore(self: Self) !void {
     );
 }
 
-/// Delete backup file. Dangerous, don't use it in production code.
-fn deleteBackup(self: Self) !void {
-    try self.backup_dir.deleteFile(self.io, self.backup_filename_buffer.items);
-}
-
 test "BackupManager: getBackupFileName returns a .bak filename" {
     const allocator = std.testing.allocator;
 
@@ -112,35 +107,17 @@ test "BackupManager: getFileNameStem removes the extension" {
 
 test "BackupManager: full test" {
     const io = std.testing.io;
-    const cwd = std.Io.Dir.cwd();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
 
-    const dir_name = "test_dir";
+    const directory = temp.dir;
     const source_file_name = "file.txt";
     const file_contents = "Hello, world!";
-
-    cwd.createDir(io, dir_name, .default_dir) catch |err| switch (err) {
-        error.PathAlreadyExists => {}, // Ignore
-        else => return err,
-    };
-
-    const directory = try cwd.openDir(io, dir_name, .{});
-
-    {
-        const file = try directory.createFile(io, source_file_name, .{ .truncate = true });
-        defer file.close(io);
-
-        var writer = file.writer(io, &.{});
-        try writer.interface.writeAll(file_contents);
-        try writer.interface.flush();
-    }
-    defer directory.deleteFile(io, source_file_name) catch unreachable;
+    try directory.writeFile(io, .{ .sub_path = source_file_name, .data = file_contents });
 
     const allocator = std.testing.allocator;
     var backup_manager = try Self.init(io, allocator, directory, source_file_name);
-    defer {
-        backup_manager.deleteBackup() catch unreachable;
-        backup_manager.deinit();
-    }
+    defer backup_manager.deinit();
 
     const backup_file_name = backup_manager.backup_filename_buffer.items;
 
@@ -156,11 +133,7 @@ test "BackupManager: full test" {
 
     try std.testing.expectEqualStrings(file_contents, actual_content);
 
-    {
-        const file = try directory.openFile(io, source_file_name, .{ .mode = .write_only });
-        defer file.close(io);
-        try file.writeStreamingAll(io, "");
-    }
+    try directory.writeFile(io, .{ .sub_path = source_file_name, .data = "Modified" });
 
     try backup_manager.restore();
     const restored_content = try directory.readFileAlloc(
