@@ -92,21 +92,21 @@ fn analyzeTag(tag: []const u8) TagAnalysis {
     };
 }
 
-test "translate_raws: analyzeTag counts parts and finds the last translatable part" {
+test "translate_raw: analyzeTag counts parts and finds the last translatable part" {
     const analysis = analyzeTag("[TAG:123:translated:456]");
     try std.testing.expectEqual(@as(usize, 4), analysis.part_count);
     try std.testing.expectEqual(@as(?usize, 2), analysis.last_translatable_part_index);
     try std.testing.expect(analysis.isTranslatable());
 }
 
-test "translate_raws: analyzeTag reports no translatable parts" {
+test "translate_raw: analyzeTag reports no translatable parts" {
     const analysis = analyzeTag("[TAG:123:n/a]");
     try std.testing.expectEqual(@as(usize, 3), analysis.part_count);
     try std.testing.expectEqual(@as(?usize, null), analysis.last_translatable_part_index);
     try std.testing.expect(!analysis.isTranslatable());
 }
 
-test "translate_raws: analyzeTag considers tags with fewer than two parts non-translatable" {
+test "translate_raw: analyzeTag considers tags with fewer than two parts non-translatable" {
     const analysis = analyzeTag("[part seems to be translatable]");
     try std.testing.expectEqual(@as(usize, 1), analysis.part_count);
     try std.testing.expect(!analysis.isTranslatable());
@@ -140,7 +140,7 @@ fn getPartialKey(
     return try partial_key.toOwnedSlice(allocator);
 }
 
-test "translate_raws: getPartialKey closes key before an untranslatable suffix" {
+test "translate_raw: getPartialKey closes key before an untranslatable suffix" {
     const allocator = std.testing.allocator;
     const partial_key = try getPartialKey(allocator, "[TAG:translated:123]", 1);
     defer allocator.free(partial_key);
@@ -148,7 +148,7 @@ test "translate_raws: getPartialKey closes key before an untranslatable suffix" 
     try std.testing.expectEqualStrings("[TAG:translated:]", partial_key);
 }
 
-test "translate_raws: getPartialKey detects multiple untranslatable suffix parts" {
+test "translate_raw: getPartialKey detects multiple untranslatable suffix parts" {
     const allocator = std.testing.allocator;
     const partial_key = try getPartialKey(allocator, "[TAG:translated:123:456]", 1);
     defer allocator.free(partial_key);
@@ -156,7 +156,7 @@ test "translate_raws: getPartialKey detects multiple untranslatable suffix parts
     try std.testing.expectEqualStrings("[TAG:translated:]", partial_key);
 }
 
-test "translate_raws: getPartialKey closes key after the last part" {
+test "translate_raw: getPartialKey closes key after the last part" {
     const allocator = std.testing.allocator;
     const partial_key = try getPartialKey(allocator, "[TAG:translated]", 1);
     defer allocator.free(partial_key);
@@ -179,11 +179,11 @@ fn getPartialTranslationPartCount(tag: []const u8) ?usize {
     return part_count - 1;
 }
 
-test "translate_raws: getPartialTranslationPartCount counts parts before trailing empty part" {
+test "translate_raw: getPartialTranslationPartCount counts parts before trailing empty part" {
     try std.testing.expectEqual(@as(?usize, 3), getPartialTranslationPartCount("[TAG:first:second:]"));
 }
 
-test "translate_raws: getPartialTranslationPartCount rejects missing trailing empty part" {
+test "translate_raw: getPartialTranslationPartCount rejects missing trailing empty part" {
     try std.testing.expectEqual(@as(?usize, null), getPartialTranslationPartCount("[TAG:first:second]"));
 }
 
@@ -216,7 +216,7 @@ fn getTranslatedTagFromPartialTranslation(
     return try translated_tag.toOwnedSlice(allocator);
 }
 
-test "translate_raws: getTranslatedTagFromPartialTranslation preserves the original suffix" {
+test "translate_raw: getTranslatedTagFromPartialTranslation preserves the original suffix" {
     const allocator = std.testing.allocator;
     const translated_tag = try getTranslatedTagFromPartialTranslation(
         allocator,
@@ -282,7 +282,7 @@ fn getTagTranslation(
     return try getTranslatedTagFromPartialTranslation(allocator, partial_value, tag, translated_part_count);
 }
 
-test "translate_raws: translate complete RAW tags and preserve non-translatable suffixes" {
+test "translate_raw: translate complete RAW tags and preserve non-translatable suffixes" {
     const allocator = std.testing.allocator;
 
     const Entry = struct { Dictionary.DictionaryKey, []const u8 };
@@ -308,7 +308,7 @@ test "translate_raws: translate complete RAW tags and preserve non-translatable 
     try std.testing.expectEqualStrings(expected, translated);
 }
 
-test "translate_raws: translate tags with object context and context-free fallback" {
+test "translate_raw: translate tags with object context and context-free fallback" {
     const allocator = std.testing.allocator;
 
     const Entry = struct { Dictionary.DictionaryKey, []const u8 };

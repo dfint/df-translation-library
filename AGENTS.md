@@ -7,13 +7,25 @@ This repository is a Zig library and CLI for processing Dwarf Fortress translati
 ## Project structure
 
 - `src/` contains the library modules.
-    - `root.zig` exports the public modules;
-    - `parse_raws.zig` and `parse_csv.zig` parse their respective formats;
-    - `Dictionary.zig` stores translations;
-    - `translate_raws.zig` translates RAW contents.
-- `cli/` is a separate Zig package that depends on the library. Its entry point is `cli/src/main.zig`; command implementations are in `cli/src/`.
-- `test_data/` contains fixtures used by the library tests.
-- `build.zig` defines the library build and `zig build test` step.
+    - `root.zig` exports the public modules.
+    - `parse_raws.zig` tokenizes RAW content and identifies object headers and definitions.
+    - `parse_text_set.zig` skips the TEXT_SET header and iterates over body lines, marking which lines can be translated.
+    - `parse_csv.zig` parses CSV rows.
+    - `translate_external_file.zig` selects the translator for a single file based on its object header.
+    - `translate_raw.zig` translates RAW contents.
+    - `translate_text_set.zig` translates complete TEXT_SET body lines and preserves tag-only lines.
+    - `Dictionary.zig` stores translations keyed by original text and optional context. `StringInterner.zig` deduplicates stored strings.
+    - `BackupManager.zig` manages file backups.
+    - `utils.zig` and `testing_utils.zig` contain shared helpers and test helpers.
+- `cli/` is a separate Zig package that depends on the library.
+    - `cli/src/main.zig` defines the CLI entry point and parses arguments.
+    - `cli/src/translate_external_file.zig` implements the `translate_external_file` command and loads its CSV dictionary.
+    - `cli/build.zig` and `cli/build.zig.zon` define the CLI build and package dependencies.
+    - `cli/README.md` documents command usage and the dictionary format.
+- `test_data/` contains the RAW and TEXT_SET fixtures used by library tests.
+- `build.zig` defines the library build and the `zig build test` step, which uses `test_runner.zig`.
+- `build.zig.zon` contains the library package manifest.
+- `.github/workflows/zig-build-test.yml` defines the GitHub Actions workflow for Zig checks.
 - `zlint.json` configures ZLint.
 
 ## Working instructions

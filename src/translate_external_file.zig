@@ -2,7 +2,7 @@ const std = @import("std");
 
 const Dictionary = @import("Dictionary.zig");
 const parse_raws = @import("parse_raws.zig");
-const translate_raws = @import("translate_raws.zig");
+const translate_raw = @import("translate_raw.zig");
 const translate_text_set = @import("translate_text_set.zig");
 const utils = @import("utils.zig");
 
@@ -22,7 +22,7 @@ pub fn translateExternalFile(allocator: std.mem.Allocator, raw: []const u8, dict
             else => {},
         }
     }
-    return translate_raws.translateRawFile(allocator, raw, dictionary);
+    return translate_raw.translateRawFile(allocator, raw, dictionary);
 }
 
 test "translate_external_file: translates TEXT_SET phrases and preserves tag-only lines" {
