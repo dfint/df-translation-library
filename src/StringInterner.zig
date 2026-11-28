@@ -32,6 +32,7 @@ pub fn intern(self: *Self, string: []const u8) ![]const u8 {
     }
 
     const copy = try self.allocator.dupe(u8, string);
+    errdefer self.allocator.free(copy);
     try self.map.put(copy, {});
     return copy;
 }
