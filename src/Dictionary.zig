@@ -75,6 +75,7 @@ fn nextValue(iterator: anytype) !?struct { DictionaryKey, []const u8 } {
 /// Populate dictionary from iterator
 pub fn loadFromIterator(allocator: std.mem.Allocator, iterator: anytype) !Self {
     var dictionary = Self.init(allocator);
+    errdefer dictionary.deinit();
     while (try nextValue(iterator)) |entry| {
         const key: DictionaryKey = entry[0];
         const value: []const u8 = entry[1];
@@ -189,4 +190,19 @@ test "Dictionary: init from iterator" {
             (try dictionary.get(key)).?,
         );
     }
+}
+
+test "Dictionary: releases entries when the iterator fails" {
+    const FailingIterator = struct {
+        yielded: bool = false,
+
+        /// Yields one entry before failing on the next call.
+        fn next(self: *@This()) !?struct { DictionaryKey, []const u8 } {
+            if (self.yielded) return error.InvalidEntry;
+            self.yielded = true;
+            return .{ .{ .original_string = "original" }, "translation" };
+        }
+    };
+    var iterator: FailingIterator = .{};
+    try std.testing.expectError(error.InvalidEntry, Self.loadFromIterator(std.testing.allocator, &iterator));
 }
