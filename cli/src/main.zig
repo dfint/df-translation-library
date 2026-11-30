@@ -3,7 +3,7 @@ const argsParser = @import("zig_args");
 
 const translate_external_file = @import("translate_external_file.zig").translateExternalFile;
 
-const batch = @import("translate_external_files.zig");
+const translateExternalFiles = @import("df_translation_library").translateExternalFiles;
 
 const Verbs = union(enum) {
     translate_external_files: struct {
@@ -34,7 +34,7 @@ pub fn main(init: std.process.Init) !void {
     if (options.verb) |verb| {
         switch (verb) {
             .translate_external_files => |opts| {
-                try batch.translateExternalFiles(
+                try translateExternalFiles(
                     io,
                     init.gpa,
                     opts.game orelse return error.MissingGamePath,

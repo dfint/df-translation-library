@@ -1,6 +1,11 @@
 const std = @import("std");
-const library = @import("df_translation_library");
-const loadDictionary = @import("translate_external_file.zig").loadDictionary;
+const BackupManager = @import("BackupManager.zig");
+const Dictionary = @import("Dictionary.zig");
+const load_csv_dictionary = @import("load_csv_dictionary.zig");
+const translate_external_file = @import("translate_external_file.zig");
+const translate_lua = @import("translate_lua.zig");
+const translate_raw = @import("translate_raw.zig");
+const translate_text_set = @import("translate_text_set.zig");
 
 pub const DictionaryPaths = struct {
     raw: []const u8,
@@ -9,9 +14,9 @@ pub const DictionaryPaths = struct {
 };
 
 const Dictionaries = struct {
-    raw: *const library.Dictionary,
-    text_set: *const library.Dictionary,
-    lua: *const library.Dictionary,
+    raw: *const Dictionary,
+    text_set: *const Dictionary,
+    lua: *const Dictionary,
 };
 
 /// Translates the game's vanilla object files and Lua scripts in place.
@@ -21,11 +26,11 @@ pub fn translateExternalFiles(
     game_path: []const u8,
     paths: DictionaryPaths,
 ) !void {
-    var raw = try loadDictionary(io, allocator, paths.raw);
+    var raw = try load_csv_dictionary.loadFromFile(io, allocator, paths.raw);
     defer raw.deinit();
-    var text_set = try loadDictionary(io, allocator, paths.text_set);
+    var text_set = try load_csv_dictionary.loadFromFile(io, allocator, paths.text_set);
     defer text_set.deinit();
-    var lua = try loadDictionary(io, allocator, paths.lua);
+    var lua = try load_csv_dictionary.loadFromFile(io, allocator, paths.lua);
     defer lua.deinit();
     const dictionaries: Dictionaries = .{ .raw = &raw, .text_set = &text_set, .lua = &lua };
 
@@ -98,19 +103,19 @@ fn translateFile(
     defer allocator.free(raw);
 
     const is_lua = std.ascii.eqlIgnoreCase(std.fs.path.extension(entry.basename), ".lua");
-    const object_type = if (is_lua) "" else library.translate_external_file.getObjectType(raw) orelse return;
+    const object_type = if (is_lua) "" else translate_external_file.getObjectType(raw) orelse return;
     if (std.mem.eql(u8, object_type, "LANGUAGE")) return;
 
-    var backup = try library.BackupManager.initKeepingExtension(io, allocator, entry.dir, entry.basename);
+    var backup = try BackupManager.initKeepingExtension(io, allocator, entry.dir, entry.basename);
     defer backup.deinit();
     try backup.backup();
 
     const translated = if (is_lua)
-        try library.translate_lua.translateLuaFile(allocator, raw, dictionaries.lua)
+        try translate_lua.translateLuaFile(allocator, raw, dictionaries.lua)
     else if (std.mem.eql(u8, object_type, "TEXT_SET"))
-        try library.translate_text_set.translateTextSet(allocator, raw, dictionaries.text_set)
+        try translate_text_set.translateTextSet(allocator, raw, dictionaries.text_set)
     else
-        try library.translate_raw.translateRawFile(allocator, raw, dictionaries.raw);
+        try translate_raw.translateRawFile(allocator, raw, dictionaries.raw);
     defer allocator.free(translated);
     if (std.mem.eql(u8, raw, translated)) return;
 
