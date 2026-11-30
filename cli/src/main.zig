@@ -3,7 +3,15 @@ const argsParser = @import("zig_args");
 
 const translate_external_file = @import("translate_external_file.zig").translateExternalFile;
 
+const batch = @import("translate_external_files.zig");
+
 const Verbs = union(enum) {
+    translate_external_files: struct {
+        game: ?[]const u8 = null,
+        raw_dictionary: ?[]const u8 = null,
+        text_set_dictionary: ?[]const u8 = null,
+        lua_dictionary: ?[]const u8 = null,
+    },
     translate_external_file: struct {
         raw: ?[]const u8 = null,
         dictionary: ?[]const u8 = null,
@@ -25,6 +33,18 @@ pub fn main(init: std.process.Init) !void {
 
     if (options.verb) |verb| {
         switch (verb) {
+            .translate_external_files => |opts| {
+                try batch.translateExternalFiles(
+                    io,
+                    init.gpa,
+                    opts.game orelse return error.MissingGamePath,
+                    .{
+                        .raw = opts.raw_dictionary orelse return error.MissingRawDictionaryPath,
+                        .text_set = opts.text_set_dictionary orelse return error.MissingTextSetDictionaryPath,
+                        .lua = opts.lua_dictionary orelse return error.MissingLuaDictionaryPath,
+                    },
+                );
+            },
             .translate_external_file => |opts| {
                 const raw_path = opts.raw orelse return error.MissingRawPath;
                 const dictionary_path = opts.dictionary orelse return error.MissingDictionaryPath;

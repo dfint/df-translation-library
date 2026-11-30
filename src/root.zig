@@ -7,7 +7,7 @@ pub const translate_external_file = @import("translate_external_file.zig");
 pub const translate_text_set = @import("translate_text_set.zig");
 pub const translate_raw = @import("translate_raw.zig");
 pub const Dictionary = @import("Dictionary.zig");
-const BackupManager = @import("BackupManager.zig");
+pub const BackupManager = @import("BackupManager.zig");
 
 test "root: imports public modules" {
     _ = parse_raws;

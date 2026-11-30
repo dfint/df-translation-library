@@ -7,20 +7,25 @@ const translate_raw = @import("translate_raw.zig");
 const translate_text_set = @import("translate_text_set.zig");
 const utils = @import("utils.zig");
 
-/// Selects a translator by the file's OBJECT header, defaulting to RAW translation.
-/// The caller owns the returned buffer.
-pub fn translateExternalFile(allocator: std.mem.Allocator, raw: []const u8, dictionary: *const Dictionary) ![]u8 {
+/// Returns the type named by the first OBJECT header, if present.
+pub fn getObjectType(raw: []const u8) ?[]const u8 {
     var tokenizer = parse_raws.StringTokenizer{ .raw = raw };
     while (tokenizer.next()) |token| {
         if (!token.is_tag) continue;
         switch (parse_raws.getContextFromTag(token.text, null)) {
-            .header => |header| if (header) |name| {
-                if (std.mem.eql(u8, name, "TEXT_SET")) {
-                    return translate_text_set.translateTextSet(allocator, raw, dictionary);
-                }
-                break;
-            },
+            .header => |header| if (header) |name| return name,
             else => {},
+        }
+    }
+    return null;
+}
+
+/// Selects a translator by the file's OBJECT header, defaulting to RAW translation.
+/// The caller owns the returned buffer.
+pub fn translateExternalFile(allocator: std.mem.Allocator, raw: []const u8, dictionary: *const Dictionary) ![]u8 {
+    if (getObjectType(raw)) |name| {
+        if (std.mem.eql(u8, name, "TEXT_SET")) {
+            return translate_text_set.translateTextSet(allocator, raw, dictionary);
         }
     }
     return translate_raw.translateRawFile(allocator, raw, dictionary);

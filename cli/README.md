@@ -4,8 +4,21 @@ Run commands from the cli directory.
 
 ## translate_external_file
 
-Translate one RAW or TEXT_SET file with a CSV dictionary. The CSV columns are `original`, `context`, and `translation`; the first row is data, not a header. Leave the context column empty for a context-free dictionary entry.
+Translate one RAW, TEXT_SET, or Lua file with a CSV dictionary. The CSV columns are `original`, `context`, and `translation`; the first row is data, not a header. Leave the context column empty for a context-free dictionary entry.
 
 ```shell
 zig build run -- translate_external_file --raw path/to/input.txt --dictionary path/to/dictionary.csv --output path/to/output.txt
+```
+
+## translate_external_files
+
+Translate a game installation in place using a separate CSV dictionary for each file type. Pass the game root as `--game`. The command searches `data/vanilla/vanilla_*/objects` for RAW and TEXT_SET files and searches `data/vanilla` and `data/init` for Lua scripts. It skips LANGUAGE objects and `language.lua`.
+
+Each eligible file gets a backup beside it before translation, such as `creature.txt.bak`. Subsequent runs keep existing backups. Per-file errors are reported with the path, and the command continues through the remaining files before exiting with an error.
+
+```shell
+zig build run -- translate_external_files --game path/to/game \
+  --raw_dictionary path/to/raw.csv \
+  --text_set_dictionary path/to/text_set.csv \
+  --lua_dictionary path/to/lua.csv
 ```

@@ -1,0 +1,125 @@
+const std = @import("std");
+const library = @import("df_translation_library");
+const loadDictionary = @import("translate_external_file.zig").loadDictionary;
+
+pub const DictionaryPaths = struct {
+    raw: []const u8,
+    text_set: []const u8,
+    lua: []const u8,
+};
+
+const Dictionaries = struct {
+    raw: *const library.Dictionary,
+    text_set: *const library.Dictionary,
+    lua: *const library.Dictionary,
+};
+
+/// Translates the game's vanilla object files and Lua scripts in place.
+pub fn translateExternalFiles(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    game_path: []const u8,
+    paths: DictionaryPaths,
+) !void {
+    var raw = try loadDictionary(io, allocator, paths.raw);
+    defer raw.deinit();
+    var text_set = try loadDictionary(io, allocator, paths.text_set);
+    defer text_set.deinit();
+    var lua = try loadDictionary(io, allocator, paths.lua);
+    defer lua.deinit();
+    const dictionaries: Dictionaries = .{ .raw = &raw, .text_set = &text_set, .lua = &lua };
+
+    const game = try std.Io.Dir.cwd().openDir(io, game_path, .{});
+    defer game.close(io);
+    const data = try game.openDir(io, "data", .{});
+    defer data.close(io);
+    const vanilla = try data.openDir(io, "vanilla", .{ .iterate = true });
+    defer vanilla.close(io);
+    const init = data.openDir(io, "init", .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (init) |dir| dir.close(io);
+
+    const vanilla_error = try translateTree(io, allocator, vanilla, "data/vanilla", dictionaries, true);
+    const init_error: ?anyerror = if (init) |dir|
+        try translateTree(io, allocator, dir, "data/init", dictionaries, false)
+    else
+        null;
+    if (vanilla_error) |err| return err;
+    if (init_error) |err| return err;
+}
+
+/// Processes regular files, reporting per-file failures and continuing the walk.
+fn translateTree(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    dir: std.Io.Dir,
+    label: []const u8,
+    dictionaries: Dictionaries,
+    includes_objects: bool,
+) !?anyerror {
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+    var first_error: ?anyerror = null;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        const extension = std.fs.path.extension(entry.basename);
+        if (std.ascii.eqlIgnoreCase(extension, ".lua")) {
+            if (std.ascii.eqlIgnoreCase(entry.basename, "language.lua")) continue;
+        } else if (!(includes_objects and std.ascii.eqlIgnoreCase(extension, ".txt") and isVanillaObjectPath(entry.path))) {
+            continue;
+        }
+
+        translateFile(io, allocator, entry, dictionaries) catch |err| {
+            std.debug.print("{s}/{s}: {s}\n", .{ label, entry.path, @errorName(err) });
+            if (first_error == null) first_error = err;
+        };
+    }
+    return first_error;
+}
+
+/// Checks for a file inside a vanilla module's objects directory.
+fn isVanillaObjectPath(path: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, path, std.fs.path.sep);
+    const module = parts.next().?;
+    const directory = parts.next() orelse return false;
+    return std.mem.startsWith(u8, module, "vanilla_") and std.mem.eql(u8, directory, "objects") and parts.next() != null;
+}
+
+/// Backs up a supported file and atomically replaces it if translation changes its contents.
+fn translateFile(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    entry: std.Io.Dir.Walker.Entry,
+    dictionaries: Dictionaries,
+) !void {
+    const raw = try entry.dir.readFileAlloc(io, entry.basename, allocator, .unlimited);
+    defer allocator.free(raw);
+
+    const is_lua = std.ascii.eqlIgnoreCase(std.fs.path.extension(entry.basename), ".lua");
+    const object_type = if (is_lua) "" else library.translate_external_file.getObjectType(raw) orelse return;
+    if (std.mem.eql(u8, object_type, "LANGUAGE")) return;
+
+    var backup = try library.BackupManager.initKeepingExtension(io, allocator, entry.dir, entry.basename);
+    defer backup.deinit();
+    try backup.backup();
+
+    const translated = if (is_lua)
+        try library.translate_lua.translateLuaFile(allocator, raw, dictionaries.lua)
+    else if (std.mem.eql(u8, object_type, "TEXT_SET"))
+        try library.translate_text_set.translateTextSet(allocator, raw, dictionaries.text_set)
+    else
+        try library.translate_raw.translateRawFile(allocator, raw, dictionaries.raw);
+    defer allocator.free(translated);
+    if (std.mem.eql(u8, raw, translated)) return;
+
+    const stat = try entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false });
+    var output = try entry.dir.createFileAtomic(io, entry.basename, .{
+        .permissions = stat.permissions,
+        .replace = true,
+    });
+    defer output.deinit(io);
+    try output.file.writeStreamingAll(io, translated);
+    try output.replace(io);
+}

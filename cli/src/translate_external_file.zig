@@ -44,13 +44,7 @@ pub fn translateExternalFile(
     const cwd = std.Io.Dir.cwd();
     const raw = try cwd.readFileAlloc(io, raw_path, allocator, .unlimited);
     defer allocator.free(raw);
-    const csv = try cwd.readFileAlloc(io, dictionary_path, allocator, .unlimited);
-    defer allocator.free(csv);
-
-    var csv_parser = CsvParser{ .allocator = allocator, .input = csv };
-    var iterator = CsvDictionaryIterator{ .parser = &csv_parser };
-    defer iterator.deinit();
-    var dictionary = try Dictionary.loadFromIterator(allocator, &iterator);
+    var dictionary = try loadDictionary(io, allocator, dictionary_path);
     defer dictionary.deinit();
 
     const translated = try df_translation_library.translate_external_file.translateExternalFileByPath(
@@ -64,4 +58,16 @@ pub fn translateExternalFile(
     const output_file = try cwd.createFile(io, output_path, .{ .truncate = true });
     defer output_file.close(io);
     try output_file.writeStreamingAll(io, translated);
+}
+
+/// Loads a three-column CSV dictionary, owning all strings independently of the CSV.
+pub fn loadDictionary(io: std.Io, allocator: std.mem.Allocator, dictionary_path: []const u8) !Dictionary {
+    const cwd = std.Io.Dir.cwd();
+    const csv = try cwd.readFileAlloc(io, dictionary_path, allocator, .unlimited);
+    defer allocator.free(csv);
+
+    var csv_parser = CsvParser{ .allocator = allocator, .input = csv };
+    var iterator = CsvDictionaryIterator{ .parser = &csv_parser };
+    defer iterator.deinit();
+    return Dictionary.loadFromIterator(allocator, &iterator);
 }

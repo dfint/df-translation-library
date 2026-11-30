@@ -15,12 +15,22 @@ const Self = @This();
 
 /// Initialize backup manager
 pub fn init(io: std.Io, allocator: std.mem.Allocator, directory: std.Io.Dir, filename: []const u8) !Self {
+    return initWithStem(io, allocator, directory, filename, getFileNameStem(filename));
+}
+
+/// Initializes the manager with a backup name that retains the original extension.
+pub fn initKeepingExtension(io: std.Io, allocator: std.mem.Allocator, directory: std.Io.Dir, filename: []const u8) !Self {
+    return initWithStem(io, allocator, directory, filename, filename);
+}
+
+/// Initializes the manager with the basename to use before the .bak suffix.
+fn initWithStem(io: std.Io, allocator: std.mem.Allocator, directory: std.Io.Dir, filename: []const u8, stem: []const u8) !Self {
     return .{
         .io = io,
         .allocator = allocator,
         .source_filename = filename,
         .backup_dir = directory,
-        .backup_filename_buffer = try Self.getBackupFileName(allocator, filename),
+        .backup_filename_buffer = try getBackupFileName(allocator, stem),
     };
 }
 
@@ -29,11 +39,11 @@ pub fn deinit(self: *Self) void {
     self.backup_filename_buffer.deinit(self.allocator);
 }
 
-/// Get backup file name from a file name (e.g. "file_name.txt" -> "file_name.bak").
-fn getBackupFileName(allocator: std.mem.Allocator, file_name: []const u8) !std.ArrayList(u8) {
-    var backup_file_name: std.ArrayList(u8) = .empty;
-    try backup_file_name.appendSlice(allocator, Self.getFileNameStem(file_name));
-    try backup_file_name.appendSlice(allocator, ".bak");
+/// Appends the .bak suffix to the selected backup basename.
+fn getBackupFileName(allocator: std.mem.Allocator, stem: []const u8) !std.ArrayList(u8) {
+    var backup_file_name = try std.ArrayList(u8).initCapacity(allocator, stem.len + ".bak".len);
+    backup_file_name.appendSliceAssumeCapacity(stem);
+    backup_file_name.appendSliceAssumeCapacity(".bak");
     return backup_file_name;
 }
 
@@ -43,24 +53,24 @@ fn getFileNameStem(file_name: []const u8) []const u8 {
     return if (last_dot_index > 0) file_name[0..last_dot_index] else file_name;
 }
 
-/// Create backup of a file.
+/// Creates a backup without replacing an existing regular backup file.
 pub fn backup(self: Self) !void {
-    self.backup_dir.access(
-        self.io,
-        self.backup_filename_buffer.items,
-        .{ .read = true },
-    ) catch |err| switch (err) {
-        error.FileNotFound => {
-            try self.backup_dir.copyFile(
-                self.source_filename,
-                self.backup_dir,
-                self.backup_filename_buffer.items,
-                self.io,
-                .{},
-            );
-        },
+    const backup_path = self.backup_filename_buffer.items;
+    const existing = self.backup_dir.statFile(self.io, backup_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => null,
         else => return err,
     };
+    if (existing) |stat| {
+        if (stat.kind != .file) return error.InvalidBackupFile;
+        return;
+    }
+    try self.backup_dir.copyFile(
+        self.source_filename,
+        self.backup_dir,
+        backup_path,
+        self.io,
+        .{ .replace = false },
+    );
 }
 
 /// Restore file from backup.
@@ -85,7 +95,7 @@ test "BackupManager: getBackupFileName returns a .bak filename" {
     };
 
     for (data) |row| {
-        var backup_path = try Self.getBackupFileName(allocator, row.input);
+        var backup_path = try Self.getBackupFileName(allocator, getFileNameStem(row.input));
         defer backup_path.deinit(allocator);
         try std.testing.expectEqualStrings(row.expected, backup_path.items);
     }
@@ -135,6 +145,7 @@ test "BackupManager: full test" {
 
     try directory.writeFile(io, .{ .sub_path = source_file_name, .data = "Modified" });
 
+    try backup_manager.backup();
     try backup_manager.restore();
     const restored_content = try directory.readFileAlloc(
         io,
