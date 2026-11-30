@@ -6,6 +6,9 @@ const translate_external_file = @import("translate_external_file.zig").translate
 const library = @import("df_translation_library");
 
 const Verbs = union(enum) {
+    restore_external_files: struct {
+        game: ?[]const u8 = null,
+    },
     translate_external_files: struct {
         game: ?[]const u8 = null,
         raw_dictionary: ?[]const u8 = null,
@@ -33,6 +36,9 @@ pub fn main(init: std.process.Init) !void {
 
     if (options.verb) |verb| {
         switch (verb) {
+            .restore_external_files => |opts| {
+                try library.restoreExternalFiles(io, init.gpa, opts.game orelse return error.MissingGamePath);
+            },
             .translate_external_files => |opts| {
                 var stats: library.TranslationStats = .{};
                 const result = library.translateExternalFiles(

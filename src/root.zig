@@ -4,6 +4,7 @@ pub const load_csv_dictionary = @import("load_csv_dictionary.zig");
 pub const translate_external_file = @import("translate_external_file.zig");
 const batch = @import("translate_external_files.zig");
 pub const translateExternalFiles = batch.translateExternalFiles;
+pub const restoreExternalFiles = batch.restoreExternalFiles;
 pub const TranslationStats = batch.TranslationStats;
 
 /// Runs batch translation through the C ABI using four null-terminated paths.

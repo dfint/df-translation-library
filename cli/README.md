@@ -22,3 +22,11 @@ zig build run -- translate_external_files --game path/to/game \
   --text_set_dictionary path/to/text_set.csv \
   --lua_dictionary path/to/lua.csv
 ```
+
+## restore_external_files
+
+Restore the original game files in place from the backups created by `translate_external_files`. The command atomically replaces existing files and recreates missing files. It keeps the backups and reports individual failures by path.
+
+```shell
+zig build run -- restore_external_files --game path/to/game
+```

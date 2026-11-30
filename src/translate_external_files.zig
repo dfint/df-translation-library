@@ -27,6 +27,14 @@ const Dictionaries = struct {
     lua: *const Dictionary,
 };
 
+const Operation = union(enum) {
+    translate: struct {
+        dictionaries: Dictionaries,
+        stats: ?*TranslationStats,
+    },
+    restore,
+};
+
 /// Translates the game's vanilla object files and Lua scripts in place.
 /// When supplied, stats is reset and counts all successfully processed eligible files,
 /// including files whose contents stayed the same. Counts are available on error.
@@ -47,6 +55,20 @@ pub fn translateExternalFiles(
     defer lua.deinit();
     const dictionaries: Dictionaries = .{ .raw = &raw, .text_set = &text_set, .lua = &lua };
 
+    try processGame(io, allocator, game_path, .{ .translate = .{
+        .dictionaries = dictionaries,
+        .stats = stats,
+    } });
+}
+
+/// Restores files in place from the batch translator's .txt.bak and .lua.bak files.
+/// Keeps the backups and continues after individual restore failures.
+pub fn restoreExternalFiles(io: std.Io, allocator: std.mem.Allocator, game_path: []const u8) !void {
+    try processGame(io, allocator, game_path, .restore);
+}
+
+/// Opens the game directories and applies the operation to both trees.
+fn processGame(io: std.Io, allocator: std.mem.Allocator, game_path: []const u8, operation: Operation) !void {
     const game = try std.Io.Dir.cwd().openDir(io, game_path, .{});
     defer game.close(io);
     const data = try game.openDir(io, "data", .{});
@@ -59,9 +81,9 @@ pub fn translateExternalFiles(
     };
     defer if (init) |dir| dir.close(io);
 
-    const vanilla_error = try translateTree(io, allocator, vanilla, "data/vanilla", dictionaries, true, stats);
+    const vanilla_error = try processTree(io, allocator, vanilla, "data/vanilla", true, operation);
     const init_error: ?anyerror = if (init) |dir|
-        try translateTree(io, allocator, dir, "data/init", dictionaries, false, stats)
+        try processTree(io, allocator, dir, "data/init", false, operation)
     else
         null;
     if (vanilla_error) |err| return err;
@@ -69,41 +91,70 @@ pub fn translateExternalFiles(
 }
 
 /// Processes regular files, reporting per-file failures and continuing the walk.
-fn translateTree(
+fn processTree(
     io: std.Io,
     allocator: std.mem.Allocator,
     dir: std.Io.Dir,
     label: []const u8,
-    dictionaries: Dictionaries,
     includes_objects: bool,
-    stats: ?*TranslationStats,
+    operation: Operation,
 ) !?anyerror {
     var walker = try dir.walk(allocator);
     defer walker.deinit();
     var first_error: ?anyerror = null;
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
-        const extension = std.fs.path.extension(entry.basename);
-        if (std.ascii.eqlIgnoreCase(extension, ".lua")) {
-            if (std.ascii.eqlIgnoreCase(entry.basename, "language.lua")) continue;
-        } else if (!(includes_objects and std.ascii.eqlIgnoreCase(extension, ".txt") and isVanillaObjectPath(entry.path))) {
-            continue;
-        }
+        const target = switch (operation) {
+            .translate => entry.basename,
+            .restore => backupTarget(entry.basename) orelse continue,
+        };
+        if (!isCandidate(target, entry.path, includes_objects)) continue;
 
-        const file_type = translateFile(io, allocator, entry, dictionaries) catch |err| {
+        processFile(io, allocator, entry, target, operation) catch |err| {
             std.debug.print("{s}/{s}: {s}\n", .{ label, entry.path, @errorName(err) });
             if (first_error == null) first_error = err;
-            continue;
-        } orelse continue;
-        if (stats) |counts| {
-            switch (file_type) {
-                .raw => counts.raw += 1,
-                .text_set => counts.text_set += 1,
-                .lua => counts.lua += 1,
-            }
-        }
+        };
     }
     return first_error;
+}
+
+/// Returns the original filename encoded in a batch backup name.
+fn backupTarget(basename: []const u8) ?[]const u8 {
+    const suffix = ".bak";
+    if (!std.mem.endsWith(u8, basename, suffix)) return null;
+    return basename[0 .. basename.len - suffix.len];
+}
+
+/// Checks whether a filename and its location are within the batch operation's scope.
+fn isCandidate(basename: []const u8, path: []const u8, includes_objects: bool) bool {
+    const extension = std.fs.path.extension(basename);
+    if (std.ascii.eqlIgnoreCase(extension, ".lua")) {
+        return !std.ascii.eqlIgnoreCase(basename, "language.lua");
+    }
+    return includes_objects and std.ascii.eqlIgnoreCase(extension, ".txt") and isVanillaObjectPath(path);
+}
+
+/// Restores a backup atomically or translates an input file and updates its counters.
+fn processFile(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    entry: std.Io.Dir.Walker.Entry,
+    target: []const u8,
+    operation: Operation,
+) !void {
+    switch (operation) {
+        .restore => try entry.dir.copyFile(entry.basename, entry.dir, target, io, .{ .replace = true }),
+        .translate => |translation| {
+            const file_type = try translateFile(io, allocator, entry, translation.dictionaries) orelse return;
+            if (translation.stats) |counts| {
+                switch (file_type) {
+                    .raw => counts.raw += 1,
+                    .text_set => counts.text_set += 1,
+                    .lua => counts.lua += 1,
+                }
+            }
+        },
+    }
 }
 
 /// Checks for a file inside a vanilla module's objects directory.
