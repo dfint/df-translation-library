@@ -2,6 +2,7 @@ const std = @import("std");
 
 const Dictionary = @import("Dictionary.zig");
 const parse_raws = @import("parse_raws.zig");
+const translate_lua = @import("translate_lua.zig");
 const translate_raw = @import("translate_raw.zig");
 const translate_text_set = @import("translate_text_set.zig");
 const utils = @import("utils.zig");
@@ -25,6 +26,19 @@ pub fn translateExternalFile(allocator: std.mem.Allocator, raw: []const u8, dict
     return translate_raw.translateRawFile(allocator, raw, dictionary);
 }
 
+/// Selects Lua translation for a .lua path and otherwise uses OBJECT header detection.
+pub fn translateExternalFileByPath(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    raw: []const u8,
+    dictionary: *const Dictionary,
+) ![]u8 {
+    if (std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".lua")) {
+        return translate_lua.translateLuaFile(allocator, raw, dictionary);
+    }
+    return translateExternalFile(allocator, raw, dictionary);
+}
+
 test "translate_external_file: translates TEXT_SET phrases and preserves tag-only lines" {
     const allocator = std.testing.allocator;
     const Entry = struct { Dictionary.DictionaryKey, []const u8 };
@@ -42,6 +56,28 @@ test "translate_external_file: translates TEXT_SET phrases and preserves tag-onl
     const raw = header ++ "\r\n[NAME]\r\nwho forged [PRO_POS] own doom\r\nempty translation\r\nuntranslated";
     const expected = header ++ "\r\n[NAME]\r\ntranslated [PRO_POS] phrase\r\nempty translation\r\nuntranslated";
     const output = try translateExternalFile(allocator, raw, &dictionary);
+    defer allocator.free(output);
+    try std.testing.expectEqualStrings(expected, output);
+}
+
+test "translate_external_file: dispatches Lua by path and preserves source outside replacements" {
+    const allocator = std.testing.allocator;
+    const Entry = struct { Dictionary.DictionaryKey, []const u8 };
+    const entries = [_]Entry{
+        .{ .{ .original_string = "hello\nworld", .context = "dialog.lines" }, "say \"hi\"\nnow\\!" },
+        .{ .{ .original_string = "keep", .context = "dialog.lines" }, "" },
+        .{ .{ .original_string = "outside" }, "new text" },
+        .{ .{ .original_string = "match" }, "wrong" },
+    };
+    var iterator = utils.ArrayIterator(Entry){ .entries = &entries };
+    var dictionary = try Dictionary.loadFromIterator(allocator, &iterator);
+    defer dictionary.deinit();
+
+    const raw = "dialog.lines = {\r\n  \"hello\\nworld\", \"keep\" -- \"hello\\nworld\"\r\n}\r\n" ++
+        "if x == \"match\" then print(\"outside\") end";
+    const expected = "dialog.lines = {\r\n  \"say \\\"hi\\\"\\nnow\\\\!\", \"keep\" -- \"hello\\nworld\"\r\n}\r\n" ++
+        "if x == \"match\" then print(\"new text\") end";
+    const output = try translateExternalFileByPath(allocator, "data/dialog.lua", raw, &dictionary);
     defer allocator.free(output);
     try std.testing.expectEqualStrings(expected, output);
 }

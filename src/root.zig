@@ -1,5 +1,7 @@
 pub const parse_raws = @import("parse_raws.zig");
 pub const parse_text_set = @import("parse_text_set.zig");
+pub const parse_lua = @import("parse_lua.zig");
+pub const translate_lua = @import("translate_lua.zig");
 pub const parse_csv = @import("parse_csv.zig");
 pub const translate_external_file = @import("translate_external_file.zig");
 pub const translate_text_set = @import("translate_text_set.zig");
@@ -10,6 +12,8 @@ const BackupManager = @import("BackupManager.zig");
 test "root: imports public modules" {
     _ = parse_raws;
     _ = parse_csv;
+    _ = parse_lua;
+    _ = translate_lua;
     _ = parse_text_set;
     _ = translate_external_file;
     _ = translate_raw;
