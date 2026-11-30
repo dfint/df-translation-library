@@ -1,32 +1,9 @@
 const std = @import("std");
 
-pub const parse_raws = @import("parse_raws.zig");
-pub const parse_text_set = @import("parse_text_set.zig");
-pub const parse_lua = @import("parse_lua.zig");
-pub const translate_lua = @import("translate_lua.zig");
 pub const load_csv_dictionary = @import("load_csv_dictionary.zig");
-pub const parse_csv = @import("parse_csv.zig");
 pub const translate_external_file = @import("translate_external_file.zig");
 const batch = @import("translate_external_files.zig");
 pub const translateExternalFiles = batch.translateExternalFiles;
-pub const translate_text_set = @import("translate_text_set.zig");
-pub const translate_raw = @import("translate_raw.zig");
-pub const Dictionary = @import("Dictionary.zig");
-pub const BackupManager = @import("BackupManager.zig");
-
-test "root: imports public modules" {
-    _ = parse_raws;
-    _ = parse_csv;
-    _ = load_csv_dictionary;
-    _ = parse_lua;
-    _ = translate_lua;
-    _ = parse_text_set;
-    _ = translate_external_file;
-    _ = translateExternalFiles;
-    _ = translate_raw;
-    _ = translate_text_set;
-    _ = BackupManager;
-}
 
 /// Runs batch translation through the C ABI using four null-terminated paths.
 /// Returns 0 on success, 1 on translation failure, or 2 for a null argument.
