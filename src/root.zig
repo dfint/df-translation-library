@@ -4,6 +4,7 @@ pub const load_csv_dictionary = @import("load_csv_dictionary.zig");
 pub const translate_external_file = @import("translate_external_file.zig");
 const batch = @import("translate_external_files.zig");
 pub const translateExternalFiles = batch.translateExternalFiles;
+pub const TranslationStats = batch.TranslationStats;
 
 /// Runs batch translation through the C ABI using four null-terminated paths.
 /// Returns 0 on success, 1 on translation failure, or 2 for a null argument.
@@ -24,7 +25,7 @@ pub export fn translate_external_files(
     defer _ = allocator.deinit();
     var io: std.Io.Threaded = .init_single_threaded;
     defer io.deinit();
-    translateExternalFiles(io.io(), allocator.allocator(), game, paths) catch |err| {
+    translateExternalFiles(io.io(), allocator.allocator(), game, paths, null) catch |err| {
         std.debug.print("translate_external_files: {s}\n", .{@errorName(err)});
         return 1;
     };
