@@ -54,8 +54,8 @@ pub fn main(init: std.process.Init) !void {
                 );
                 var stdout = std.Io.File.stdout().writer(io, &.{});
                 const summary = stdout.interface.print(
-                    "Processed files: RAW {d}, TEXT_SET {d}, Lua {d}\n",
-                    .{ stats.raw, stats.text_set, stats.lua },
+                    "Processed files: total {d}, failed {d}, succeeded by type: RAW {d}, TEXT_SET {d}, Lua {d}\n",
+                    .{ stats.total(), stats.failed, stats.raw, stats.text_set, stats.lua },
                 );
                 try result;
                 try summary;

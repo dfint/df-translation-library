@@ -14,7 +14,7 @@ zig build run -- translate_external_file --raw path/to/input.txt --dictionary pa
 
 Translate a game installation in place using a separate CSV dictionary for each file type. Pass the game root as `--game`. The command searches `data/vanilla/vanilla_*/objects` for RAW and TEXT_SET files and searches `data/vanilla` and `data/init` for Lua scripts. It skips LANGUAGE objects and `language.lua`.
 
-Each eligible file gets a backup beside it before translation, such as `creature.txt.bak`. Subsequent runs keep existing backups. Per-file errors are reported with the path, and the command continues through the remaining files before exiting with an error.
+Each eligible file gets a backup beside it before translation, such as `creature.txt.bak`. Subsequent runs keep existing backups. Per-file errors are reported with the path, and the command continues through the remaining files before exiting with an error. The summary shows the total including failed files, the number of failures, and the number of successfully processed files of each type.
 
 ```shell
 zig build run -- translate_external_files --game path/to/game \

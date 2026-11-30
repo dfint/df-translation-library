@@ -17,6 +17,12 @@ pub const TranslationStats = struct {
     raw: usize = 0,
     text_set: usize = 0,
     lua: usize = 0,
+    failed: usize = 0,
+
+    /// Counts successful files and files that failed during processing.
+    pub fn total(self: TranslationStats) usize {
+        return self.raw + self.text_set + self.lua + self.failed;
+    }
 };
 
 const FileType = enum { raw, text_set, lua };
@@ -37,7 +43,8 @@ const Operation = union(enum) {
 
 /// Translates the game's vanilla object files and Lua scripts in place.
 /// When supplied, stats is reset and counts all successfully processed eligible files,
-/// including files whose contents stayed the same. Counts are available on error.
+/// including files whose contents stayed the same, and records per-file failures.
+/// Counts are available on error.
 pub fn translateExternalFiles(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -111,6 +118,9 @@ fn processTree(
         if (!isCandidate(target, entry.path, includes_objects)) continue;
 
         processFile(io, allocator, entry, target, operation) catch |err| {
+            if (operation == .translate) {
+                if (operation.translate.stats) |counts| counts.failed += 1;
+            }
             std.debug.print("{s}/{s}: {s}\n", .{ label, entry.path, @errorName(err) });
             if (first_error == null) first_error = err;
         };
