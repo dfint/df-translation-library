@@ -81,3 +81,18 @@ test "translate_external_file: dispatches Lua by path and preserves source outsi
     defer allocator.free(output);
     try std.testing.expectEqualStrings(expected, output);
 }
+
+test "translate_external_file: propagates an unterminated Lua literal after a replacement" {
+    const allocator = std.testing.allocator;
+    const Entry = struct { Dictionary.DictionaryKey, []const u8 };
+    const entries = [_]Entry{.{ .{ .original_string = "hello" }, "translated" }};
+    var iterator = utils.ArrayIterator(Entry){ .entries = &entries };
+    var dictionary = try Dictionary.loadFromIterator(allocator, &iterator);
+    defer dictionary.deinit();
+
+    const raw = "print(\"hello\")\nprint(\"hello -- world\")";
+    try std.testing.expectError(
+        error.UnterminatedLuaLiteral,
+        translateExternalFileByPath(allocator, "dialog.lua", raw, &dictionary),
+    );
+}

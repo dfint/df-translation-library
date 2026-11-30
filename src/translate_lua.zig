@@ -16,7 +16,7 @@ pub fn translateLuaFile(allocator: std.mem.Allocator, raw: []const u8, dictionar
 
     var iterator = LuaIterator{ .raw = raw };
     var copied: usize = 0;
-    while (iterator.next()) |token| {
+    while (try iterator.next()) |token| {
         if (token.is_condition) continue;
         const decoded = try decodeLiteral(allocator, &scratch, token.text);
         if (!token.isTranslatable(decoded)) continue;

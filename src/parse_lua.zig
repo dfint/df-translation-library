@@ -24,6 +24,8 @@ pub const Token = struct {
     }
 };
 
+pub const ParseError = error{ UnterminatedLuaLiteral, EscapedLuaQuote };
+
 pub const Iterator = struct {
     raw: []const u8,
     position: usize = 0,
@@ -35,9 +37,10 @@ pub const Iterator = struct {
     nesting: usize = 0,
 
     /// Yields the next double-quoted literal and its position and context.
-    pub fn next(self: *Iterator) ?Token {
+    /// Returns an error for an unterminated literal or an escaped double quote.
+    pub fn next(self: *Iterator) ParseError!?Token {
         while (true) {
-            if (self.nextOnLine()) |token| return token;
+            if (try self.nextOnLine()) |token| return token;
             if (self.position == self.raw.len) return null;
             self.readLine();
         }
@@ -72,12 +75,17 @@ pub const Iterator = struct {
     }
 
     /// Finds a literal on the current line and checks for a preceding comparison.
-    fn nextOnLine(self: *Iterator) ?Token {
+    fn nextOnLine(self: *Iterator) ParseError!?Token {
         const start = std.mem.indexOfScalarPos(u8, self.line, self.cursor, '"') orelse return null;
-        const end = std.mem.indexOfScalarPos(u8, self.line, start + 1, '"') orelse return null;
+        const end = std.mem.indexOfScalarPos(u8, self.line, start + 1, '"') orelse return error.UnterminatedLuaLiteral;
+        var backslash_start = end;
+        while (backslash_start > start + 1 and self.line[backslash_start - 1] == '\\') {
+            backslash_start -= 1;
+        }
+        if ((end - backslash_start) % 2 != 0) return error.EscapedLuaQuote;
         const prefix = std.mem.trimEnd(u8, self.line[self.cursor..start], whitespace);
         self.cursor = end + 1;
-        return .{
+        return Token{
             .offset = self.line_offset + start + 1,
             .text = self.line[start + 1 .. end],
             .context = self.context,
@@ -138,21 +146,21 @@ fn isTranslatableText(text: []const u8) bool {
 test "parse_lua: tracks literal offsets and table context across lines" {
     const raw = "dialog.lines = {\r\n  {\r\n    \"hello\", \"other\" -- \"comment\"\r\n  }\r\n}\r\nprint(\"outside\")";
     var iterator = Iterator{ .raw = raw };
-    const hello = iterator.next().?;
+    const hello = (try iterator.next()).?;
     try std.testing.expectEqualStrings("hello", hello.text);
     try std.testing.expectEqualStrings("hello", raw[hello.offset..][0..hello.text.len]);
     try std.testing.expectEqualStrings("dialog.lines", hello.context.?);
     try std.testing.expectEqual(@as(usize, 3), hello.line_number);
-    try std.testing.expectEqualStrings("other", iterator.next().?.text);
-    try std.testing.expectEqual(@as(?[]const u8, null), iterator.next().?.context);
-    try std.testing.expect(iterator.next() == null);
+    try std.testing.expectEqualStrings("other", (try iterator.next()).?.text);
+    try std.testing.expectEqual(@as(?[]const u8, null), (try iterator.next()).?.context);
+    try std.testing.expect(try iterator.next() == null);
 }
 
 test "parse_lua: filters comparisons and service strings" {
     var iterator = Iterator{ .raw = "require(\"some module\")\nif x ~= \"compare\" then print(\"words\") end" };
-    const comparison = iterator.next().?;
+    const comparison = (try iterator.next()).?;
     try std.testing.expect(!comparison.isTranslatable(comparison.text));
-    const words = iterator.next().?;
+    const words = (try iterator.next()).?;
     try std.testing.expect(words.isTranslatable(words.text));
     for ([_][]const u8{ "cond", "item42", "two_words", "[TAG:foo] text", "[lowercase]", "UPPER" }) |value| {
         try std.testing.expect(!isTranslatableText(value));
@@ -169,7 +177,7 @@ test "parse_lua: parses table names and filters tags in the game fixture" {
     defer std.testing.allocator.free(raw);
 
     var iterator = Iterator{ .raw = raw };
-    const first = iterator.next().?;
+    const first = (try iterator.next()).?;
     try std.testing.expectEqual(@as(usize, 3), first.line_number);
     try std.testing.expectEqualStrings("cursed", first.text);
     try std.testing.expectEqualStrings("cloud_adjs", first.context.?);
@@ -177,12 +185,12 @@ test "parse_lua: parses table names and filters tags in the game fixture" {
 
     var found_cloud_name = false;
     var found_raw_tag = false;
-    while (iterator.next()) |token| {
+    while (try iterator.next()) |token| {
         if (token.line_number == 26 and std.mem.eql(u8, token.text, "mist")) {
             try std.testing.expectEqualStrings("cloud_names", token.context.?);
             try std.testing.expect(token.isTranslatable(token.text));
 
-            const kind = iterator.next().?;
+            const kind = (try iterator.next()).?;
             try std.testing.expectEqual(token.line_number, kind.line_number);
             try std.testing.expectEqualStrings("GAS", kind.text);
             try std.testing.expect(!kind.isTranslatable(kind.text));
@@ -196,4 +204,28 @@ test "parse_lua: parses table names and filters tags in the game fixture" {
     }
     try std.testing.expect(found_cloud_name);
     try std.testing.expect(found_raw_tag);
+}
+
+test "parse_lua: reports a missing closing quote before a comment or line ending" {
+    for ([_][]const u8{ "print(\"hello -- world\")", "print(\"hello\n\"world\")" }) |raw| {
+        var iterator = Iterator{ .raw = raw };
+        try std.testing.expectError(error.UnterminatedLuaLiteral, iterator.next());
+    }
+}
+
+test "parse_lua: reports escaped double quotes inside literals" {
+    const raw =
+        \\print("hello \"world\"")
+    ;
+    var iterator = Iterator{ .raw = raw };
+    try std.testing.expectError(error.EscapedLuaQuote, iterator.next());
+}
+
+test "parse_lua: accepts a closing quote after an escaped backslash" {
+    const raw =
+        \\print("path\\") -- \"comment\"
+    ;
+    var iterator = Iterator{ .raw = raw };
+    try std.testing.expectEqualStrings("path\\\\", (try iterator.next()).?.text);
+    try std.testing.expect(try iterator.next() == null);
 }
