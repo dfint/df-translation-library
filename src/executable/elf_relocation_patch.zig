@@ -85,9 +85,18 @@ pub const Plan = struct {
     }
 };
 
-// libstdc++ basic_string::assign(const char*) and the GCC C-string constructor.
+// libstdc++ C-string consumers and the GCC C-string constructor.
 const assign_prefix = "\xf3\x0f\x1e\xfa\x41\x56\x41\x55\x49\x89\xf5\x41\x54\x49\x89\xfc\x48\x89\xf7\x55\x53\xe8";
 const constructor_prefix = "\x41\x55\x4c\x8d\x6f\x10\x41\x54\x55\x53\x48\x83\xec\x08\x4c\x89\x2f\x48\x85\xf6\x74\x72\x48\x89\xfd\x48\x89\xf7\x49\x89\xf4\xe8";
+const append_prefix = "\xf3\x0f\x1e\xfa\x41\x55\x49\x89\xf5\x41\x54\x49\x89\xfc\x48\x89\xf7\x53\xe8";
+const append_after_strlen = "\x49\x8b\x74\x24\x08\x49\x89\xc0\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x29\xf0\x4c\x39\xc0";
+
+/// Recognizes the append implementation that measures RSI before checking the resulting length.
+fn isCStringAppend(body: []const u8) bool {
+    const after_call = append_prefix.len + @sizeOf(i32);
+    return std.mem.startsWith(u8, body, append_prefix) and body.len >= after_call and
+        std.mem.startsWith(u8, body[after_call..], append_after_strlen);
+}
 
 /// Checks that RSI reaches a recognized C-string consumer without being overwritten.
 fn usesNullTerminator(executable: []const u8, ref: padding.Reference, code: []const u8) !bool {
@@ -99,12 +108,21 @@ fn usesNullTerminator(executable: []const u8, ref: padding.Reference, code: []co
         if (step.flow == .call) {
             const target = step.branch_target orelse return false;
             const body = (try elf.codeAt(executable, target)) orelse return false;
-            return std.mem.startsWith(u8, body, assign_prefix) or std.mem.startsWith(u8, body, constructor_prefix);
+            return std.mem.startsWith(u8, body, assign_prefix) or
+                std.mem.startsWith(u8, body, constructor_prefix) or isCStringAppend(body);
         }
         if (step.flow != .next or step.effects.registers_written & (@as(u16, 1) << 6) != 0) return false;
         offset += step.length;
     }
     return false;
+}
+
+test "elf_relocation_patch: recognizes C-string append independently of call displacement" {
+    const body = append_prefix ++ "\x12\x34\x56\x78" ++ append_after_strlen;
+    try std.testing.expect(isCStringAppend(body));
+    try std.testing.expect(isCStringAppend(append_prefix ++ "\x87\x65\x43\x21" ++ append_after_strlen));
+    try std.testing.expect(!isCStringAppend(body[0 .. body.len - 1]));
+    try std.testing.expect(!isCStringAppend(append_prefix ++ "\x12\x34\x56\x78" ++ "\x49\x89\xd0"));
 }
 
 // The caller initializes both replaced range arguments to zero and passes the new length in R8D.
