@@ -227,3 +227,46 @@ pub fn codeAt(bytes: []const u8, rva: u64) format.FormatError!?[]const u8 {
     }
     return null;
 }
+
+// MSVC wrappers that compute the byte count from RDX before passing it in R8.
+const C_STRING_LENGTH_LOOP = "\x49\xc7\xc0\xff\xff\xff\xff\x66\x0f\x1f\x84\x00\x00\x00\x00\x00\x49\xff\xc0\x42\x80\x3c\x02\x00\x75\xf6\xe9";
+const C_STRING_CONSTRUCTOR = "\x40\x53\x48\x83\xec\x20\x33\xc0\x0f\x57\xc0\x0f\x11\x01\x48\x89\x41\x10\x48\x8b\xd9\x48\x89\x41\x18\x49\xc7\xc0\xff\xff\xff\xff\x49\xff\xc0\x42\x38\x04\x02\x75\xf7\xe8";
+const C_STRING_CONSTRUCTOR_RETURN = "\x48\x8b\xc3\x48\x83\xc4\x20\x5b\xc3";
+const RDX_MASK: u16 = 1 << 2;
+
+/// Checks that the reference reaches a known Win64 C-string consumer with RDX untouched.
+pub fn usesNullTerminator(bytes: []const u8, source: u64, code: []const u8) !bool {
+    const lea_size = 7;
+    if (code.len < lea_size or !std.mem.startsWith(u8, code, "\x48\x8d\x15")) return false;
+    var offset: usize = lea_size;
+    for (0..12) |_| {
+        if (offset >= code.len) return false;
+        const step = decoder.decode(code[offset..], source + offset) catch return false;
+        if (step.flow == .call or step.flow == .jump) {
+            const body = (try codeAt(bytes, step.branch_target orelse return false)) orelse return false;
+            const after_call = C_STRING_CONSTRUCTOR.len + @sizeOf(i32);
+            return std.mem.startsWith(u8, body, C_STRING_LENGTH_LOOP) or
+                (std.mem.startsWith(u8, body, C_STRING_CONSTRUCTOR) and body.len >= after_call and
+                    std.mem.startsWith(u8, body[after_call..], C_STRING_CONSTRUCTOR_RETURN));
+        }
+        if (step.flow != .next or step.effects.registers_accessed & RDX_MASK != 0) return false;
+        offset += step.length;
+    }
+    return false;
+}
+
+test "pe: shortens a recognized C string only if RDX is untouched" {
+    const patcher = @import("../patch_executable.zig");
+    const body = C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00";
+    for ([_]bool{ false, true }) |uses_rdx| {
+        var bytes: [768]u8 = undefined;
+        const consumer = try @import("pe_fixture.zig").buildPaddingCandidate(&bytes, body, false);
+        if (uses_rdx) {
+            // Replace the length move with a read through RDX and three NOPs.
+            @memcpy(bytes[consumer - 11 ..][0..6], "\x8a\x02\x90\x90\x90\x90");
+        }
+        const stats = try patcher.patch(std.testing.allocator, &bytes, "Hello,Hi");
+        try std.testing.expectEqual(@as(usize, if (uses_rdx) 0 else 1), stats.shortened_without_spaces);
+        try std.testing.expectEqualSlices(u8, if (uses_rdx) "Hi   \x00" else "Hi\x00\x00\x00\x00", bytes[512..518]);
+    }
+}

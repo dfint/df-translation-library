@@ -29,6 +29,7 @@ static DfOperand copy_operand(const ZydisDecodedOperand *operand)
         result.kind = DF_OPERAND_MEMORY;
         result.displacement = operand->mem.disp.value;
         result.memory_base = register_slot(operand->mem.base);
+        result.memory_index = register_slot(operand->mem.index);
         result.has_index = operand->mem.index != ZYDIS_REGISTER_NONE;
         result.flat_segment = operand->mem.segment == ZYDIS_REGISTER_SS ||
                               operand->mem.segment == ZYDIS_REGISTER_DS;

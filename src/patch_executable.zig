@@ -171,7 +171,7 @@ fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: form
             }
         }
         if (entry.translation.len < old_length) {
-            if (is_elf) entry.shorten_at_nul = try canShortenCString(executable, refs, &index, address, old_length);
+            entry.shorten_at_nul = try canShortenCString(executable, refs, &index, address, old_length);
             continue;
         }
         if (relocation_plan) |plan| {
@@ -188,9 +188,15 @@ pub fn canShortenCString(executable: []const u8, refs: []const padding_patch.Ref
     var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
     const matching = padding_patch.referencesFor(refs, &cursor, address, old_length + 1);
     if (matching.len == 0) return false;
+    const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     for (matching) |ref| {
-        if (ref.target != address or index.touchesOtherOwner(ref.source, 7, address) or
-            !try relocation.usesNullTerminator(executable, ref)) return false;
+        if (ref.kind != .rip_relative or ref.instruction_length != 7 or ref.target != address or
+            index.touchesOtherOwner(ref.source, 7, address)) return false;
+        const recognized = if (is_elf)
+            try relocation.usesNullTerminator(executable, ref)
+        else
+            try pe.usesNullTerminator(executable, ref.source, executable[ref.file_offset..][0..ref.code_remaining]);
+        if (!recognized) return false;
     }
     return true;
 }

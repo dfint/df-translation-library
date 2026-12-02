@@ -257,7 +257,7 @@ fn reportLiteral(writer: *std.Io.Writer, input: Input, context: LiteralContext, 
     const padding = std.mem.indexOfNone(u8, tail, &.{0}) orelse tail.len;
     const original_status: Status = if (translation == null) .no_translation else if (offset % input.section.literal_alignment != 0) .unaligned else if (context.counts.get(text).? > 1) .ambiguous else if (translation.?.len <= text.len) .patchable else if (translation.?.len - text.len <= padding) .length_analysis_required else .too_long;
     const has_shared_code = context.shared.contains(address);
-    const shorter_c_string = input.is_elf and !has_shared_code and original_status == .patchable and
+    const shorter_c_string = !has_shared_code and original_status == .patchable and
         translation.?.len < text.len and try library.patch_executable.canShortenCString(
         input.executable,
         input.refs,

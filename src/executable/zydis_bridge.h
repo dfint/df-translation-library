@@ -41,6 +41,7 @@ typedef struct {
     uint16_t register_id;
     uint8_t register_slot;
     uint8_t memory_base;
+    uint8_t memory_index;
     bool writes;
     bool high_byte;
     bool has_index;

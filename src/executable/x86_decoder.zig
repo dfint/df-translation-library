@@ -15,6 +15,7 @@ pub const Effects = struct {
     displacement: i64 = 0,
     memory_width: u16 = 0,
     registers_written: u16 = 0,
+    registers_accessed: u16 = 0,
     memory_base: u8 = 0,
     destination_register: u8 = 0,
     source_register: u8 = 0,
@@ -65,15 +66,21 @@ pub fn decode(bytes: []const u8, address: u64) error{InvalidInstruction}!Instruc
     return result;
 }
 
+/// Returns the mask bit for a one-based general-purpose register slot.
+fn registerBit(slot: u8) u16 {
+    return if (slot == 0) 0 else @as(u16, 1) << @intCast(slot - 1);
+}
+
 /// Interprets explicit and hidden operands for the stack-value tracer.
 fn decodeEffects(decoded: *const c.DfDecodedInstruction) Effects {
     var effects: Effects = .{};
     for (decoded.operands[0..decoded.operand_count]) |operand| {
+        effects.registers_accessed |= registerBit(operand.register_slot) |
+            registerBit(operand.memory_base) | registerBit(operand.memory_index);
         if (!operand.writes) continue;
         switch (operand.kind) {
             c.DF_OPERAND_REGISTER => {
-                if (operand.register_slot != 0)
-                    effects.registers_written |= @as(u16, 1) << @intCast(operand.register_slot - 1);
+                effects.registers_written |= registerBit(operand.register_slot);
             },
             c.DF_OPERAND_MEMORY => {
                 if (!effects.writes_memory and !operand.has_index and operand.flat_segment and

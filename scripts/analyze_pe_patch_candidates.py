@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Summarize PE pointer-table candidates and unhandled translation references."""
+
+import argparse
+from collections import Counter, defaultdict
+import json
+from pathlib import Path
+import struct
+
+
+POINTER_SIZE = 8
+RIP_LEA_SIZE = 7
+REGISTERS = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+             "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
+
+
+def read_report(report):
+    """Index literals and their references, traces and immediate-length candidates."""
+    literals, references = {}, defaultdict(list)
+    traces, lengths = defaultdict(list), defaultdict(set)
+    summary = None
+    for line in report:
+        row = json.loads(line)
+        match row["kind"]:
+            case "literal":
+                literals[row["address"]] = row
+            case "reference":
+                references[row["string_address"]].append(row)
+            case "trace" | "length_candidate":
+                key = row["string_address"], row["source_address"], row.get("path")
+                if row["kind"] == "trace":
+                    traces[key[:2]].append(row)
+                else:
+                    operand = row["operand"]
+                    lengths[key].add((row["instruction_address"], operand["byte_offset"], operand["bit_size"]))
+            case "summary":
+                summary = row
+    return literals, references, traces, lengths, summary
+
+
+def pointer_runs(literals, references):
+    """Group adjacent DIR64 cells targeting strings in the report."""
+    cells = sorted(
+        (ref for refs in references.values() for ref in refs if ref["reference_kind"] == "dir64"),
+        key=lambda ref: ref["source_address"],
+    )
+    runs = []
+    for ref in cells:
+        if not runs or ref["source_address"] != runs[-1][-1]["source_address"] + POINTER_SIZE:
+            runs.append([])
+        runs[-1].append(ref)
+    return [
+        {
+            "start_rva": hex(run[0]["source_address"]),
+            "cells": [{
+                "rva": hex(ref["source_address"]),
+                "target": hex(ref["target_address"]),
+                "text": ref.get("target_text"),
+                "has_translation": literals.get(ref["string_address"], {}).get("translation_bytes") is not None,
+                "in_place_candidate": literals.get(ref["string_address"], {}).get("status_without_overlap") == "patchable",
+            } for ref in run],
+        }
+        for run in runs
+    ]
+
+
+def reference_shape(image, ref):
+    """Describe the common RIP-relative LEA forms by destination register."""
+    offset = ref["source_file_offset"]
+    code = image[offset:offset + RIP_LEA_SIZE]
+    if ref["instruction_length"] == RIP_LEA_SIZE and len(code) == RIP_LEA_SIZE:
+        if code[0] & 0xF8 == 0x48 and code[1] == 0x8D and code[2] & 0xC7 == 5:
+            register = ((code[2] >> 3) & 7) + (8 if code[0] & 4 else 0)
+            return "lea " + REGISTERS[register]
+    return f"instruction size {ref['instruction_length']}"
+
+
+def trace_target(image, ref, trace):
+    """Resolve direct call endpoints and retain off-window trace destinations."""
+    endpoint = trace.get("end_address")
+    if endpoint is None:
+        return None
+    if trace["end"] == "outside_code":
+        return hex(endpoint)
+    if trace["end"] != "call":
+        return None
+    delta = endpoint - ref["source_address"]
+    offset = ref["source_file_offset"] + delta
+    if delta < 0 or not 0 <= offset <= len(image) - 5 or image[offset] != 0xE8:
+        return None
+    return hex(endpoint + 5 + struct.unpack_from("<i", image, offset + 1)[0])
+
+
+def group_growth(image, literals, references, traces, lengths):
+    """Group unmatched growth sites by pointer register, endpoint and length encoding."""
+    counts = Counter()
+    groups = defaultdict(set)
+    examples = defaultdict(list)
+    for address, literal in literals.items():
+        status = literal["status"]
+        initial = literal["status_without_overlap"]
+        if initial not in {"length_analysis_required", "too_long"} or status == "patchable_with_padding":
+            continue
+        counts[status] += 1
+        for ref in references[address]:
+            if ref["reference_kind"] != "rip_relative" or ref["offset_in_string"]:
+                continue
+            source = ref["source_address"]
+            shape = reference_shape(image, ref)
+            for trace in traces[address, source] or [{"end": "no_trace"}]:
+                shapes = set()
+                for instruction, byte_offset, bit_size in lengths[address, source, trace.get("path")]:
+                    offset = ref["source_file_offset"] + instruction - source
+                    if 0 <= offset <= len(image) - byte_offset:
+                        shapes.add(f"{image[offset:offset + byte_offset].hex()}:{bit_size}")
+                key = initial, status, shape, trace["end"], trace_target(image, ref, trace), tuple(sorted(shapes))
+                if address in groups[key]:
+                    continue
+                groups[key].add(address)
+                if len(examples[key]) < 3:
+                    examples[key].append({"text": literal["text"], "source": hex(source)})
+    rows = []
+    for key, addresses in sorted(groups.items(), key=lambda item: -len(item[1])):
+        initial, status, shape, ending, target, operands = key
+        rows.append({
+            "initial_status": initial, "status": status, "reference_shape": shape,
+            "trace_end": ending, "target_rva": target, "length_candidate_encodings": operands,
+            "distinct_literals": len(addresses), "examples": examples[key],
+        })
+    return dict(counts), rows
+
+
+def main():
+    """Read the PE and its complete analyzer report and write JSON to stdout."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("original", type=Path)
+    parser.add_argument("report", type=Path)
+    args = parser.parse_args()
+    with args.report.open() as report:
+        literals, references, traces, lengths, summary = read_report(report)
+    if summary is None:
+        parser.error("report has no summary record")
+    runs = pointer_runs(literals, references)
+    counts, groups = group_growth(args.original.read_bytes(), literals, references, traces, lengths)
+    tables = [run for run in runs if len(run["cells"]) >= 2]
+    print(json.dumps({
+        "analyzer_summary": summary,
+        "dir64_cells": sum(len(run["cells"]) for run in runs),
+        "adjacent_dir64_runs": len(tables),
+        "translated_targets_in_adjacent_runs": len({
+            cell["target"] for run in tables for cell in run["cells"] if cell["has_translation"]
+        }),
+        "in_place_targets_in_adjacent_runs": len({
+            cell["target"] for run in tables for cell in run["cells"] if cell["in_place_candidate"]
+        }),
+        "dir64_runs": runs,
+        "unhandled_growth_by_status": counts,
+        "reference_groups": groups,
+    }, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()
