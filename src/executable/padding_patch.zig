@@ -1,4 +1,4 @@
-//! In-place growth for recognized x86-64 string consumers.
+//! In-place resizing for recognized x86-64 string consumers.
 
 const std = @import("std");
 const decoder = @import("x86_decoder.zig");
@@ -81,15 +81,18 @@ pub fn lengthOperand(
     new_length: usize,
 ) !?Edit {
     const data = bytes[section.offset..][0..section.size];
-    if (!fits(data, start, old_length, new_length)) return null;
+    if (start >= data.len or old_length >= data.len - start) return null;
+    if (new_length >= old_length and !fits(data, start, old_length, new_length)) return null;
     const address = try std.math.add(u64, section.address, start);
     var cursor = std.sort.lowerBound(Reference, refs, address, targetOrder);
-    const matching = referencesFor(refs, &cursor, address, new_length + 1);
+    const matching = referencesFor(refs, &cursor, address, @max(old_length, new_length) + 1);
     if (matching.len != 1 or matching[0].kind != .rip_relative or matching[0].target != address) return null;
     const ref = matching[0];
     if (ref.instruction_length != 7) return null;
 
-    return if (is_elf) elfLengthOperand(bytes, ref, old_length) else peLengthOperand(bytes, ref, old_length);
+    if (!is_elf) return peLengthOperand(bytes, ref, old_length);
+    return (try elfLengthOperand(bytes, ref, old_length)) orelse
+        if (new_length < old_length) try elfReplaceLengthOperand(bytes, ref, old_length) else null;
 }
 
 /// Checks the SysV call site where the length is loaded before the pointer.
@@ -109,6 +112,30 @@ pub fn elfLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?
     if (prefix.ptr != code.ptr or prefix.len < code.len) return null;
     const operand = checkLength(code[0..6], beginning, ref.source - preceding_size, old_length) orelse return null;
     return .{ .file_offset = operand, .address = ref.source - preceding_size + (operand - beginning) };
+}
+
+// The caller initializes both replaced range arguments to zero and passes the new length in R8D.
+const replace_arguments = "\x31\xd2\x31\xf6\x48\x89\xef\x48\x8d\x0d";
+const replace_prefix = "\xf3\x0f\x1e\xfa\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x41\x57\x41\x56\x41\x55\x49\x89\xd5\x41\x54\x4c\x01\xe8\x55\x53\x48\x83\xec\x18\x48\x8b\x57\x08\x48\x29\xd0\x49\x39\xc0";
+
+/// Matches the fixed-length basic_string replacement call with an empty replaced range.
+pub fn elfReplaceLengthOperand(executable: []const u8, ref: Reference, old_length: usize) !?Edit {
+    const prefix_size = 13;
+    if (ref.file_offset < prefix_size or ref.source < prefix_size or ref.code_remaining < 12) return null;
+    const start = ref.file_offset - prefix_size;
+    const address = ref.source - prefix_size;
+    const code = (try elf.codeAt(executable, address)) orelse return null;
+    if (code.len < prefix_size + 12 or code.ptr != executable[start..].ptr or
+        !std.mem.startsWith(u8, code, "\x41\xb8") or !std.mem.eql(u8, code[6..16], replace_arguments)) return null;
+    const mov = decoder.decode(code, address) catch return null;
+    const immediate = mov.immediates[0] orelse return null;
+    if (mov.length != 6 or immediate.bit_size != 32 or immediate.value != old_length) return null;
+    const branch = decoder.decode(code[prefix_size + 7 ..], ref.source + 7) catch return null;
+    if (branch.flow != .call) return null;
+    const target = branch.branch_target orelse return null;
+    const body = (try elf.codeAt(executable, target)) orelse return null;
+    if (!std.mem.startsWith(u8, body, replace_prefix)) return null;
+    return .{ .file_offset = start + immediate.byte_offset, .address = address + immediate.byte_offset };
 }
 
 /// Checks the Win64 thunk where the pointer and length precede a tail jump.
@@ -182,4 +209,19 @@ test "padding_patch: patch skips growth when another literal shares its length i
     const shared_stats = try patcher.patch(allocator, &shared, csv);
     try std.testing.expectEqualDeep(patcher.Stats{ .too_long = 1 }, shared_stats);
     try std.testing.expectEqualSlices(u8, &before, &shared);
+}
+
+test "padding_patch: shortens a verified PE literal and preserves the fallback for shared code" {
+    const allocator = std.testing.allocator;
+    const patcher = @import("../patch_executable.zig");
+    const fixture = @import("pe_fixture.zig");
+    for ([_]bool{ false, true }) |shared| {
+        var bytes: [768]u8 = undefined;
+        _ = try fixture.buildPaddingCandidate(&bytes, PE_CONSUMER, shared);
+        const section = try pe.stringSection(&bytes);
+        const stats = try patcher.patch(allocator, &bytes, "Hello,Hi");
+        try std.testing.expectEqualDeep(patcher.Stats{ .patched = 1 }, stats);
+        try std.testing.expectEqualSlices(u8, if (shared) "Hi   \x00" else "Hi\x00\x00\x00\x00", bytes[section.offset..][0..6]);
+        try std.testing.expectEqual(@as(u32, if (shared) 5 else 2), std.mem.readInt(u32, bytes[661..][0..4], .little));
+    }
 }

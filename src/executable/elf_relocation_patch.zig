@@ -43,7 +43,7 @@ pub const Plan = struct {
             if (code[0] & 0xf8 != 0x48 or code[1] != 0x8d or code[2] & 0xc7 != 0x05)
                 return false;
             const length = try padding.elfLengthOperand(executable, ref, old_length) orelse
-                try replaceLength(executable, ref, old_length);
+                try padding.elfReplaceLengthOperand(executable, ref, old_length);
             if (length) |operand| {
                 if (index.touchesOtherOwner(operand.address, 4, owner)) return false;
             } else if (!try usesNullTerminator(executable, ref, code)) return false;
@@ -123,30 +123,6 @@ test "elf_relocation_patch: recognizes C-string append independently of call dis
     try std.testing.expect(isCStringAppend(append_prefix ++ "\x87\x65\x43\x21" ++ append_after_strlen));
     try std.testing.expect(!isCStringAppend(body[0 .. body.len - 1]));
     try std.testing.expect(!isCStringAppend(append_prefix ++ "\x12\x34\x56\x78" ++ "\x49\x89\xd0"));
-}
-
-// The caller initializes both replaced range arguments to zero and passes the new length in R8D.
-const replace_arguments = "\x31\xd2\x31\xf6\x48\x89\xef\x48\x8d\x0d";
-const replace_prefix = "\xf3\x0f\x1e\xfa\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x41\x57\x41\x56\x41\x55\x49\x89\xd5\x41\x54\x4c\x01\xe8\x55\x53\x48\x83\xec\x18\x48\x8b\x57\x08\x48\x29\xd0\x49\x39\xc0";
-
-/// Matches the fixed-length basic_string replacement call used by ELF menu labels.
-fn replaceLength(executable: []const u8, ref: padding.Reference, old_length: usize) !?padding.Edit {
-    const prefix_size = 13;
-    if (ref.file_offset < prefix_size or ref.source < prefix_size or ref.code_remaining < 12) return null;
-    const start = ref.file_offset - prefix_size;
-    const address = ref.source - prefix_size;
-    const code = (try elf.codeAt(executable, address)) orelse return null;
-    if (code.len < prefix_size + 12 or code.ptr != executable[start..].ptr or
-        !std.mem.startsWith(u8, code, "\x41\xb8") or !std.mem.eql(u8, code[6..16], replace_arguments)) return null;
-    const mov = decoder.decode(code, address) catch return null;
-    const immediate = mov.immediates[0] orelse return null;
-    if (mov.length != 6 or immediate.bit_size != 32 or immediate.value != old_length) return null;
-    const branch = decoder.decode(code[prefix_size + 7 ..], ref.source + 7) catch return null;
-    if (branch.flow != .call) return null;
-    const target = branch.branch_target orelse return null;
-    const body = (try elf.codeAt(executable, target)) orelse return null;
-    if (!std.mem.startsWith(u8, body, replace_prefix)) return null;
-    return .{ .file_offset = start + immediate.byte_offset, .address = address + immediate.byte_offset };
 }
 
 test "elf_relocation_patch: maps a translation and rewrites a validated reference" {

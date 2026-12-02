@@ -113,20 +113,18 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) Stat
         const size = item.key_ptr.len;
         if (entry.ambiguous) {
             stats.ambiguous += 1;
+        } else if (entry.relocated) {
+            stats.patched += 1;
+            stats.relocated += 1;
+        } else if (entry.length_operand) |length_operand| {
+            const destination = data[offset..][0 .. @max(size, entry.translation.len) + 1];
+            @memcpy(destination[0..entry.translation.len], entry.translation);
+            @memset(destination[entry.translation.len..], 0);
+            std.mem.writeInt(u32, executable[length_operand..][0..4], @intCast(entry.translation.len), .little);
+            stats.patched += 1;
+            if (entry.translation.len > size) stats.patched_with_padding += 1;
         } else if (entry.translation.len > size) {
-            if (entry.relocated) {
-                stats.patched += 1;
-                stats.relocated += 1;
-            } else if (entry.length_operand) |length_operand| {
-                const translated = data[offset..][0 .. entry.translation.len + 1];
-                @memcpy(translated[0..entry.translation.len], entry.translation);
-                translated[entry.translation.len] = 0;
-                std.mem.writeInt(u32, executable[length_operand..][0..4], @intCast(entry.translation.len), .little);
-                stats.patched += 1;
-                stats.patched_with_padding += 1;
-            } else {
-                stats.too_long += 1;
-            }
+            stats.too_long += 1;
         } else {
             const destination = data[offset..][0..size];
             @memcpy(destination[0..entry.translation.len], entry.translation);
@@ -140,7 +138,7 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) Stat
 /// Plans code and data edits against the original bytes before any writes.
 fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, entries: *Entries, dictionary: *const Dictionary, relocation_plan: ?*relocation.Plan) !usize {
     const data = executable[section.offset..][0..section.size];
-    if (relocation_plan == null and !hasPaddingCandidates(data, entries)) return 0;
+    if (relocation_plan == null and !hasResizeCandidates(data, entries)) return 0;
 
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     const refs = try padding_patch.collectReferences(allocator, executable, section, is_elf);
@@ -156,13 +154,14 @@ fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: form
         const entry = item.value_ptr;
         const address = section.address + entry.offset;
         const old_length = item.key_ptr.len;
-        if (entry.ambiguous or entry.translation.len <= old_length or shared.contains(address)) continue;
+        if (entry.ambiguous or entry.translation.len == old_length or shared.contains(address)) continue;
         if (try padding_patch.lengthOperand(executable, is_elf, section, refs, entry.offset, old_length, entry.translation.len)) |edit| {
             if (!index.touchesOtherOwner(edit.address, 4, address)) {
                 entry.length_operand = edit.file_offset;
                 continue;
             }
         }
+        if (entry.translation.len < old_length) continue;
         if (relocation_plan) |plan| {
             var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
             const matching = padding_patch.referencesFor(refs, &cursor, address, old_length + 1);
@@ -203,12 +202,14 @@ fn planLongSuffixes(executable: []const u8, section: format.Section, refs: []con
     return count;
 }
 
-/// Checks whether any unique translation can use the literal's zero-filled padding.
-fn hasPaddingCandidates(data: []const u8, entries: *const Entries) bool {
+/// Checks whether any unique literal can shrink or grow in place with a verified length operand.
+fn hasResizeCandidates(data: []const u8, entries: *const Entries) bool {
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
         const entry = item.value_ptr.*;
-        if (!entry.ambiguous and padding_patch.fits(data, entry.offset, item.key_ptr.len, entry.translation.len)) return true;
+        const old_length = item.key_ptr.len;
+        if (!entry.ambiguous and (entry.translation.len < old_length or
+            padding_patch.fits(data, entry.offset, old_length, entry.translation.len))) return true;
     }
     return false;
 }
