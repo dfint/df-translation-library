@@ -20,6 +20,16 @@ pub const Stats = struct {
     patched: usize = 0,
     too_long: usize = 0,
     ambiguous: usize = 0,
+
+    /// Returns the number of matched originals that were skipped.
+    pub fn skipped(self: Stats) usize {
+        return self.too_long + self.ambiguous;
+    }
+
+    /// Returns the number of distinct dictionary originals found in the executable.
+    pub fn total(self: Stats) usize {
+        return self.patched + self.skipped();
+    }
 };
 
 const Entry = struct {
@@ -31,9 +41,11 @@ const Entry = struct {
 const Entries = std.StringHashMap(Entry);
 
 /// Searches complete null-delimited literals and records duplicate occurrences.
-fn findLiterals(data: []const u8, dictionary: *const Dictionary, entries: *Entries) !void {
+fn findLiterals(data: []const u8, alignment: usize, dictionary: *const Dictionary, entries: *Entries) !void {
     var start: usize = 0;
     while (std.mem.indexOfScalarPos(u8, data, start, 0)) |end| {
+        defer start = end + 1;
+        if (start % alignment != 0) continue;
         if (dictionary.entries.getEntry(.{ .original_string = data[start..end] })) |translation| {
             const item = try entries.getOrPut(translation.key_ptr.original_string);
             if (item.found_existing) {
@@ -42,7 +54,6 @@ fn findLiterals(data: []const u8, dictionary: *const Dictionary, entries: *Entri
                 item.value_ptr.* = .{ .translation = translation.value_ptr.*, .offset = start };
             }
         }
-        start = end + 1;
     }
 }
 
@@ -54,7 +65,7 @@ pub fn patch(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !S
     defer dictionary.deinit();
     var entries = Entries.init(allocator);
     defer entries.deinit();
-    try findLiterals(data, &dictionary, &entries);
+    try findLiterals(data, section.literal_alignment, &dictionary, &entries);
 
     var stats: Stats = .{};
     var iterator = entries.iterator();
@@ -77,7 +88,7 @@ pub fn patch(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !S
 }
 
 test "patch_executable: patches unique literals in a moved section without changing terminators" {
-    const originals = "Hello\x00Game\x00No\x00Dup\x00Dup\x00empty\x00prefixSuffix\x00";
+    const originals = "Hello\x00\x00\x00Game\x00\x00\x00\x00No\x00\x00Dup\x00Dup\x00empty\x00\x00\x00prefixSuffix\x00Game\x00";
     const csv = "Hello,\x91\x92\r\nGame,Play\r\nNo,Long\r\nDup,OK\r\nempty,\r\nSuffix,Text";
     for ([_]usize{ 256, 289 }) |offset| {
         var bytes: [384]u8 = undefined;
@@ -85,8 +96,10 @@ test "patch_executable: patches unique literals in a moved section without chang
         const before = bytes;
         const stats = try patch(std.testing.allocator, &bytes, csv);
         try std.testing.expectEqualDeep(Stats{ .patched = 2, .too_long = 1, .ambiguous = 1 }, stats);
+        try std.testing.expectEqual(@as(usize, 4), stats.total());
+        try std.testing.expectEqual(@as(usize, 2), stats.skipped());
         try std.testing.expectEqualSlices(u8, before[0..offset], bytes[0..offset]);
-        try std.testing.expectEqualSlices(u8, "\x91\x92   \x00Play\x00No\x00Dup\x00Dup\x00empty\x00prefixSuffix\x00", bytes[offset..][0..originals.len]);
+        try std.testing.expectEqualSlices(u8, "\x91\x92   \x00\x00\x00Play\x00\x00\x00\x00No\x00\x00Dup\x00Dup\x00empty\x00\x00\x00prefixSuffix\x00Game\x00", bytes[offset..][0..originals.len]);
         try std.testing.expectEqualSlices(u8, before[offset + originals.len ..], bytes[offset + originals.len ..]);
     }
 }

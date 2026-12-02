@@ -5,6 +5,7 @@ const format = @import("format.zig");
 const spec = @import("pe_constants.zig");
 
 const coff = std.coff;
+const STRING_ALIGNMENT = 4;
 const OptionalHeader = coff.OptionalHeader.@"PE32+";
 
 /// Finds the initialized, read-only PE string section, excluding file alignment padding.
@@ -35,7 +36,7 @@ pub fn stringSection(bytes: []const u8) format.FormatError!format.Section {
         const offset = entry.pointer_to_raw_data;
         if (offset < optional.size_of_headers) return error.InvalidExecutable;
         const raw = try format.region(bytes, offset, entry.size_of_raw_data);
-        found = .{ .offset = offset, .size = @min(raw.len, entry.virtual_size) };
+        found = .{ .offset = offset, .size = @min(raw.len, entry.virtual_size), .literal_alignment = STRING_ALIGNMENT };
     }
     return found orelse error.MissingStringSection;
 }

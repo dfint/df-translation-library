@@ -36,7 +36,7 @@ pub fn patchExecutable(
 
     var stdout = std.Io.File.stdout().writer(io, &.{});
     try stdout.interface.print(
-        "Executable literals: patched {d}, too long {d}, ambiguous {d}\n",
-        .{ stats.patched, stats.too_long, stats.ambiguous },
+        "Processed executable strings: total {d}, patched {d}, skipped {d} (too long {d}, ambiguous {d})\n",
+        .{ stats.total(), stats.patched, stats.skipped(), stats.too_long, stats.ambiguous },
     );
 }

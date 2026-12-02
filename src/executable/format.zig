@@ -6,6 +6,7 @@ const std = @import("std");
 pub const Section = struct {
     offset: usize,
     size: usize,
+    literal_alignment: usize = 1,
 };
 
 pub const FormatError = error{ InvalidExecutable, UnsupportedExecutable, MissingStringSection };
