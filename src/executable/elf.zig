@@ -166,3 +166,15 @@ test "elf: reconstructs a stack string and reports its immediate fragments" {
     defer allocator.free(damaged);
     try std.testing.expectEqual(@as(usize, 0), damaged.len);
 }
+
+/// Returns the file-backed executable bytes starting at a virtual address.
+pub fn codeAt(bytes: []const u8, address: u64) format.FormatError!?[]const u8 {
+    const image = try readImage(bytes);
+    const stride = @sizeOf(SectionHeader);
+    for (0..image.sections.len / stride) |index| {
+        const entry = try format.read(SectionHeader, image.sections, index * stride);
+        if (!isCode(entry) or address < entry.addr or address - entry.addr >= entry.size) continue;
+        return (try codeBytes(bytes, entry))[@intCast(address - entry.addr)..];
+    }
+    return null;
+}

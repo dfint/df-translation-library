@@ -1,4 +1,4 @@
-//! Same-length localization of null-delimited literals in ELF64 and PE32+ files.
+//! In-place localization of null-delimited literals in ELF64 and PE32+ files.
 
 const std = @import("std");
 const Dictionary = @import("Dictionary.zig");
@@ -6,7 +6,9 @@ const load_csv_dictionary = @import("load_csv_dictionary.zig");
 
 const elf = @import("executable/elf.zig");
 const pe = @import("executable/pe.zig");
+const trace_intersections = @import("executable/trace_intersections.zig");
 const format = @import("executable/format.zig");
+pub const padding_patch = @import("executable/padding_patch.zig");
 const pe_spec = @import("executable/pe_constants.zig");
 
 /// Locates the string section from the format headers.
@@ -18,6 +20,7 @@ fn stringSection(bytes: []const u8) format.FormatError!format.Section {
 
 pub const Stats = struct {
     patched: usize = 0,
+    patched_with_padding: usize = 0,
     too_long: usize = 0,
     ambiguous: usize = 0,
 
@@ -36,6 +39,7 @@ const Entry = struct {
     translation: []const u8,
     offset: usize,
     ambiguous: bool = false,
+    length_operand: ?usize = null,
 };
 
 const Entries = std.StringHashMap(Entry);
@@ -57,7 +61,7 @@ fn findLiterals(data: []const u8, alignment: usize, dictionary: *const Dictionar
     }
 }
 
-/// Patches unique, complete literals that fit, leaving the terminators and file length intact.
+/// Patches unique, complete literals that fit, preserving the file length and using padding at verified sites.
 pub fn patch(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !Stats {
     const section = try stringSection(executable);
     const data = executable[section.offset..][0..section.size];
@@ -66,6 +70,8 @@ pub fn patch(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !S
     var entries = Entries.init(allocator);
     defer entries.deinit();
     try findLiterals(data, section.literal_alignment, &dictionary, &entries);
+
+    try planPadding(allocator, executable, section, &entries);
 
     var stats: Stats = .{};
     var iterator = entries.iterator();
@@ -76,7 +82,16 @@ pub fn patch(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !S
         if (entry.ambiguous) {
             stats.ambiguous += 1;
         } else if (entry.translation.len > size) {
-            stats.too_long += 1;
+            if (entry.length_operand) |length_operand| {
+                const translated = data[offset..][0 .. entry.translation.len + 1];
+                @memcpy(translated[0..entry.translation.len], entry.translation);
+                translated[entry.translation.len] = 0;
+                std.mem.writeInt(u32, executable[length_operand..][0..4], @intCast(entry.translation.len), .little);
+                stats.patched += 1;
+                stats.patched_with_padding += 1;
+            } else {
+                stats.too_long += 1;
+            }
         } else {
             const destination = data[offset..][0..size];
             @memcpy(destination[0..entry.translation.len], entry.translation);
@@ -85,6 +100,58 @@ pub fn patch(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !S
         }
     }
     return stats;
+}
+
+/// Plans code and data edits against the original bytes before any writes.
+fn planPadding(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, entries: *Entries) !void {
+    const data = executable[section.offset..][0..section.size];
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr.*;
+        if (!entry.ambiguous and padding_patch.fits(data, entry.offset, item.key_ptr.len, entry.translation.len)) break;
+    } else return;
+
+    const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
+    const refs = try padding_patch.collectReferences(allocator, executable, section, is_elf);
+    defer allocator.free(refs);
+    var index: trace_intersections.Index = .{};
+    defer index.deinit(allocator);
+    var literals = std.mem.splitScalar(u8, data, 0);
+    var offset: usize = 0;
+    var cursor: usize = 0;
+    while (literals.next()) |text| {
+        if (text.len == data.len - offset) break;
+        defer offset += text.len + 1;
+        const address = section.address + offset;
+        for (padding_patch.referencesFor(refs, &cursor, address, text.len)) |ref| {
+            if (ref.kind == .rip_relative)
+                try index.collect(allocator, executable[ref.file_offset..][0..ref.code_remaining], ref.source, .{ .address = address, .text = text });
+        }
+    }
+    if (is_elf) {
+        const matches = try elf.findImmediateStrings(allocator, executable);
+        defer allocator.free(matches);
+        for (matches) |*match| {
+            try index.collect(allocator, executable[match.code_file_offset..][0..match.code_bytes_remaining], match.code_address, .{ .address = match.code_address, .text = &.{} });
+        }
+    }
+
+    var shared = std.AutoHashMap(u64, void).init(allocator);
+    defer shared.deinit();
+    var overlaps = try index.intersections(allocator);
+    defer overlaps.deinit();
+    while (try overlaps.next()) |overlap| {
+        for (overlap.owners) |owner| try shared.put(owner.address, {});
+    }
+
+    iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        const address = section.address + entry.offset;
+        if (entry.ambiguous or shared.contains(address)) continue;
+        const edit = try padding_patch.lengthOperand(executable, is_elf, section, refs, entry.offset, item.key_ptr.len, entry.translation.len) orelse continue;
+        if (!index.touchesOtherOwner(edit.address, 4, address)) entry.length_operand = edit.file_offset;
+    }
 }
 
 test "patch_executable: patches unique literals in a moved section without changing terminators" {
@@ -122,4 +189,8 @@ test "patch_executable: finds an unaligned ELF literal using the section name ta
     const stats = try patch(std.testing.allocator, &bytes, "Hello,Hi");
     try std.testing.expectEqualDeep(Stats{ .patched = 1 }, stats);
     try std.testing.expectEqualSlices(u8, "\x00Hi   \x00Game\x00", bytes[offset..][0..strings.len]);
+}
+
+test {
+    _ = padding_patch;
 }

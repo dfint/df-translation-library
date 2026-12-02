@@ -1,0 +1,179 @@
+//! In-place growth for recognized x86-64 string consumers.
+
+const std = @import("std");
+const decoder = @import("x86_decoder.zig");
+const elf = @import("elf.zig");
+const pe = @import("pe.zig");
+const format = @import("format.zig");
+
+pub const Reference = struct {
+    kind: enum { rip_relative, dir64 },
+    source: u64,
+    file_offset: usize,
+    target: u64,
+    instruction_length: ?u8,
+    code_remaining: usize,
+
+    /// Orders references by target, then by file position for repeatable output.
+    fn lessThan(_: void, left: Reference, right: Reference) bool {
+        return if (left.target == right.target) left.file_offset < right.file_offset else left.target < right.target;
+    }
+};
+
+/// Collects and orders references for the entire string section in one scan.
+pub fn collectReferences(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, is_elf: bool) ![]Reference {
+    var refs: std.ArrayList(Reference) = .empty;
+    errdefer refs.deinit(allocator);
+    if (is_elf) {
+        const found = try elf.findCrossReferences(allocator, executable, section.address, section.size);
+        defer allocator.free(found);
+        for (found) |ref| try refs.append(allocator, .{
+            .kind = .rip_relative,
+            .source = ref.source_address,
+            .file_offset = ref.source_file_offset,
+            .target = ref.target_address,
+            .instruction_length = ref.instruction_length,
+            .code_remaining = ref.code_bytes_remaining,
+        });
+    } else {
+        const found = try pe.findCrossReferences(allocator, executable, @intCast(section.address), @intCast(section.size));
+        defer allocator.free(found);
+        for (found) |ref| try refs.append(allocator, .{
+            .kind = if (ref.kind == .dir64) .dir64 else .rip_relative,
+            .source = ref.source_rva,
+            .file_offset = ref.source_file_offset,
+            .target = ref.target_rva,
+            .instruction_length = ref.instruction_length,
+            .code_remaining = ref.code_bytes_remaining,
+        });
+    }
+    std.mem.sort(Reference, refs.items, {}, Reference.lessThan);
+    return refs.toOwnedSlice(allocator);
+}
+
+/// Advances the cursor over references into a null-delimited literal.
+pub fn referencesFor(refs: []const Reference, cursor: *usize, address: u64, length: usize) []const Reference {
+    while (cursor.* < refs.len and refs[cursor.*].target < address) : (cursor.* += 1) {}
+    const first = cursor.*;
+    while (cursor.* < refs.len and refs[cursor.*].target - address < length) : (cursor.* += 1) {}
+    return refs[first..cursor.*];
+}
+
+/// Verifies that the longer string and its terminator fit in zero-filled bytes.
+pub fn fits(bytes: []const u8, start: usize, old_length: usize, new_length: usize) bool {
+    return start < bytes.len and old_length < new_length and new_length < bytes.len - start and
+        new_length <= std.math.maxInt(u32) and std.mem.indexOfNone(u8, bytes[start + old_length ..][0 .. new_length - old_length + 1], &.{0}) == null;
+}
+
+pub const Edit = struct {
+    file_offset: usize,
+    address: u64,
+};
+
+/// Locates the length operand for a unique direct reference to a recognized string consumer.
+pub fn lengthOperand(
+    bytes: []const u8,
+    is_elf: bool,
+    section: format.Section,
+    refs: []const Reference,
+    start: usize,
+    old_length: usize,
+    new_length: usize,
+) !?Edit {
+    const data = bytes[section.offset..][0..section.size];
+    if (!fits(data, start, old_length, new_length)) return null;
+    const address = try std.math.add(u64, section.address, start);
+    var cursor = std.sort.lowerBound(Reference, refs, address, targetOrder);
+    const matching = referencesFor(refs, &cursor, address, new_length + 1);
+    if (matching.len != 1 or matching[0].kind != .rip_relative or matching[0].target != address) return null;
+    const ref = matching[0];
+    if (ref.instruction_length != 7) return null;
+
+    if (is_elf) {
+        const preceding_size = 11;
+        if (ref.file_offset < preceding_size or ref.source < preceding_size or ref.code_remaining < 12)
+            return null;
+        const beginning = ref.file_offset - preceding_size;
+        const code = bytes[beginning..][0..23];
+        if (!std.mem.eql(u8, code[6..14], "\x31\xd2\x48\x89\xde\x48\x8d\x0d")) return null;
+        const branch = decoder.decode(code[18..], ref.source + 7) catch return null;
+        if (branch.flow != .call) return null;
+        const target = branch.branch_target orelse return null;
+        const body = (try elf.codeAt(bytes, target)) orelse return null;
+        if (!std.mem.startsWith(u8, body, ELF_CONSUMER)) return null;
+        const prefix = (try elf.codeAt(bytes, ref.source - preceding_size)) orelse return null;
+        if (prefix.ptr != code.ptr or prefix.len < code.len) return null;
+        const operand = checkLength(code[0..6], beginning, ref.source - preceding_size, old_length) orelse return null;
+        return .{ .file_offset = operand, .address = ref.source - preceding_size + (operand - beginning) };
+    }
+
+    if (ref.code_remaining < 18) return null;
+    const code = bytes[ref.file_offset..][0..18];
+    if (!std.mem.startsWith(u8, code, "\x48\x8d\x15")) return null;
+    const branch = decoder.decode(code[13..], ref.source + 13) catch return null;
+    if (branch.flow != .jump) return null;
+    const target = branch.branch_target orelse return null;
+    const body = (try pe.codeAt(bytes, target)) orelse return null;
+    if (!std.mem.startsWith(u8, body, PE_CONSUMER)) return null;
+    const operand = checkLength(code[7..13], ref.file_offset + 7, ref.source + 7, old_length) orelse return null;
+    return .{ .file_offset = operand, .address = ref.source + (operand - ref.file_offset) };
+}
+
+// SysV basic_string::_M_mutate calculates the new allocation size using r8.
+const ELF_CONSUMER = "\xf3\x0f\x1e\xfa\x41\x57\x41\x56\x4d\x89\xc6\x41\x55\x41\x54\x49\x89\xf4\x48\x01\xd6\x55\x4c\x89\xc5\x53\x48\x89\xfb\x48\x29\xd5\x4c\x8d\x6b\x10\x48\x83\xec\x28\x48\x8b\x47\x08\x48\x89\x74\x24\x18\x48\x89\xc7\x48\x01\xc5";
+// Win64 string assignment compares r8 with capacity and stores it as the new size.
+const PE_CONSUMER = "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x56\x57\x41\x57\x48\x83\xec\x20\x48\x8b\x69\x18\x49\x8b\xf0\x4c\x8b\xfa\x48\x8b\xd9\x4c\x3b\xc5\x77\x21\x48\x8b\xf9\x48\x83\xfd\x0f\x76\x03\x48\x8b\x39\x48\x89\x71\x10";
+
+/// Compares the requested target with a reference for binary search.
+fn targetOrder(target: u64, ref: Reference) std.math.Order {
+    return std.math.order(target, ref.target);
+}
+
+/// Validates the decoded mov r8d, imm32 before returning the operand position.
+fn checkLength(code: []const u8, offset: usize, address: u64, old_length: usize) ?usize {
+    if (!std.mem.startsWith(u8, code, "\x41\xb8")) return null;
+    const instruction = decoder.decode(code, address) catch return null;
+    const immediate = instruction.immediates[0] orelse return null;
+    if (instruction.length != 6 or immediate.bit_size != 32 or immediate.value != old_length) return null;
+    return offset + immediate.byte_offset;
+}
+
+test "padding_patch: accepts only the verified length operand shape and value" {
+    try std.testing.expectEqual(@as(?usize, 102), checkLength("\x41\xb8\x08\x00\x00\x00", 100, 200, 8));
+    try std.testing.expectEqual(@as(?usize, null), checkLength("\x41\xb8\x09\x00\x00\x00", 100, 200, 8));
+    try std.testing.expectEqual(@as(?usize, null), checkLength("\x41\xb9\x08\x00\x00\x00", 100, 200, 8));
+}
+
+test "padding_patch: discovers an operand for an arbitrary PE literal" {
+    const allocator = std.testing.allocator;
+    var bytes: [768]u8 = undefined;
+    try @import("pe_fixture.zig").buildWithReferences(&bytes);
+
+    const coff = std.coff;
+    const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
+    const directory_offset = optional_offset + @sizeOf(coff.OptionalHeader.@"PE32+");
+    // The existing fixture's DIR64 pointer would block growth into this range.
+    format.writeFixture(coff.ImageDataDirectory, &bytes, directory_offset + 5 * @sizeOf(coff.ImageDataDirectory), .{
+        .virtual_address = 0,
+        .size = 0,
+    });
+    const text_entry_offset = directory_offset + 6 * @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
+    var text = try format.read(coff.SectionHeader, &bytes, text_entry_offset);
+    text.pointer_to_raw_data = 640;
+    const call_site = "\x48\x8d\x15\xf9\x0f\x00\x00\x41\xb8\x05\x00\x00\x00\xe9\x00\x00\x00\x00";
+    const code = call_site ++ PE_CONSUMER;
+    text.virtual_size = code.len;
+    text.size_of_raw_data = code.len;
+    format.writeFixture(coff.SectionHeader, &bytes, text_entry_offset, text);
+    @memcpy(bytes[text.pointer_to_raw_data..][0..code.len], code);
+
+    const section = try pe.stringSection(&bytes);
+    const refs = try collectReferences(allocator, &bytes, section, false);
+    defer allocator.free(refs);
+    const edit = (try lengthOperand(&bytes, false, section, refs, 0, 5, 7)).?;
+    try std.testing.expectEqual(@as(usize, 649), edit.file_offset);
+    try std.testing.expectEqual(@as(u64, 0x1009), edit.address);
+
+    bytes[640 + call_site.len] = 0x90;
+    try std.testing.expectEqual(@as(?Edit, null), try lengthOperand(&bytes, false, section, refs, 0, 5, 7));
+}

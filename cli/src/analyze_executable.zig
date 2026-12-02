@@ -2,24 +2,12 @@ const std = @import("std");
 const library = @import("df_translation_library");
 const tracer = library.x86_trace;
 const intersections = library.trace_intersections;
+const padding_patch = library.patch_executable.padding_patch;
 const stack = library.x86_stack_values;
-
-const Reference = struct {
-    kind: enum { rip_relative, dir64 },
-    source: u64,
-    file_offset: usize,
-    target: u64,
-    instruction_length: ?u8,
-    code_remaining: usize,
-
-    /// Orders references by target, then by file position for repeatable output.
-    fn lessThan(_: void, left: Reference, right: Reference) bool {
-        return if (left.target == right.target) left.file_offset < right.file_offset else left.target < right.target;
-    }
-};
 
 const Status = enum {
     patchable,
+    patchable_with_padding,
     no_translation,
     unaligned,
     ambiguous,
@@ -44,32 +32,8 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
     const data = executable[section.offset..][0..section.size];
     _ = std.math.add(u64, section.address, section.size) catch return error.InvalidExecutable;
 
-    var refs: std.ArrayList(Reference) = .empty;
-    defer refs.deinit(allocator);
-    if (is_elf) {
-        const found = try library.elf.findCrossReferences(allocator, executable, section.address, section.size);
-        defer allocator.free(found);
-        for (found) |ref| try refs.append(allocator, .{
-            .kind = .rip_relative,
-            .source = ref.source_address,
-            .file_offset = ref.source_file_offset,
-            .target = ref.target_address,
-            .instruction_length = ref.instruction_length,
-            .code_remaining = ref.code_bytes_remaining,
-        });
-    } else {
-        const found = try library.pe.findCrossReferences(allocator, executable, @intCast(section.address), @intCast(section.size));
-        defer allocator.free(found);
-        for (found) |ref| try refs.append(allocator, .{
-            .kind = if (ref.kind == .dir64) .dir64 else .rip_relative,
-            .source = ref.source_rva,
-            .file_offset = ref.source_file_offset,
-            .target = ref.target_rva,
-            .instruction_length = ref.instruction_length,
-            .code_remaining = ref.code_bytes_remaining,
-        });
-    }
-    std.mem.sort(Reference, refs.items, {}, Reference.lessThan);
+    const refs = try padding_patch.collectReferences(allocator, executable, section, is_elf);
+    defer allocator.free(refs);
 
     const immediate_matches = if (is_elf) try library.elf.findImmediateStrings(allocator, executable) else &.{};
     defer if (is_elf) allocator.free(immediate_matches);
@@ -85,14 +49,13 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
         if (text.len == data.len - offset) break;
         defer offset += text.len + 1;
         const address = section.address + offset;
-        const references = referencesFor(refs.items, &ref_index, address, text.len);
+        const references = padding_patch.referencesFor(refs, &ref_index, address, text.len);
         const translation = try dictionary.get(.{ .original_string = text });
         if (translation != null and offset % section.literal_alignment == 0) {
             const count = try counts.getOrPut(text);
             if (!count.found_existing) count.value_ptr.* = 0;
             count.value_ptr.* += 1;
         }
-        if (translation == null and !isPrintable(text)) continue;
         for (references) |ref| {
             if (ref.kind == .rip_relative)
                 try trace_index.collect(allocator, executable[ref.file_offset..][0..ref.code_remaining], ref.source, .{ .address = address, .text = text });
@@ -134,7 +97,7 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
         if (text.len == data.len - offset) break;
         defer offset += text.len + 1;
         const address = section.address + offset;
-        const references = referencesFor(refs.items, &ref_index, address, text.len);
+        const references = padding_patch.referencesFor(refs, &ref_index, address, text.len);
 
         const translation = try dictionary.get(.{ .original_string = text });
         if (translation == null and (skip_untranslated or !isPrintable(text))) continue;
@@ -144,7 +107,18 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
         const original_status: Status = if (translation == null) .no_translation else if (offset % section.literal_alignment != 0) .unaligned else if (counts.get(text).? > 1) .ambiguous else if (translation.?.len <= text.len) .patchable else if (translation.?.len - text.len <= padding) .length_analysis_required else .too_long;
         const has_shared_code = shared.contains(address);
         if (has_shared_code and original_status == .length_analysis_required) blocked_padding += 1;
-        const status: Status = if (has_shared_code and (original_status == .patchable or original_status == .length_analysis_required)) .shared_code else original_status;
+        const proposed_edit = if (!has_shared_code and original_status == .length_analysis_required)
+            try padding_patch.lengthOperand(executable, is_elf, section, refs, offset, text.len, translation.?.len)
+        else
+            null;
+        const edit_blocked = if (proposed_edit) |edit| trace_index.touchesOtherOwner(edit.address, 4, address) else false;
+        if (edit_blocked) blocked_padding += 1;
+        const status: Status = if (edit_blocked or has_shared_code and (original_status == .patchable or original_status == .length_analysis_required))
+            .shared_code
+        else if (proposed_edit != null)
+            .patchable_with_padding
+        else
+            original_status;
         totals.getPtr(status).* += 1;
         try emit(writer, .{
             .kind = "literal",
@@ -156,7 +130,8 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
             .translation_bytes = if (translation) |value| value.len else null,
             .zero_padding_bytes = padding,
             .reference_count = references.len,
-            .shared_code = has_shared_code,
+            .shared_code = has_shared_code or edit_blocked,
+            .length_operand_file_offset = if (!edit_blocked) (if (proposed_edit) |edit| edit.file_offset else null) else null,
             .status_without_overlap = original_status,
         });
 
@@ -210,6 +185,7 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
     try emit(writer, .{
         .kind = "summary",
         .patchable = totals.get(.patchable),
+        .patchable_with_padding = totals.get(.patchable_with_padding),
         .no_translation = totals.get(.no_translation),
         .unaligned = totals.get(.unaligned),
         .ambiguous = totals.get(.ambiguous),
@@ -222,14 +198,6 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
         .padding_candidates_blocked_by_shared_code = blocked_padding,
     });
     try writer.flush();
-}
-
-/// Advances the cursor over references into a null-delimited literal.
-fn referencesFor(refs: []const Reference, cursor: *usize, address: u64, length: usize) []const Reference {
-    while (cursor.* < refs.len and refs[cursor.*].target < address) : (cursor.* += 1) {}
-    const first = cursor.*;
-    while (cursor.* < refs.len and refs[cursor.*].target - address < length) : (cursor.* += 1) {}
-    return refs[first..cursor.*];
 }
 
 /// Recognizes ASCII text outside the dictionary for the inventory.

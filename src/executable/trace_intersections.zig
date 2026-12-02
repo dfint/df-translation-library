@@ -64,6 +64,16 @@ pub const Index = struct {
         }
     }
 
+    /// After sorting with intersections, checks whether a proposed edit touches instructions traced for another string.
+    pub fn touchesOtherOwner(self: *const Index, start: u64, size: u8, address: u64) bool {
+        const end = start + size;
+        for (self.spans.items) |span| {
+            if (span.start >= end) break;
+            if (span.end > start and span.owner.address != address) return true;
+        }
+        return false;
+    }
+
     /// Sorts and deduplicates ranges before enumerating cross-string overlaps.
     pub fn intersections(self: *Index, allocator: std.mem.Allocator) !Iterator {
         std.mem.sort(Span, self.spans.items, {}, Span.lessThan);

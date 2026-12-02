@@ -61,3 +61,5 @@ Addresses are RVAs for PE and virtual addresses for ELF. Length candidates are i
 Pass `--skip_untranslated` to omit strings that have no translation in the dictionary, along with their references and traces. Trace records include the original text.
 
 A `trace_intersection` record lists the strings and reports the shared instruction bytes as a half-open range. The report marks otherwise eligible strings with shared code as `shared_code` and retains their previous classification in `status_without_overlap`. With `--skip_untranslated`, an untranslated string may still appear as a participant in an intersection that blocks a translated string. These classifications apply to the analysis report.
+
+`patchable_with_padding` identifies a string that can grow into padding at a recognized length-setting site. The analyzer checks references, the affected instruction range and the code that consumes the length. The patch summary counts these replacements under `using padding`.

@@ -214,3 +214,16 @@ test "pe: rejects a malformed base relocation block" {
     format.writeFixture(u32, &bytes, 580, 4);
     try std.testing.expectError(error.InvalidExecutable, findCrossReferences(std.testing.allocator, &bytes, 0x2000, 5));
 }
+
+/// Returns the file-backed executable bytes starting at an RVA.
+pub fn codeAt(bytes: []const u8, rva: u64) format.FormatError!?[]const u8 {
+    const image = try readImage(bytes);
+    const stride = @sizeOf(coff.SectionHeader);
+    for (0..image.sections.len / stride) |index| {
+        const entry = try format.read(coff.SectionHeader, image.sections, index * stride);
+        const size = @min(entry.virtual_size, entry.size_of_raw_data);
+        if (!entry.flags.MEM_EXECUTE or rva < entry.virtual_address or rva - entry.virtual_address >= size) continue;
+        return (try format.region(bytes, entry.pointer_to_raw_data, size))[@intCast(rva - entry.virtual_address)..];
+    }
+    return null;
+}
