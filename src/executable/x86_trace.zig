@@ -57,10 +57,10 @@ pub fn trace(allocator: std.mem.Allocator, code: []const u8, base: u64, start: u
     var pending: std.ArrayList(Pending) = .empty;
     defer pending.deinit(allocator);
     var paths: std.ArrayList(Path) = .empty;
+    defer paths.deinit(allocator);
     errdefer {
         for (paths.items) |path| allocator.free(path.steps);
     }
-    defer paths.deinit(allocator);
 
     try pending.append(allocator, .{ .address = start, .prefix_len = 0 });
     while (pending.pop()) |next| {
@@ -126,4 +126,9 @@ test "x86_trace: stops at returns, loops and indirect jumps" {
         try std.testing.expectEqual(@as(usize, 1), result.paths.len);
         try std.testing.expectEqual(expected, result.paths[0].end);
     }
+}
+
+test "x86_trace: releases completed paths when a later branch exceeds the limit" {
+    const code = "\x74\x01\xc3\x74\x01\xc3\xc3";
+    try std.testing.expectError(error.PathLimitExceeded, trace(std.testing.allocator, code, 0, 0, .{ .max_paths = 2 }));
 }

@@ -1,12 +1,17 @@
 const std = @import("std");
 const argsParser = @import("zig_args");
 
+const analyzeExecutable = @import("analyze_executable.zig").analyzeExecutable;
 const patchExecutable = @import("patch_executable.zig").patchExecutable;
 const translate_external_file = @import("translate_external_file.zig").translateExternalFile;
 
 const library = @import("df_translation_library");
 
 const Verbs = union(enum) {
+    analyze_executable: struct {
+        source: ?[]const u8 = null,
+        dictionary: ?[]const u8 = null,
+    },
     patch_executable: struct {
         source: ?[]const u8 = null,
         dictionary: ?[]const u8 = null,
@@ -42,6 +47,12 @@ pub fn main(init: std.process.Init) !void {
 
     if (options.verb) |verb| {
         switch (verb) {
+            .analyze_executable => |opts| try analyzeExecutable(
+                io,
+                init.gpa,
+                opts.source orelse return error.MissingExecutablePath,
+                opts.dictionary orelse "dfint_dictionary.csv",
+            ),
             .patch_executable => |opts| try patchExecutable(
                 io,
                 init.gpa,

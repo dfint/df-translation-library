@@ -12,6 +12,7 @@ pub const Match = struct {
     code_address: u64,
     code_file_offset: usize,
     code_size: usize,
+    code_bytes_remaining: usize,
     text: [11]u8,
     fragments: [3]Fragment,
 };
@@ -51,6 +52,7 @@ pub fn matchAt(code: []const u8, address: u64, file_offset: usize) ?Match {
         .code_address = address,
         .code_file_offset = file_offset,
         .code_size = end,
+        .code_bytes_remaining = code.len,
         .text = text,
         .fragments = .{
             .{ .file_offset = file_offset + head, .string_offset = 0, .size = 8 },

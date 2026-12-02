@@ -43,3 +43,17 @@ zig build run -- patch_executable --source "path/to/Dwarf Fortress.exe" \
 ```
 
 Pass `--output path/to/copy` to write a separate copy. The copy mode requires a new output path and leaves the source untouched.
+
+## analyze_executable
+
+Inspect a PE32+ or ELF64 executable and write a JSON Lines report to standard output. Pass the exact file to inspect with `--source`. Use the original or its `.bak` to compare against the original strings in the dictionary.
+
+```shell
+zig build run -Doptimize=ReleaseFast -- analyze_executable \
+  --source "path/to/Dwarf Fortress.exe.bak" \
+  --dictionary ../dfint_dictionary.csv > executable-analysis.jsonl
+```
+
+The report lists dictionary matches and printable ASCII literals, with separate records for references, local traces and dictionary entries that were absent. The last record summarizes the results. `patchable` means the current patcher would accept the literal. `length_analysis_required` means the translation could fit in the observed zero bytes if reference and length checks succeed. Other reasons include `too_long`, `unaligned`, `ambiguous` and `no_translation`.
+
+Addresses are RVAs for PE and virtual addresses for ELF. Length candidates are immediate values found by a bounded forward trace. A match does not establish that the instruction controls copying. PE `DIR64` records include individual pointer cells and possible table entries. ELF stack traces cover the currently recognized immediate-string pattern. The command opens the executable read-only.

@@ -1,0 +1,230 @@
+const std = @import("std");
+const library = @import("df_translation_library");
+const tracer = library.x86_trace;
+const stack = library.x86_stack_values;
+
+const Reference = struct {
+    kind: enum { rip_relative, dir64 },
+    source: u64,
+    file_offset: usize,
+    target: u64,
+    instruction_length: ?u8,
+    code_remaining: usize,
+
+    /// Orders references by target, then by file position for repeatable output.
+    fn lessThan(_: void, left: Reference, right: Reference) bool {
+        return if (left.target == right.target) left.file_offset < right.file_offset else left.target < right.target;
+    }
+};
+
+const Status = enum {
+    patchable,
+    no_translation,
+    unaligned,
+    ambiguous,
+    too_long,
+    length_analysis_required,
+    immediate_patch_not_supported,
+};
+
+/// Emits an analysis report as newline-delimited JSON without changing the input.
+pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []const u8, dictionary_path: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    const executable = try cwd.readFileAlloc(io, source, allocator, .unlimited);
+    defer allocator.free(executable);
+    const csv = try cwd.readFileAlloc(io, dictionary_path, allocator, .unlimited);
+    defer allocator.free(csv);
+    var dictionary = try library.load_csv_dictionary.loadFromBytes(allocator, csv, .context_free);
+    defer dictionary.deinit();
+
+    const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
+    const section = if (is_elf) try library.elf.stringSection(executable) else try library.pe.stringSection(executable);
+    const data = executable[section.offset..][0..section.size];
+    _ = std.math.add(u64, section.address, section.size) catch return error.InvalidExecutable;
+
+    var refs: std.ArrayList(Reference) = .empty;
+    defer refs.deinit(allocator);
+    if (is_elf) {
+        const found = try library.elf.findCrossReferences(allocator, executable, section.address, section.size);
+        defer allocator.free(found);
+        for (found) |ref| try refs.append(allocator, .{
+            .kind = .rip_relative,
+            .source = ref.source_address,
+            .file_offset = ref.source_file_offset,
+            .target = ref.target_address,
+            .instruction_length = ref.instruction_length,
+            .code_remaining = ref.code_bytes_remaining,
+        });
+    } else {
+        const found = try library.pe.findCrossReferences(allocator, executable, @intCast(section.address), @intCast(section.size));
+        defer allocator.free(found);
+        for (found) |ref| try refs.append(allocator, .{
+            .kind = if (ref.kind == .dir64) .dir64 else .rip_relative,
+            .source = ref.source_rva,
+            .file_offset = ref.source_file_offset,
+            .target = ref.target_rva,
+            .instruction_length = ref.instruction_length,
+            .code_remaining = ref.code_bytes_remaining,
+        });
+    }
+    std.mem.sort(Reference, refs.items, {}, Reference.lessThan);
+
+    var counts = std.StringHashMap(usize).init(allocator);
+    defer counts.deinit();
+    var literals = std.mem.splitScalar(u8, data, 0);
+    var offset: usize = 0;
+    while (literals.next()) |text| {
+        if (text.len == data.len - offset) break;
+        defer offset += text.len + 1;
+        if (offset % section.literal_alignment != 0) continue;
+        if (try dictionary.get(.{ .original_string = text }) == null) continue;
+        const result = try counts.getOrPut(text);
+        if (!result.found_existing) result.value_ptr.* = 0;
+        result.value_ptr.* += 1;
+    }
+
+    var write_buffer: [8192]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &write_buffer);
+    const writer = &stdout.interface;
+    try emit(writer, .{ .kind = "header", .format = if (is_elf) "ELF64" else "PE32+", .address_kind = if (is_elf) "va" else "rva", .section_file_offset = section.offset, .section_address = section.address, .alignment = section.literal_alignment });
+
+    var totals = std.EnumArray(Status, usize).initFill(0);
+    var seen = std.StringHashMap(void).init(allocator);
+    defer seen.deinit();
+    literals.reset();
+    offset = 0;
+    var ref_index: usize = 0;
+    while (literals.next()) |text| {
+        if (text.len == data.len - offset) break;
+        defer offset += text.len + 1;
+        const address = section.address + offset;
+        while (ref_index < refs.items.len and refs.items[ref_index].target < address) : (ref_index += 1) {}
+        const first_ref = ref_index;
+        while (ref_index < refs.items.len and refs.items[ref_index].target - address < text.len) : (ref_index += 1) {}
+
+        const translation = try dictionary.get(.{ .original_string = text });
+        if (translation == null and !isPrintable(text)) continue;
+        if (translation != null) try seen.put(text, {});
+        const tail = data[offset + text.len + 1 ..];
+        const padding = std.mem.indexOfNone(u8, tail, &.{0}) orelse tail.len;
+        const status: Status = if (translation == null) .no_translation else if (offset % section.literal_alignment != 0) .unaligned else if (counts.get(text).? > 1) .ambiguous else if (translation.?.len <= text.len) .patchable else if (translation.?.len - text.len <= padding) .length_analysis_required else .too_long;
+        totals.getPtr(status).* += 1;
+        try emit(writer, .{
+            .kind = "literal",
+            .text = text,
+            .status = status,
+            .address = address,
+            .file_offset = section.offset + offset,
+            .original_bytes = text.len,
+            .translation_bytes = if (translation) |value| value.len else null,
+            .zero_padding_bytes = padding,
+            .reference_count = ref_index - first_ref,
+        });
+
+        for (refs.items[first_ref..ref_index]) |ref| {
+            try emit(writer, .{
+                .kind = "reference",
+                .reference_kind = ref.kind,
+                .string_address = address,
+                .source_address = ref.source,
+                .source_file_offset = ref.file_offset,
+                .target_address = ref.target,
+                .offset_in_string = ref.target - address,
+                .instruction_length = ref.instruction_length,
+            });
+            if (ref.kind == .rip_relative) {
+                try emitTrace(allocator, writer, executable[ref.file_offset..][0..ref.code_remaining], ref.source, address, text.len);
+            }
+        }
+    }
+
+    if (is_elf) {
+        const immediate = try library.elf.findImmediateStrings(allocator, executable);
+        defer allocator.free(immediate);
+        for (immediate) |match| {
+            const entry = dictionary.entries.getEntry(.{ .original_string = &match.text });
+            if (entry) |found| try seen.put(found.key_ptr.original_string, {});
+            totals.getPtr(.immediate_patch_not_supported).* += 1;
+            try emit(writer, .{
+                .kind = "immediate_string",
+                .text = &match.text,
+                .status = Status.immediate_patch_not_supported,
+                .translation_bytes = if (entry) |found| found.value_ptr.len else null,
+                .code_address = match.code_address,
+                .code_file_offset = match.code_file_offset,
+                .code_size = match.code_size,
+                .fragments = match.fragments,
+            });
+            try emitStackTrace(allocator, writer, executable[match.code_file_offset..][0..match.code_bytes_remaining], match.code_address);
+        }
+    }
+
+    var missing: usize = 0;
+    var dictionary_entries = dictionary.entries.iterator();
+    while (dictionary_entries.next()) |entry| {
+        const text = entry.key_ptr.original_string;
+        if (seen.contains(text)) continue;
+        missing += 1;
+        try emit(writer, .{ .kind = "dictionary_entry", .text = text, .status = "not_found" });
+    }
+    try emit(writer, .{
+        .kind = "summary",
+        .patchable = totals.get(.patchable),
+        .no_translation = totals.get(.no_translation),
+        .unaligned = totals.get(.unaligned),
+        .ambiguous = totals.get(.ambiguous),
+        .too_long = totals.get(.too_long),
+        .length_analysis_required = totals.get(.length_analysis_required),
+        .immediate_patch_not_supported = totals.get(.immediate_patch_not_supported),
+        .dictionary_entries_not_found = missing,
+    });
+    try writer.flush();
+}
+
+/// Recognizes ASCII text outside the dictionary for the inventory.
+fn isPrintable(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |byte| {
+        if (byte < ' ' or byte > '~') return false;
+    }
+    return true;
+}
+
+/// Writes a single JSON Lines record.
+fn emit(writer: *std.Io.Writer, row: anytype) !void {
+    try std.json.Stringify.value(row, .{}, writer);
+    try writer.writeByte('\n');
+}
+
+/// Traces forward from a reference and marks immediate values equal to the old length.
+fn emitTrace(allocator: std.mem.Allocator, writer: *std.Io.Writer, code: []const u8, source: u64, string: u64, length: usize) !void {
+    const result = tracer.trace(allocator, code, source, source, .{ .max_paths = 8, .max_instructions_per_path = 48 }) catch |err| switch (err) {
+        error.PathLimitExceeded => return emit(writer, .{ .kind = "trace", .source_address = source, .string_address = string, .end = "path_limit" }),
+        else => return err,
+    };
+    defer result.deinit(allocator);
+    for (result.paths, 0..) |path, index| {
+        try emit(writer, .{ .kind = "trace", .source_address = source, .string_address = string, .path = index, .end = path.end, .end_address = path.end_address, .instructions = path.steps.len });
+        for (path.steps) |step| {
+            if (step.instruction.flow != .next) continue;
+            for (step.instruction.immediates) |value| {
+                const immediate = value orelse continue;
+                if (immediate.value == length) try emit(writer, .{ .kind = "length_candidate", .source_address = source, .path = index, .instruction_address = step.address, .operand = immediate });
+            }
+        }
+    }
+}
+
+/// Recovers the stack buffer of the recognized ELF stack-string pattern along each path.
+fn emitStackTrace(allocator: std.mem.Allocator, writer: *std.Io.Writer, code: []const u8, source: u64) !void {
+    const result = tracer.trace(allocator, code, source, source, .{}) catch |err| switch (err) {
+        error.PathLimitExceeded => return emit(writer, .{ .kind = "stack_trace", .code_address = source, .end = "path_limit" }),
+        else => return err,
+    };
+    defer result.deinit(allocator);
+    for (result.paths) |path| {
+        var values: [12]?stack.Byte = undefined;
+        try stack.recover(path, .rsp, 0xa0, &values);
+        try emit(writer, .{ .kind = "stack_trace", .code_address = source, .end = path.end, .end_address = path.end_address, .bytes = values });
+    }
+}

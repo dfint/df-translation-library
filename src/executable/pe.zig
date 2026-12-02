@@ -54,7 +54,7 @@ pub fn stringSection(bytes: []const u8) format.FormatError!format.Section {
         const offset = entry.pointer_to_raw_data;
         if (offset < image.optional.size_of_headers) return error.InvalidExecutable;
         const raw = try format.region(bytes, offset, entry.size_of_raw_data);
-        found = .{ .offset = offset, .size = @min(raw.len, entry.virtual_size), .literal_alignment = STRING_ALIGNMENT };
+        found = .{ .offset = offset, .size = @min(raw.len, entry.virtual_size), .address = entry.virtual_address, .literal_alignment = STRING_ALIGNMENT };
     }
     return found orelse error.MissingStringSection;
 }
@@ -63,6 +63,7 @@ pub const CrossReference = struct {
     kind: enum { rip_relative, dir64 },
     source_rva: u32,
     source_file_offset: usize,
+    code_bytes_remaining: usize = 0,
     target_rva: u32,
     offset_in_string: u32,
     instruction_length: ?u8 = null,
@@ -143,6 +144,7 @@ fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: 
             .source_file_offset = @as(usize, entry.pointer_to_raw_data) + offset,
             .target_rva = target_rva,
             .offset_in_string = 0,
+            .code_bytes_remaining = code.len - offset,
             .instruction_length = instruction.length,
         });
     }
@@ -199,8 +201,8 @@ test "pe: finds direct and relocated references to the start and interior of a s
     const refs = try findCrossReferences(allocator, &bytes, 0x2000, 5);
     defer allocator.free(refs);
     const expected = [_]CrossReference{
-        .{ .kind = .rip_relative, .source_rva = 0x1000, .source_file_offset = 544, .target_rva = 0x2000, .offset_in_string = 0, .instruction_length = 7 },
-        .{ .kind = .rip_relative, .source_rva = 0x1007, .source_file_offset = 551, .target_rva = 0x2003, .offset_in_string = 3, .instruction_length = 7 },
+        .{ .kind = .rip_relative, .source_rva = 0x1000, .source_file_offset = 544, .code_bytes_remaining = 21, .target_rva = 0x2000, .offset_in_string = 0, .instruction_length = 7 },
+        .{ .kind = .rip_relative, .source_rva = 0x1007, .source_file_offset = 551, .code_bytes_remaining = 14, .target_rva = 0x2003, .offset_in_string = 3, .instruction_length = 7 },
         .{ .kind = .dir64, .source_rva = 0x2010, .source_file_offset = 528, .target_rva = 0x2002, .offset_in_string = 2 },
     };
     try std.testing.expectEqualSlices(CrossReference, &expected, refs);

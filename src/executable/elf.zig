@@ -51,7 +51,7 @@ pub fn stringSection(bytes: []const u8) format.FormatError!format.Section {
         if (entry.offset < @sizeOf(Header) or
             (entry.offset < image.table_offset + table.len and image.table_offset < entry.offset + entry.size))
             return error.InvalidExecutable;
-        found = .{ .offset = @intCast(entry.offset), .size = data.len };
+        found = .{ .offset = @intCast(entry.offset), .size = data.len, .address = entry.addr };
     }
     return found orelse error.MissingStringSection;
 }
@@ -59,6 +59,7 @@ pub fn stringSection(bytes: []const u8) format.FormatError!format.Section {
 pub const CrossReference = struct {
     source_address: u64,
     source_file_offset: usize,
+    code_bytes_remaining: usize = 0,
     instruction_length: u8,
     target_address: u64,
     offset_in_string: u64,
@@ -90,6 +91,7 @@ pub fn findCrossReferences(allocator: std.mem.Allocator, bytes: []const u8, stri
             try refs.append(allocator, .{
                 .source_address = address,
                 .source_file_offset = @as(usize, @intCast(entry.offset)) + offset,
+                .code_bytes_remaining = code.len - offset,
                 .instruction_length = instruction.length,
                 .target_address = target,
                 .offset_in_string = target - string_address,
@@ -141,8 +143,8 @@ test "elf: finds references to the start and interior of a string" {
     const refs = try findCrossReferences(allocator, &bytes, 0x2000, 5);
     defer allocator.free(refs);
     try std.testing.expectEqualSlices(CrossReference, &.{
-        .{ .source_address = 0x1000, .source_file_offset = 544, .instruction_length = 7, .target_address = 0x2000, .offset_in_string = 0 },
-        .{ .source_address = 0x1007, .source_file_offset = 551, .instruction_length = 7, .target_address = 0x2003, .offset_in_string = 3 },
+        .{ .source_address = 0x1000, .source_file_offset = 544, .code_bytes_remaining = 154, .instruction_length = 7, .target_address = 0x2000, .offset_in_string = 0 },
+        .{ .source_address = 0x1007, .source_file_offset = 551, .code_bytes_remaining = 147, .instruction_length = 7, .target_address = 0x2003, .offset_in_string = 3 },
     }, refs);
 }
 

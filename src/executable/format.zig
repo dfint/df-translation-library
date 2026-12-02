@@ -6,6 +6,7 @@ const std = @import("std");
 pub const Section = struct {
     offset: usize,
     size: usize,
+    address: u64 = 0,
     literal_alignment: usize = 1,
 };
 
