@@ -6,12 +6,11 @@ const CsvParser = @import("parse_csv.zig").CsvParser;
 const elf = @import("executable/elf.zig");
 const pe = @import("executable/pe.zig");
 const format = @import("executable/format.zig");
-const elf_spec = @import("executable/elf_constants.zig");
 const pe_spec = @import("executable/pe_constants.zig");
 
 /// Locates the string section from the format headers.
 fn stringSection(bytes: []const u8) format.FormatError!format.Section {
-    if (std.mem.startsWith(u8, bytes, elf_spec.ELF_MAGIC)) return elf.stringSection(bytes);
+    if (std.mem.startsWith(u8, bytes, std.elf.MAGIC)) return elf.stringSection(bytes);
     if (std.mem.startsWith(u8, bytes, pe_spec.DOS_MAGIC)) return pe.stringSection(bytes);
     return error.UnsupportedExecutable;
 }
