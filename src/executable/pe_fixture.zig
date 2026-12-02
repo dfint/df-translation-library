@@ -45,3 +45,59 @@ pub fn build(bytes: []u8, offset: u32, data: []const u8) void {
     format.writeFixture(coff.SectionHeader, bytes, section_table_offset, entry);
     @memcpy(bytes[offset..][0..data.len], data);
 }
+
+/// Builds a PE image with direct and relocated references into one string.
+pub fn buildWithReferences(bytes: []u8) !void {
+    build(bytes, 512, "Hello\x00");
+    const coff_offset = 64 + coff.pe_signature.len;
+    const optional_offset = coff_offset + @sizeOf(coff.Header);
+    const directory_offset = optional_offset + @sizeOf(OptionalHeader);
+    const directory_count = 6;
+    const directory_size = directory_count * @sizeOf(coff.ImageDataDirectory);
+    const table_offset = directory_offset + directory_size;
+
+    var header = try format.read(coff.Header, bytes, coff_offset);
+    header.number_of_sections = 3;
+    header.size_of_optional_header += directory_size;
+    format.writeFixture(coff.Header, bytes, coff_offset, header);
+    var optional = try format.read(OptionalHeader, bytes, optional_offset);
+    optional.image_base = 0x140000000;
+    optional.size_of_headers = 512;
+    optional.number_of_rva_and_sizes = directory_count;
+    format.writeFixture(OptionalHeader, bytes, optional_offset, optional);
+
+    var data = try format.read(coff.SectionHeader, bytes, directory_offset);
+    data.virtual_address = 0x2000;
+    data.virtual_size = 24;
+    data.size_of_raw_data = 24;
+    format.writeFixture(coff.SectionHeader, bytes, table_offset, data);
+    @memset(bytes[directory_offset..table_offset], 0);
+    format.writeFixture(u64, bytes, 528, optional.image_base + 0x2002);
+
+    // Three LEAs point to the first byte, an interior byte, and the terminator.
+    const code = "\x48\x8d\x05\xf9\x0f\x00\x00" ++
+        "\x48\x8d\x05\xf5\x0f\x00\x00" ++
+        "\x48\x8d\x05\xf0\x0f\x00\x00";
+    var text = std.mem.zeroes(coff.SectionHeader);
+    text.name = ".text\x00\x00\x00".*;
+    text.virtual_address = 0x1000;
+    text.pointer_to_raw_data = 544;
+    text.virtual_size = code.len;
+    text.size_of_raw_data = code.len;
+    text.flags.MEM_EXECUTE = true;
+    format.writeFixture(coff.SectionHeader, bytes, table_offset + @sizeOf(coff.SectionHeader), text);
+    @memcpy(bytes[544..][0..code.len], code);
+
+    // One DIR64 fixup identifies the pointer above. The second entry pads the block.
+    const relocation_size = 12;
+    var reloc = std.mem.zeroes(coff.SectionHeader);
+    reloc.name = ".reloc\x00\x00".*;
+    reloc.virtual_address = 0x3000;
+    reloc.pointer_to_raw_data = 576;
+    reloc.virtual_size = relocation_size;
+    reloc.size_of_raw_data = relocation_size;
+    format.writeFixture(coff.SectionHeader, bytes, table_offset + 2 * @sizeOf(coff.SectionHeader), reloc);
+    format.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + 5 * @sizeOf(coff.ImageDataDirectory), .{ .virtual_address = reloc.virtual_address, .size = relocation_size });
+    format.writeFixture(coff.BaseRelocationDirectoryEntry, bytes, 576, .{ .page_rva = 0x2000, .block_size = relocation_size });
+    format.writeFixture(coff.BaseRelocation, bytes, 584, .{ .type = .DIR64, .offset = 16 });
+}

@@ -2,6 +2,7 @@ const std = @import("std");
 
 pub const BackupManager = @import("BackupManager.zig");
 pub const load_csv_dictionary = @import("load_csv_dictionary.zig");
+pub const pe = @import("executable/pe.zig");
 pub const x86_decoder = @import("executable/x86_decoder.zig");
 pub const patch_executable = @import("patch_executable.zig");
 pub const translate_external_file = @import("translate_external_file.zig");
@@ -39,4 +40,5 @@ pub export fn translate_external_files(
 test {
     _ = patch_executable;
     _ = x86_decoder;
+    _ = pe;
 }
