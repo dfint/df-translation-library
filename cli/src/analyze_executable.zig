@@ -17,6 +17,62 @@ const Status = enum {
     shared_code,
 };
 
+const Dictionary = @typeInfo(@typeInfo(@TypeOf(library.load_csv_dictionary.loadFromBytes)).@"fn".return_type.?).error_union.payload;
+const Section = @typeInfo(@TypeOf(library.elf.stringSection(""))).error_union.payload;
+const Input = struct {
+    executable: []const u8,
+    section: Section,
+    data: []const u8,
+    refs: []const padding_patch.Reference,
+    is_elf: bool,
+};
+const Literal = struct {
+    text: []const u8,
+    offset: usize,
+    address: u64,
+    references: []const padding_patch.Reference,
+};
+
+const LiteralIterator = struct {
+    input: Input,
+    strings: std.mem.SplitIterator(u8, .scalar),
+    offset: usize = 0,
+    ref_index: usize = 0,
+
+    /// Starts an ordered scan of null-terminated literals and their references.
+    fn init(input: Input) LiteralIterator {
+        return .{ .input = input, .strings = std.mem.splitScalar(u8, input.data, 0) };
+    }
+
+    /// Returns the next complete literal with its file-relative offset and references.
+    fn next(self: *LiteralIterator) ?Literal {
+        const text = self.strings.next() orelse return null;
+        if (text.len == self.input.data.len - self.offset) return null;
+        const offset = self.offset;
+        self.offset += text.len + 1;
+        const address = self.input.section.address + offset;
+        return .{
+            .text = text,
+            .offset = offset,
+            .address = address,
+            .references = padding_patch.referencesFor(self.input.refs, &self.ref_index, address, text.len),
+        };
+    }
+};
+
+const LiteralContext = struct {
+    dictionary: *const Dictionary,
+    counts: *const std.StringHashMap(usize),
+    shared: *const std.AutoHashMap(u64, void),
+    trace_index: *const intersections.Index,
+    skip_untranslated: bool,
+};
+const Totals = struct {
+    statuses: std.EnumArray(Status, usize) = .initFill(0),
+    blocked_padding: usize = 0,
+    interior_strings: usize = 0,
+};
+
 /// Emits an analysis report as newline-delimited JSON without changing the input.
 pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []const u8, dictionary_path: []const u8, skip_untranslated: bool) !void {
     const cwd = std.Io.Dir.cwd();
@@ -42,28 +98,14 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
 
     var counts = std.StringHashMap(usize).init(allocator);
     defer counts.deinit();
-    var literals = std.mem.splitScalar(u8, data, 0);
-    var offset: usize = 0;
-    var ref_index: usize = 0;
-    while (literals.next()) |text| {
-        if (text.len == data.len - offset) break;
-        defer offset += text.len + 1;
-        const address = section.address + offset;
-        const references = padding_patch.referencesFor(refs, &ref_index, address, text.len);
-        const translation = try dictionary.get(.{ .original_string = text });
-        if (translation != null and offset % section.literal_alignment == 0) {
-            const count = try counts.getOrPut(text);
-            if (!count.found_existing) count.value_ptr.* = 0;
-            count.value_ptr.* += 1;
-        }
-        for (references) |ref| {
-            if (ref.kind == .rip_relative)
-                try trace_index.collect(allocator, executable[ref.file_offset..][0..ref.code_remaining], ref.source, .{ .address = address, .text = text });
-        }
-    }
-    for (immediate_matches) |*match| {
-        try trace_index.collect(allocator, executable[match.code_file_offset..][0..match.code_bytes_remaining], match.code_address, .{ .address = match.code_address, .text = &match.text });
-    }
+    const input: Input = .{
+        .executable = executable,
+        .section = section,
+        .data = data,
+        .refs = refs,
+        .is_elf = is_elf,
+    };
+    try collectTraces(allocator, input, &dictionary, immediate_matches, &trace_index, &counts);
 
     var write_buffer: [8192]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &write_buffer);
@@ -72,6 +114,47 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
 
     var shared = std.AutoHashMap(u64, void).init(allocator);
     defer shared.deinit();
+    const overlap_count = try reportIntersections(allocator, writer, &dictionary, &trace_index, &shared, skip_untranslated);
+    var seen = std.StringHashMap(void).init(allocator);
+    defer seen.deinit();
+    var totals: Totals = .{};
+    try reportLiterals(allocator, writer, input, .{
+        .dictionary = &dictionary,
+        .counts = &counts,
+        .shared = &shared,
+        .trace_index = &trace_index,
+        .skip_untranslated = skip_untranslated,
+    }, &seen, &totals);
+    try reportImmediateStrings(allocator, writer, input.executable, &dictionary, immediate_matches, &shared, skip_untranslated, &seen, &totals);
+    const missing_count = try reportMissingEntries(writer, &dictionary, &seen);
+    try reportSummary(writer, totals, missing_count, overlap_count);
+    try writer.flush();
+}
+
+/// Counts dictionary matches and collects instruction ranges before reporting.
+fn collectTraces(allocator: std.mem.Allocator, input: Input, dictionary: *const Dictionary, immediate_matches: []const library.elf.ImmediateString, trace_index: *intersections.Index, counts: *std.StringHashMap(usize)) !void {
+    var literals = LiteralIterator.init(input);
+    while (literals.next()) |literal| {
+        const text = literal.text;
+        const address = literal.address;
+        const translation = try dictionary.get(.{ .original_string = text });
+        if (translation != null and literal.offset % input.section.literal_alignment == 0) {
+            const count = try counts.getOrPut(text);
+            if (!count.found_existing) count.value_ptr.* = 0;
+            count.value_ptr.* += 1;
+        }
+        for (literal.references) |ref| {
+            if (ref.kind == .rip_relative)
+                try trace_index.collect(allocator, input.executable[ref.file_offset..][0..ref.code_remaining], ref.source, .{ .address = address, .text = text });
+        }
+    }
+    for (immediate_matches) |*match| {
+        try trace_index.collect(allocator, input.executable[match.code_file_offset..][0..match.code_bytes_remaining], match.code_address, .{ .address = match.code_address, .text = &match.text });
+    }
+}
+
+/// Reports shared instruction ranges and indexes all participating strings.
+fn reportIntersections(allocator: std.mem.Allocator, writer: *std.Io.Writer, dictionary: *const Dictionary, trace_index: *intersections.Index, shared: *std.AutoHashMap(u64, void), skip_untranslated: bool) !usize {
     var overlapping = try trace_index.intersections(allocator);
     defer overlapping.deinit();
     var overlap_count: usize = 0;
@@ -86,90 +169,25 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
         overlap_count += 1;
         try emit(writer, .{ .kind = "trace_intersection", .start = overlap.start, .end_exclusive = overlap.end_exclusive, .strings = overlap.owners });
     }
-    var blocked_padding: usize = 0;
-    var interior_strings: usize = 0;
-    var totals = std.EnumArray(Status, usize).initFill(0);
-    var seen = std.StringHashMap(void).init(allocator);
-    defer seen.deinit();
-    literals.reset();
-    offset = 0;
-    ref_index = 0;
-    while (literals.next()) |text| {
-        if (text.len == data.len - offset) break;
-        defer offset += text.len + 1;
-        const address = section.address + offset;
-        const references = padding_patch.referencesFor(refs, &ref_index, address, text.len);
+    return overlap_count;
+}
 
-        const translation = try dictionary.get(.{ .original_string = text });
-        const include_parent = translation != null or (!skip_untranslated and isPrintable(text));
-        var first_in_group: usize = 0;
-        while (first_in_group < references.len) {
-            const first = references[first_in_group];
-            var end_of_group = first_in_group + 1;
-            while (end_of_group < references.len and references[end_of_group].target == first.target) : (end_of_group += 1) {}
-            const reference_count = end_of_group - first_in_group;
-            first_in_group = end_of_group;
-            if (first.target == address) continue;
+/// Emits records for each literal and its references in file order.
+fn reportLiterals(allocator: std.mem.Allocator, writer: *std.Io.Writer, input: Input, context: LiteralContext, seen: *std.StringHashMap(void), totals: *Totals) !void {
+    var literals = LiteralIterator.init(input);
+    while (literals.next()) |literal| {
+        const text = literal.text;
+        const address = literal.address;
 
-            const relative: usize = @intCast(first.target - address);
-            const suffix = text[relative..];
-            const suffix_translation = try dictionary.get(.{ .original_string = suffix });
-            if (!include_parent and suffix_translation == null) continue;
-            if (suffix_translation != null) try seen.put(suffix, {});
-            interior_strings += 1;
-            try emit(writer, .{
-                .kind = "interior_string",
-                .text = suffix,
-                .parent_text = text,
-                .parent_address = address,
-                .target_address = first.target,
-                .target_file_offset = section.offset + offset + relative,
-                .offset_in_string = relative,
-                .original_bytes = suffix.len,
-                .translation_bytes = if (suffix_translation) |value| value.len else null,
-                .parent_has_translation = translation != null,
-                .first_source_address = first.source,
-                .reference_count = reference_count,
-            });
-        }
+        const translation = try context.dictionary.get(.{ .original_string = text });
+        const include_parent = translation != null or (!context.skip_untranslated and isPrintable(text));
+        totals.interior_strings += try reportInteriorStrings(writer, context.dictionary, seen, literal, input.section.offset + literal.offset, translation != null, include_parent);
         if (include_parent) {
-            if (translation != null) try seen.put(text, {});
-            const tail = data[offset + text.len + 1 ..];
-            const padding = std.mem.indexOfNone(u8, tail, &.{0}) orelse tail.len;
-            const original_status: Status = if (translation == null) .no_translation else if (offset % section.literal_alignment != 0) .unaligned else if (counts.get(text).? > 1) .ambiguous else if (translation.?.len <= text.len) .patchable else if (translation.?.len - text.len <= padding) .length_analysis_required else .too_long;
-            const has_shared_code = shared.contains(address);
-            if (has_shared_code and original_status == .length_analysis_required) blocked_padding += 1;
-            const proposed_edit = if (!has_shared_code and original_status == .length_analysis_required)
-                try padding_patch.lengthOperand(executable, is_elf, section, refs, offset, text.len, translation.?.len)
-            else
-                null;
-            const edit_blocked = if (proposed_edit) |edit| trace_index.touchesOtherOwner(edit.address, 4, address) else false;
-            if (edit_blocked) blocked_padding += 1;
-            const status: Status = if (edit_blocked or has_shared_code and (original_status == .patchable or original_status == .length_analysis_required))
-                .shared_code
-            else if (proposed_edit != null)
-                .patchable_with_padding
-            else
-                original_status;
-            totals.getPtr(status).* += 1;
-            try emit(writer, .{
-                .kind = "literal",
-                .text = text,
-                .status = status,
-                .address = address,
-                .file_offset = section.offset + offset,
-                .original_bytes = text.len,
-                .translation_bytes = if (translation) |value| value.len else null,
-                .zero_padding_bytes = padding,
-                .reference_count = references.len,
-                .shared_code = has_shared_code or edit_blocked,
-                .length_operand_file_offset = if (!edit_blocked) (if (proposed_edit) |edit| edit.file_offset else null) else null,
-                .status_without_overlap = original_status,
-            });
+            try reportLiteral(writer, input, context, seen, totals, literal, translation);
         }
-        for (references) |ref| {
+        for (literal.references) |ref| {
             const target_text = text[@intCast(ref.target - address)..];
-            if (!include_parent and (try dictionary.get(.{ .original_string = target_text })) == null) continue;
+            if (!include_parent and (try context.dictionary.get(.{ .original_string = target_text })) == null) continue;
             try emit(writer, .{
                 .kind = "reference",
                 .text = text,
@@ -183,32 +201,115 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
                 .instruction_length = ref.instruction_length,
             });
             if (ref.kind == .rip_relative) {
-                try emitTrace(allocator, writer, executable[ref.file_offset..][0..ref.code_remaining], ref.source, address, text, target_text);
+                try emitTrace(allocator, writer, input.executable[ref.file_offset..][0..ref.code_remaining], ref.source, address, text, target_text);
             }
         }
     }
+}
 
-    if (is_elf) {
-        for (immediate_matches) |match| {
-            const entry = dictionary.entries.getEntry(.{ .original_string = &match.text });
-            if (entry == null and skip_untranslated) continue;
-            if (entry) |found| try seen.put(found.key_ptr.original_string, {});
-            totals.getPtr(.immediate_patch_not_supported).* += 1;
-            try emit(writer, .{
-                .kind = "immediate_string",
-                .text = &match.text,
-                .status = Status.immediate_patch_not_supported,
-                .shared_code = shared.contains(match.code_address),
-                .translation_bytes = if (entry) |found| found.value_ptr.len else null,
-                .code_address = match.code_address,
-                .code_file_offset = match.code_file_offset,
-                .code_size = match.code_size,
-                .fragments = match.fragments,
-            });
-            try emitStackTrace(allocator, writer, executable[match.code_file_offset..][0..match.code_bytes_remaining], match.code_address, &match.text);
-        }
+/// Reports each distinct interior target and remembers matching suffix translations.
+fn reportInteriorStrings(writer: *std.Io.Writer, dictionary: *const Dictionary, seen: *std.StringHashMap(void), literal: Literal, file_offset: usize, parent_has_translation: bool, include_parent: bool) !usize {
+    const text = literal.text;
+    const address = literal.address;
+    const references = literal.references;
+    var interior_strings: usize = 0;
+    var first_in_group: usize = 0;
+    while (first_in_group < references.len) {
+        const first = references[first_in_group];
+        var end_of_group = first_in_group + 1;
+        while (end_of_group < references.len and references[end_of_group].target == first.target) : (end_of_group += 1) {}
+        const reference_count = end_of_group - first_in_group;
+        first_in_group = end_of_group;
+        if (first.target == address) continue;
+
+        const relative: usize = @intCast(first.target - address);
+        const suffix = text[relative..];
+        const suffix_translation = try dictionary.get(.{ .original_string = suffix });
+        if (!include_parent and suffix_translation == null) continue;
+        if (suffix_translation != null) try seen.put(suffix, {});
+        interior_strings += 1;
+        try emit(writer, .{
+            .kind = "interior_string",
+            .text = suffix,
+            .parent_text = text,
+            .parent_address = address,
+            .target_address = first.target,
+            .target_file_offset = file_offset + relative,
+            .offset_in_string = relative,
+            .original_bytes = suffix.len,
+            .translation_bytes = if (suffix_translation) |value| value.len else null,
+            .parent_has_translation = parent_has_translation,
+            .first_source_address = first.source,
+            .reference_count = reference_count,
+        });
     }
+    return interior_strings;
+}
 
+/// Classifies and emits one full literal.
+fn reportLiteral(writer: *std.Io.Writer, input: Input, context: LiteralContext, seen: *std.StringHashMap(void), totals: *Totals, literal: Literal, translation: ?[]const u8) !void {
+    const text = literal.text;
+    const offset = literal.offset;
+    const address = literal.address;
+    if (translation != null) try seen.put(text, {});
+    const tail = input.data[offset + text.len + 1 ..];
+    const padding = std.mem.indexOfNone(u8, tail, &.{0}) orelse tail.len;
+    const original_status: Status = if (translation == null) .no_translation else if (offset % input.section.literal_alignment != 0) .unaligned else if (context.counts.get(text).? > 1) .ambiguous else if (translation.?.len <= text.len) .patchable else if (translation.?.len - text.len <= padding) .length_analysis_required else .too_long;
+    const has_shared_code = context.shared.contains(address);
+    if (has_shared_code and original_status == .length_analysis_required) totals.blocked_padding += 1;
+    const proposed_edit = if (!has_shared_code and original_status == .length_analysis_required)
+        try padding_patch.lengthOperand(input.executable, input.is_elf, input.section, input.refs, offset, text.len, translation.?.len)
+    else
+        null;
+    const edit_blocked = if (proposed_edit) |edit| context.trace_index.touchesOtherOwner(edit.address, 4, address) else false;
+    if (edit_blocked) totals.blocked_padding += 1;
+    const status: Status = if (edit_blocked or has_shared_code and (original_status == .patchable or original_status == .length_analysis_required))
+        .shared_code
+    else if (proposed_edit != null)
+        .patchable_with_padding
+    else
+        original_status;
+    totals.statuses.getPtr(status).* += 1;
+    try emit(writer, .{
+        .kind = "literal",
+        .text = text,
+        .status = status,
+        .address = address,
+        .file_offset = input.section.offset + offset,
+        .original_bytes = text.len,
+        .translation_bytes = if (translation) |value| value.len else null,
+        .zero_padding_bytes = padding,
+        .reference_count = literal.references.len,
+        .shared_code = has_shared_code or edit_blocked,
+        .length_operand_file_offset = if (!edit_blocked) (if (proposed_edit) |edit| edit.file_offset else null) else null,
+        .status_without_overlap = original_status,
+    });
+}
+
+/// Emits recognized immediate strings and traces their stack values.
+fn reportImmediateStrings(allocator: std.mem.Allocator, writer: *std.Io.Writer, executable: []const u8, dictionary: *const Dictionary, immediate_matches: []const library.elf.ImmediateString, shared: *const std.AutoHashMap(u64, void), skip_untranslated: bool, seen: *std.StringHashMap(void), totals: *Totals) !void {
+    for (immediate_matches) |match| {
+        const entry = dictionary.entries.getEntry(.{ .original_string = &match.text });
+        if (entry == null and skip_untranslated) continue;
+        if (entry) |found| try seen.put(found.key_ptr.original_string, {});
+        totals.statuses.getPtr(.immediate_patch_not_supported).* += 1;
+        try emit(writer, .{
+            .kind = "immediate_string",
+            .text = &match.text,
+            .status = Status.immediate_patch_not_supported,
+            .shared_code = shared.contains(match.code_address),
+            .translation_bytes = if (entry) |found| found.value_ptr.len else null,
+            .code_address = match.code_address,
+            .code_file_offset = match.code_file_offset,
+            .code_size = match.code_size,
+            .fragments = match.fragments,
+        });
+        try emitStackTrace(allocator, writer, executable[match.code_file_offset..][0..match.code_bytes_remaining], match.code_address, &match.text);
+    }
+}
+
+/// Emits dictionary originals absent from the discovered strings.
+fn reportMissingEntries(writer: *std.Io.Writer, dictionary: *const Dictionary, seen: *const std.StringHashMap(void)) !usize {
     var missing: usize = 0;
     var dictionary_entries = dictionary.entries.iterator();
     while (dictionary_entries.next()) |entry| {
@@ -217,23 +318,27 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
         missing += 1;
         try emit(writer, .{ .kind = "dictionary_entry", .text = text, .status = "not_found" });
     }
+    return missing;
+}
+
+/// Emits report totals after all detail records.
+fn reportSummary(writer: *std.Io.Writer, totals: Totals, missing: usize, overlap_count: usize) !void {
     try emit(writer, .{
         .kind = "summary",
-        .patchable = totals.get(.patchable),
-        .patchable_with_padding = totals.get(.patchable_with_padding),
-        .no_translation = totals.get(.no_translation),
-        .unaligned = totals.get(.unaligned),
-        .ambiguous = totals.get(.ambiguous),
-        .too_long = totals.get(.too_long),
-        .length_analysis_required = totals.get(.length_analysis_required),
-        .immediate_patch_not_supported = totals.get(.immediate_patch_not_supported),
+        .patchable = totals.statuses.get(.patchable),
+        .patchable_with_padding = totals.statuses.get(.patchable_with_padding),
+        .no_translation = totals.statuses.get(.no_translation),
+        .unaligned = totals.statuses.get(.unaligned),
+        .ambiguous = totals.statuses.get(.ambiguous),
+        .too_long = totals.statuses.get(.too_long),
+        .length_analysis_required = totals.statuses.get(.length_analysis_required),
+        .immediate_patch_not_supported = totals.statuses.get(.immediate_patch_not_supported),
         .dictionary_entries_not_found = missing,
-        .shared_code = totals.get(.shared_code),
+        .shared_code = totals.statuses.get(.shared_code),
         .trace_intersections = overlap_count,
-        .interior_strings = interior_strings,
-        .padding_candidates_blocked_by_shared_code = blocked_padding,
+        .interior_strings = totals.interior_strings,
+        .padding_candidates_blocked_by_shared_code = totals.blocked_padding,
     });
-    try writer.flush();
 }
 
 /// Recognizes ASCII text outside the dictionary for the inventory.
