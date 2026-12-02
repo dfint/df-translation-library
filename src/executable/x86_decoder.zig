@@ -43,19 +43,7 @@ pub fn decode(bytes: []const u8, address: u64) error{InvalidInstruction}!Instruc
 
     var result: Instruction = .{
         .length = decoded.length,
-        .effects = .{
-            .displacement = decoded.effects.displacement,
-            .memory_width = decoded.effects.memory_width,
-            .registers_written = decoded.effects.registers_written,
-            .memory_base = decoded.effects.memory_base,
-            .destination_register = decoded.effects.destination_register,
-            .source_register = decoded.effects.source_register,
-            .move_width = decoded.effects.move_width,
-            .source_size = decoded.effects.source_size,
-            .writes_memory = decoded.effects.writes_memory,
-            .immediate_source = decoded.effects.immediate_source,
-            .zero_source = decoded.effects.zero_source,
-        },
+        .effects = decodeEffects(&decoded),
         .flow = switch (decoded.flow) {
             c.DF_FLOW_NEXT => .next,
             c.DF_FLOW_CALL => .call,
@@ -75,6 +63,69 @@ pub fn decode(bytes: []const u8, address: u64) error{InvalidInstruction}!Instruc
         };
     }
     return result;
+}
+
+/// Interprets explicit and hidden operands for the stack-value tracer.
+fn decodeEffects(decoded: *const c.DfDecodedInstruction) Effects {
+    var effects: Effects = .{};
+    for (decoded.operands[0..decoded.operand_count]) |operand| {
+        if (!operand.writes) continue;
+        switch (operand.kind) {
+            c.DF_OPERAND_REGISTER => {
+                if (operand.register_slot != 0)
+                    effects.registers_written |= @as(u16, 1) << @intCast(operand.register_slot - 1);
+            },
+            c.DF_OPERAND_MEMORY => {
+                if (!effects.writes_memory and !operand.has_index and operand.flat_segment and
+                    decoded.address_width == 64 and operand.bit_size > 0 and operand.bit_size % 8 == 0)
+                {
+                    effects.memory_base = operand.memory_base;
+                    effects.displacement = operand.displacement;
+                    effects.memory_width = operand.bit_size / 8;
+                } else {
+                    effects.memory_base = 0;
+                }
+                effects.writes_memory = true;
+            },
+            else => {},
+        }
+    }
+    if (decoded.visible_operand_count != 2) return effects;
+    const destination = decoded.operands[0];
+    const source = decoded.operands[1];
+    if (destination.bit_size == 0 or destination.bit_size > 64 or destination.bit_size % 8 != 0)
+        return effects;
+    if (destination.kind == c.DF_OPERAND_REGISTER and !destination.high_byte) {
+        effects.destination_register = destination.register_slot;
+    } else if (destination.kind != c.DF_OPERAND_MEMORY or effects.memory_base == 0) {
+        return effects;
+    }
+    switch (decoded.opcode) {
+        c.DF_OPCODE_MOV => switch (source.kind) {
+            c.DF_OPERAND_IMMEDIATE => effects.immediate_source = true,
+            c.DF_OPERAND_REGISTER => if (!source.high_byte) {
+                effects.source_register = source.register_slot;
+                effects.source_size = @truncate(source.bit_size / 8);
+            },
+            else => {},
+        },
+        c.DF_OPCODE_XOR => effects.zero_source = effects.destination_register != 0 and
+            source.kind == c.DF_OPERAND_REGISTER and source.register_id == destination.register_id,
+        else => {},
+    }
+    effects.move_width = @intCast(destination.bit_size / 8);
+    return effects;
+}
+
+test "x86_decoder: tracks hidden stack effects and rejects indexed writes as fixed locations" {
+    const push = try decode("\x50", 0);
+    try std.testing.expect(push.effects.writes_memory);
+    try std.testing.expect(push.effects.registers_written & (@as(u16, 1) << 4) != 0);
+
+    const indexed = try decode("\xc6\x04\x04A", 0);
+    try std.testing.expect(indexed.effects.writes_memory);
+    try std.testing.expectEqual(@as(u8, 0), indexed.effects.memory_base);
+    try std.testing.expect(!indexed.effects.immediate_source);
 }
 
 test "x86_decoder: decodes the PE Activity reference and length" {

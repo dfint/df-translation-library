@@ -8,63 +8,38 @@ static uint8_t register_slot(ZydisRegister reg)
     return reg >= ZYDIS_REGISTER_RAX && reg <= ZYDIS_REGISTER_R15 ? reg - ZYDIS_REGISTER_RAX + 1 : 0;
 }
 
-/* Tracks only low register aliases and simple, unindexed memory writes. */
-static void decode_effects(const ZydisDecodedInstruction *instruction,
-                           const ZydisDecodedOperand *operands, DfEffects *effects)
+_Static_assert(DF_MAX_OPERANDS >= ZYDIS_MAX_OPERAND_COUNT, "bridge operand array is too small");
+
+/* Copies operand metadata without inferring the instruction's effects. */
+static DfOperand copy_operand(const ZydisDecodedOperand *operand)
 {
-    unsigned memory_writes = 0;
-    for (uint8_t i = 0; i < instruction->operand_count; ++i) {
-        const ZydisDecodedOperand *op = &operands[i];
-        if (!(op->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
-            continue;
-        }
-        if (op->type == ZYDIS_OPERAND_TYPE_REGISTER) {
-            const uint8_t slot = register_slot(op->reg.value);
-            if (slot) {
-                effects->registers_written |= 1u << (slot - 1);
-            }
-        } else if (op->type == ZYDIS_OPERAND_TYPE_MEMORY) {
-            ++memory_writes;
-            effects->writes_memory = true;
-            if (memory_writes == 1 && op->mem.index == ZYDIS_REGISTER_NONE &&
-                (op->mem.segment == ZYDIS_REGISTER_SS || op->mem.segment == ZYDIS_REGISTER_DS) &&
-                instruction->address_width == 64 && op->size > 0 && op->size % 8 == 0) {
-                effects->memory_base = register_slot(op->mem.base);
-                effects->displacement = op->mem.disp.value;
-                effects->memory_width = op->size / 8;
-            } else {
-                effects->memory_base = 0;
-            }
-        }
+    DfOperand result = {
+        .bit_size = operand->size,
+        .writes = (operand->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0,
+    };
+    switch (operand->type) {
+    case ZYDIS_OPERAND_TYPE_REGISTER:
+        result.kind = DF_OPERAND_REGISTER;
+        result.register_id = operand->reg.value;
+        result.register_slot = register_slot(operand->reg.value);
+        result.high_byte = operand->reg.value >= ZYDIS_REGISTER_AH &&
+                           operand->reg.value <= ZYDIS_REGISTER_BH;
+        break;
+    case ZYDIS_OPERAND_TYPE_MEMORY:
+        result.kind = DF_OPERAND_MEMORY;
+        result.displacement = operand->mem.disp.value;
+        result.memory_base = register_slot(operand->mem.base);
+        result.has_index = operand->mem.index != ZYDIS_REGISTER_NONE;
+        result.flat_segment = operand->mem.segment == ZYDIS_REGISTER_SS ||
+                              operand->mem.segment == ZYDIS_REGISTER_DS;
+        break;
+    case ZYDIS_OPERAND_TYPE_IMMEDIATE:
+        result.kind = DF_OPERAND_IMMEDIATE;
+        break;
+    default:
+        break;
     }
-    if (instruction->operand_count_visible != 2) {
-        return;
-    }
-    const ZydisDecodedOperand *dst = &operands[0];
-    const ZydisDecodedOperand *src = &operands[1];
-    if (dst->size == 0 || dst->size > 64 || dst->size % 8 != 0) {
-        return;
-    }
-    if (dst->type == ZYDIS_OPERAND_TYPE_REGISTER &&
-        !(dst->reg.value >= ZYDIS_REGISTER_AH && dst->reg.value <= ZYDIS_REGISTER_BH)) {
-        effects->destination_register = register_slot(dst->reg.value);
-    } else if (dst->type != ZYDIS_OPERAND_TYPE_MEMORY || !effects->memory_base) {
-        return;
-    }
-    if (instruction->mnemonic == ZYDIS_MNEMONIC_MOV) {
-        if (src->type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-            effects->immediate_source = true;
-        } else if (src->type == ZYDIS_OPERAND_TYPE_REGISTER &&
-                   !(src->reg.value >= ZYDIS_REGISTER_AH && src->reg.value <= ZYDIS_REGISTER_BH)) {
-            effects->source_register = register_slot(src->reg.value);
-            effects->source_size = src->size / 8;
-        }
-    } else if (instruction->mnemonic == ZYDIS_MNEMONIC_XOR &&
-               effects->destination_register && src->type == ZYDIS_OPERAND_TYPE_REGISTER &&
-               src->reg.value == dst->reg.value) {
-        effects->zero_source = true;
-    }
-    effects->move_width = dst->size / 8;
+    return result;
 }
 
 bool df_decode_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
@@ -79,7 +54,20 @@ bool df_decode_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
         return false;
     }
 
-    *result = (DfDecodedInstruction){.length = instruction.length};
+    *result = (DfDecodedInstruction){
+        .length = instruction.length,
+        .address_width = instruction.address_width,
+        .operand_count = instruction.operand_count,
+        .visible_operand_count = instruction.operand_count_visible,
+    };
+    switch (instruction.mnemonic) {
+    case ZYDIS_MNEMONIC_MOV: result->opcode = DF_OPCODE_MOV; break;
+    case ZYDIS_MNEMONIC_XOR: result->opcode = DF_OPCODE_XOR; break;
+    default: break;
+    }
+    for (uint8_t i = 0; i < instruction.operand_count; ++i) {
+        result->operands[i] = copy_operand(&operands[i]);
+    }
     switch (instruction.meta.category) {
     case ZYDIS_CATEGORY_CALL: result->flow = DF_FLOW_CALL; break;
     case ZYDIS_CATEGORY_RET: result->flow = DF_FLOW_RETURN; break;
@@ -123,6 +111,5 @@ bool df_decode_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
             };
         }
     }
-    decode_effects(&instruction, operands, &result->effects);
     return true;
 }
