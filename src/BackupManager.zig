@@ -73,6 +73,14 @@ pub fn backup(self: Self) !void {
     );
 }
 
+/// Reads a regular backup file into a buffer owned by the caller.
+pub fn readBackup(self: Self) ![]u8 {
+    const path = self.backup_filename_buffer.items;
+    const stat = try self.backup_dir.statFile(self.io, path, .{ .follow_symlinks = false });
+    if (stat.kind != .file) return error.InvalidBackupFile;
+    return self.backup_dir.readFileAlloc(self.io, path, self.allocator, .unlimited);
+}
+
 /// Restore file from backup.
 pub fn restore(self: Self) !void {
     _ = try self.backup_dir.updateFile(
