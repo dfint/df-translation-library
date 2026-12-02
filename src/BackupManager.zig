@@ -137,16 +137,9 @@ test "BackupManager: full test" {
     var backup_manager = try Self.init(io, allocator, directory, source_file_name);
     defer backup_manager.deinit();
 
-    const backup_file_name = backup_manager.backup_filename_buffer.items;
-
     try backup_manager.backup();
 
-    const actual_content = try directory.readFileAlloc(
-        io,
-        backup_file_name,
-        allocator,
-        .unlimited,
-    );
+    const actual_content = try backup_manager.readBackup();
     defer allocator.free(actual_content);
 
     try std.testing.expectEqualStrings(file_contents, actual_content);

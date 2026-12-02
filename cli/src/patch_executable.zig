@@ -1,0 +1,42 @@
+const std = @import("std");
+
+const library = @import("df_translation_library");
+
+/// Patches an executable in place with a backup, or writes a separate copy.
+pub fn patchExecutable(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    source_path: []const u8,
+    dictionary_path: []const u8,
+    output_path: ?[]const u8,
+) !void {
+    const cwd = std.Io.Dir.cwd();
+    const in_place = output_path == null;
+    const stat = try cwd.statFile(io, source_path, .{ .follow_symlinks = !in_place });
+    if (stat.kind != .file) return error.InvalidExecutableFile;
+    const csv = try cwd.readFileAlloc(io, dictionary_path, allocator, .unlimited);
+    defer allocator.free(csv);
+
+    const executable = if (in_place) original: {
+        var backup = try library.BackupManager.initKeepingExtension(io, allocator, cwd, source_path);
+        defer backup.deinit();
+        try backup.backup();
+        break :original try backup.readBackup();
+    } else try cwd.readFileAlloc(io, source_path, allocator, .unlimited);
+    defer allocator.free(executable);
+
+    const stats = try library.patch_executable.patch(allocator, executable, csv);
+    var output = try cwd.createFileAtomic(io, output_path orelse source_path, .{
+        .permissions = stat.permissions,
+        .replace = in_place,
+    });
+    defer output.deinit(io);
+    try output.file.writeStreamingAll(io, executable);
+    if (in_place) try output.replace(io) else try output.link(io);
+
+    var stdout = std.Io.File.stdout().writer(io, &.{});
+    try stdout.interface.print(
+        "Executable literals: patched {d}, too long {d}, ambiguous {d}\n",
+        .{ stats.patched, stats.too_long, stats.ambiguous },
+    );
+}

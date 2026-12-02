@@ -30,3 +30,16 @@ Restore the original game files in place from the backups created by `translate_
 ```shell
 zig build run -- restore_external_files --game path/to/game
 ```
+
+## patch_executable
+
+Patch strings in a Windows PE32+ or Linux ELF64 game executable. The dictionary has two columns, original and translation. If omitted, `--dictionary` defaults to `dfint_dictionary.csv` in the current directory.
+
+Without `--output`, the command creates a backup next to the source before replacing it. For example, `Dwarf Fortress.exe` gets a backup named `Dwarf Fortress.exe.bak`. Subsequent runs read the original bytes from the existing backup and apply the current dictionary from scratch.
+
+```shell
+zig build run -- patch_executable --source "path/to/Dwarf Fortress.exe" \
+  --dictionary ../dfint_dictionary.csv
+```
+
+Pass `--output path/to/copy` to write a separate copy. The copy mode requires a new output path and leaves the source untouched.

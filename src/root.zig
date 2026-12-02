@@ -1,5 +1,6 @@
 const std = @import("std");
 
+pub const BackupManager = @import("BackupManager.zig");
 pub const load_csv_dictionary = @import("load_csv_dictionary.zig");
 pub const patch_executable = @import("patch_executable.zig");
 pub const translate_external_file = @import("translate_external_file.zig");
