@@ -1,6 +1,7 @@
 const std = @import("std");
 
 pub const load_csv_dictionary = @import("load_csv_dictionary.zig");
+pub const patch_executable = @import("patch_executable.zig");
 pub const translate_external_file = @import("translate_external_file.zig");
 const batch = @import("translate_external_files.zig");
 pub const translateExternalFiles = batch.translateExternalFiles;
@@ -31,4 +32,8 @@ pub export fn translate_external_files(
         return 1;
     };
     return 0;
+}
+
+test {
+    _ = patch_executable;
 }
