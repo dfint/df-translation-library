@@ -11,11 +11,26 @@ pub const Immediate = struct {
 
 pub const Flow = enum { next, call, ret, jump, conditional, stop };
 
+pub const Effects = struct {
+    displacement: i64 = 0,
+    memory_width: u16 = 0,
+    registers_written: u16 = 0,
+    memory_base: u8 = 0,
+    destination_register: u8 = 0,
+    source_register: u8 = 0,
+    move_width: u8 = 0,
+    source_size: u8 = 0,
+    writes_memory: bool = false,
+    immediate_source: bool = false,
+    zero_source: bool = false,
+};
+
 pub const Instruction = struct {
     length: u8,
     flow: Flow = .next,
     branch_target: ?u64 = null,
     rip_relative_address: ?u64 = null,
+    effects: Effects = .{},
     immediates: [2]?Immediate = @splat(null),
 };
 
@@ -28,6 +43,19 @@ pub fn decode(bytes: []const u8, address: u64) error{InvalidInstruction}!Instruc
 
     var result: Instruction = .{
         .length = decoded.length,
+        .effects = .{
+            .displacement = decoded.effects.displacement,
+            .memory_width = decoded.effects.memory_width,
+            .registers_written = decoded.effects.registers_written,
+            .memory_base = decoded.effects.memory_base,
+            .destination_register = decoded.effects.destination_register,
+            .source_register = decoded.effects.source_register,
+            .move_width = decoded.effects.move_width,
+            .source_size = decoded.effects.source_size,
+            .writes_memory = decoded.effects.writes_memory,
+            .immediate_source = decoded.effects.immediate_source,
+            .zero_source = decoded.effects.zero_source,
+        },
         .flow = switch (decoded.flow) {
             c.DF_FLOW_NEXT => .next,
             c.DF_FLOW_CALL => .call,

@@ -5,6 +5,7 @@ pub const load_csv_dictionary = @import("load_csv_dictionary.zig");
 pub const elf = @import("executable/elf.zig");
 pub const pe = @import("executable/pe.zig");
 pub const x86_trace = @import("executable/x86_trace.zig");
+pub const x86_stack_values = @import("executable/x86_stack_values.zig");
 pub const x86_decoder = @import("executable/x86_decoder.zig");
 pub const patch_executable = @import("patch_executable.zig");
 pub const translate_external_file = @import("translate_external_file.zig");
@@ -43,6 +44,7 @@ test {
     _ = patch_executable;
     _ = x86_decoder;
     _ = x86_trace;
+    _ = x86_stack_values;
     _ = pe;
     _ = elf;
 }

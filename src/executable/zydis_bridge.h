@@ -21,6 +21,20 @@ typedef enum {
 } DfFlow;
 
 typedef struct {
+    int64_t displacement;
+    uint16_t memory_width;
+    uint16_t registers_written;
+    uint8_t memory_base;
+    uint8_t destination_register;
+    uint8_t source_register;
+    uint8_t move_width;
+    uint8_t source_size;
+    bool writes_memory;
+    bool immediate_source;
+    bool zero_source;
+} DfEffects;
+
+typedef struct {
     uint64_t branch_target;
     uint64_t rip_relative_address;
     DfDecodedImmediate immediates[2];
@@ -28,6 +42,7 @@ typedef struct {
     bool has_rip_relative_address;
     bool has_branch_target;
     DfFlow flow;
+    DfEffects effects;
 } DfDecodedInstruction;
 
 /* Decodes one instruction and populates the result on success. */
