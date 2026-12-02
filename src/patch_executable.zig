@@ -6,6 +6,7 @@ const load_csv_dictionary = @import("load_csv_dictionary.zig");
 
 const elf = @import("executable/elf.zig");
 const pe = @import("executable/pe.zig");
+const relocation = @import("executable/elf_relocation_patch.zig");
 const trace_intersections = @import("executable/trace_intersections.zig");
 const format = @import("executable/format.zig");
 pub const padding_patch = @import("executable/padding_patch.zig");
@@ -21,6 +22,7 @@ fn stringSection(bytes: []const u8) format.FormatError!format.Section {
 pub const Stats = struct {
     patched: usize = 0,
     patched_with_padding: usize = 0,
+    relocated: usize = 0,
     too_long: usize = 0,
     ambiguous: usize = 0,
 
@@ -40,6 +42,7 @@ const Entry = struct {
     offset: usize,
     ambiguous: bool = false,
     length_operand: ?usize = null,
+    relocated: bool = false,
 };
 
 const Entries = std.StringHashMap(Entry);
@@ -63,6 +66,21 @@ fn findLiterals(data: []const u8, alignment: usize, dictionary: *const Dictionar
 
 /// Patches unique, complete literals that fit, preserving the file length and using padding at verified sites.
 pub fn patch(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !Stats {
+    return (try patchImage(allocator, executable, csv, false)).stats;
+}
+
+pub const PatchResult = struct {
+    stats: Stats,
+    expanded_image: ?[]u8 = null,
+};
+
+/// Applies translations and returns an owned expanded ELF image when strings are moved.
+pub fn patchWithRelocation(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !PatchResult {
+    return patchImage(allocator, executable, csv, true);
+}
+
+/// Plans all edits against the original image before applying them.
+fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, allow_relocation: bool) !PatchResult {
     const section = try stringSection(executable);
     const data = executable[section.offset..][0..section.size];
     var dictionary = try load_csv_dictionary.loadFromBytes(allocator, csv, .context_free);
@@ -71,9 +89,18 @@ pub fn patch(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !S
     defer entries.deinit();
     try findLiterals(data, section.literal_alignment, &dictionary, &entries);
 
-    try planPadding(allocator, executable, section, &entries);
+    const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
+    var plan: relocation.Plan = .{ .allocator = allocator };
+    defer plan.deinit();
+    const relocation_plan = if (is_elf and allow_relocation) &plan else null;
+    const suffix_count = try planEdits(allocator, executable, section, &entries, &dictionary, relocation_plan);
+    const expanded = try plan.apply(executable);
+    const destination = expanded orelse executable;
 
-    return applyTranslations(executable, data, &entries);
+    var stats = applyTranslations(destination, destination[section.offset..][0..section.size], &entries);
+    stats.patched += suffix_count;
+    stats.relocated += suffix_count;
+    return .{ .stats = stats, .expanded_image = expanded };
 }
 
 /// Writes planned translations and records each outcome.
@@ -87,7 +114,10 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) Stat
         if (entry.ambiguous) {
             stats.ambiguous += 1;
         } else if (entry.translation.len > size) {
-            if (entry.length_operand) |length_operand| {
+            if (entry.relocated) {
+                stats.patched += 1;
+                stats.relocated += 1;
+            } else if (entry.length_operand) |length_operand| {
                 const translated = data[offset..][0 .. entry.translation.len + 1];
                 @memcpy(translated[0..entry.translation.len], entry.translation);
                 translated[entry.translation.len] = 0;
@@ -108,9 +138,9 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) Stat
 }
 
 /// Plans code and data edits against the original bytes before any writes.
-fn planPadding(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, entries: *Entries) !void {
+fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, entries: *Entries, dictionary: *const Dictionary, relocation_plan: ?*relocation.Plan) !usize {
     const data = executable[section.offset..][0..section.size];
-    if (!hasPaddingCandidates(data, entries)) return;
+    if (relocation_plan == null and !hasPaddingCandidates(data, entries)) return 0;
 
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     const refs = try padding_patch.collectReferences(allocator, executable, section, is_elf);
@@ -125,10 +155,52 @@ fn planPadding(allocator: std.mem.Allocator, executable: []const u8, section: fo
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const address = section.address + entry.offset;
-        if (entry.ambiguous or shared.contains(address)) continue;
-        const edit = try padding_patch.lengthOperand(executable, is_elf, section, refs, entry.offset, item.key_ptr.len, entry.translation.len) orelse continue;
-        if (!index.touchesOtherOwner(edit.address, 4, address)) entry.length_operand = edit.file_offset;
+        const old_length = item.key_ptr.len;
+        if (entry.ambiguous or entry.translation.len <= old_length or shared.contains(address)) continue;
+        if (try padding_patch.lengthOperand(executable, is_elf, section, refs, entry.offset, old_length, entry.translation.len)) |edit| {
+            if (!index.touchesOtherOwner(edit.address, 4, address)) {
+                entry.length_operand = edit.file_offset;
+                continue;
+            }
+        }
+        if (relocation_plan) |plan| {
+            var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+            const matching = padding_patch.referencesFor(refs, &cursor, address, old_length + 1);
+            entry.relocated = try plan.record(executable, matching, &index, address, address, old_length, entry.translation);
+        }
     }
+    return if (relocation_plan) |plan| planLongSuffixes(executable, section, refs, &index, &shared, dictionary, plan) else 0;
+}
+
+/// Compares a literal address with the target of an ordered reference.
+fn compareTarget(address: u64, ref: padding_patch.Reference) std.math.Order {
+    return std.math.order(address, ref.target);
+}
+
+/// Plans longer suffixes independently from their parent literals.
+fn planLongSuffixes(executable: []const u8, section: format.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, shared: *const std.AutoHashMap(u64, void), dictionary: *const Dictionary, plan: *relocation.Plan) !usize {
+    const data = executable[section.offset..][0..section.size];
+    var literals = std.mem.splitScalar(u8, data, 0);
+    var offset: usize = 0;
+    var cursor: usize = 0;
+    var count: usize = 0;
+    while (literals.next()) |text| {
+        if (text.len == data.len - offset) break;
+        defer offset += text.len + 1;
+        const owner = section.address + offset;
+        const references = padding_patch.referencesFor(refs, &cursor, owner, text.len);
+        if (shared.contains(owner)) continue;
+        // A suffix with further interior references does not establish one string span.
+        var first = references.len;
+        while (first > 0 and references[first - 1].target == references[references.len - 1].target) first -= 1;
+        if (references.len == 0 or references[first].target == owner) continue;
+        const address = references[first].target;
+        const suffix = text[@intCast(address - owner)..];
+        const translation = (try dictionary.get(.{ .original_string = suffix })) orelse continue;
+        if (translation.len <= suffix.len) continue;
+        if (try plan.record(executable, references[first..], index, owner, address, suffix.len, translation)) count += 1;
+    }
+    return count;
 }
 
 /// Checks whether any unique translation can use the literal's zero-filled padding.
@@ -223,6 +295,7 @@ test "patch_executable: finds an unaligned ELF literal using the section name ta
 
 test {
     _ = padding_patch;
+    _ = relocation;
 }
 
 test "patch_executable: applies both replacement types within their planned byte ranges" {

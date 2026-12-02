@@ -25,18 +25,20 @@ pub fn patchExecutable(
     } else try cwd.readFileAlloc(io, source_path, allocator, .unlimited);
     defer allocator.free(executable);
 
-    const stats = try library.patch_executable.patch(allocator, executable, csv);
+    const result = try library.patch_executable.patchWithRelocation(allocator, executable, csv);
+    defer if (result.expanded_image) |image| allocator.free(image);
+    const stats = result.stats;
     var output = try cwd.createFileAtomic(io, output_path orelse source_path, .{
         .permissions = stat.permissions,
         .replace = in_place,
     });
     defer output.deinit(io);
-    try output.file.writeStreamingAll(io, executable);
+    try output.file.writeStreamingAll(io, result.expanded_image orelse executable);
     if (in_place) try output.replace(io) else try output.link(io);
 
     var stdout = std.Io.File.stdout().writer(io, &.{});
     try stdout.interface.print(
-        "Processed executable strings: total {d}, patched {d} (using padding {d}), skipped {d} (too long {d}, ambiguous {d})\n",
-        .{ stats.total(), stats.patched, stats.patched_with_padding, stats.skipped(), stats.too_long, stats.ambiguous },
+        "Processed executable strings: total {d}, patched {d} (using padding {d}, relocated {d}), skipped {d} (too long {d}, ambiguous {d})\n",
+        .{ stats.total(), stats.patched, stats.patched_with_padding, stats.relocated, stats.skipped(), stats.too_long, stats.ambiguous },
     );
 }

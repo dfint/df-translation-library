@@ -93,7 +93,7 @@ pub fn lengthOperand(
 }
 
 /// Checks the SysV call site where the length is loaded before the pointer.
-fn elfLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?Edit {
+pub fn elfLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?Edit {
     const preceding_size = 11;
     if (ref.file_offset < preceding_size or ref.source < preceding_size or ref.code_remaining < 12)
         return null;

@@ -184,3 +184,43 @@ pub fn codeAt(bytes: []const u8, address: u64) format.FormatError!?[]const u8 {
 test {
     _ = @import("elf_translation_section.zig");
 }
+
+/// Redirects a decoded RIP-relative LEA without changing its size or destination register.
+pub fn redirectStringReference(bytes: []u8, reference: CrossReference, target_address: u64) !void {
+    const instruction_size = 7;
+    if (reference.instruction_length != instruction_size) return error.UnsupportedStringReference;
+    const mapped = (try codeAt(bytes, reference.source_address)) orelse return error.InvalidStringReference;
+    const instruction = try format.region(bytes, reference.source_file_offset, instruction_size);
+    if (mapped.len < instruction_size or mapped.ptr != instruction.ptr) return error.InvalidStringReference;
+    if (instruction[0] & 0xf8 != 0x48 or instruction[1] != 0x8d or instruction[2] & 0xc7 != 0x05)
+        return error.UnsupportedStringReference;
+    const decoded = try decoder.decode(instruction, reference.source_address);
+    if (decoded.length != instruction_size or decoded.rip_relative_address != reference.target_address)
+        return error.InvalidStringReference;
+
+    const next_address = try std.math.add(u64, reference.source_address, instruction_size);
+    const displacement = std.math.cast(i32, @as(i128, target_address) - next_address) orelse return error.StringReferenceOutOfRange;
+    std.mem.writeInt(i32, bytes[reference.source_file_offset + 3 ..][0..4], displacement, .little);
+}
+
+test "elf: redirects one confirmed LEA and rejects an out-of-range target before writing" {
+    var bytes: [768]u8 = undefined;
+    try @import("elf_fixture.zig").buildWithReferences(&bytes);
+    const ref: CrossReference = .{
+        .source_address = 0x1000,
+        .source_file_offset = 544,
+        .instruction_length = 7,
+        .target_address = 0x2000,
+        .offset_in_string = 0,
+    };
+    const original = bytes;
+    try std.testing.expectError(error.StringReferenceOutOfRange, redirectStringReference(&bytes, ref, 0x1_0000_0000));
+    try std.testing.expectEqualSlices(u8, &original, &bytes);
+    try redirectStringReference(&bytes, ref, 0x3000);
+    const code = (try codeAt(&bytes, ref.source_address)).?;
+    const decoded = try decoder.decode(code, ref.source_address);
+    try std.testing.expectEqual(@as(?u64, 0x3000), decoded.rip_relative_address);
+    try std.testing.expectEqualSlices(u8, original[0..547], bytes[0..547]);
+    try std.testing.expectEqualSlices(u8, original[551..], bytes[551..]);
+    try std.testing.expectError(error.InvalidStringReference, redirectStringReference(&bytes, ref, 0x4000));
+}
