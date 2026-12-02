@@ -41,4 +41,8 @@ pub fn patchExecutable(
         "Processed executable strings: total {d}, patched {d} (using padding {d}, relocated {d}), skipped {d} (too long {d}, ambiguous {d})\n",
         .{ stats.total(), stats.patched, stats.patched_with_padding, stats.relocated, stats.skipped(), stats.too_long, stats.ambiguous },
     );
+    try stdout.interface.print(
+        "Shorter translations: padded with spaces {d}, without added spaces {d}\n",
+        .{ stats.shortened_with_spaces, stats.shortened_without_spaces },
+    );
 }

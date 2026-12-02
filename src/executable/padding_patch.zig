@@ -220,7 +220,11 @@ test "padding_patch: shortens a verified PE literal and preserves the fallback f
         _ = try fixture.buildPaddingCandidate(&bytes, PE_CONSUMER, shared);
         const section = try pe.stringSection(&bytes);
         const stats = try patcher.patch(allocator, &bytes, "Hello,Hi");
-        try std.testing.expectEqualDeep(patcher.Stats{ .patched = 1 }, stats);
+        try std.testing.expectEqualDeep(patcher.Stats{
+            .patched = 1,
+            .shortened_with_spaces = if (shared) 1 else 0,
+            .shortened_without_spaces = if (shared) 0 else 1,
+        }, stats);
         try std.testing.expectEqualSlices(u8, if (shared) "Hi   \x00" else "Hi\x00\x00\x00\x00", bytes[section.offset..][0..6]);
         try std.testing.expectEqual(@as(u32, if (shared) 5 else 2), std.mem.readInt(u32, bytes[661..][0..4], .little));
     }

@@ -23,6 +23,8 @@ pub const Stats = struct {
     patched: usize = 0,
     patched_with_padding: usize = 0,
     relocated: usize = 0,
+    shortened_with_spaces: usize = 0,
+    shortened_without_spaces: usize = 0,
     too_long: usize = 0,
     ambiguous: usize = 0,
 
@@ -122,13 +124,18 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) Stat
             @memset(destination[entry.translation.len..], 0);
             std.mem.writeInt(u32, executable[length_operand..][0..4], @intCast(entry.translation.len), .little);
             stats.patched += 1;
-            if (entry.translation.len > size) stats.patched_with_padding += 1;
+            if (entry.translation.len > size) {
+                stats.patched_with_padding += 1;
+            } else if (entry.translation.len < size) {
+                stats.shortened_without_spaces += 1;
+            }
         } else if (entry.translation.len > size) {
             stats.too_long += 1;
         } else {
             const destination = data[offset..][0..size];
             @memcpy(destination[0..entry.translation.len], entry.translation);
             @memset(destination[entry.translation.len..], ' ');
+            if (entry.translation.len < size) stats.shortened_with_spaces += 1;
             stats.patched += 1;
         }
     }
@@ -265,7 +272,7 @@ test "patch_executable: patches unique literals in a moved section without chang
         @import("executable/pe_fixture.zig").build(&bytes, @intCast(offset), originals);
         const before = bytes;
         const stats = try patch(std.testing.allocator, &bytes, csv);
-        try std.testing.expectEqualDeep(Stats{ .patched = 2, .too_long = 1, .ambiguous = 1 }, stats);
+        try std.testing.expectEqualDeep(Stats{ .patched = 2, .shortened_with_spaces = 1, .too_long = 1, .ambiguous = 1 }, stats);
         try std.testing.expectEqual(@as(usize, 4), stats.total());
         try std.testing.expectEqual(@as(usize, 2), stats.skipped());
         try std.testing.expectEqualSlices(u8, before[0..offset], bytes[0..offset]);
@@ -290,7 +297,7 @@ test "patch_executable: finds an unaligned ELF literal using the section name ta
     fixture.build(&bytes, offset, strings);
 
     const stats = try patch(std.testing.allocator, &bytes, "Hello,Hi");
-    try std.testing.expectEqualDeep(Stats{ .patched = 1 }, stats);
+    try std.testing.expectEqualDeep(Stats{ .patched = 1, .shortened_with_spaces = 1 }, stats);
     try std.testing.expectEqualSlices(u8, "\x00Hi   \x00Game\x00", bytes[offset..][0..strings.len]);
 }
 
@@ -307,6 +314,6 @@ test "patch_executable: applies both replacement types within their planned byte
     try entries.put("Long", .{ .translation = "Longer", .offset = 6, .length_operand = 15 });
 
     const stats = applyTranslations(&executable, executable[0..14], &entries);
-    try std.testing.expectEqualDeep(Stats{ .patched = 2, .patched_with_padding = 1 }, stats);
+    try std.testing.expectEqualDeep(Stats{ .patched = 2, .patched_with_padding = 1, .shortened_with_spaces = 1 }, stats);
     try std.testing.expectEqualSlices(u8, "OK   \x00Longer\x00\x00!\x06\x00\x00\x00!", &executable);
 }
