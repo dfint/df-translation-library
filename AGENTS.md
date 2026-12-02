@@ -43,6 +43,7 @@ This repository is a Zig library and CLI for processing Dwarf Fortress translati
 - After changing files under `test_data/`, run `zig build test`, even if no Zig files changed.
 
 ## Style guide
+- Prefer Zig for implementation code whenever practical. Keep C adapters as thin as possible and limit them to interoperability. Implement in Zig any logic that can reasonably be expressed there.
 - Follow DRY (Don't Repeat Yourself): when you find duplicated functionality, such as similar functions or structures, or substantial similar code blocks, suggest consolidating it or extracting it into a suitable shared module (for example, `utils.zig`) when feasible.
 - Add documentation for every new function.
 - Prefer implementing pure, easily testable functions.
