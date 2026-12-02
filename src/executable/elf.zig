@@ -2,13 +2,21 @@
 
 const std = @import("std");
 const format = @import("format.zig");
+const decoder = @import("x86_decoder.zig");
+const immediate_strings = @import("elf_immediate_strings.zig");
 const spec = @import("elf_constants.zig");
 
 const Header = std.elf.Elf64.Ehdr;
 const SectionHeader = std.elf.Elf64.Shdr;
 
-/// Finds the file-backed, allocated ELF string section.
-pub fn stringSection(bytes: []const u8) format.FormatError!format.Section {
+const Image = struct {
+    sections: []const u8,
+    names: []const u8,
+    table_offset: u64,
+};
+
+/// Reads the section table for a supported ELF64 image.
+fn readImage(bytes: []const u8) format.FormatError!Image {
     const header = try format.read(Header, bytes, 0);
     if (header.ident.class != .@"64" or header.ident.data != .@"2LSB" or header.ident.version != spec.IDENT_VERSION or
         (header.type != .EXEC and header.type != .DYN) or header.machine != .X86_64)
@@ -22,8 +30,16 @@ pub fn stringSection(bytes: []const u8) format.FormatError!format.Section {
     if (names_header.type != .STRTAB) return error.InvalidExecutable;
     const names = try format.region(bytes, names_header.offset, names_header.size);
 
+    return .{ .sections = table, .names = names, .table_offset = header.shoff };
+}
+
+/// Finds the file-backed, allocated ELF string section.
+pub fn stringSection(bytes: []const u8) format.FormatError!format.Section {
+    const image = try readImage(bytes);
+    const table = image.sections;
+    const names = image.names;
     var found: ?format.Section = null;
-    for (0..header.shnum) |index| {
+    for (0..table.len / @sizeOf(SectionHeader)) |index| {
         const entry = try format.read(SectionHeader, table, @as(u64, index) * @sizeOf(SectionHeader));
         if (entry.name >= names.len) return error.InvalidExecutable;
         const name = std.mem.sliceTo(names[entry.name..], 0);
@@ -33,9 +49,118 @@ pub fn stringSection(bytes: []const u8) format.FormatError!format.Section {
             return error.InvalidExecutable;
         const data = try format.region(bytes, entry.offset, entry.size);
         if (entry.offset < @sizeOf(Header) or
-            (entry.offset < header.shoff + table.len and header.shoff < entry.offset + entry.size))
+            (entry.offset < image.table_offset + table.len and image.table_offset < entry.offset + entry.size))
             return error.InvalidExecutable;
         found = .{ .offset = @intCast(entry.offset), .size = data.len };
     }
     return found orelse error.MissingStringSection;
+}
+
+pub const CrossReference = struct {
+    source_address: u64,
+    source_file_offset: usize,
+    instruction_length: u8,
+    target_address: u64,
+    offset_in_string: u64,
+};
+
+/// Finds RIP-relative candidates into a file-backed ELF string range.
+/// The range excludes the terminator. A linear sweep does not establish control flow.
+/// The caller owns the returned slice.
+pub fn findCrossReferences(allocator: std.mem.Allocator, bytes: []const u8, string_address: u64, string_size: u64) ![]CrossReference {
+    const image = try readImage(bytes);
+    var refs: std.ArrayList(CrossReference) = .empty;
+    defer refs.deinit(allocator);
+
+    const stride = @sizeOf(SectionHeader);
+    for (0..image.sections.len / stride) |index| {
+        const entry = try format.read(SectionHeader, image.sections, index * stride);
+        if (!isCode(entry)) continue;
+        const code = try codeBytes(bytes, entry);
+        var offset: usize = 0;
+        while (offset < code.len) {
+            const address = entry.addr + offset;
+            const instruction = decoder.decode(code[offset..], address) catch {
+                offset += 1;
+                continue;
+            };
+            defer offset += instruction.length;
+            const target = instruction.rip_relative_address orelse continue;
+            if (target < string_address or target - string_address >= string_size) continue;
+            try refs.append(allocator, .{
+                .source_address = address,
+                .source_file_offset = @as(usize, @intCast(entry.offset)) + offset,
+                .instruction_length = instruction.length,
+                .target_address = target,
+                .offset_in_string = target - string_address,
+            });
+        }
+    }
+    return refs.toOwnedSlice(allocator);
+}
+
+pub const ImmediateString = immediate_strings.Match;
+
+/// Finds candidates for strings built with the recognized GCC stack-store sequence.
+/// Fragment offsets are file offsets. The caller owns the returned slice.
+pub fn findImmediateStrings(allocator: std.mem.Allocator, bytes: []const u8) ![]ImmediateString {
+    const image = try readImage(bytes);
+    var matches: std.ArrayList(ImmediateString) = .empty;
+    defer matches.deinit(allocator);
+
+    const stride = @sizeOf(SectionHeader);
+    for (0..image.sections.len / stride) |index| {
+        const entry = try format.read(SectionHeader, image.sections, index * stride);
+        if (!isCode(entry)) continue;
+        const code = try codeBytes(bytes, entry);
+        var start: usize = 0;
+        while (std.mem.indexOfPos(u8, code, start, immediate_strings.prefix)) |offset| {
+            start = offset + 1;
+            const match = immediate_strings.matchAt(code[offset..], entry.addr + offset, @as(usize, @intCast(entry.offset)) + offset) orelse continue;
+            try matches.append(allocator, match);
+        }
+    }
+    return matches.toOwnedSlice(allocator);
+}
+
+/// Checks whether the ELF section contains executable file-backed code.
+fn isCode(section: SectionHeader) bool {
+    return section.type == .PROGBITS and section.flags.shf.ALLOC and section.flags.shf.EXECINSTR;
+}
+
+/// Bounds-checks the code extent in both file and virtual address space.
+fn codeBytes(bytes: []const u8, section: SectionHeader) format.FormatError![]const u8 {
+    _ = std.math.add(u64, section.addr, section.size) catch return error.InvalidExecutable;
+    return format.region(bytes, section.offset, section.size);
+}
+
+test "elf: finds references to the start and interior of a string" {
+    const allocator = std.testing.allocator;
+    var bytes: [768]u8 = undefined;
+    try @import("elf_fixture.zig").buildWithReferences(&bytes);
+    const refs = try findCrossReferences(allocator, &bytes, 0x2000, 5);
+    defer allocator.free(refs);
+    try std.testing.expectEqualSlices(CrossReference, &.{
+        .{ .source_address = 0x1000, .source_file_offset = 544, .instruction_length = 7, .target_address = 0x2000, .offset_in_string = 0 },
+        .{ .source_address = 0x1007, .source_file_offset = 551, .instruction_length = 7, .target_address = 0x2003, .offset_in_string = 3 },
+    }, refs);
+}
+
+test "elf: reconstructs a stack string and reports its immediate fragments" {
+    const allocator = std.testing.allocator;
+    var bytes: [768]u8 = undefined;
+    try @import("elf_fixture.zig").buildWithReferences(&bytes);
+    const matches = try findImmediateStrings(allocator, &bytes);
+    defer allocator.free(matches);
+    try std.testing.expectEqual(@as(usize, 1), matches.len);
+    const match = matches[0];
+    try std.testing.expectEqualStrings("flying-loop", &match.text);
+    try std.testing.expectEqual(@as(u64, 0x1015), match.code_address);
+    for (match.fragments) |fragment| {
+        try std.testing.expectEqualSlices(u8, match.text[fragment.string_offset..][0..fragment.size], bytes[fragment.file_offset..][0..fragment.size]);
+    }
+    bytes[match.code_file_offset + match.code_size - 1] = 1;
+    const damaged = try findImmediateStrings(allocator, &bytes);
+    defer allocator.free(damaged);
+    try std.testing.expectEqual(@as(usize, 0), damaged.len);
 }

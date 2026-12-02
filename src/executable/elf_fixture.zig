@@ -50,3 +50,39 @@ pub fn build(bytes: []u8, offset: usize, strings: []const u8) void {
     format.writeFixture(SectionHeader, bytes, table_offset + strings_index * @sizeOf(SectionHeader), strings_header);
     @memcpy(bytes[offset..][0..strings.len], strings);
 }
+
+/// Builds an ELF image with direct references and a stack-constructed string.
+pub fn buildWithReferences(bytes: []u8) !void {
+    build(bytes, 512, "Hello\x00");
+    var header = try format.read(Header, bytes, 0);
+    header.shnum += 1;
+    format.writeFixture(Header, bytes, 0, header);
+
+    const names_header_offset = @sizeOf(Header) + @sizeOf(SectionHeader);
+    var names = try format.read(SectionHeader, bytes, names_header_offset);
+    const text_name = ".text\x00";
+    const name_offset = names.size;
+    names.size += text_name.len;
+    names.offset = 400;
+    format.writeFixture(SectionHeader, bytes, names_header_offset, names);
+    @memcpy(bytes[400..][0..names.size], "\x00.shstrtab\x00" ++ spec.STRING_SECTION_NAME ++ "\x00" ++ text_name);
+
+    // Address calculations target the start, interior and terminator of Hello.
+    const code = "\x48\x8d\x05\xf9\x0f\x00\x00\x48\x8d\x05\xf5\x0f\x00\x00\x48\x8d\x05\xf0\x0f\x00\x00" ++
+        "\xb9oo\x00\x00\x48\x8d\x94\x24\x90\x00\x00\x00\xbe\x4d\x1d\x00\x00" ++
+        "\x48\x89\x84\x24\xe0\x01\x00\x00\x31\xc0\x66\x89\x84\x24\xec\x01\x00\x00" ++
+        "\x48\x8d\x84\x24\xa0\x00\x00\x00\x48\x89\x44\x24\x08\x48\x89\x84\x24\x90\x00\x00\x00" ++
+        "\x48\xb8flying-l\x48\x89\x84\x24\xa0\x00\x00\x00" ++
+        "\x48\x8d\x84\x24\xf0\x01\x00\x00\x48\x89\xc7\x66\x89\x8c\x24\xa8\x00\x00\x00" ++
+        "\xc7\x84\x24\xe8\x01\x00\x00\x4c\x1d\x00\x00\xc6\x84\x24\xaa\x00\x00\x00p" ++
+        "\x48\xc7\x84\x24\x98\x00\x00\x00\x0b\x00\x00\x00\xc6\x84\x24\xab\x00\x00\x00\x00";
+    var text = std.mem.zeroes(SectionHeader);
+    text.name = @intCast(name_offset);
+    text.type = .PROGBITS;
+    text.flags.shf = .{ .ALLOC = true, .EXECINSTR = true };
+    text.addr = 0x1000;
+    text.offset = 544;
+    text.size = code.len;
+    format.writeFixture(SectionHeader, bytes, @sizeOf(Header) + 3 * @sizeOf(SectionHeader), text);
+    @memcpy(bytes[544..][0..code.len], code);
+}
