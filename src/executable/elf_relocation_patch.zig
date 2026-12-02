@@ -46,7 +46,7 @@ pub const Plan = struct {
                 try padding.elfReplaceLengthOperand(executable, ref, old_length);
             if (length) |operand| {
                 if (index.touchesOtherOwner(operand.address, 4, owner)) return false;
-            } else if (!try usesNullTerminator(executable, ref, code)) return false;
+            } else if (!try usesNullTerminator(executable, ref)) return false;
             edit.* = .{
                 .reference = .{
                     .source_address = ref.source,
@@ -99,7 +99,9 @@ fn isCStringAppend(body: []const u8) bool {
 }
 
 /// Checks that RSI reaches a recognized C-string consumer without being overwritten.
-fn usesNullTerminator(executable: []const u8, ref: padding.Reference, code: []const u8) !bool {
+pub fn usesNullTerminator(executable: []const u8, ref: padding.Reference) !bool {
+    if (ref.kind != .rip_relative or ref.instruction_length != 7 or ref.code_remaining < 7) return false;
+    const code = executable[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, "\x48\x8d\x35")) return false;
     var offset: usize = 7;
     for (0..12) |_| {
@@ -123,6 +125,21 @@ test "elf_relocation_patch: recognizes C-string append independently of call dis
     try std.testing.expect(isCStringAppend(append_prefix ++ "\x87\x65\x43\x21" ++ append_after_strlen));
     try std.testing.expect(!isCStringAppend(body[0 .. body.len - 1]));
     try std.testing.expect(!isCStringAppend(append_prefix ++ "\x12\x34\x56\x78" ++ "\x49\x89\xd0"));
+}
+
+test "elf_relocation_patch: shortens C strings only when all references use the full literal" {
+    const patcher = @import("../patch_executable.zig");
+    for ([_]bool{ false, true }) |interior| {
+        var bytes: [768]u8 = undefined;
+        const fixture = @import("elf_fixture.zig");
+        const body = append_prefix ++ "\x12\x34\x56\x78" ++ append_after_strlen;
+        try fixture.buildCStringCandidate(&bytes, body, interior);
+
+        const stats = try patcher.patch(std.testing.allocator, &bytes, "Hello,Hi");
+        try std.testing.expectEqual(@as(usize, if (interior) 0 else 1), stats.shortened_without_spaces);
+        try std.testing.expectEqualSlices(u8, if (interior) "Hi   \x00" else "Hi\x00\x00\x00\x00", bytes[512..518]);
+        try std.testing.expectEqualSlices(u8, fixture.C_STRING_CALLER, bytes[544..][0..fixture.C_STRING_CALLER.len]);
+    }
 }
 
 test "elf_relocation_patch: maps a translation and rewrites a validated reference" {

@@ -86,3 +86,18 @@ pub fn buildWithReferences(bytes: []u8) !void {
     format.writeFixture(SectionHeader, bytes, @sizeOf(Header) + 3 * @sizeOf(SectionHeader), text);
     @memcpy(bytes[544..][0..code.len], code);
 }
+
+pub const C_STRING_CALLER = "\x48\x8d\x35\xf9\xef\xff\xff\xe8\x08\x00\x00\x00\xc3";
+
+/// Builds a caller that passes Hello to the supplied C-string consumer.
+pub fn buildCStringCandidate(bytes: []u8, body: []const u8, interior: bool) !void {
+    try buildWithReferences(bytes);
+
+    // Replace the reference fixture's code with a call and an optional suffix reference.
+    @memset(bytes[544..], 0x90);
+    @memcpy(bytes[544..][0..C_STRING_CALLER.len], C_STRING_CALLER);
+    if (interior) @memcpy(bytes[557..564], "\x48\x8d\x05\xee\xef\xff\xff");
+
+    // Place the consumer at the direct call's target in the existing code section.
+    @memcpy(bytes[564..][0..body.len], body);
+}

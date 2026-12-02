@@ -45,6 +45,7 @@ const Entry = struct {
     ambiguous: bool = false,
     length_operand: ?usize = null,
     relocated: bool = false,
+    shorten_at_nul: bool = false,
 };
 
 const Entries = std.StringHashMap(Entry);
@@ -118,11 +119,12 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) Stat
         } else if (entry.relocated) {
             stats.patched += 1;
             stats.relocated += 1;
-        } else if (entry.length_operand) |length_operand| {
+        } else if (entry.length_operand != null or entry.shorten_at_nul) {
             const destination = data[offset..][0 .. @max(size, entry.translation.len) + 1];
             @memcpy(destination[0..entry.translation.len], entry.translation);
             @memset(destination[entry.translation.len..], 0);
-            std.mem.writeInt(u32, executable[length_operand..][0..4], @intCast(entry.translation.len), .little);
+            if (entry.length_operand) |length_operand|
+                std.mem.writeInt(u32, executable[length_operand..][0..4], @intCast(entry.translation.len), .little);
             stats.patched += 1;
             if (entry.translation.len > size) {
                 stats.patched_with_padding += 1;
@@ -168,7 +170,10 @@ fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: form
                 continue;
             }
         }
-        if (entry.translation.len < old_length) continue;
+        if (entry.translation.len < old_length) {
+            if (is_elf) entry.shorten_at_nul = try canShortenCString(executable, refs, &index, address, old_length);
+            continue;
+        }
         if (relocation_plan) |plan| {
             var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
             const matching = padding_patch.referencesFor(refs, &cursor, address, old_length + 1);
@@ -176,6 +181,18 @@ fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: form
         }
     }
     return if (relocation_plan) |plan| planLongSuffixes(executable, section, refs, &index, &shared, dictionary, plan) else 0;
+}
+
+/// Checks that every reference consumes the full literal through a recognized C-string call.
+pub fn canShortenCString(executable: []const u8, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, address: u64, old_length: usize) !bool {
+    var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+    const matching = padding_patch.referencesFor(refs, &cursor, address, old_length + 1);
+    if (matching.len == 0) return false;
+    for (matching) |ref| {
+        if (ref.target != address or index.touchesOtherOwner(ref.source, 7, address) or
+            !try relocation.usesNullTerminator(executable, ref)) return false;
+    }
+    return true;
 }
 
 /// Compares a literal address with the target of an ordered reference.

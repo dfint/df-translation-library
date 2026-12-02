@@ -71,6 +71,7 @@ const Totals = struct {
     statuses: std.EnumArray(Status, usize) = .initFill(0),
     blocked_padding: usize = 0,
     interior_strings: usize = 0,
+    shorter_c_strings: usize = 0,
 };
 
 /// Emits an analysis report as newline-delimited JSON without changing the input.
@@ -256,6 +257,15 @@ fn reportLiteral(writer: *std.Io.Writer, input: Input, context: LiteralContext, 
     const padding = std.mem.indexOfNone(u8, tail, &.{0}) orelse tail.len;
     const original_status: Status = if (translation == null) .no_translation else if (offset % input.section.literal_alignment != 0) .unaligned else if (context.counts.get(text).? > 1) .ambiguous else if (translation.?.len <= text.len) .patchable else if (translation.?.len - text.len <= padding) .length_analysis_required else .too_long;
     const has_shared_code = context.shared.contains(address);
+    const shorter_c_string = input.is_elf and !has_shared_code and original_status == .patchable and
+        translation.?.len < text.len and try library.patch_executable.canShortenCString(
+        input.executable,
+        input.refs,
+        context.trace_index,
+        address,
+        text.len,
+    );
+    if (shorter_c_string) totals.shorter_c_strings += 1;
     if (has_shared_code and original_status == .length_analysis_required) totals.blocked_padding += 1;
     const proposed_edit = if (!has_shared_code and original_status == .length_analysis_required)
         try padding_patch.lengthOperand(input.executable, input.is_elf, input.section, input.refs, offset, text.len, translation.?.len)
@@ -279,6 +289,7 @@ fn reportLiteral(writer: *std.Io.Writer, input: Input, context: LiteralContext, 
         .original_bytes = text.len,
         .translation_bytes = if (translation) |value| value.len else null,
         .zero_padding_bytes = padding,
+        .shorter_c_string = shorter_c_string,
         .reference_count = literal.references.len,
         .shared_code = has_shared_code or edit_blocked,
         .length_operand_file_offset = if (!edit_blocked) (if (proposed_edit) |edit| edit.file_offset else null) else null,
@@ -337,6 +348,7 @@ fn reportSummary(writer: *std.Io.Writer, totals: Totals, missing: usize, overlap
         .shared_code = totals.statuses.get(.shared_code),
         .trace_intersections = overlap_count,
         .interior_strings = totals.interior_strings,
+        .shorter_c_strings = totals.shorter_c_strings,
         .padding_candidates_blocked_by_shared_code = totals.blocked_padding,
     });
 }
