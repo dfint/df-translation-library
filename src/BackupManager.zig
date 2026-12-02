@@ -165,3 +165,43 @@ test "BackupManager: full test" {
 
     try std.testing.expectEqualStrings(file_contents, restored_content);
 }
+
+test "BackupManager: readBackup returns the saved file contents" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+
+    try temp.dir.writeFile(io, .{ .sub_path = "file.txt.bak", .data = "Original contents" });
+    var manager = try Self.initKeepingExtension(io, allocator, temp.dir, "file.txt");
+    defer manager.deinit();
+
+    const contents = try manager.readBackup();
+    defer allocator.free(contents);
+    try std.testing.expectEqualStrings("Original contents", contents);
+}
+
+test "BackupManager: readBackup reports a missing backup" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+
+    var manager = try Self.initKeepingExtension(io, allocator, temp.dir, "file.txt");
+    defer manager.deinit();
+
+    try std.testing.expectError(error.FileNotFound, manager.readBackup());
+}
+
+test "BackupManager: readBackup rejects a backup directory" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+
+    try temp.dir.createDir(io, "file.txt.bak", .default_dir);
+    var manager = try Self.initKeepingExtension(io, allocator, temp.dir, "file.txt");
+    defer manager.deinit();
+
+    try std.testing.expectError(error.InvalidBackupFile, manager.readBackup());
+}
