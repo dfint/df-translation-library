@@ -59,3 +59,5 @@ The report lists dictionary matches and printable ASCII literals, with separate 
 Addresses are RVAs for PE and virtual addresses for ELF. Length candidates are immediate values found by a bounded forward trace. A match does not establish that the instruction controls copying. PE `DIR64` records include individual pointer cells and possible table entries. ELF stack traces cover the currently recognized immediate-string pattern. The command opens the executable read-only.
 
 Pass `--skip_untranslated` to omit strings that have no translation in the dictionary, along with their references and traces. Trace records include the original text.
+
+A `trace_intersection` record lists the strings and reports the shared instruction bytes as a half-open range. The report marks otherwise eligible strings with shared code as `shared_code` and retains their previous classification in `status_without_overlap`. With `--skip_untranslated`, an untranslated string may still appear as a participant in an intersection that blocks a translated string. These classifications apply to the analysis report.

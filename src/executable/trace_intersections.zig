@@ -1,0 +1,165 @@
+const std = @import("std");
+const tracer = @import("x86_trace.zig");
+
+pub const options: tracer.Options = .{ .max_paths = 8, .max_instructions_per_path = 48 };
+
+pub const Owner = struct {
+    address: u64,
+    text: []const u8,
+};
+
+const Span = struct {
+    start: u64,
+    end: u64,
+    owner: Owner,
+
+    /// Orders instruction ranges and puts repeated observations next to each other.
+    fn lessThan(_: void, left: Span, right: Span) bool {
+        if (left.start != right.start) return left.start < right.start;
+        if (left.end != right.end) return left.end < right.end;
+        return left.owner.address < right.owner.address;
+    }
+};
+
+const Event = struct {
+    address: u64,
+    owner: Owner,
+    begins: bool,
+
+    /// Orders range boundaries by instruction address.
+    fn lessThan(_: void, left: Event, right: Event) bool {
+        return left.address < right.address;
+    }
+};
+
+pub const Intersection = struct {
+    start: u64,
+    end_exclusive: u64,
+    owners: []const Owner,
+};
+
+pub const Index = struct {
+    spans: std.ArrayList(Span) = .empty,
+
+    /// Releases the collected instruction ranges.
+    pub fn deinit(self: *Index, allocator: std.mem.Allocator) void {
+        self.spans.deinit(allocator);
+    }
+
+    /// Collects instructions reached on each bounded path from one string reference.
+    pub fn collect(self: *Index, allocator: std.mem.Allocator, code: []const u8, source: u64, owner: Owner) !void {
+        const result = tracer.trace(allocator, code, source, source, options) catch |err| switch (err) {
+            error.PathLimitExceeded => return,
+            else => return err,
+        };
+        defer result.deinit(allocator);
+        for (result.paths) |path| {
+            for (path.steps) |step| {
+                try self.spans.append(allocator, .{
+                    .start = step.address,
+                    .end = step.address + step.instruction.length,
+                    .owner = owner,
+                });
+            }
+        }
+    }
+
+    /// Sorts and deduplicates ranges before enumerating cross-string overlaps.
+    pub fn intersections(self: *Index, allocator: std.mem.Allocator) !Iterator {
+        std.mem.sort(Span, self.spans.items, {}, Span.lessThan);
+        var count: usize = 0;
+        for (self.spans.items) |span| {
+            if (count != 0 and !Span.lessThan({}, self.spans.items[count - 1], span)) continue;
+            self.spans.items[count] = span;
+            count += 1;
+        }
+        self.spans.shrinkRetainingCapacity(count);
+        const events = try allocator.alloc(Event, try std.math.mul(usize, count, 2));
+        for (self.spans.items, 0..) |span, index| {
+            events[index * 2] = .{ .address = span.start, .owner = span.owner, .begins = true };
+            events[index * 2 + 1] = .{ .address = span.end, .owner = span.owner, .begins = false };
+        }
+        std.mem.sort(Event, events, {}, Event.lessThan);
+        return .{ .events = events, .allocator = allocator, .active = .init(allocator) };
+    }
+};
+
+const Active = struct { owner: Owner, count: usize = 0 };
+
+pub const Iterator = struct {
+    events: []Event,
+    allocator: std.mem.Allocator,
+    cursor: usize = 0,
+    active: std.AutoHashMap(u64, Active),
+    owners: std.ArrayList(Owner) = .empty,
+
+    /// Releases the sweep events and scratch storage.
+    pub fn deinit(self: *Iterator) void {
+        self.allocator.free(self.events);
+        self.active.deinit();
+        self.owners.deinit(self.allocator);
+    }
+
+    /// Enumerates shared byte intervals, with each owner listed once per interval.
+    /// The returned owner slice is valid until the next call.
+    pub fn next(self: *Iterator) !?Intersection {
+        while (self.cursor < self.events.len) {
+            const start = self.events[self.cursor].address;
+            while (self.cursor < self.events.len and self.events[self.cursor].address == start) : (self.cursor += 1) {
+                const event = self.events[self.cursor];
+                if (event.begins) {
+                    const item = try self.active.getOrPut(event.owner.address);
+                    if (!item.found_existing) item.value_ptr.* = .{ .owner = event.owner };
+                    item.value_ptr.count += 1;
+                } else {
+                    const item = self.active.getPtr(event.owner.address).?;
+                    item.count -= 1;
+                    if (item.count == 0) _ = self.active.remove(event.owner.address);
+                }
+            }
+            if (self.active.count() < 2 or self.cursor == self.events.len) continue;
+            self.owners.clearRetainingCapacity();
+            var active = self.active.valueIterator();
+            while (active.next()) |item| try self.owners.append(self.allocator, item.owner);
+            std.mem.sort(Owner, self.owners.items, {}, ownerLessThan);
+            return .{
+                .start = start,
+                .end_exclusive = self.events[self.cursor].address,
+                .owners = self.owners.items,
+            };
+        }
+        return null;
+    }
+};
+
+/// Orders matching string addresses for stable reports.
+fn ownerLessThan(_: void, left: Owner, right: Owner) bool {
+    return left.address < right.address;
+}
+
+test "trace_intersections: groups partial overlaps and deduplicates repeated paths" {
+    const allocator = std.testing.allocator;
+    var index: Index = .{};
+    defer index.deinit(allocator);
+    const first: Owner = .{ .address = 100, .text = "first" };
+    const second: Owner = .{ .address = 200, .text = "second" };
+    const third: Owner = .{ .address = 300, .text = "third" };
+    try index.spans.appendSlice(allocator, &.{
+        .{ .start = 10, .end = 15, .owner = first },
+        .{ .start = 10, .end = 15, .owner = first },
+        .{ .start = 12, .end = 16, .owner = second },
+        .{ .start = 13, .end = 15, .owner = third },
+        .{ .start = 16, .end = 20, .owner = first },
+    });
+    var results = try index.intersections(allocator);
+    defer results.deinit();
+    const pair = (try results.next()).?;
+    try std.testing.expectEqual(@as(u64, 12), pair.start);
+    try std.testing.expectEqual(@as(u64, 13), pair.end_exclusive);
+    try std.testing.expectEqualSlices(Owner, &.{ first, second }, pair.owners);
+    const trio = (try results.next()).?;
+    try std.testing.expectEqual(@as(u64, 13), trio.start);
+    try std.testing.expectEqual(@as(u64, 15), trio.end_exclusive);
+    try std.testing.expectEqualSlices(Owner, &.{ first, second, third }, trio.owners);
+    try std.testing.expectEqual(@as(?Intersection, null), try results.next());
+}
