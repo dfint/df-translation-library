@@ -102,3 +102,19 @@ pub fn buildCStringCandidate(bytes: []u8, body: []const u8, interior: bool, tail
     // Place the consumer at the direct call's target in the existing code section.
     @memcpy(bytes[564..][0..body.len], body);
 }
+
+/// Builds a stack-based _M_mutate call with the matching size and terminator stores.
+pub fn buildStackMutation(bytes: []u8, consumer: []const u8) !void {
+    try buildWithReferences(bytes);
+
+    // Load the stack object, pass the literal and call the supplied consumer.
+    const caller = "\x48\x8d\xbc\x24\x00\x01\x00\x00\x41\xb8\x05\x00\x00\x00" ++
+        "\x31\xd2\x31\xf6\x48\x8d\x0d\xe7\xef\xff\xff\xe8\x1c\x00\x00\x00";
+    @memcpy(bytes[544..][0..caller.len], caller);
+
+    // Reload the data pointer from the same stack object and finalize its length.
+    const finalization = "\x48\x8b\x84\x24\x00\x01\x00\x00\x45\x31\xed" ++
+        "\x48\xc7\x84\x24\x08\x01\x00\x00\x05\x00\x00\x00\xc6\x40\x05\x00";
+    @memcpy(bytes[574..][0..finalization.len], finalization);
+    @memcpy(bytes[602..][0..consumer.len], consumer);
+}
