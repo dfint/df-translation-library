@@ -87,6 +87,7 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
         try emit(writer, .{ .kind = "trace_intersection", .start = overlap.start, .end_exclusive = overlap.end_exclusive, .strings = overlap.owners });
     }
     var blocked_padding: usize = 0;
+    var interior_strings: usize = 0;
     var totals = std.EnumArray(Status, usize).initFill(0);
     var seen = std.StringHashMap(void).init(allocator);
     defer seen.deinit();
@@ -100,45 +101,79 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
         const references = padding_patch.referencesFor(refs, &ref_index, address, text.len);
 
         const translation = try dictionary.get(.{ .original_string = text });
-        if (translation == null and (skip_untranslated or !isPrintable(text))) continue;
-        if (translation != null) try seen.put(text, {});
-        const tail = data[offset + text.len + 1 ..];
-        const padding = std.mem.indexOfNone(u8, tail, &.{0}) orelse tail.len;
-        const original_status: Status = if (translation == null) .no_translation else if (offset % section.literal_alignment != 0) .unaligned else if (counts.get(text).? > 1) .ambiguous else if (translation.?.len <= text.len) .patchable else if (translation.?.len - text.len <= padding) .length_analysis_required else .too_long;
-        const has_shared_code = shared.contains(address);
-        if (has_shared_code and original_status == .length_analysis_required) blocked_padding += 1;
-        const proposed_edit = if (!has_shared_code and original_status == .length_analysis_required)
-            try padding_patch.lengthOperand(executable, is_elf, section, refs, offset, text.len, translation.?.len)
-        else
-            null;
-        const edit_blocked = if (proposed_edit) |edit| trace_index.touchesOtherOwner(edit.address, 4, address) else false;
-        if (edit_blocked) blocked_padding += 1;
-        const status: Status = if (edit_blocked or has_shared_code and (original_status == .patchable or original_status == .length_analysis_required))
-            .shared_code
-        else if (proposed_edit != null)
-            .patchable_with_padding
-        else
-            original_status;
-        totals.getPtr(status).* += 1;
-        try emit(writer, .{
-            .kind = "literal",
-            .text = text,
-            .status = status,
-            .address = address,
-            .file_offset = section.offset + offset,
-            .original_bytes = text.len,
-            .translation_bytes = if (translation) |value| value.len else null,
-            .zero_padding_bytes = padding,
-            .reference_count = references.len,
-            .shared_code = has_shared_code or edit_blocked,
-            .length_operand_file_offset = if (!edit_blocked) (if (proposed_edit) |edit| edit.file_offset else null) else null,
-            .status_without_overlap = original_status,
-        });
+        const include_parent = translation != null or (!skip_untranslated and isPrintable(text));
+        var first_in_group: usize = 0;
+        while (first_in_group < references.len) {
+            const first = references[first_in_group];
+            var end_of_group = first_in_group + 1;
+            while (end_of_group < references.len and references[end_of_group].target == first.target) : (end_of_group += 1) {}
+            const reference_count = end_of_group - first_in_group;
+            first_in_group = end_of_group;
+            if (first.target == address) continue;
 
+            const relative: usize = @intCast(first.target - address);
+            const suffix = text[relative..];
+            const suffix_translation = try dictionary.get(.{ .original_string = suffix });
+            if (!include_parent and suffix_translation == null) continue;
+            if (suffix_translation != null) try seen.put(suffix, {});
+            interior_strings += 1;
+            try emit(writer, .{
+                .kind = "interior_string",
+                .text = suffix,
+                .parent_text = text,
+                .parent_address = address,
+                .target_address = first.target,
+                .target_file_offset = section.offset + offset + relative,
+                .offset_in_string = relative,
+                .original_bytes = suffix.len,
+                .translation_bytes = if (suffix_translation) |value| value.len else null,
+                .parent_has_translation = translation != null,
+                .first_source_address = first.source,
+                .reference_count = reference_count,
+            });
+        }
+        if (include_parent) {
+            if (translation != null) try seen.put(text, {});
+            const tail = data[offset + text.len + 1 ..];
+            const padding = std.mem.indexOfNone(u8, tail, &.{0}) orelse tail.len;
+            const original_status: Status = if (translation == null) .no_translation else if (offset % section.literal_alignment != 0) .unaligned else if (counts.get(text).? > 1) .ambiguous else if (translation.?.len <= text.len) .patchable else if (translation.?.len - text.len <= padding) .length_analysis_required else .too_long;
+            const has_shared_code = shared.contains(address);
+            if (has_shared_code and original_status == .length_analysis_required) blocked_padding += 1;
+            const proposed_edit = if (!has_shared_code and original_status == .length_analysis_required)
+                try padding_patch.lengthOperand(executable, is_elf, section, refs, offset, text.len, translation.?.len)
+            else
+                null;
+            const edit_blocked = if (proposed_edit) |edit| trace_index.touchesOtherOwner(edit.address, 4, address) else false;
+            if (edit_blocked) blocked_padding += 1;
+            const status: Status = if (edit_blocked or has_shared_code and (original_status == .patchable or original_status == .length_analysis_required))
+                .shared_code
+            else if (proposed_edit != null)
+                .patchable_with_padding
+            else
+                original_status;
+            totals.getPtr(status).* += 1;
+            try emit(writer, .{
+                .kind = "literal",
+                .text = text,
+                .status = status,
+                .address = address,
+                .file_offset = section.offset + offset,
+                .original_bytes = text.len,
+                .translation_bytes = if (translation) |value| value.len else null,
+                .zero_padding_bytes = padding,
+                .reference_count = references.len,
+                .shared_code = has_shared_code or edit_blocked,
+                .length_operand_file_offset = if (!edit_blocked) (if (proposed_edit) |edit| edit.file_offset else null) else null,
+                .status_without_overlap = original_status,
+            });
+        }
         for (references) |ref| {
+            const target_text = text[@intCast(ref.target - address)..];
+            if (!include_parent and (try dictionary.get(.{ .original_string = target_text })) == null) continue;
             try emit(writer, .{
                 .kind = "reference",
                 .text = text,
+                .target_text = target_text,
                 .reference_kind = ref.kind,
                 .string_address = address,
                 .source_address = ref.source,
@@ -148,7 +183,7 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
                 .instruction_length = ref.instruction_length,
             });
             if (ref.kind == .rip_relative) {
-                try emitTrace(allocator, writer, executable[ref.file_offset..][0..ref.code_remaining], ref.source, address, text);
+                try emitTrace(allocator, writer, executable[ref.file_offset..][0..ref.code_remaining], ref.source, address, text, target_text);
             }
         }
     }
@@ -195,6 +230,7 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
         .dictionary_entries_not_found = missing,
         .shared_code = totals.get(.shared_code),
         .trace_intersections = overlap_count,
+        .interior_strings = interior_strings,
         .padding_candidates_blocked_by_shared_code = blocked_padding,
     });
     try writer.flush();
@@ -215,20 +251,20 @@ fn emit(writer: *std.Io.Writer, row: anytype) !void {
     try writer.writeByte('\n');
 }
 
-/// Traces forward from a reference and marks immediate values equal to the old length.
-fn emitTrace(allocator: std.mem.Allocator, writer: *std.Io.Writer, code: []const u8, source: u64, string: u64, text: []const u8) !void {
+/// Traces forward from a reference and marks values equal to the referenced suffix length.
+fn emitTrace(allocator: std.mem.Allocator, writer: *std.Io.Writer, code: []const u8, source: u64, string: u64, text: []const u8, target_text: []const u8) !void {
     const result = tracer.trace(allocator, code, source, source, intersections.options) catch |err| switch (err) {
-        error.PathLimitExceeded => return emit(writer, .{ .kind = "trace", .text = text, .source_address = source, .string_address = string, .end = "path_limit" }),
+        error.PathLimitExceeded => return emit(writer, .{ .kind = "trace", .text = text, .target_text = target_text, .source_address = source, .string_address = string, .end = "path_limit" }),
         else => return err,
     };
     defer result.deinit(allocator);
     for (result.paths, 0..) |path, index| {
-        try emit(writer, .{ .kind = "trace", .text = text, .source_address = source, .string_address = string, .path = index, .end = path.end, .end_address = path.end_address, .instructions = path.steps.len });
+        try emit(writer, .{ .kind = "trace", .text = text, .target_text = target_text, .source_address = source, .string_address = string, .path = index, .end = path.end, .end_address = path.end_address, .instructions = path.steps.len });
         for (path.steps) |step| {
             if (step.instruction.flow != .next) continue;
             for (step.instruction.immediates) |value| {
                 const immediate = value orelse continue;
-                if (immediate.value == text.len) try emit(writer, .{ .kind = "length_candidate", .text = text, .string_address = string, .source_address = source, .path = index, .instruction_address = step.address, .operand = immediate });
+                if (immediate.value == target_text.len) try emit(writer, .{ .kind = "length_candidate", .text = text, .target_text = target_text, .string_address = string, .source_address = source, .path = index, .instruction_address = step.address, .operand = immediate });
             }
         }
     }
