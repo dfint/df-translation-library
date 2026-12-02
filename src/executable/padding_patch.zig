@@ -89,24 +89,30 @@ pub fn lengthOperand(
     const ref = matching[0];
     if (ref.instruction_length != 7) return null;
 
-    if (is_elf) {
-        const preceding_size = 11;
-        if (ref.file_offset < preceding_size or ref.source < preceding_size or ref.code_remaining < 12)
-            return null;
-        const beginning = ref.file_offset - preceding_size;
-        const code = bytes[beginning..][0..23];
-        if (!std.mem.eql(u8, code[6..14], "\x31\xd2\x48\x89\xde\x48\x8d\x0d")) return null;
-        const branch = decoder.decode(code[18..], ref.source + 7) catch return null;
-        if (branch.flow != .call) return null;
-        const target = branch.branch_target orelse return null;
-        const body = (try elf.codeAt(bytes, target)) orelse return null;
-        if (!std.mem.startsWith(u8, body, ELF_CONSUMER)) return null;
-        const prefix = (try elf.codeAt(bytes, ref.source - preceding_size)) orelse return null;
-        if (prefix.ptr != code.ptr or prefix.len < code.len) return null;
-        const operand = checkLength(code[0..6], beginning, ref.source - preceding_size, old_length) orelse return null;
-        return .{ .file_offset = operand, .address = ref.source - preceding_size + (operand - beginning) };
-    }
+    return if (is_elf) elfLengthOperand(bytes, ref, old_length) else peLengthOperand(bytes, ref, old_length);
+}
 
+/// Checks the SysV call site where the length is loaded before the pointer.
+fn elfLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?Edit {
+    const preceding_size = 11;
+    if (ref.file_offset < preceding_size or ref.source < preceding_size or ref.code_remaining < 12)
+        return null;
+    const beginning = ref.file_offset - preceding_size;
+    const code = bytes[beginning..][0..23];
+    if (!std.mem.eql(u8, code[6..14], "\x31\xd2\x48\x89\xde\x48\x8d\x0d")) return null;
+    const branch = decoder.decode(code[18..], ref.source + 7) catch return null;
+    if (branch.flow != .call) return null;
+    const target = branch.branch_target orelse return null;
+    const body = (try elf.codeAt(bytes, target)) orelse return null;
+    if (!std.mem.startsWith(u8, body, ELF_CONSUMER)) return null;
+    const prefix = (try elf.codeAt(bytes, ref.source - preceding_size)) orelse return null;
+    if (prefix.ptr != code.ptr or prefix.len < code.len) return null;
+    const operand = checkLength(code[0..6], beginning, ref.source - preceding_size, old_length) orelse return null;
+    return .{ .file_offset = operand, .address = ref.source - preceding_size + (operand - beginning) };
+}
+
+/// Checks the Win64 thunk where the pointer and length precede a tail jump.
+fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?Edit {
     if (ref.code_remaining < 18) return null;
     const code = bytes[ref.file_offset..][0..18];
     if (!std.mem.startsWith(u8, code, "\x48\x8d\x15")) return null;
@@ -147,33 +153,33 @@ test "padding_patch: accepts only the verified length operand shape and value" {
 test "padding_patch: discovers an operand for an arbitrary PE literal" {
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
-    try @import("pe_fixture.zig").buildWithReferences(&bytes);
-
-    const coff = std.coff;
-    const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
-    const directory_offset = optional_offset + @sizeOf(coff.OptionalHeader.@"PE32+");
-    // The existing fixture's DIR64 pointer would block growth into this range.
-    format.writeFixture(coff.ImageDataDirectory, &bytes, directory_offset + 5 * @sizeOf(coff.ImageDataDirectory), .{
-        .virtual_address = 0,
-        .size = 0,
-    });
-    const text_entry_offset = directory_offset + 6 * @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
-    var text = try format.read(coff.SectionHeader, &bytes, text_entry_offset);
-    text.pointer_to_raw_data = 640;
-    const call_site = "\x48\x8d\x15\xf9\x0f\x00\x00\x41\xb8\x05\x00\x00\x00\xe9\x00\x00\x00\x00";
-    const code = call_site ++ PE_CONSUMER;
-    text.virtual_size = code.len;
-    text.size_of_raw_data = code.len;
-    format.writeFixture(coff.SectionHeader, &bytes, text_entry_offset, text);
-    @memcpy(bytes[text.pointer_to_raw_data..][0..code.len], code);
+    const consumer_offset = try @import("pe_fixture.zig").buildPaddingCandidate(&bytes, PE_CONSUMER, false);
 
     const section = try pe.stringSection(&bytes);
     const refs = try collectReferences(allocator, &bytes, section, false);
     defer allocator.free(refs);
     const edit = (try lengthOperand(&bytes, false, section, refs, 0, 5, 7)).?;
-    try std.testing.expectEqual(@as(usize, 649), edit.file_offset);
-    try std.testing.expectEqual(@as(u64, 0x1009), edit.address);
+    try std.testing.expectEqual(@as(usize, 661), edit.file_offset);
+    try std.testing.expectEqual(@as(u64, 0x1015), edit.address);
 
-    bytes[640 + call_site.len] = 0x90;
+    bytes[consumer_offset] = 0x90;
     try std.testing.expectEqual(@as(?Edit, null), try lengthOperand(&bytes, false, section, refs, 0, 5, 7));
+}
+
+test "padding_patch: patch skips growth when another literal shares its length instruction" {
+    const allocator = std.testing.allocator;
+    const patcher = @import("../patch_executable.zig");
+    const fixture = @import("pe_fixture.zig");
+    var isolated: [768]u8 = undefined;
+    var shared: [768]u8 = undefined;
+    _ = try fixture.buildPaddingCandidate(&isolated, PE_CONSUMER, false);
+    _ = try fixture.buildPaddingCandidate(&shared, PE_CONSUMER, true);
+    const before = shared;
+
+    const csv = "Hello,Hello!!";
+    const isolated_stats = try patcher.patch(allocator, &isolated, csv);
+    try std.testing.expectEqual(@as(usize, 1), isolated_stats.patched_with_padding);
+    const shared_stats = try patcher.patch(allocator, &shared, csv);
+    try std.testing.expectEqualDeep(patcher.Stats{ .too_long = 1 }, shared_stats);
+    try std.testing.expectEqualSlices(u8, &before, &shared);
 }

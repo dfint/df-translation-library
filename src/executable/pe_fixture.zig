@@ -101,3 +101,33 @@ pub fn buildWithReferences(bytes: []u8) !void {
     format.writeFixture(coff.BaseRelocationDirectoryEntry, bytes, 576, .{ .page_rva = 0x2000, .block_size = relocation_size });
     format.writeFixture(coff.BaseRelocation, bytes, 584, .{ .type = .DIR64, .offset = 16 });
 }
+
+/// Builds a candidate whose length-setting instruction can also be reached from another literal.
+pub fn buildPaddingCandidate(bytes: []u8, consumer: []const u8, shared: bool) !usize {
+    try buildWithReferences(bytes);
+
+    // Disable the relocation directory and place a second literal past the candidate's padding.
+    const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
+    const directory_offset = optional_offset + @sizeOf(OptionalHeader);
+    format.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + 5 * @sizeOf(coff.ImageDataDirectory), .{
+        .virtual_address = 0,
+        .size = 0,
+    });
+    @memcpy(bytes[524..][0..6], "Other\x00");
+
+    // The optional second reference jumps forward to the first literal's mov r8d.
+    const second_reference = "\x48\x8d\x15\x05\x10\x00\x00\xe9\x07\x00\x00\x00";
+    const call_site = "\x48\x8d\x15\xed\x0f\x00\x00\x41\xb8\x05\x00\x00\x00\xe9\x00\x00\x00\x00";
+    const text_entry_offset = directory_offset + 6 * @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
+    var text = try format.read(coff.SectionHeader, bytes, text_entry_offset);
+    text.pointer_to_raw_data = 640;
+    text.virtual_size = @intCast(second_reference.len + call_site.len + consumer.len);
+    text.size_of_raw_data = text.virtual_size;
+    format.writeFixture(coff.SectionHeader, bytes, text_entry_offset, text);
+    const code = bytes[text.pointer_to_raw_data..][0..text.size_of_raw_data];
+    @memset(code[0..second_reference.len], 0x90);
+    if (shared) @memcpy(code[0..second_reference.len], second_reference);
+    @memcpy(code[second_reference.len..][0..call_site.len], call_site);
+    @memcpy(code[second_reference.len + call_site.len ..], consumer);
+    return text.pointer_to_raw_data + second_reference.len + call_site.len;
+}

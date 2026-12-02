@@ -73,6 +73,11 @@ pub fn patch(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !S
 
     try planPadding(allocator, executable, section, &entries);
 
+    return applyTranslations(executable, data, &entries);
+}
+
+/// Writes planned translations and records each outcome.
+fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) Stats {
     var stats: Stats = .{};
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
@@ -105,17 +110,47 @@ pub fn patch(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !S
 /// Plans code and data edits against the original bytes before any writes.
 fn planPadding(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, entries: *Entries) !void {
     const data = executable[section.offset..][0..section.size];
-    var iterator = entries.iterator();
-    while (iterator.next()) |item| {
-        const entry = item.value_ptr.*;
-        if (!entry.ambiguous and padding_patch.fits(data, entry.offset, item.key_ptr.len, entry.translation.len)) break;
-    } else return;
+    if (!hasPaddingCandidates(data, entries)) return;
 
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     const refs = try padding_patch.collectReferences(allocator, executable, section, is_elf);
     defer allocator.free(refs);
     var index: trace_intersections.Index = .{};
     defer index.deinit(allocator);
+    try collectPaddingTraces(allocator, executable, section, is_elf, refs, &index);
+    var shared = try collectSharedAddresses(allocator, &index);
+    defer shared.deinit();
+
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        const address = section.address + entry.offset;
+        if (entry.ambiguous or shared.contains(address)) continue;
+        const edit = try padding_patch.lengthOperand(executable, is_elf, section, refs, entry.offset, item.key_ptr.len, entry.translation.len) orelse continue;
+        if (!index.touchesOtherOwner(edit.address, 4, address)) entry.length_operand = edit.file_offset;
+    }
+}
+
+/// Checks whether any unique translation can use the literal's zero-filled padding.
+fn hasPaddingCandidates(data: []const u8, entries: *const Entries) bool {
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr.*;
+        if (!entry.ambiguous and padding_patch.fits(data, entry.offset, item.key_ptr.len, entry.translation.len)) return true;
+    }
+    return false;
+}
+
+/// Collects instruction ranges reached from data literals and known ELF stack strings.
+fn collectPaddingTraces(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    section: format.Section,
+    is_elf: bool,
+    refs: []const padding_patch.Reference,
+    index: *trace_intersections.Index,
+) !void {
+    const data = executable[section.offset..][0..section.size];
     var literals = std.mem.splitScalar(u8, data, 0);
     var offset: usize = 0;
     var cursor: usize = 0;
@@ -135,23 +170,18 @@ fn planPadding(allocator: std.mem.Allocator, executable: []const u8, section: fo
             try index.collect(allocator, executable[match.code_file_offset..][0..match.code_bytes_remaining], match.code_address, .{ .address = match.code_address, .text = &.{} });
         }
     }
+}
 
+/// Returns the string addresses whose traces share instruction bytes.
+fn collectSharedAddresses(allocator: std.mem.Allocator, index: *trace_intersections.Index) !std.AutoHashMap(u64, void) {
     var shared = std.AutoHashMap(u64, void).init(allocator);
-    defer shared.deinit();
+    errdefer shared.deinit();
     var overlaps = try index.intersections(allocator);
     defer overlaps.deinit();
     while (try overlaps.next()) |overlap| {
         for (overlap.owners) |owner| try shared.put(owner.address, {});
     }
-
-    iterator = entries.iterator();
-    while (iterator.next()) |item| {
-        const entry = item.value_ptr;
-        const address = section.address + entry.offset;
-        if (entry.ambiguous or shared.contains(address)) continue;
-        const edit = try padding_patch.lengthOperand(executable, is_elf, section, refs, entry.offset, item.key_ptr.len, entry.translation.len) orelse continue;
-        if (!index.touchesOtherOwner(edit.address, 4, address)) entry.length_operand = edit.file_offset;
-    }
+    return shared;
 }
 
 test "patch_executable: patches unique literals in a moved section without changing terminators" {
@@ -193,4 +223,16 @@ test "patch_executable: finds an unaligned ELF literal using the section name ta
 
 test {
     _ = padding_patch;
+}
+
+test "patch_executable: applies both replacement types within their planned byte ranges" {
+    var executable = "Other\x00Long\x00\x00\x00\x00!\x04\x00\x00\x00!".*;
+    var entries = Entries.init(std.testing.allocator);
+    defer entries.deinit();
+    try entries.put("Other", .{ .translation = "OK", .offset = 0 });
+    try entries.put("Long", .{ .translation = "Longer", .offset = 6, .length_operand = 15 });
+
+    const stats = applyTranslations(&executable, executable[0..14], &entries);
+    try std.testing.expectEqualDeep(Stats{ .patched = 2, .patched_with_padding = 1 }, stats);
+    try std.testing.expectEqualSlices(u8, "OK   \x00Longer\x00\x00!\x06\x00\x00\x00!", &executable);
 }
