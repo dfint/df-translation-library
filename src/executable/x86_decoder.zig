@@ -9,8 +9,12 @@ pub const Immediate = struct {
     bit_size: u8,
 };
 
+pub const Flow = enum { next, call, ret, jump, conditional, stop };
+
 pub const Instruction = struct {
     length: u8,
+    flow: Flow = .next,
+    branch_target: ?u64 = null,
     rip_relative_address: ?u64 = null,
     immediates: [2]?Immediate = @splat(null),
 };
@@ -24,6 +28,15 @@ pub fn decode(bytes: []const u8, address: u64) error{InvalidInstruction}!Instruc
 
     var result: Instruction = .{
         .length = decoded.length,
+        .flow = switch (decoded.flow) {
+            c.DF_FLOW_NEXT => .next,
+            c.DF_FLOW_CALL => .call,
+            c.DF_FLOW_RETURN => .ret,
+            c.DF_FLOW_JUMP => .jump,
+            c.DF_FLOW_CONDITIONAL => .conditional,
+            else => .stop,
+        },
+        .branch_target = if (decoded.has_branch_target) decoded.branch_target else null,
         .rip_relative_address = if (decoded.has_rip_relative_address) decoded.rip_relative_address else null,
     };
     for (decoded.immediates, &result.immediates) |raw, *immediate| {

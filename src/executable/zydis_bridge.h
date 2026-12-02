@@ -11,11 +11,23 @@ typedef struct {
     uint8_t bit_size;
 } DfDecodedImmediate;
 
+typedef enum {
+    DF_FLOW_NEXT,
+    DF_FLOW_CALL,
+    DF_FLOW_RETURN,
+    DF_FLOW_JUMP,
+    DF_FLOW_CONDITIONAL,
+    DF_FLOW_STOP,
+} DfFlow;
+
 typedef struct {
+    uint64_t branch_target;
     uint64_t rip_relative_address;
     DfDecodedImmediate immediates[2];
     uint8_t length;
     bool has_rip_relative_address;
+    bool has_branch_target;
+    DfFlow flow;
 } DfDecodedInstruction;
 
 /* Decodes one instruction and populates the result on success. */
