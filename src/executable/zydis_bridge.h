@@ -1,0 +1,25 @@
+#ifndef DF_ZYDIS_BRIDGE_H
+#define DF_ZYDIS_BRIDGE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct {
+    uint64_t value;
+    uint8_t byte_offset;
+    uint8_t bit_size;
+} DfDecodedImmediate;
+
+typedef struct {
+    uint64_t rip_relative_address;
+    DfDecodedImmediate immediates[2];
+    uint8_t length;
+    bool has_rip_relative_address;
+} DfDecodedInstruction;
+
+/* Decodes one instruction and populates the result on success. */
+bool df_decode_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
+                      DfDecodedInstruction *result);
+
+#endif
