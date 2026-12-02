@@ -98,7 +98,7 @@ fn isCStringAppend(body: []const u8) bool {
         std.mem.startsWith(u8, body[after_call..], append_after_strlen);
 }
 
-/// Checks that RSI reaches a recognized C-string consumer without being overwritten.
+/// Checks that RSI reaches a recognized C-string consumer through a direct call or tail jump.
 pub fn usesNullTerminator(executable: []const u8, ref: padding.Reference) !bool {
     if (ref.kind != .rip_relative or ref.instruction_length != 7 or ref.code_remaining < 7) return false;
     const code = executable[ref.file_offset..][0..ref.code_remaining];
@@ -107,11 +107,12 @@ pub fn usesNullTerminator(executable: []const u8, ref: padding.Reference) !bool 
     for (0..12) |_| {
         if (offset >= code.len) return false;
         const step = decoder.decode(code[offset..], ref.source + offset) catch return false;
-        if (step.flow == .call) {
+        if (step.flow == .call or step.flow == .jump) {
             const target = step.branch_target orelse return false;
             const body = (try elf.codeAt(executable, target)) orelse return false;
             return std.mem.startsWith(u8, body, assign_prefix) or
-                std.mem.startsWith(u8, body, constructor_prefix) or isCStringAppend(body);
+                isCStringAppend(body) or
+                (step.flow == .call and std.mem.startsWith(u8, body, constructor_prefix));
         }
         if (step.flow != .next or step.effects.registers_written & (@as(u16, 1) << 6) != 0) return false;
         offset += step.length;
@@ -129,16 +130,19 @@ test "elf_relocation_patch: recognizes C-string append independently of call dis
 
 test "elf_relocation_patch: shortens C strings only when all references use the full literal" {
     const patcher = @import("../patch_executable.zig");
-    for ([_]bool{ false, true }) |interior| {
-        var bytes: [768]u8 = undefined;
-        const fixture = @import("elf_fixture.zig");
-        const body = append_prefix ++ "\x12\x34\x56\x78" ++ append_after_strlen;
-        try fixture.buildCStringCandidate(&bytes, body, interior);
+    for ([_]bool{ false, true }) |tail_jump| {
+        for ([_]bool{ false, true }) |interior| {
+            var bytes: [768]u8 = undefined;
+            const fixture = @import("elf_fixture.zig");
+            const body = append_prefix ++ "\x12\x34\x56\x78" ++ append_after_strlen;
+            try fixture.buildCStringCandidate(&bytes, body, interior, tail_jump);
 
-        const stats = try patcher.patch(std.testing.allocator, &bytes, "Hello,Hi");
-        try std.testing.expectEqual(@as(usize, if (interior) 0 else 1), stats.shortened_without_spaces);
-        try std.testing.expectEqualSlices(u8, if (interior) "Hi   \x00" else "Hi\x00\x00\x00\x00", bytes[512..518]);
-        try std.testing.expectEqualSlices(u8, fixture.C_STRING_CALLER, bytes[544..][0..fixture.C_STRING_CALLER.len]);
+            const original_code = bytes;
+            const stats = try patcher.patch(std.testing.allocator, &bytes, "Hello,Hi");
+            try std.testing.expectEqual(@as(usize, if (interior) 0 else 1), stats.shortened_without_spaces);
+            try std.testing.expectEqualSlices(u8, if (interior) "Hi   \x00" else "Hi\x00\x00\x00\x00", bytes[512..518]);
+            try std.testing.expectEqualSlices(u8, original_code[544..557], bytes[544..557]);
+        }
     }
 }
 
