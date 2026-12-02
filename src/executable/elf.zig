@@ -4,6 +4,8 @@ const std = @import("std");
 const format = @import("format.zig");
 const decoder = @import("x86_decoder.zig");
 const immediate_strings = @import("elf_immediate_strings.zig");
+pub const addTranslationSection = @import("elf_translation_section.zig").add;
+
 const spec = @import("elf_constants.zig");
 
 const Header = std.elf.Elf64.Ehdr;
@@ -177,4 +179,8 @@ pub fn codeAt(bytes: []const u8, address: u64) format.FormatError!?[]const u8 {
         return (try codeBytes(bytes, entry))[@intCast(address - entry.addr)..];
     }
     return null;
+}
+
+test {
+    _ = @import("elf_translation_section.zig");
 }

@@ -26,9 +26,12 @@ pub fn region(bytes: []const u8, offset: u64, size: u64) FormatError![]const u8 
     return bytes[@intCast(offset)..][0..@intCast(size)];
 }
 
-/// Writes an integer or fixed-layout header to the fixture in little-endian order.
-pub fn writeFixture(comptime T: type, bytes: []u8, offset: usize, value: T) void {
+/// Writes an integer or fixed-layout header to a byte buffer in little-endian order.
+pub fn write(comptime T: type, bytes: []u8, offset: usize, value: T) void {
     var encoded = value;
     if (builtin.cpu.arch.endian() != .little) std.mem.byteSwap(T, &encoded);
     @memcpy(bytes[offset..][0..@sizeOf(T)], std.mem.asBytes(&encoded));
 }
+
+/// Writes a little-endian field to a test fixture.
+pub const writeFixture = write;
