@@ -28,7 +28,7 @@ const Status = enum {
 };
 
 /// Emits an analysis report as newline-delimited JSON without changing the input.
-pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []const u8, dictionary_path: []const u8) !void {
+pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []const u8, dictionary_path: []const u8, skip_untranslated: bool) !void {
     const cwd = std.Io.Dir.cwd();
     const executable = try cwd.readFileAlloc(io, source, allocator, .unlimited);
     defer allocator.free(executable);
@@ -103,7 +103,7 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
         while (ref_index < refs.items.len and refs.items[ref_index].target - address < text.len) : (ref_index += 1) {}
 
         const translation = try dictionary.get(.{ .original_string = text });
-        if (translation == null and !isPrintable(text)) continue;
+        if (translation == null and (skip_untranslated or !isPrintable(text))) continue;
         if (translation != null) try seen.put(text, {});
         const tail = data[offset + text.len + 1 ..];
         const padding = std.mem.indexOfNone(u8, tail, &.{0}) orelse tail.len;
@@ -124,6 +124,7 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
         for (refs.items[first_ref..ref_index]) |ref| {
             try emit(writer, .{
                 .kind = "reference",
+                .text = text,
                 .reference_kind = ref.kind,
                 .string_address = address,
                 .source_address = ref.source,
@@ -133,7 +134,7 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
                 .instruction_length = ref.instruction_length,
             });
             if (ref.kind == .rip_relative) {
-                try emitTrace(allocator, writer, executable[ref.file_offset..][0..ref.code_remaining], ref.source, address, text.len);
+                try emitTrace(allocator, writer, executable[ref.file_offset..][0..ref.code_remaining], ref.source, address, text);
             }
         }
     }
@@ -143,6 +144,7 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
         defer allocator.free(immediate);
         for (immediate) |match| {
             const entry = dictionary.entries.getEntry(.{ .original_string = &match.text });
+            if (entry == null and skip_untranslated) continue;
             if (entry) |found| try seen.put(found.key_ptr.original_string, {});
             totals.getPtr(.immediate_patch_not_supported).* += 1;
             try emit(writer, .{
@@ -155,7 +157,7 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
                 .code_size = match.code_size,
                 .fragments = match.fragments,
             });
-            try emitStackTrace(allocator, writer, executable[match.code_file_offset..][0..match.code_bytes_remaining], match.code_address);
+            try emitStackTrace(allocator, writer, executable[match.code_file_offset..][0..match.code_bytes_remaining], match.code_address, &match.text);
         }
     }
 
@@ -197,34 +199,34 @@ fn emit(writer: *std.Io.Writer, row: anytype) !void {
 }
 
 /// Traces forward from a reference and marks immediate values equal to the old length.
-fn emitTrace(allocator: std.mem.Allocator, writer: *std.Io.Writer, code: []const u8, source: u64, string: u64, length: usize) !void {
+fn emitTrace(allocator: std.mem.Allocator, writer: *std.Io.Writer, code: []const u8, source: u64, string: u64, text: []const u8) !void {
     const result = tracer.trace(allocator, code, source, source, .{ .max_paths = 8, .max_instructions_per_path = 48 }) catch |err| switch (err) {
-        error.PathLimitExceeded => return emit(writer, .{ .kind = "trace", .source_address = source, .string_address = string, .end = "path_limit" }),
+        error.PathLimitExceeded => return emit(writer, .{ .kind = "trace", .text = text, .source_address = source, .string_address = string, .end = "path_limit" }),
         else => return err,
     };
     defer result.deinit(allocator);
     for (result.paths, 0..) |path, index| {
-        try emit(writer, .{ .kind = "trace", .source_address = source, .string_address = string, .path = index, .end = path.end, .end_address = path.end_address, .instructions = path.steps.len });
+        try emit(writer, .{ .kind = "trace", .text = text, .source_address = source, .string_address = string, .path = index, .end = path.end, .end_address = path.end_address, .instructions = path.steps.len });
         for (path.steps) |step| {
             if (step.instruction.flow != .next) continue;
             for (step.instruction.immediates) |value| {
                 const immediate = value orelse continue;
-                if (immediate.value == length) try emit(writer, .{ .kind = "length_candidate", .source_address = source, .path = index, .instruction_address = step.address, .operand = immediate });
+                if (immediate.value == text.len) try emit(writer, .{ .kind = "length_candidate", .text = text, .string_address = string, .source_address = source, .path = index, .instruction_address = step.address, .operand = immediate });
             }
         }
     }
 }
 
 /// Recovers the stack buffer of the recognized ELF stack-string pattern along each path.
-fn emitStackTrace(allocator: std.mem.Allocator, writer: *std.Io.Writer, code: []const u8, source: u64) !void {
+fn emitStackTrace(allocator: std.mem.Allocator, writer: *std.Io.Writer, code: []const u8, source: u64, text: []const u8) !void {
     const result = tracer.trace(allocator, code, source, source, .{}) catch |err| switch (err) {
-        error.PathLimitExceeded => return emit(writer, .{ .kind = "stack_trace", .code_address = source, .end = "path_limit" }),
+        error.PathLimitExceeded => return emit(writer, .{ .kind = "stack_trace", .text = text, .code_address = source, .end = "path_limit" }),
         else => return err,
     };
     defer result.deinit(allocator);
     for (result.paths) |path| {
         var values: [12]?stack.Byte = undefined;
         try stack.recover(path, .rsp, 0xa0, &values);
-        try emit(writer, .{ .kind = "stack_trace", .code_address = source, .end = path.end, .end_address = path.end_address, .bytes = values });
+        try emit(writer, .{ .kind = "stack_trace", .text = text, .code_address = source, .end = path.end, .end_address = path.end_address, .bytes = values });
     }
 }

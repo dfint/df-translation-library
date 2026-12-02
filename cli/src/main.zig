@@ -11,6 +11,7 @@ const Verbs = union(enum) {
     analyze_executable: struct {
         source: ?[]const u8 = null,
         dictionary: ?[]const u8 = null,
+        skip_untranslated: bool = false,
     },
     patch_executable: struct {
         source: ?[]const u8 = null,
@@ -52,6 +53,7 @@ pub fn main(init: std.process.Init) !void {
                 init.gpa,
                 opts.source orelse return error.MissingExecutablePath,
                 opts.dictionary orelse "dfint_dictionary.csv",
+                opts.skip_untranslated,
             ),
             .patch_executable => |opts| try patchExecutable(
                 io,
