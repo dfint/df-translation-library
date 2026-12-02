@@ -1,7 +1,8 @@
 //! Same-length localization of null-delimited literals in ELF64 and PE32+ files.
 
 const std = @import("std");
-const CsvParser = @import("parse_csv.zig").CsvParser;
+const Dictionary = @import("Dictionary.zig");
+const load_csv_dictionary = @import("load_csv_dictionary.zig");
 
 const elf = @import("executable/elf.zig");
 const pe = @import("executable/pe.zig");
@@ -23,44 +24,22 @@ pub const Stats = struct {
 
 const Entry = struct {
     translation: []const u8,
-    offset: ?usize = null,
+    offset: usize,
     ambiguous: bool = false,
 };
 
 const Entries = std.StringHashMap(Entry);
 
-/// Loads the binary dictionary as bytes, marking conflicting translations as ambiguous.
-fn readDictionary(allocator: std.mem.Allocator, csv: []const u8) !Entries {
-    var entries = Entries.init(allocator);
-    errdefer entries.deinit();
-    var parser: CsvParser = .{ .allocator = allocator, .input = csv };
-    while (try parser.next()) |row| {
-        if (row.values.len != 2) return error.InvalidExecutableDictionaryRow;
-        const original = row.values[0];
-        const translation = row.values[1];
-        if (original.len == 0 or translation.len == 0) continue;
-        if (std.mem.indexOfScalar(u8, original, 0) != null or
-            std.mem.indexOfScalar(u8, translation, 0) != null)
-            return error.InvalidExecutableDictionaryRow;
-        const item = try entries.getOrPut(original);
-        if (item.found_existing) {
-            if (!std.mem.eql(u8, item.value_ptr.translation, translation)) item.value_ptr.ambiguous = true;
-        } else {
-            item.value_ptr.* = .{ .translation = translation };
-        }
-    }
-    return entries;
-}
-
 /// Searches complete null-delimited literals and records duplicate occurrences.
-fn findLiterals(data: []const u8, entries: *Entries) void {
+fn findLiterals(data: []const u8, dictionary: *const Dictionary, entries: *Entries) !void {
     var start: usize = 0;
     while (std.mem.indexOfScalarPos(u8, data, start, 0)) |end| {
-        if (entries.getPtr(data[start..end])) |entry| {
-            if (entry.offset == null) {
-                entry.offset = start;
+        if (dictionary.entries.getEntry(.{ .original_string = data[start..end] })) |translation| {
+            const item = try entries.getOrPut(translation.key_ptr.original_string);
+            if (item.found_existing) {
+                item.value_ptr.ambiguous = true;
             } else {
-                entry.ambiguous = true;
+                item.value_ptr.* = .{ .translation = translation.value_ptr.*, .offset = start };
             }
         }
         start = end + 1;
@@ -71,16 +50,17 @@ fn findLiterals(data: []const u8, entries: *Entries) void {
 pub fn patch(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !Stats {
     const section = try stringSection(executable);
     const data = executable[section.offset..][0..section.size];
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    var entries = try readDictionary(arena.allocator(), csv);
-    findLiterals(data, &entries);
+    var dictionary = try load_csv_dictionary.loadFromBytes(allocator, csv, .context_free);
+    defer dictionary.deinit();
+    var entries = Entries.init(allocator);
+    defer entries.deinit();
+    try findLiterals(data, &dictionary, &entries);
 
     var stats: Stats = .{};
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
         const entry = item.value_ptr.*;
-        const offset = entry.offset orelse continue;
+        const offset = entry.offset;
         const size = item.key_ptr.len;
         if (entry.ambiguous) {
             stats.ambiguous += 1;
@@ -97,16 +77,16 @@ pub fn patch(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !S
 }
 
 test "patch_executable: patches unique literals in a moved section without changing terminators" {
-    const originals = "Hello\x00Game\x00No\x00Dup\x00Dup\x00conflict\x00prefixSuffix\x00";
-    const csv = "Hello,\x91\x92\r\nGame,Play\r\nNo,Long\r\nDup,OK\r\nconflict,foo\r\nconflict,bar\r\nSuffix,Text";
+    const originals = "Hello\x00Game\x00No\x00Dup\x00Dup\x00empty\x00prefixSuffix\x00";
+    const csv = "Hello,\x91\x92\r\nGame,Play\r\nNo,Long\r\nDup,OK\r\nempty,\r\nSuffix,Text";
     for ([_]usize{ 256, 289 }) |offset| {
         var bytes: [384]u8 = undefined;
         @import("executable/pe_fixture.zig").build(&bytes, @intCast(offset), originals);
         const before = bytes;
         const stats = try patch(std.testing.allocator, &bytes, csv);
-        try std.testing.expectEqualDeep(Stats{ .patched = 2, .too_long = 1, .ambiguous = 2 }, stats);
+        try std.testing.expectEqualDeep(Stats{ .patched = 2, .too_long = 1, .ambiguous = 1 }, stats);
         try std.testing.expectEqualSlices(u8, before[0..offset], bytes[0..offset]);
-        try std.testing.expectEqualSlices(u8, "\x91\x92   \x00Play\x00No\x00Dup\x00Dup\x00conflict\x00prefixSuffix\x00", bytes[offset..][0..originals.len]);
+        try std.testing.expectEqualSlices(u8, "\x91\x92   \x00Play\x00No\x00Dup\x00Dup\x00empty\x00prefixSuffix\x00", bytes[offset..][0..originals.len]);
         try std.testing.expectEqualSlices(u8, before[offset + originals.len ..], bytes[offset + originals.len ..]);
     }
 }
