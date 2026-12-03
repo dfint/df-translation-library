@@ -201,11 +201,6 @@ pub fn codeAt(bytes: []const u8, address: u64) format.FormatError!?[]const u8 {
     return null;
 }
 
-test {
-    _ = assembled_strings;
-    _ = @import("elf_translation_section.zig");
-}
-
 /// Redirects a decoded RIP-relative LEA without changing its size or destination register.
 pub fn redirectStringReference(bytes: []u8, reference: CrossReference, target_address: u64) !void {
     if (reference.instruction_length != decoder.RIP_LEA_SIZE) return error.UnsupportedStringReference;

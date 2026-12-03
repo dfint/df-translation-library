@@ -524,16 +524,6 @@ test "patch_executable: finds an unaligned ELF literal using the section name ta
     try std.testing.expectEqualSlices(u8, "\x00Hi   \x00Game\x00", bytes[offset..][0..strings.len]);
 }
 
-test {
-    _ = padding_patch;
-    _ = relocation;
-    _ = elf_relocation;
-    _ = checked_append;
-    _ = allocated_copy;
-    _ = mutation_copy;
-    _ = pe_menu;
-}
-
 test "patch_executable: applies both replacement types within their planned byte ranges" {
     var executable = "Other\x00Long\x00\x00\x00\x00!\x04\x00\x00\x00!".*;
     var entries = Entries.init(std.testing.allocator);

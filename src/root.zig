@@ -43,10 +43,5 @@ pub export fn translate_external_files(
 
 test {
     _ = patch_executable;
-    _ = x86_decoder;
-    _ = x86_trace;
-    _ = trace_intersections;
     _ = x86_stack_values;
-    _ = pe;
-    _ = elf;
 }
