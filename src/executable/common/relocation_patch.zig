@@ -598,7 +598,7 @@ pub const Plan = struct {
             try std.math.add(usize, self.inline_code_size, if (candidate.sso_allocator != null)
                 allocated_copy.paragraphStubSize(translation.len)
             else
-                allocated_copy.stubSize(translation.len))
+                allocated_copy.stubSize(candidate, translation.len))
         else
             self.inline_code_size;
         const offset = self.payload.items.len;
@@ -816,7 +816,7 @@ pub const Plan = struct {
                         .{
                             .address = code.address + offset,
                             .offset = code.offset + offset,
-                            .size = allocated_copy.stubSize(copy.length),
+                            .size = allocated_copy.stubSize(copy.candidate, copy.length),
                         },
                     );
                 }
