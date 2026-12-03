@@ -554,7 +554,7 @@ test "padding_patch: shortens all PE references or leaves every length unchanged
     }
 }
 
-test "padding_patch: independent PE entries jump to arms with their own lengths" {
+test "padding_patch: PE arms preserve an extra entry to the shared length" {
     const pe_fixture = @import("../pe/pe_fixture.zig");
     const patch_executable = @import("../../patch_executable.zig");
     for ([_]bool{ false, true }) |bypass| {
@@ -564,10 +564,13 @@ test "padding_patch: independent PE entries jump to arms with their own lengths"
         if (bypass) @memcpy(bytes[640..642], "\xeb\x10");
         const allocator = std.testing.allocator;
         const result = try patch_executable.patchWithRelocation(allocator, &bytes, "Hello,Hello long\nOther,Other much longer");
-        defer if (result.expanded_image) |image| allocator.free(image);
-        try std.testing.expectEqual(@as(usize, if (bypass) 0 else 2), result.stats.relocated);
-        if (bypass) continue;
+        try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
         const output = result.expanded_image.?;
+        defer allocator.free(output);
+        if (bypass) {
+            try std.testing.expectEqualSlices(u8, bytes[640..642], output[640..642]);
+            try std.testing.expectEqualSlices(u8, bytes[658..664], output[658..664]);
+        }
         for ([_]usize{ 642, 651 }, [_]u32{ 10, 17 }) |offset, length| {
             const jump = try decoder.decode(output[offset..], 0x1000 + offset - 640);
             const address = jump.branch_target.?;
@@ -633,4 +636,25 @@ test "padding_patch: ELF replace can redirect an equal-length suffix without red
     try std.testing.expectEqual(@as(?usize, null), plan.replacements.items[0].edits[0].lengths.argument);
     try std.testing.expect(try plan.recordElfReplaceSuffix(&bytes, &refs, &index, owner, 3, "ABCD"));
     try std.testing.expectEqual(@as(?usize, 546), plan.replacements.items[1].edits[0].lengths.argument);
+}
+
+test "padding_patch: PE append separates jumping and fallthrough arms from a common length" {
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
+    var bytes: [768]u8 = undefined;
+    try pe_fixture.buildSharedImmediateLengthArms(&bytes, PE_APPEND_CONSUMER);
+    const allocator = std.testing.allocator;
+    const result = try patch_executable.patchWithRelocation(allocator, &bytes, "Hello,Hello long\nOther,Other much longer");
+    const output = result.expanded_image.?;
+    defer allocator.free(output);
+    try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
+    try std.testing.expectEqualSlices(u8, bytes[660..666], output[660..666]);
+    for ([_]usize{ 644, 653 }, [_]u32{ 10, 17 }) |offset, length| {
+        const entry = try decoder.decode(output[offset..], 0x1000 + offset - 640);
+        const address = entry.branch_target.?;
+        const stub = (try pe.codeAt(output, address)).?;
+        try std.testing.expectEqual(length, std.mem.readInt(u32, stub[9..13], .little));
+        const continuation = try decoder.decode(stub[13..], address + 13);
+        try std.testing.expectEqual(@as(?u64, 0x101a), continuation.branch_target);
+    }
 }

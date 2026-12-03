@@ -383,10 +383,13 @@ fn planSwitchArms(allocator: std.mem.Allocator, branches: *BranchIndex, executab
         const address = section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
         for (padding_patch.referencesFor(refs, &cursor, address, length + 1)) |ref| {
-            if (ref.target != address or ref.kind != .rip_relative or ref.instruction_length != 7 or ref.source < 3 or
-                index.touchesOtherOwner(ref.source - 3, 15, address)) continue;
-            if (try switch_length.recognize(executable, ref, length)) |candidate| try candidates.append(allocator, candidate);
-            if (try switch_length.recognizeSharedLength(executable, ref, length)) |candidate| {
+            if (ref.target != address or ref.kind != .rip_relative or ref.instruction_length != 7) continue;
+            if (ref.source >= 3 and !index.touchesOtherOwner(ref.source - 3, 15, address)) {
+                if (try switch_length.recognize(executable, ref, length)) |candidate| try candidates.append(allocator, candidate);
+            }
+            const shared_candidate = try switch_length.recognizeSharedLength(executable, ref, length) orelse
+                try switch_length.recognizeFallthroughSharedLength(executable, ref, length);
+            if (shared_candidate) |candidate| {
                 if (!index.touchesOtherOwner(ref.source, candidate.shared_arm_size, address)) try candidates.append(allocator, candidate);
             }
         }

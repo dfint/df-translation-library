@@ -91,6 +91,21 @@ pub fn recognizeSharedLength(bytes: []const u8, ref: padding.Reference, length: 
     const jump = decoder.decode(code[decoder.RIP_LEA_SIZE..span], ref.source + decoder.RIP_LEA_SIZE) catch return null;
     const target = jump.branch_target orelse return null;
     if (target < ref.source + span) return null;
+    const continuation = (try sharedLengthContinuation(bytes, target, length)) orelse return null;
+    return .{ .ref = ref, .init = 0, .dispatch_end = 0, .relay = 0, .continuation = continuation, .shared_arm_size = span };
+}
+
+/// Recognizes the fallthrough arm whose immediate length is also a direct branch target.
+pub fn recognizeFallthroughSharedLength(bytes: []const u8, ref: padding.Reference, length: usize) !?Candidate {
+    const span = decoder.RIP_LEA_SIZE;
+    if (ref.code_remaining < span or ref.next_entry_distance != span or
+        !std.mem.startsWith(u8, bytes[ref.file_offset..][0..span], x86_constants.LEA_RDX_RIP_PREFIX)) return null;
+    const continuation = (try sharedLengthContinuation(bytes, ref.source + span, length)) orelse return null;
+    return .{ .ref = ref, .init = 0, .dispatch_end = 0, .relay = 0, .continuation = continuation, .shared_arm_size = span };
+}
+
+/// Validates the common length load and its straight-line path to a string consumer.
+fn sharedLengthContinuation(bytes: []const u8, target: u64, length: usize) !?u64 {
     const tail = (try pe.codeAt(bytes, target)) orelse return null;
     if (tail.len < pe.R8D_LOAD_SIZE or !std.mem.startsWith(u8, tail, pe.R8D_LOAD_PREFIX) or
         std.mem.readInt(u32, tail[pe.R8D_LOAD_PREFIX.len..][0..4], .little) != length) return null;
@@ -102,7 +117,7 @@ pub fn recognizeSharedLength(bytes: []const u8, ref: padding.Reference, length: 
         if (step.flow == .call) {
             const consumer = (try pe.codeAt(bytes, step.branch_target orelse return null)) orelse return null;
             if (!padding.isPeLengthConsumer(consumer)) return null;
-            return .{ .ref = ref, .init = 0, .dispatch_end = 0, .relay = 0, .continuation = continuation, .shared_arm_size = span };
+            return continuation;
         }
         if (step.flow != .next or step.effects.registers_accessed & pe.LENGTH_REGISTERS != 0) return null;
         cursor += step.length;

@@ -269,6 +269,17 @@ pub fn buildPairedLengthCall(bytes: []u8, consumer: []const u8) !void {
     try writeTestText(bytes, caller, consumer);
 }
 
+/// Builds one jumping and one fallthrough arm that share the original R8D load.
+pub fn buildSharedImmediateLengthArms(bytes: []u8, consumer: []const u8) !void {
+    _ = try buildPaddingCandidate(bytes, consumer, false);
+    try setImageAlignments(bytes);
+    const caller = "\x84\xc0\x74\x09" ++
+        "\x48\x8d\x15\xf5\x0f\x00\x00\xeb\x07" ++
+        "\x48\x8d\x15\xf8\x0f\x00\x00" ++
+        "\x41\xb8\x05\x00\x00\x00\xe8\x00\x00\x00\x00";
+    try writeTestText(bytes, caller, consumer);
+}
+
 /// Builds two independent literal choices with a common transfer of the byte count to R8.
 pub fn buildJoinedRaxLengthCall(bytes: []u8, consumer: []const u8) !void {
     _ = try buildPaddingCandidate(bytes, consumer, false);
