@@ -305,6 +305,17 @@ pub fn buildSharedR15LengthArms(bytes: []u8, consumer: []const u8) !void {
     try writeTestText(bytes, caller, consumer);
 }
 
+/// Builds two pointer choices with an R13 length and an R12 initialization at the join.
+pub fn buildSharedR13LengthArms(bytes: []u8, consumer: []const u8) !void {
+    _ = try buildPaddingCandidate(bytes, consumer, false);
+    try setImageAlignments(bytes);
+    const caller = "\x84\xc0\x74\x0f" ++
+        "\x48\x8d\x15\xf5\x0f\x00\x00\x41\xbd\x05\x00\x00\x00\xeb\x0d" ++
+        "\x48\x8d\x15\xf2\x0f\x00\x00\x41\xbd\x05\x00\x00\x00" ++
+        "\x41\xbc\x12\x00\x00\x00\x48\x8b\xce\x4d\x8b\xc5\xe8\x00\x00\x00\x00";
+    try writeTestText(bytes, caller, consumer);
+}
+
 /// Builds one jumping and one fallthrough arm that share the original R8D load.
 pub fn buildSharedImmediateLengthArms(bytes: []u8, consumer: []const u8) !void {
     _ = try buildPaddingCandidate(bytes, consumer, false);
