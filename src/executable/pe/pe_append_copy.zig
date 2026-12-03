@@ -1,11 +1,11 @@
 //! Translates a bounded prefix and the branches that append to it in a PE scratch buffer.
 
-const BranchIndex = @import("branch_index.zig").BranchIndex;
+const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
-const decoder = @import("x86_decoder.zig");
+const decoder = @import("../x86/x86_decoder.zig");
 const pe = @import("pe.zig");
-const format = @import("format.zig");
-const Dictionary = @import("../Dictionary.zig");
+const executable_layout = @import("../common/executable_layout.zig");
+const Dictionary = @import("../../Dictionary.zig");
 
 const LEA_RCX_AT_RBX_MINUS_ONE = "\x48\x8d\x4b\xff";
 const LEA_RAX_AT_RBX_MINUS_ONE = "\x48\x8d\x43\xff";
@@ -76,7 +76,7 @@ pub const Edit = struct {
 };
 
 /// Discovers bounded append chains and stages only replacements that fit each original path.
-pub fn plan(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: format.Section, dictionary: *const Dictionary, can_write_stub: bool) ![]Edit {
+pub fn plan(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: executable_layout.Section, dictionary: *const Dictionary, can_write_stub: bool) ![]Edit {
     const text = (try pe.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Edit, 0);
     const code = executable[text.offset..][0..text.size];
     const data = executable[section.offset..][0..section.size];
@@ -335,7 +335,7 @@ pub fn stubSize(edit: Edit) usize {
 }
 
 /// Emits the stores out of line and resumes at the original branch continuation.
-pub fn writeStub(bytes: []u8, edit: Edit, stub: format.Section) !void {
+pub fn writeStub(bytes: []u8, edit: Edit, stub: executable_layout.Section) !void {
     const original = bytes[edit.offset..][0..edit.span];
     const code = bytes[stub.offset..][0..stub.size];
     @memcpy(code[0..edit.code_size], edit.code[0..edit.code_size]);

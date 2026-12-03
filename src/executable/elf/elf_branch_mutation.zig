@@ -1,15 +1,15 @@
 //! Recognizes one GCC append shape with inline and _M_mutate paths.
 
-const x86_constants = @import("x86_constants.zig");
+const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
 const elf = @import("elf.zig");
-const decoder = @import("x86_decoder.zig");
+const decoder = @import("../x86/x86_decoder.zig");
 const copied = @import("elf_allocated_copy.zig");
 const assembled = @import("elf_assembled_strings.zig");
-const padding = @import("padding_patch.zig");
-const Dictionary = @import("../Dictionary.zig");
-const format = @import("format.zig");
-const intersections = @import("trace_intersections.zig");
+const padding = @import("../common/padding_patch.zig");
+const Dictionary = @import("../../Dictionary.zig");
+const executable_layout = @import("../common/executable_layout.zig");
+const intersections = @import("../common/trace_intersections.zig");
 
 const MUTATE_ARGUMENT_SETUP = "\x31\xd2\x48\x89\xde\x48\x89\xef";
 const SLOW_SIZE = x86_constants.MOV_R8D_IMM32_PREFIX.len + 4 + MUTATE_ARGUMENT_SETUP.len;
@@ -53,7 +53,7 @@ pub const Candidate = struct {
 };
 
 /// Matches a unique literal's append procedure and verifies both copy paths.
-pub fn find(allocator: std.mem.Allocator, executable: []const u8, strings: format.Section, ref: padding.Reference, original: []const u8, translation: []const u8, dictionary: *const Dictionary, index: *const intersections.Index) !?Candidate {
+pub fn find(allocator: std.mem.Allocator, executable: []const u8, strings: executable_layout.Section, ref: padding.Reference, original: []const u8, translation: []const u8, dictionary: *const Dictionary, index: *const intersections.Index) !?Candidate {
     if (original.len > 127 or translation.len < copied.PAYLOAD_SIZE or translation.len > 127 or
         std.mem.indexOfScalar(u8, translation, 0) != null or ref.kind != .rip_relative or
         ref.instruction_length != decoder.RIP_LEA_SIZE or ref.source < SLOW_SIZE or ref.file_offset < SLOW_SIZE)
@@ -161,7 +161,7 @@ fn validFastInstructions(code: []const u8, address: u64, length: usize) bool {
 }
 
 /// Updates both paths and installs a bounded copy at the fast-path entry.
-pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32, stub: format.Section) !void {
+pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32, stub: executable_layout.Section) !void {
     const offset = candidate.guard_file_offset;
     const copy_offset = offset + @as(usize, @intCast(candidate.fast_copy - candidate.guard));
     const rejoin_offset = offset + @as(usize, @intCast(candidate.rejoin - candidate.guard));

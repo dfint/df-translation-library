@@ -1,9 +1,9 @@
 //! Copies verified short Win64 string objects from the PE translation section.
 
-const x86_constants = @import("x86_constants.zig");
-const BranchIndex = @import("branch_index.zig").BranchIndex;
+const x86_constants = @import("../x86/x86_constants.zig");
+const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
-const decoder = @import("x86_decoder.zig");
+const decoder = @import("../x86/x86_decoder.zig");
 const pe = @import("pe.zig");
 
 pub const PAYLOAD_SIZE = 16;

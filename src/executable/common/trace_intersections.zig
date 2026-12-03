@@ -1,5 +1,5 @@
 const std = @import("std");
-const tracer = @import("x86_trace.zig");
+const tracer = @import("../x86/x86_trace.zig");
 
 pub const options: tracer.Options = .{ .max_paths = 8, .max_instructions_per_path = 48 };
 

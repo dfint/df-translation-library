@@ -1,11 +1,11 @@
 //! Recognizes bounded copies into the shared ELF menu-label buffer.
 
-const x86_constants = @import("x86_constants.zig");
-const BranchIndex = @import("branch_index.zig").BranchIndex;
+const x86_constants = @import("../x86/x86_constants.zig");
+const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
 const elf = @import("elf.zig");
-const decoder = @import("x86_decoder.zig");
-const format = @import("format.zig");
+const decoder = @import("../x86/x86_decoder.zig");
+const executable_layout = @import("../common/executable_layout.zig");
 
 const BUFFER_LOAD = "\x48\x8b\xb5\xe8\xfc\xff\xff";
 const BUFFER_ORIGIN = "\x48\x8b\x85\xf8\xfc\xff\xff\x48\x05\xb8\x04\x00\x00\x48\x89\x85\xe8\xfc\xff\xff";
@@ -166,7 +166,7 @@ fn parseCandidate(code: []const u8, address: u64, file_offset: usize, data: []co
 }
 
 /// Finds menu labels sharing the verified buffer and blocks direct entries into the edits.
-pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, strings: format.Section) ![]Candidate {
+pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, strings: executable_layout.Section) ![]Candidate {
     const text = (try elf.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
     const code = executable[text.offset..][0..text.size];
     const data = executable[strings.offset..][0..strings.size];
@@ -234,7 +234,7 @@ pub fn write(executable: []u8, candidate: Candidate, target: u64, width: usize) 
 }
 
 /// Emits a copy stub and links it to the original instruction range.
-pub fn writeStub(executable: []u8, candidate: Candidate, target: u64, width: usize, stub: format.Section) !void {
+pub fn writeStub(executable: []u8, candidate: Candidate, target: u64, width: usize, stub: executable_layout.Section) !void {
     const instruction_size = instructionSize(candidate, width);
     const code = executable[stub.offset..][0..stub.size];
     try writeCopy(code, stub.address, candidate, target, width);

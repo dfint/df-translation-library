@@ -1,15 +1,15 @@
 //! Recognizes an initialized C-string prefix followed by checked append branches.
 
-const x86_constants = @import("x86_constants.zig");
-const BranchIndex = @import("branch_index.zig").BranchIndex;
+const x86_constants = @import("../x86/x86_constants.zig");
+const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
 const elf = @import("elf.zig");
-const decoder = @import("x86_decoder.zig");
-const trace = @import("x86_trace.zig");
+const decoder = @import("../x86/x86_decoder.zig");
+const trace = @import("../x86/x86_trace.zig");
 const inline_copy = @import("elf_inline_copy.zig");
-const format = @import("format.zig");
-const Dictionary = @import("../Dictionary.zig");
-const Plan = @import("relocation_patch.zig").Plan;
+const executable_layout = @import("../common/executable_layout.zig");
+const Dictionary = @import("../../Dictionary.zig");
+const Plan = @import("../common/relocation_patch.zig").Plan;
 
 const STORE_RAX_AT_RBX_DISP32_PREFIX = "\x48\x89\x83";
 const STORE_DWORD_AT_RBP_PLUS_8_PREFIX = "\xc7\x45\x08";
@@ -40,8 +40,8 @@ const Append = struct {
 };
 const Code = struct {
     bytes: []const u8,
-    text: format.Section,
-    strings: format.Section,
+    text: executable_layout.Section,
+    strings: executable_layout.Section,
     append_slot: u64,
     random_slot: u64,
 
@@ -68,7 +68,7 @@ fn matchPrefix(code: []const u8, base_displacement: []const u8) ?[32]u8 {
 }
 
 /// Verifies one path to a checked append without intervening writes to the buffer.
-fn appendOnPath(executable: []const u8, path: trace.Path, code: []const u8, text: format.Section, strings: format.Section, slot: u64) !?Append {
+fn appendOnPath(executable: []const u8, path: trace.Path, code: []const u8, text: executable_layout.Section, strings: executable_layout.Section, slot: u64) !?Append {
     if (path.end != .call) return null;
     var capacity: ?u32 = null;
     var pointer: ?struct { source: u64, target: u64 } = null;
@@ -287,7 +287,7 @@ fn fitsChain(prefix: usize, first: usize, separator: usize, last: usize, capacit
 }
 
 /// Plans matching initializers and checks how much each append may grow.
-pub fn plan(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, strings: format.Section, dictionary: *const Dictionary, result: *Plan) !void {
+pub fn plan(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, strings: executable_layout.Section, dictionary: *const Dictionary, result: *Plan) !void {
     const text = (try elf.namedCodeSection(executable, ".text")) orelse return;
     const append_slot = (try elf.findImportSlot(executable, "__strcat_chk")) orelse return;
     const random_slot = (try elf.findImportSlot(executable, "_Z10mt_trandomv")) orelse return;

@@ -1,9 +1,9 @@
 //! Rewrites switch arms that inherit a constant string length in Win64 RBX.
-const x86_constants = @import("x86_constants.zig");
+const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
 const pe = @import("pe.zig");
-const decoder = @import("x86_decoder.zig");
-const padding = @import("padding_patch.zig");
+const decoder = @import("../x86/x86_decoder.zig");
+const padding = @import("../common/padding_patch.zig");
 
 const LOAD_RCX_FROM_RSI_AND_CALL_PREFIX = "\x48\x8b\xce\xe8";
 const SIGN_EXTEND_INDEX_AND_LOAD_IMAGE_BASE_PREFIX = "\x48\x98" ++ x86_constants.LEA_RCX_RIP_PREFIX;

@@ -1,19 +1,19 @@
 //! Plans and applies relocations for both executable formats.
 
-const x86_constants = @import("x86_constants.zig");
+const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
-const decoder = @import("x86_decoder.zig");
-const elf = @import("elf.zig");
-const inline_copy = @import("elf_inline_copy.zig");
-const allocated_copy = @import("elf_allocated_copy.zig");
-const mutation_copy = @import("elf_branch_mutation.zig");
-const elf_consumer = @import("elf_relocation_patch.zig");
-const pe = @import("pe.zig");
-const pe_inline = @import("pe_inline_copy.zig");
-const switch_length = @import("pe_switch_length.zig");
-const pe_pair = @import("pe_paired_length.zig");
-const pe_menu = @import("pe_menu_copy.zig");
-const pe_append = @import("pe_append_copy.zig");
+const decoder = @import("../x86/x86_decoder.zig");
+const elf = @import("../elf/elf.zig");
+const inline_copy = @import("../elf/elf_inline_copy.zig");
+const allocated_copy = @import("../elf/elf_allocated_copy.zig");
+const mutation_copy = @import("../elf/elf_branch_mutation.zig");
+const elf_consumer = @import("../elf/elf_relocation_patch.zig");
+const pe = @import("../pe/pe.zig");
+const pe_inline = @import("../pe/pe_inline_copy.zig");
+const switch_length = @import("../pe/pe_switch_length.zig");
+const pe_pair = @import("../pe/pe_paired_length.zig");
+const pe_menu = @import("../pe/pe_menu_copy.zig");
+const pe_append = @import("../pe/pe_append_copy.zig");
 const padding = @import("padding_patch.zig");
 const intersections = @import("trace_intersections.zig");
 
@@ -337,7 +337,7 @@ pub const Plan = struct {
     /// Creates the format-specific section and applies the confirmed edits.
     pub fn apply(self: Plan, bytes: []const u8) !?[]u8 {
         if (self.payload.items.len == 0) return null;
-        const image: struct { bytes: []u8, address: u64, code: ?@import("format.zig").Section = null } = if (self.pe_layout) |layout| image: {
+        const image: struct { bytes: []u8, address: u64, code: ?@import("executable_layout.zig").Section = null } = if (self.pe_layout) |layout| image: {
             const result = try pe.addTranslationSections(self.allocator, bytes, layout, self.payload.items, self.inline_code_size);
             break :image .{ .bytes = result.bytes, .address = layout.address, .code = result.code };
         } else image: {
@@ -464,18 +464,18 @@ fn assessPeTarget(executable: []const u8, ref: padding.Reference, index: *const 
 
 test "relocation_patch: maps a translation and rewrites a validated reference" {
     const allocator = std.testing.allocator;
-    const format = @import("format.zig");
+    const executable_layout = @import("executable_layout.zig");
     const Header = std.elf.Elf64.Ehdr;
     const Program = std.elf.Elf64.Phdr;
     var original: [768]u8 = undefined;
-    try @import("elf_fixture.zig").buildWithReferences(&original);
-    var header = try format.read(Header, &original, 0);
+    try @import("../elf/elf_fixture.zig").buildWithReferences(&original);
+    var header = try executable_layout.read(Header, &original, 0);
     header.ehsize = @sizeOf(Header);
     header.phoff = 320;
     header.phentsize = @sizeOf(Program);
     header.phnum = 1;
-    format.writeFixture(Header, &original, 0, header);
-    format.writeFixture(Program, &original, header.phoff, .{
+    executable_layout.writeFixture(Header, &original, 0, header);
+    executable_layout.writeFixture(Program, &original, header.phoff, .{
         .type = .LOAD,
         .flags = .{ .R = true, .X = true },
         .offset = 0,

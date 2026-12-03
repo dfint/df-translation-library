@@ -1,5 +1,5 @@
 const std = @import("std");
-const format = @import("format.zig");
+const executable_layout = @import("../common/executable_layout.zig");
 const spec = @import("elf_constants.zig");
 
 const Header = std.elf.Elf64.Ehdr;
@@ -27,7 +27,7 @@ pub fn build(bytes: []u8, offset: usize, strings: []const u8) void {
     header.shentsize = @sizeOf(SectionHeader);
     header.shnum = section_count;
     header.shstrndx = names_index;
-    format.writeFixture(Header, bytes, 0, header);
+    executable_layout.writeFixture(Header, bytes, 0, header);
 
     // Build the section name table and describe it in the first non-null section header.
     const names_prefix = "\x00.shstrtab\x00";
@@ -37,7 +37,7 @@ pub fn build(bytes: []u8, offset: usize, strings: []const u8) void {
     names_header.type = .STRTAB;
     names_header.offset = names_offset;
     names_header.size = names.len;
-    format.writeFixture(SectionHeader, bytes, table_offset + names_index * @sizeOf(SectionHeader), names_header);
+    executable_layout.writeFixture(SectionHeader, bytes, table_offset + names_index * @sizeOf(SectionHeader), names_header);
     @memcpy(bytes[names_offset..][0..names.len], names);
 
     // Describe the read-only string section and copy its payload.
@@ -47,24 +47,24 @@ pub fn build(bytes: []u8, offset: usize, strings: []const u8) void {
     strings_header.flags.shf.ALLOC = true;
     strings_header.offset = offset;
     strings_header.size = strings.len;
-    format.writeFixture(SectionHeader, bytes, table_offset + strings_index * @sizeOf(SectionHeader), strings_header);
+    executable_layout.writeFixture(SectionHeader, bytes, table_offset + strings_index * @sizeOf(SectionHeader), strings_header);
     @memcpy(bytes[offset..][0..strings.len], strings);
 }
 
 /// Builds an ELF image with direct references and a stack-constructed string.
 pub fn buildWithReferences(bytes: []u8) !void {
     build(bytes, 512, "Hello\x00");
-    var header = try format.read(Header, bytes, 0);
+    var header = try executable_layout.read(Header, bytes, 0);
     header.shnum += 1;
-    format.writeFixture(Header, bytes, 0, header);
+    executable_layout.writeFixture(Header, bytes, 0, header);
 
     const names_header_offset = @sizeOf(Header) + @sizeOf(SectionHeader);
-    var names = try format.read(SectionHeader, bytes, names_header_offset);
+    var names = try executable_layout.read(SectionHeader, bytes, names_header_offset);
     const text_name = ".text\x00";
     const name_offset = names.size;
     names.size += text_name.len;
     names.offset = 400;
-    format.writeFixture(SectionHeader, bytes, names_header_offset, names);
+    executable_layout.writeFixture(SectionHeader, bytes, names_header_offset, names);
     @memcpy(bytes[400..][0..names.size], "\x00.shstrtab\x00" ++ spec.STRING_SECTION_NAME ++ "\x00" ++ text_name);
 
     // Address calculations target the start, interior and terminator of Hello.
@@ -83,7 +83,7 @@ pub fn buildWithReferences(bytes: []u8) !void {
     text.addr = 0x1000;
     text.offset = 544;
     text.size = code.len;
-    format.writeFixture(SectionHeader, bytes, @sizeOf(Header) + 3 * @sizeOf(SectionHeader), text);
+    executable_layout.writeFixture(SectionHeader, bytes, @sizeOf(Header) + 3 * @sizeOf(SectionHeader), text);
     @memcpy(bytes[544..][0..code.len], code);
 }
 

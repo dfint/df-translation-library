@@ -243,7 +243,7 @@ pub fn ripLeaDisplacement(source: u64, target: u64) ?i32 {
 
 /// Checks the mapping and original target before changing the LEA displacement.
 pub fn redirectRipLea(bytes: []u8, mapped: []const u8, source: u64, offset: usize, original_target: u64, target: u64) !void {
-    const instruction = try @import("format.zig").region(bytes, offset, RIP_LEA_SIZE);
+    const instruction = try @import("../common/executable_layout.zig").region(bytes, offset, RIP_LEA_SIZE);
     if (mapped.len < RIP_LEA_SIZE or mapped.ptr != instruction.ptr) return error.InvalidStringReference;
     if (!isRipLea(instruction)) return error.UnsupportedStringReference;
     const decoded = try decode(instruction, source);

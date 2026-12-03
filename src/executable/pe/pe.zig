@@ -1,10 +1,10 @@
 //! PE32+ section lookup.
 
-const x86_constants = @import("x86_constants.zig");
-const branch_index = @import("branch_index.zig");
+const x86_constants = @import("../x86/x86_constants.zig");
+const branch_index = @import("../common/branch_index.zig");
 const std = @import("std");
-const format = @import("format.zig");
-const decoder = @import("x86_decoder.zig");
+const executable_layout = @import("../common/executable_layout.zig");
+const decoder = @import("../x86/x86_decoder.zig");
 const spec = @import("pe_constants.zig");
 
 const coff = std.coff;
@@ -18,21 +18,21 @@ const Image = struct {
 };
 
 /// Reads the AMD64 image headers and the file-backed section table.
-fn readImage(bytes: []const u8) format.FormatError!Image {
-    const pe_offset = try format.read(u32, bytes, coff.pe_pointer_offset);
-    const pe = try format.region(bytes, pe_offset, bytes.len -| pe_offset);
+fn readImage(bytes: []const u8) executable_layout.FormatError!Image {
+    const pe_offset = try executable_layout.read(u32, bytes, coff.pe_pointer_offset);
+    const pe = try executable_layout.region(bytes, pe_offset, bytes.len -| pe_offset);
     if (!std.mem.startsWith(u8, pe, coff.pe_signature)) return error.InvalidExecutable;
-    const header = try format.read(coff.Header, pe, coff.pe_signature.len);
+    const header = try executable_layout.read(coff.Header, pe, coff.pe_signature.len);
     if (header.machine != .AMD64 or !header.flags.EXECUTABLE_IMAGE or header.flags.DLL)
         return error.UnsupportedExecutable;
 
     const optional_offset = coff.pe_signature.len + @sizeOf(coff.Header);
     if (header.size_of_optional_header < @sizeOf(OptionalHeader)) return error.UnsupportedExecutable;
-    const optional = try format.read(OptionalHeader, pe, optional_offset);
+    const optional = try executable_layout.read(OptionalHeader, pe, optional_offset);
     if (optional.standard.magic != .@"PE32+") return error.UnsupportedExecutable;
 
     const table_offset = optional_offset + @as(u64, header.size_of_optional_header);
-    const table = try format.region(pe, table_offset, @as(u64, header.number_of_sections) * @sizeOf(coff.SectionHeader));
+    const table = try executable_layout.region(pe, table_offset, @as(u64, header.number_of_sections) * @sizeOf(coff.SectionHeader));
     if (optional.size_of_headers < @as(u64, pe_offset) + table_offset + table.len or optional.size_of_headers > bytes.len)
         return error.InvalidExecutable;
 
@@ -44,18 +44,18 @@ fn readImage(bytes: []const u8) format.FormatError!Image {
 }
 
 /// Finds the initialized, read-only PE string section, excluding file alignment padding.
-pub fn stringSection(bytes: []const u8) format.FormatError!format.Section {
+pub fn stringSection(bytes: []const u8) executable_layout.FormatError!executable_layout.Section {
     const image = try readImage(bytes);
     const table = image.sections;
-    var found: ?format.Section = null;
+    var found: ?executable_layout.Section = null;
     for (0..table.len / @sizeOf(coff.SectionHeader)) |index| {
-        const entry = try format.read(coff.SectionHeader, table, @as(u64, index) * @sizeOf(coff.SectionHeader));
+        const entry = try executable_layout.read(coff.SectionHeader, table, @as(u64, index) * @sizeOf(coff.SectionHeader));
         if (!std.mem.eql(u8, &entry.name, spec.STRING_SECTION_NAME)) continue;
         if (found != null or !entry.flags.CNT_INITIALIZED_DATA or !entry.flags.MEM_READ or entry.flags.MEM_EXECUTE or entry.flags.MEM_WRITE)
             return error.InvalidExecutable;
         const offset = entry.pointer_to_raw_data;
         if (offset < image.optional.size_of_headers) return error.InvalidExecutable;
-        const raw = try format.region(bytes, offset, entry.size_of_raw_data);
+        const raw = try executable_layout.region(bytes, offset, entry.size_of_raw_data);
         found = .{ .offset = offset, .size = @min(raw.len, entry.virtual_size), .address = entry.virtual_address, .literal_alignment = STRING_ALIGNMENT };
     }
     return found orelse error.MissingStringSection;
@@ -136,7 +136,7 @@ pub fn findCrossReferencesAndBranches(allocator: std.mem.Allocator, bytes: []con
 
     const stride = @sizeOf(coff.SectionHeader);
     for (0..image.sections.len / stride) |index| {
-        const entry = try format.read(coff.SectionHeader, image.sections, index * stride);
+        const entry = try executable_layout.read(coff.SectionHeader, image.sections, index * stride);
         if (entry.flags.MEM_EXECUTE and entry.size_of_raw_data != 0)
             try scanInstructions(&search, entry, bytes);
     }
@@ -150,11 +150,11 @@ pub fn findCrossReferencesAndBranches(allocator: std.mem.Allocator, bytes: []con
 }
 
 /// Maps an RVA range to its backing bytes without using virtual padding.
-fn rvaToOffset(image: Image, rva: u32, size: u32) format.FormatError!u64 {
+fn rvaToOffset(image: Image, rva: u32, size: u32) executable_layout.FormatError!u64 {
     if (rva < image.optional.size_of_headers and size <= image.optional.size_of_headers - rva) return rva;
     const stride = @sizeOf(coff.SectionHeader);
     for (0..image.sections.len / stride) |index| {
-        const entry = try format.read(coff.SectionHeader, image.sections, index * stride);
+        const entry = try executable_layout.read(coff.SectionHeader, image.sections, index * stride);
         if (rva < entry.virtual_address) continue;
         const start = rva - entry.virtual_address;
         const extent = @min(entry.virtual_size, entry.size_of_raw_data);
@@ -165,7 +165,7 @@ fn rvaToOffset(image: Image, rva: u32, size: u32) format.FormatError!u64 {
 
 /// Decodes an executable section in file order, advancing a byte after decode errors.
 fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: []const u8) !void {
-    const code = try format.region(bytes, entry.pointer_to_raw_data, @min(entry.virtual_size, entry.size_of_raw_data));
+    const code = try executable_layout.region(bytes, entry.pointer_to_raw_data, @min(entry.virtual_size, entry.size_of_raw_data));
     var offset: usize = 0;
     var preceding_r8d_load: ?usize = null;
     while (offset < code.len) {
@@ -213,33 +213,33 @@ fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: 
 fn scanRelocations(search: *ReferenceSearch, image: Image, bytes: []const u8) !void {
     const base_relocation_index = 5;
     if (image.optional.number_of_rva_and_sizes <= base_relocation_index) return;
-    const directory = try format.read(coff.ImageDataDirectory, image.directories, base_relocation_index * @sizeOf(coff.ImageDataDirectory));
+    const directory = try executable_layout.read(coff.ImageDataDirectory, image.directories, base_relocation_index * @sizeOf(coff.ImageDataDirectory));
     if (directory.size == 0) return;
     const start = try rvaToOffset(image, directory.virtual_address, directory.size);
-    const relocations = try format.region(bytes, start, directory.size);
+    const relocations = try executable_layout.region(bytes, start, directory.size);
 
     const header_size = @sizeOf(coff.BaseRelocationDirectoryEntry);
     const entry_size = @sizeOf(coff.BaseRelocation);
     var cursor: usize = 0;
     while (cursor < relocations.len) {
-        const header = try format.read(coff.BaseRelocationDirectoryEntry, relocations, cursor);
+        const header = try executable_layout.read(coff.BaseRelocationDirectoryEntry, relocations, cursor);
         if (header.block_size < header_size or header.block_size % entry_size != 0)
             return error.InvalidExecutable;
-        const block = try format.region(relocations, cursor, header.block_size);
+        const block = try executable_layout.region(relocations, cursor, header.block_size);
         cursor += block.len;
         var index: usize = header_size;
         while (index < block.len) {
-            const relocation = try format.read(coff.BaseRelocation, block, index);
+            const relocation = try executable_layout.read(coff.BaseRelocation, block, index);
             index += entry_size;
             if (relocation.type == .HIGHADJ) {
-                _ = try format.region(block, index, entry_size);
+                _ = try executable_layout.region(block, index, entry_size);
                 index += entry_size;
                 continue;
             }
             if (relocation.type != .DIR64) continue;
             const source = std.math.add(u32, header.page_rva, relocation.offset) catch return error.InvalidExecutable;
             const offset = try rvaToOffset(image, source, @sizeOf(u64));
-            const pointer = try format.read(u64, bytes, offset);
+            const pointer = try executable_layout.read(u64, bytes, offset);
             if (pointer < search.image_base) continue;
             const target = std.math.cast(u32, pointer - search.image_base) orelse continue;
             try search.record(.{
@@ -270,19 +270,19 @@ test "pe: finds direct and relocated references to the start and interior of a s
 test "pe: rejects a malformed base relocation block" {
     var bytes: [640]u8 = undefined;
     try @import("pe_fixture.zig").buildWithReferences(&bytes);
-    format.writeFixture(u32, &bytes, 580, 4);
+    executable_layout.writeFixture(u32, &bytes, 580, 4);
     try std.testing.expectError(error.InvalidExecutable, findCrossReferences(std.testing.allocator, &bytes, 0x2000, 5));
 }
 
 /// Returns the file-backed executable bytes starting at an RVA.
-pub fn codeAt(bytes: []const u8, rva: u64) format.FormatError!?[]const u8 {
+pub fn codeAt(bytes: []const u8, rva: u64) executable_layout.FormatError!?[]const u8 {
     const image = try readImage(bytes);
     const stride = @sizeOf(coff.SectionHeader);
     for (0..image.sections.len / stride) |index| {
-        const entry = try format.read(coff.SectionHeader, image.sections, index * stride);
+        const entry = try executable_layout.read(coff.SectionHeader, image.sections, index * stride);
         const size = @min(entry.virtual_size, entry.size_of_raw_data);
         if (!entry.flags.MEM_EXECUTE or rva < entry.virtual_address or rva - entry.virtual_address >= size) continue;
-        return (try format.region(bytes, entry.pointer_to_raw_data, size))[@intCast(rva - entry.virtual_address)..];
+        return (try executable_layout.region(bytes, entry.pointer_to_raw_data, size))[@intCast(rva - entry.virtual_address)..];
     }
     return null;
 }
@@ -415,13 +415,13 @@ fn directCallTarget(body: []const u8, address: u64, offset: usize) ?u64 {
 fn isNamedImport(bytes: []const u8, slot: u32, dll: []const u8, symbol: []const u8) bool {
     const image = readImage(bytes) catch return false;
     if (image.optional.number_of_rva_and_sizes <= spec.IMPORT_DIRECTORY_INDEX) return false;
-    const directory = format.read(coff.ImageDataDirectory, image.directories, spec.IMPORT_DIRECTORY_INDEX * @sizeOf(coff.ImageDataDirectory)) catch return false;
+    const directory = executable_layout.read(coff.ImageDataDirectory, image.directories, spec.IMPORT_DIRECTORY_INDEX * @sizeOf(coff.ImageDataDirectory)) catch return false;
     if (directory.size < @sizeOf(coff.ImportDirectoryEntry)) return false;
     const start = rvaToOffset(image, directory.virtual_address, directory.size) catch return false;
-    const descriptors = format.region(bytes, start, directory.size) catch return false;
+    const descriptors = executable_layout.region(bytes, start, directory.size) catch return false;
     const entry_size = @sizeOf(coff.ImportDirectoryEntry);
     for (0..descriptors.len / entry_size) |index| {
-        const descriptor = format.read(coff.ImportDirectoryEntry, descriptors, index * entry_size) catch return false;
+        const descriptor = executable_layout.read(coff.ImportDirectoryEntry, descriptors, index * entry_size) catch return false;
         if (descriptor.name_rva == 0) break;
         if (descriptor.import_address_table_rva == 0 or slot < descriptor.import_address_table_rva) continue;
         const name = importName(bytes, image, descriptor.name_rva, dll.len + 1) orelse continue;
@@ -443,11 +443,11 @@ fn matchesImportSlot(bytes: []const u8, image: Image, descriptor: coff.ImportDir
     else
         descriptor.import_lookup_table_rva;
     const start = rvaToOffset(image, table, size) catch return false;
-    const entries = format.region(bytes, start, size) catch return false;
+    const entries = executable_layout.region(bytes, start, size) catch return false;
     for (0..relative / stride) |index| {
-        if ((format.read(u64, entries, index * stride) catch return false) == 0) return false;
+        if ((executable_layout.read(u64, entries, index * stride) catch return false) == 0) return false;
     }
-    const entry = format.read(Lookup, entries, relative) catch return false;
+    const entry = executable_layout.read(Lookup, entries, relative) catch return false;
     if (entry.is_ordinal or entry._ != 0 or entry.payload.hint_name_rva == 0) return false;
     const hint_size = @offsetOf(coff.ImportHintNameEntry, "name");
     const name = importName(bytes, image, entry.payload.hint_name_rva, hint_size + symbol.len + 1) orelse return false;
@@ -457,7 +457,7 @@ fn matchesImportSlot(bytes: []const u8, image: Image, descriptor: coff.ImportDir
 /// Reads an import name from a file-backed RVA range.
 fn importName(bytes: []const u8, image: Image, rva: u32, size: usize) ?[]const u8 {
     const offset = rvaToOffset(image, rva, std.math.cast(u32, size) orelse return null) catch return null;
-    return format.region(bytes, offset, size) catch null;
+    return executable_layout.region(bytes, offset, size) catch null;
 }
 
 /// Verifies the null guard, byte scan, and direct handoff to MSVC string assignment.
@@ -501,7 +501,7 @@ pub fn usesNullTerminator(bytes: []const u8, source: u64, code: []const u8) !boo
 }
 
 test "pe: shortens a recognized C string only if RDX is untouched" {
-    const patcher = @import("../patch_executable.zig");
+    const patcher = @import("../../patch_executable.zig");
     const body = C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00";
     for ([_]bool{ false, true }) |uses_rdx| {
         var bytes: [768]u8 = undefined;
@@ -518,7 +518,7 @@ test "pe: shortens a recognized C string only if RDX is untouched" {
 
 test "pe: relocates strings passed to a heap wrapper only with the verified NUL scan and assignment" {
     const allocator = std.testing.allocator;
-    const patcher = @import("../patch_executable.zig");
+    const patcher = @import("../../patch_executable.zig");
     const fixture = @import("pe_fixture.zig");
     const call = "\xe8\x00\x00\x00\x00";
     const wrapper =
@@ -547,7 +547,7 @@ test "pe: relocates strings passed to a heap wrapper only with the verified NUL 
 
 test "pe: relocates a concatenation prefix only when the measured length reaches memcpy" {
     const allocator = std.testing.allocator;
-    const patcher = @import("../patch_executable.zig");
+    const patcher = @import("../../patch_executable.zig");
     const fixture = @import("pe_fixture.zig");
     const call = "\xe8\x00\x00\x00\x00";
     const body = C_STRING_CONCAT_SCAN ++ "\x00\x00\x00\x00" ++ C_STRING_CONCAT_ALLOCATE ++ call ++
@@ -595,26 +595,26 @@ pub fn translationLayout(bytes: []const u8) !?TranslationLayout {
 
     const directory_size = @sizeOf(coff.ImageDataDirectory);
     if (optional.number_of_rva_and_sizes > spec.SECURITY_DIRECTORY_INDEX) {
-        const security = try format.read(coff.ImageDataDirectory, image.directories, spec.SECURITY_DIRECTORY_INDEX * directory_size);
+        const security = try executable_layout.read(coff.ImageDataDirectory, image.directories, spec.SECURITY_DIRECTORY_INDEX * directory_size);
         if (security.virtual_address != 0 or security.size != 0) return null;
     }
 
     const stride = @sizeOf(coff.SectionHeader);
-    const header_offset = @as(usize, try format.read(u32, bytes, coff.pe_pointer_offset)) + coff.pe_signature.len;
+    const header_offset = @as(usize, try executable_layout.read(u32, bytes, coff.pe_pointer_offset)) + coff.pe_signature.len;
     const section_offset = @intFromPtr(image.sections.ptr) - @intFromPtr(bytes.ptr) + image.sections.len;
-    const header = try format.read(coff.Header, bytes, header_offset);
+    const header = try executable_layout.read(coff.Header, bytes, header_offset);
     if (header.number_of_sections >= spec.MAX_IMAGE_SECTIONS or
         section_offset + stride > optional.size_of_headers or
         std.mem.indexOfNone(u8, bytes[section_offset..][0..stride], &.{0}) != null) return null;
 
     var virtual_end: u64 = optional.size_of_image;
     for (0..image.sections.len / stride) |index| {
-        const entry = try format.read(coff.SectionHeader, image.sections, index * stride);
+        const entry = try executable_layout.read(coff.SectionHeader, image.sections, index * stride);
         if (std.mem.eql(u8, &entry.name, spec.TRANSLATION_SECTION_NAME) or
             std.mem.eql(u8, &entry.name, spec.COPY_CODE_SECTION_NAME)) return null;
         if (entry.size_of_raw_data != 0) {
             if (entry.pointer_to_raw_data < optional.size_of_headers) return null;
-            _ = try format.region(bytes, entry.pointer_to_raw_data, entry.size_of_raw_data);
+            _ = try executable_layout.region(bytes, entry.pointer_to_raw_data, entry.size_of_raw_data);
         }
         virtual_end = @max(virtual_end, @as(u64, entry.virtual_address) + @max(entry.virtual_size, entry.size_of_raw_data));
     }
@@ -641,19 +641,19 @@ pub fn addTranslationSection(allocator: std.mem.Allocator, bytes: []const u8, la
 }
 
 /// Appends read-only text data and an optional separately executable code section.
-pub fn addTranslationSections(allocator: std.mem.Allocator, bytes: []const u8, layout: TranslationLayout, payload: []const u8, code_size: usize) !struct { bytes: []u8, code: ?format.Section } {
+pub fn addTranslationSections(allocator: std.mem.Allocator, bytes: []const u8, layout: TranslationLayout, payload: []const u8, code_size: usize) !struct { bytes: []u8, code: ?executable_layout.Section } {
     const optional_offset = layout.header_offset + @sizeOf(coff.Header);
-    var header = try format.read(coff.Header, bytes, layout.header_offset);
-    var optional = try format.read(OptionalHeader, bytes, optional_offset);
+    var header = try executable_layout.read(coff.Header, bytes, layout.header_offset);
+    var optional = try executable_layout.read(OptionalHeader, bytes, optional_offset);
     const raw_size = alignField(payload.len, optional.file_alignment) orelse return error.InvalidExecutable;
     optional.size_of_image = alignField(@as(u64, layout.address) + raw_size, optional.section_alignment) orelse return error.InvalidExecutable;
     optional.standard.size_of_initialized_data = try std.math.add(u32, optional.standard.size_of_initialized_data, raw_size);
     optional.checksum = 0;
     header.number_of_sections += 1;
     var output_size = try std.math.add(u32, layout.raw_offset, raw_size);
-    const code: ?format.Section = if (code_size == 0) null else code: {
+    const code: ?executable_layout.Section = if (code_size == 0) null else code: {
         if (!layout.has_code_header) return error.InvalidExecutable;
-        const section: format.Section = .{ .offset = output_size, .size = code_size, .address = optional.size_of_image };
+        const section: executable_layout.Section = .{ .offset = output_size, .size = code_size, .address = optional.size_of_image };
         const code_raw_size = alignField(code_size, optional.file_alignment) orelse return error.InvalidExecutable;
         output_size = try std.math.add(u32, output_size, code_raw_size);
         optional.size_of_image = alignField(section.address + code_raw_size, optional.section_alignment) orelse return error.InvalidExecutable;
@@ -665,8 +665,8 @@ pub fn addTranslationSections(allocator: std.mem.Allocator, bytes: []const u8, l
     @memcpy(result[0..bytes.len], bytes);
     @memset(result[bytes.len..], 0);
     @memcpy(result[layout.raw_offset..][0..payload.len], payload);
-    format.write(coff.Header, result, layout.header_offset, header);
-    format.write(OptionalHeader, result, optional_offset, optional);
+    executable_layout.write(coff.Header, result, layout.header_offset, header);
+    executable_layout.write(OptionalHeader, result, optional_offset, optional);
     var entry = std.mem.zeroes(coff.SectionHeader);
     entry.name = spec.TRANSLATION_SECTION_NAME.*;
     entry.virtual_size = @intCast(payload.len);
@@ -675,7 +675,7 @@ pub fn addTranslationSections(allocator: std.mem.Allocator, bytes: []const u8, l
     entry.pointer_to_raw_data = layout.raw_offset;
     entry.flags.CNT_INITIALIZED_DATA = true;
     entry.flags.MEM_READ = true;
-    format.write(coff.SectionHeader, result, layout.section_offset, entry);
+    executable_layout.write(coff.SectionHeader, result, layout.section_offset, entry);
     if (code) |section| {
         var code_entry = std.mem.zeroes(coff.SectionHeader);
         code_entry.name = spec.COPY_CODE_SECTION_NAME.*;
@@ -686,7 +686,7 @@ pub fn addTranslationSections(allocator: std.mem.Allocator, bytes: []const u8, l
         code_entry.flags.CNT_CODE = true;
         code_entry.flags.MEM_READ = true;
         code_entry.flags.MEM_EXECUTE = true;
-        format.write(coff.SectionHeader, result, layout.section_offset + @sizeOf(coff.SectionHeader), code_entry);
+        executable_layout.write(coff.SectionHeader, result, layout.section_offset + @sizeOf(coff.SectionHeader), code_entry);
     }
     return .{ .bytes = result, .code = code };
 }
@@ -694,7 +694,7 @@ pub fn addTranslationSections(allocator: std.mem.Allocator, bytes: []const u8, l
 test "pe: relocates a long C-string translation into an aligned read-only section" {
     const allocator = std.testing.allocator;
     const fixture = @import("pe_fixture.zig");
-    const patcher = @import("../patch_executable.zig");
+    const patcher = @import("../../patch_executable.zig");
     var original: [768]u8 = undefined;
     _ = try fixture.buildPaddingCandidate(&original, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00", false);
     try fixture.setImageAlignments(&original);
@@ -708,7 +708,7 @@ test "pe: relocates a long C-string translation into an aligned read-only sectio
     try std.testing.expectEqualSlices(u8, &before, &original);
     try std.testing.expectEqualSlices(u8, "Hello\x00", output[512..518]);
     try std.testing.expectEqualSlices(u8, translation ++ "\x00", output[layout.raw_offset..][0 .. translation.len + 1]);
-    const entry = try format.read(coff.SectionHeader, output, layout.section_offset);
+    const entry = try executable_layout.read(coff.SectionHeader, output, layout.section_offset);
     try std.testing.expectEqualSlices(u8, spec.TRANSLATION_SECTION_NAME, &entry.name);
     try std.testing.expectEqual(@as(u32, 512), entry.size_of_raw_data);
     try std.testing.expect(entry.flags.MEM_READ and !entry.flags.MEM_WRITE and !entry.flags.MEM_EXECUTE);
@@ -719,7 +719,7 @@ test "pe: relocates a long C-string translation into an aligned read-only sectio
 
 test "pe: relocates C strings on independent paths to a single consumer" {
     const allocator = std.testing.allocator;
-    const patcher = @import("../patch_executable.zig");
+    const patcher = @import("../../patch_executable.zig");
     var bytes: [768]u8 = undefined;
     try @import("pe_fixture.zig").buildJoinedStringCalls(&bytes, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00");
     const result = try patcher.patchWithRelocation(allocator, &bytes, "Hello,Hello there friend\nOther,Other longer text");
@@ -731,7 +731,7 @@ test "pe: relocates C strings on independent paths to a single consumer" {
 }
 
 test "pe: stream consumer must pass the measured length to its write" {
-    const patcher = @import("../patch_executable.zig");
+    const patcher = @import("../../patch_executable.zig");
     var body: [C_STRING_STREAM_WRITE_OFFSET + C_STRING_STREAM_WRITE.len + @sizeOf(i32)]u8 = @splat(0x90);
     @memcpy(body[0..C_STRING_STREAM_PREFIX.len], C_STRING_STREAM_PREFIX);
     @memcpy(body[C_STRING_STREAM_WRITE_OFFSET..][0..C_STRING_STREAM_WRITE.len], C_STRING_STREAM_WRITE);
@@ -745,14 +745,14 @@ test "pe: stream consumer must pass the measured length to its write" {
 }
 
 /// Finds a named file-backed executable PE section.
-pub fn namedCodeSection(bytes: []const u8, name: []const u8) !?format.Section {
+pub fn namedCodeSection(bytes: []const u8, name: []const u8) !?executable_layout.Section {
     const image = try readImage(bytes);
     const stride = @sizeOf(coff.SectionHeader);
     for (0..image.sections.len / stride) |index| {
-        const entry = try format.read(coff.SectionHeader, image.sections, index * stride);
+        const entry = try executable_layout.read(coff.SectionHeader, image.sections, index * stride);
         if (!entry.flags.MEM_EXECUTE or !std.mem.eql(u8, std.mem.sliceTo(&entry.name, 0), name)) continue;
         const size = @min(entry.virtual_size, entry.size_of_raw_data);
-        _ = try format.region(bytes, entry.pointer_to_raw_data, size);
+        _ = try executable_layout.region(bytes, entry.pointer_to_raw_data, size);
         return .{ .offset = entry.pointer_to_raw_data, .address = entry.virtual_address, .size = size };
     }
     return null;
@@ -763,9 +763,9 @@ pub fn collectBranches(allocator: std.mem.Allocator, bytes: []const u8, branches
     const image = try readImage(bytes);
     const stride = @sizeOf(coff.SectionHeader);
     for (0..image.sections.len / stride) |index| {
-        const entry = try format.read(coff.SectionHeader, image.sections, index * stride);
+        const entry = try executable_layout.read(coff.SectionHeader, image.sections, index * stride);
         if (!entry.flags.MEM_EXECUTE) continue;
-        const code = try format.region(bytes, entry.pointer_to_raw_data, @min(entry.virtual_size, entry.size_of_raw_data));
+        const code = try executable_layout.region(bytes, entry.pointer_to_raw_data, @min(entry.virtual_size, entry.size_of_raw_data));
         try branch_index.scan(allocator, branches, code, entry.virtual_address);
     }
 }

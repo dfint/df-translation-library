@@ -1,7 +1,7 @@
 //! Appends separate ELF segments for translations and optional copy code.
 
 const std = @import("std");
-const format = @import("format.zig");
+const executable_layout = @import("../common/executable_layout.zig");
 const Header = std.elf.Elf64.Ehdr;
 const Program = std.elf.Elf64.Phdr;
 const Section = std.elf.Elf64.Shdr;
@@ -9,8 +9,8 @@ const page_size = 4096;
 
 pub const Result = struct {
     bytes: []u8,
-    section: format.Section,
-    code: ?format.Section = null,
+    section: executable_layout.Section,
+    code: ?executable_layout.Section = null,
 };
 
 const Tables = struct {
@@ -45,14 +45,14 @@ pub fn addWithCode(allocator: std.mem.Allocator, bytes: []const u8, payload: []c
     const data_end = try std.math.add(usize, payload_offset, payload.len);
     const segment_size = data_end - segment_offset;
     const memory_end = try std.math.add(u64, segment_address, segment_size);
-    const code: ?format.Section = if (code_size == 0) null else .{
+    const code: ?executable_layout.Section = if (code_size == 0) null else .{
         .offset = try alignUp(data_end, page_size),
         .address = try alignUp(memory_end, page_size),
         .size = code_size,
     };
     if (code) |entry| _ = try std.math.add(u64, entry.address, entry.size);
     const names_offset = if (code) |entry| try std.math.add(usize, entry.offset, entry.size) else data_end;
-    const extra_names = format.TRANSLATION_SECTION_NAME.len + 1 + if (code != null) @as(usize, format.COPY_CODE_SECTION_NAME.len + 1) else 0;
+    const extra_names = executable_layout.TRANSLATION_SECTION_NAME.len + 1 + if (code != null) @as(usize, executable_layout.COPY_CODE_SECTION_NAME.len + 1) else 0;
     const names_size = try std.math.add(usize, tables.names.len, extra_names);
     const section_offset = try alignUp(try std.math.add(usize, names_offset, names_size), @alignOf(Section));
     const total_size = try std.math.add(usize, section_offset, tables.sections.len + added_sections * @sizeOf(Section));
@@ -66,23 +66,23 @@ pub fn addWithCode(allocator: std.mem.Allocator, bytes: []const u8, payload: []c
     header.phnum = @intCast(program_count);
     header.shoff = section_offset;
     header.shnum += added_sections;
-    format.write(Header, output, 0, header);
+    executable_layout.write(Header, output, 0, header);
 
     @memcpy(output[segment_offset..][0..tables.programs.len], tables.programs);
     if (tables.phdr_index) |index| {
-        format.write(Program, output, segment_offset + index * @sizeOf(Program), programSegment(.PHDR, segment_offset, segment_address, program_size, @alignOf(Program)));
+        executable_layout.write(Program, output, segment_offset + index * @sizeOf(Program), programSegment(.PHDR, segment_offset, segment_address, program_size, @alignOf(Program)));
     }
-    format.write(Program, output, segment_offset + tables.programs.len, programSegment(.LOAD, segment_offset, segment_address, segment_size, page_size));
+    executable_layout.write(Program, output, segment_offset + tables.programs.len, programSegment(.LOAD, segment_offset, segment_address, segment_size, page_size));
     @memcpy(output[payload_offset..][0..payload.len], payload);
 
     @memcpy(output[names_offset..][0..tables.names.len], tables.names);
-    @memcpy(output[names_offset + tables.names.len ..][0..format.TRANSLATION_SECTION_NAME.len], format.TRANSLATION_SECTION_NAME);
+    @memcpy(output[names_offset + tables.names.len ..][0..executable_layout.TRANSLATION_SECTION_NAME.len], executable_layout.TRANSLATION_SECTION_NAME);
     @memcpy(output[section_offset..][0..tables.sections.len], tables.sections);
     var names_header = tables.names_header;
     names_header.offset = names_offset;
     names_header.size = names_size;
-    format.write(Section, output, section_offset + @as(usize, header.shstrndx) * @sizeOf(Section), names_header);
-    format.write(Section, output, section_offset + tables.sections.len, .{
+    executable_layout.write(Section, output, section_offset + @as(usize, header.shstrndx) * @sizeOf(Section), names_header);
+    executable_layout.write(Section, output, section_offset + tables.sections.len, .{
         .name = @intCast(tables.names.len),
         .type = .PROGBITS,
         .flags = .{ .shf = .{ .ALLOC = true } },
@@ -96,11 +96,11 @@ pub fn addWithCode(allocator: std.mem.Allocator, bytes: []const u8, payload: []c
     });
 
     if (code) |entry| {
-        const name_offset = tables.names.len + format.TRANSLATION_SECTION_NAME.len + 1;
-        @memcpy(output[names_offset + name_offset ..][0..format.COPY_CODE_SECTION_NAME.len], format.COPY_CODE_SECTION_NAME);
+        const name_offset = tables.names.len + executable_layout.TRANSLATION_SECTION_NAME.len + 1;
+        @memcpy(output[names_offset + name_offset ..][0..executable_layout.COPY_CODE_SECTION_NAME.len], executable_layout.COPY_CODE_SECTION_NAME);
         var program = programSegment(.LOAD, entry.offset, entry.address, entry.size, page_size);
         program.flags.X = true;
-        format.write(Program, output, segment_offset + tables.programs.len + @sizeOf(Program), program);
+        executable_layout.write(Program, output, segment_offset + tables.programs.len + @sizeOf(Program), program);
         var code_header = std.mem.zeroes(Section);
         code_header.name = @intCast(name_offset);
         code_header.type = .PROGBITS;
@@ -109,7 +109,7 @@ pub fn addWithCode(allocator: std.mem.Allocator, bytes: []const u8, payload: []c
         code_header.offset = entry.offset;
         code_header.size = entry.size;
         code_header.addralign = 1;
-        format.write(Section, output, section_offset + tables.sections.len + @sizeOf(Section), code_header);
+        executable_layout.write(Section, output, section_offset + tables.sections.len + @sizeOf(Section), code_header);
     }
 
     return .{ .bytes = output, .section = .{ .offset = payload_offset, .address = payload_address, .size = payload.len }, .code = code };
@@ -117,7 +117,7 @@ pub fn addWithCode(allocator: std.mem.Allocator, bytes: []const u8, payload: []c
 
 /// Validates input tables and finds the end of the existing load segments.
 fn readTables(bytes: []const u8) !Tables {
-    const header = try format.read(Header, bytes, 0);
+    const header = try executable_layout.read(Header, bytes, 0);
     if (!std.mem.eql(u8, &header.ident.magic, std.elf.MAGIC) or header.ident.class != .@"64" or
         header.ident.data != .@"2LSB" or header.ident.version != 1 or header.machine != .X86_64 or
         (header.type != .EXEC and header.type != .DYN) or header.ehsize != @sizeOf(Header) or
@@ -126,19 +126,19 @@ fn readTables(bytes: []const u8) !Tables {
         header.shnum == 0 or header.shnum >= 0xfeff or header.shstrndx == 0 or header.shstrndx >= header.shnum)
         return error.UnsupportedExecutable;
 
-    const programs = try format.region(bytes, header.phoff, @as(u64, header.phnum) * @sizeOf(Program));
-    const sections = try format.region(bytes, header.shoff, @as(u64, header.shnum) * @sizeOf(Section));
-    const names_header = try format.read(Section, sections, @as(u64, header.shstrndx) * @sizeOf(Section));
+    const programs = try executable_layout.region(bytes, header.phoff, @as(u64, header.phnum) * @sizeOf(Program));
+    const sections = try executable_layout.region(bytes, header.shoff, @as(u64, header.shnum) * @sizeOf(Section));
+    const names_header = try executable_layout.read(Section, sections, @as(u64, header.shstrndx) * @sizeOf(Section));
     if (names_header.type != .STRTAB or names_header.flags.shf.ALLOC or names_header.size > std.math.maxInt(u32))
         return error.UnsupportedExecutable;
-    const names = try format.region(bytes, names_header.offset, names_header.size);
+    const names = try executable_layout.region(bytes, names_header.offset, names_header.size);
     if (names.len == 0 or names[0] != 0 or names[names.len - 1] != 0) return error.InvalidExecutable;
     for (0..header.shnum) |i| {
-        const entry = try format.read(Section, sections, i * @sizeOf(Section));
+        const entry = try executable_layout.read(Section, sections, i * @sizeOf(Section));
         if (entry.name >= names.len) return error.InvalidExecutable;
         const name = std.mem.sliceTo(names[entry.name..], 0);
-        if (std.mem.eql(u8, name, format.TRANSLATION_SECTION_NAME) or
-            std.mem.eql(u8, name, format.COPY_CODE_SECTION_NAME)) return error.TranslationSectionExists;
+        if (std.mem.eql(u8, name, executable_layout.TRANSLATION_SECTION_NAME) or
+            std.mem.eql(u8, name, executable_layout.COPY_CODE_SECTION_NAME)) return error.TranslationSectionExists;
     }
 
     var phdr_index: ?usize = null;
@@ -146,7 +146,7 @@ fn readTables(bytes: []const u8) !Tables {
     var memory_end: u64 = 0;
     var has_interpreter = false;
     for (0..header.phnum) |i| {
-        const program = try format.read(Program, programs, i * @sizeOf(Program));
+        const program = try executable_layout.read(Program, programs, i * @sizeOf(Program));
         switch (program.type) {
             .PHDR => {
                 if (phdr_index != null or last_load_address != null) return error.InvalidExecutable;
@@ -157,7 +157,7 @@ fn readTables(bytes: []const u8) !Tables {
                 if (program.filesz > program.memsz or program.offset % page_size != program.vaddr % page_size or
                     program.vaddr < (last_load_address orelse 0))
                     return error.InvalidExecutable;
-                _ = try format.region(bytes, program.offset, program.filesz);
+                _ = try executable_layout.region(bytes, program.offset, program.filesz);
                 memory_end = @max(memory_end, try std.math.add(u64, program.vaddr, program.memsz));
                 last_load_address = program.vaddr;
             },
@@ -192,24 +192,24 @@ test "elf_translation_section: maps the new section and relocated program header
     const allocator = std.testing.allocator;
     var original: [640]u8 = undefined;
     @import("elf_fixture.zig").build(&original, 288, "Original\x00");
-    var header = try format.read(Header, &original, 0);
+    var header = try executable_layout.read(Header, &original, 0);
     header.ehsize = @sizeOf(Header);
     header.phoff = 384;
     header.phentsize = @sizeOf(Program);
     header.phnum = 2;
-    format.writeFixture(Header, &original, 0, header);
-    format.writeFixture(Program, &original, header.phoff, programSegment(.PHDR, header.phoff, 0x400000 + header.phoff, 2 * @sizeOf(Program), 8));
+    executable_layout.writeFixture(Header, &original, 0, header);
+    executable_layout.writeFixture(Program, &original, header.phoff, programSegment(.PHDR, header.phoff, 0x400000 + header.phoff, 2 * @sizeOf(Program), 8));
     var old_load = programSegment(.LOAD, 0, 0x400000, original.len, page_size);
     old_load.memsz = page_size + 128;
-    format.writeFixture(Program, &original, header.phoff + @sizeOf(Program), old_load);
+    executable_layout.writeFixture(Program, &original, header.phoff + @sizeOf(Program), old_load);
 
     const payload = "Translated\x00";
     const result = try add(allocator, &original, payload);
     defer allocator.free(result.bytes);
-    const updated = try format.read(Header, result.bytes, 0);
-    const new_phdr = try format.read(Program, result.bytes, updated.phoff);
-    const existing_load = try format.read(Program, result.bytes, updated.phoff + @sizeOf(Program));
-    const load = try format.read(Program, result.bytes, updated.phoff + 2 * @sizeOf(Program));
+    const updated = try executable_layout.read(Header, result.bytes, 0);
+    const new_phdr = try executable_layout.read(Program, result.bytes, updated.phoff);
+    const existing_load = try executable_layout.read(Program, result.bytes, updated.phoff + @sizeOf(Program));
+    const load = try executable_layout.read(Program, result.bytes, updated.phoff + 2 * @sizeOf(Program));
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&old_load), std.mem.asBytes(&existing_load));
     try std.testing.expectEqual(@as(u16, 3), updated.phnum);
     try std.testing.expectEqual(updated.phoff, new_phdr.offset);
@@ -219,22 +219,22 @@ test "elf_translation_section: maps the new section and relocated program header
     try std.testing.expect(load.flags.R and !load.flags.W and !load.flags.X);
     try std.testing.expectEqual(@as(u64, 0x402000), load.vaddr);
     try std.testing.expectEqual(load.vaddr + result.section.offset - load.offset, result.section.address);
-    try std.testing.expectEqualSlices(u8, payload, try format.region(result.bytes, result.section.offset, result.section.size));
+    try std.testing.expectEqualSlices(u8, payload, try executable_layout.region(result.bytes, result.section.offset, result.section.size));
 
-    const names = try format.read(Section, result.bytes, updated.shoff + @as(u64, updated.shstrndx) * @sizeOf(Section));
-    const section = try format.read(Section, result.bytes, updated.shoff + @as(u64, updated.shnum - 1) * @sizeOf(Section));
+    const names = try executable_layout.read(Section, result.bytes, updated.shoff + @as(u64, updated.shstrndx) * @sizeOf(Section));
+    const section = try executable_layout.read(Section, result.bytes, updated.shoff + @as(u64, updated.shnum - 1) * @sizeOf(Section));
     try std.testing.expect(section.flags.shf.ALLOC and !section.flags.shf.WRITE and !section.flags.shf.EXECINSTR);
     try std.testing.expectEqual(result.section.address, section.addr);
-    try std.testing.expectEqualStrings(format.TRANSLATION_SECTION_NAME, std.mem.sliceTo(result.bytes[@intCast(names.offset + section.name)..], 0));
+    try std.testing.expectEqualStrings(executable_layout.TRANSLATION_SECTION_NAME, std.mem.sliceTo(result.bytes[@intCast(names.offset + section.name)..], 0));
     try std.testing.expectEqualSlices(u8, original[@sizeOf(Header)..], result.bytes[@sizeOf(Header)..original.len]);
     try std.testing.expectError(error.TranslationSectionExists, add(allocator, result.bytes, payload));
 
     const with_code = try addWithCode(allocator, &original, payload, 39);
     defer allocator.free(with_code.bytes);
     const code = with_code.code.?;
-    const with_code_header = try format.read(Header, with_code.bytes, 0);
-    const data_load = try format.read(Program, with_code.bytes, with_code_header.phoff + 2 * @sizeOf(Program));
-    const code_load = try format.read(Program, with_code.bytes, with_code_header.phoff + 3 * @sizeOf(Program));
+    const with_code_header = try executable_layout.read(Header, with_code.bytes, 0);
+    const data_load = try executable_layout.read(Program, with_code.bytes, with_code_header.phoff + 2 * @sizeOf(Program));
+    const code_load = try executable_layout.read(Program, with_code.bytes, with_code_header.phoff + 3 * @sizeOf(Program));
     try std.testing.expect(data_load.flags.R and !data_load.flags.W and !data_load.flags.X);
     try std.testing.expect(code_load.flags.R and !code_load.flags.W and code_load.flags.X);
     try std.testing.expectEqual(code.address, code_load.vaddr);
@@ -242,8 +242,8 @@ test "elf_translation_section: maps the new section and relocated program header
     try std.testing.expectEqual(code.size, code_load.filesz);
     try std.testing.expect(data_load.vaddr + data_load.memsz <= code.address);
     try std.testing.expectEqual(@as(u64, 0), code.address % page_size);
-    const code_header = try format.read(Section, with_code.bytes, with_code_header.shoff + @as(u64, with_code_header.shnum - 1) * @sizeOf(Section));
+    const code_header = try executable_layout.read(Section, with_code.bytes, with_code_header.shoff + @as(u64, with_code_header.shnum - 1) * @sizeOf(Section));
     try std.testing.expect(code_header.flags.shf.ALLOC and code_header.flags.shf.EXECINSTR and !code_header.flags.shf.WRITE);
-    const code_names = try format.read(Section, with_code.bytes, with_code_header.shoff + @as(u64, with_code_header.shstrndx) * @sizeOf(Section));
-    try std.testing.expectEqualStrings(format.COPY_CODE_SECTION_NAME, std.mem.sliceTo(with_code.bytes[@intCast(code_names.offset + code_header.name)..], 0));
+    const code_names = try executable_layout.read(Section, with_code.bytes, with_code_header.shoff + @as(u64, with_code_header.shstrndx) * @sizeOf(Section));
+    try std.testing.expectEqualStrings(executable_layout.COPY_CODE_SECTION_NAME, std.mem.sliceTo(with_code.bytes[@intCast(code_names.offset + code_header.name)..], 0));
 }

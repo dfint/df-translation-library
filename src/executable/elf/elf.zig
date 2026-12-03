@@ -1,14 +1,13 @@
 //! ELF64 section lookup.
 
-const x86_constants = @import("x86_constants.zig");
-const branch_index = @import("branch_index.zig");
+const x86_constants = @import("../x86/x86_constants.zig");
+const branch_index = @import("../common/branch_index.zig");
 const std = @import("std");
-const format = @import("format.zig");
-const decoder = @import("x86_decoder.zig");
+const executable_layout = @import("../common/executable_layout.zig");
+const decoder = @import("../x86/x86_decoder.zig");
 const immediate_strings = @import("elf_immediate_strings.zig");
 const assembled_strings = @import("elf_assembled_strings.zig");
-const Dictionary = @import("../Dictionary.zig");
-pub const addTranslationSection = @import("elf_translation_section.zig").add;
+const Dictionary = @import("../../Dictionary.zig");
 pub const addTranslationSections = @import("elf_translation_section.zig").addWithCode;
 
 const spec = @import("elf_constants.zig");
@@ -23,8 +22,8 @@ const Image = struct {
 };
 
 /// Reads the section table for a supported ELF64 image.
-fn readImage(bytes: []const u8) format.FormatError!Image {
-    const header = try format.read(Header, bytes, 0);
+fn readImage(bytes: []const u8) executable_layout.FormatError!Image {
+    const header = try executable_layout.read(Header, bytes, 0);
     if (header.ident.class != .@"64" or header.ident.data != .@"2LSB" or header.ident.version != spec.IDENT_VERSION or
         (header.type != .EXEC and header.type != .DYN) or header.machine != .X86_64)
         return error.UnsupportedExecutable;
@@ -32,29 +31,29 @@ fn readImage(bytes: []const u8) format.FormatError!Image {
     if (header.shnum == 0 or header.shstrndx >= header.shnum or header.shentsize != @sizeOf(SectionHeader))
         return error.UnsupportedExecutable;
     if (header.shoff < @sizeOf(Header)) return error.InvalidExecutable;
-    const table = try format.region(bytes, header.shoff, @as(u64, header.shnum) * @sizeOf(SectionHeader));
-    const names_header = try format.read(SectionHeader, table, @as(u64, header.shstrndx) * @sizeOf(SectionHeader));
+    const table = try executable_layout.region(bytes, header.shoff, @as(u64, header.shnum) * @sizeOf(SectionHeader));
+    const names_header = try executable_layout.read(SectionHeader, table, @as(u64, header.shstrndx) * @sizeOf(SectionHeader));
     if (names_header.type != .STRTAB) return error.InvalidExecutable;
-    const names = try format.region(bytes, names_header.offset, names_header.size);
+    const names = try executable_layout.region(bytes, names_header.offset, names_header.size);
 
     return .{ .sections = table, .names = names, .table_offset = header.shoff };
 }
 
 /// Finds the file-backed, allocated ELF string section.
-pub fn stringSection(bytes: []const u8) format.FormatError!format.Section {
+pub fn stringSection(bytes: []const u8) executable_layout.FormatError!executable_layout.Section {
     const image = try readImage(bytes);
     const table = image.sections;
     const names = image.names;
-    var found: ?format.Section = null;
+    var found: ?executable_layout.Section = null;
     for (0..table.len / @sizeOf(SectionHeader)) |index| {
-        const entry = try format.read(SectionHeader, table, @as(u64, index) * @sizeOf(SectionHeader));
+        const entry = try executable_layout.read(SectionHeader, table, @as(u64, index) * @sizeOf(SectionHeader));
         if (entry.name >= names.len) return error.InvalidExecutable;
         const name = std.mem.sliceTo(names[entry.name..], 0);
         if (!std.mem.eql(u8, name, spec.STRING_SECTION_NAME)) continue;
         const flags = entry.flags.shf;
         if (found != null or entry.type != .PROGBITS or !flags.ALLOC or flags.WRITE or flags.EXECINSTR)
             return error.InvalidExecutable;
-        const data = try format.region(bytes, entry.offset, entry.size);
+        const data = try executable_layout.region(bytes, entry.offset, entry.size);
         if (entry.offset < @sizeOf(Header) or
             (entry.offset < image.table_offset + table.len and image.table_offset < entry.offset + entry.size))
             return error.InvalidExecutable;
@@ -87,7 +86,7 @@ pub fn findCrossReferencesAndBranches(allocator: std.mem.Allocator, bytes: []con
 
     const stride = @sizeOf(SectionHeader);
     for (0..image.sections.len / stride) |index| {
-        const entry = try format.read(SectionHeader, image.sections, index * stride);
+        const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
         if (!isCode(entry)) continue;
         const code = try codeBytes(bytes, entry);
         var offset: usize = 0;
@@ -128,7 +127,7 @@ pub fn findAssembledStrings(allocator: std.mem.Allocator, bytes: []const u8, dic
 
     const stride = @sizeOf(SectionHeader);
     for (0..image.sections.len / stride) |index| {
-        const entry = try format.read(SectionHeader, image.sections, index * stride);
+        const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
         if (!isCode(entry)) continue;
         try assembled_strings.scanCode(allocator, try codeBytes(bytes, entry), entry.addr, bytes[data.offset..][0..data.size], data.address, dictionary, &matches);
     }
@@ -144,7 +143,7 @@ pub fn findImmediateStrings(allocator: std.mem.Allocator, bytes: []const u8) ![]
 
     const stride = @sizeOf(SectionHeader);
     for (0..image.sections.len / stride) |index| {
-        const entry = try format.read(SectionHeader, image.sections, index * stride);
+        const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
         if (!isCode(entry)) continue;
         const code = try codeBytes(bytes, entry);
         var start: usize = 0;
@@ -163,9 +162,9 @@ fn isCode(section: SectionHeader) bool {
 }
 
 /// Bounds-checks the code extent in both file and virtual address space.
-fn codeBytes(bytes: []const u8, section: SectionHeader) format.FormatError![]const u8 {
+fn codeBytes(bytes: []const u8, section: SectionHeader) executable_layout.FormatError![]const u8 {
     _ = std.math.add(u64, section.addr, section.size) catch return error.InvalidExecutable;
-    return format.region(bytes, section.offset, section.size);
+    return executable_layout.region(bytes, section.offset, section.size);
 }
 
 test "elf: finds references to the start and interior of a string" {
@@ -200,11 +199,11 @@ test "elf: reconstructs a stack string and reports its immediate fragments" {
 }
 
 /// Returns the file-backed executable bytes starting at a virtual address.
-pub fn codeAt(bytes: []const u8, address: u64) format.FormatError!?[]const u8 {
+pub fn codeAt(bytes: []const u8, address: u64) executable_layout.FormatError!?[]const u8 {
     const image = try readImage(bytes);
     const stride = @sizeOf(SectionHeader);
     for (0..image.sections.len / stride) |index| {
-        const entry = try format.read(SectionHeader, image.sections, index * stride);
+        const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
         if (!isCode(entry) or address < entry.addr or address - entry.addr >= entry.size) continue;
         return (try codeBytes(bytes, entry))[@intCast(address - entry.addr)..];
     }
@@ -241,11 +240,11 @@ test "elf: redirects one confirmed LEA and rejects an out-of-range target before
 }
 
 /// Finds an allocated, executable file-backed section by name.
-pub fn namedCodeSection(bytes: []const u8, name: []const u8) format.FormatError!?format.Section {
+pub fn namedCodeSection(bytes: []const u8, name: []const u8) executable_layout.FormatError!?executable_layout.Section {
     const image = try readImage(bytes);
     const stride = @sizeOf(SectionHeader);
     for (0..image.sections.len / stride) |index| {
-        const entry = try format.read(SectionHeader, image.sections, index * stride);
+        const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
         if (!isCode(entry)) continue;
         if (entry.name >= image.names.len) return error.InvalidExecutable;
         if (!std.mem.eql(u8, std.mem.sliceTo(image.names[entry.name..], 0), name)) continue;
@@ -262,19 +261,19 @@ pub fn findImportSlot(bytes: []const u8, name: []const u8) !?u64 {
     const Rela = std.elf.Elf64.Rela;
     const Symbol = std.elf.Elf64.Sym;
     for (0..image.sections.len / stride) |index| {
-        const entry = try format.read(SectionHeader, image.sections, index * stride);
+        const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
         if (entry.type != .RELA or entry.entsize != @sizeOf(Rela)) continue;
-        const symbols = try format.read(SectionHeader, image.sections, @as(u64, entry.link) * stride);
+        const symbols = try executable_layout.read(SectionHeader, image.sections, @as(u64, entry.link) * stride);
         if (symbols.type != .DYNSYM or symbols.entsize != @sizeOf(Symbol)) continue;
-        const names = try format.read(SectionHeader, image.sections, @as(u64, symbols.link) * stride);
+        const names = try executable_layout.read(SectionHeader, image.sections, @as(u64, symbols.link) * stride);
         if (names.type != .STRTAB) continue;
-        const symbol_data = try format.region(bytes, symbols.offset, symbols.size);
-        const name_data = try format.region(bytes, names.offset, names.size);
-        const relocations = try format.region(bytes, entry.offset, entry.size);
+        const symbol_data = try executable_layout.region(bytes, symbols.offset, symbols.size);
+        const name_data = try executable_layout.region(bytes, names.offset, names.size);
+        const relocations = try executable_layout.region(bytes, entry.offset, entry.size);
         for (0..relocations.len / @sizeOf(Rela)) |i| {
-            const relocation = try format.read(Rela, relocations, i * @sizeOf(Rela));
+            const relocation = try executable_layout.read(Rela, relocations, i * @sizeOf(Rela));
             if (relocation.info.type != @backingInt(std.elf.R_X86_64.JUMP_SLOT)) continue;
-            const symbol = try format.read(Symbol, symbol_data, @as(u64, relocation.info.sym) * @sizeOf(Symbol));
+            const symbol = try executable_layout.read(Symbol, symbol_data, @as(u64, relocation.info.sym) * @sizeOf(Symbol));
             if (symbol.name >= name_data.len) return error.InvalidExecutable;
             if (std.mem.eql(u8, std.mem.sliceTo(name_data[symbol.name..], 0), name)) return relocation.offset;
         }
@@ -300,7 +299,7 @@ pub fn collectBranches(allocator: std.mem.Allocator, bytes: []const u8, branches
     const image = try readImage(bytes);
     const stride = @sizeOf(SectionHeader);
     for (0..image.sections.len / stride) |index| {
-        const entry = try format.read(SectionHeader, image.sections, index * stride);
+        const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
         if (!isCode(entry)) continue;
         const code = try codeBytes(bytes, entry);
         try branch_index.scan(allocator, branches, code, entry.addr);

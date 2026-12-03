@@ -1,12 +1,12 @@
 //! Replaces split C-string copies into a verified shared PE menu buffer.
 
-const x86_constants = @import("x86_constants.zig");
-const BranchIndex = @import("branch_index.zig").BranchIndex;
+const x86_constants = @import("../x86/x86_constants.zig");
+const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
-const decoder = @import("x86_decoder.zig");
+const decoder = @import("../x86/x86_decoder.zig");
 const inline_copy = @import("pe_inline_copy.zig");
 const pe = @import("pe.zig");
-const format = @import("format.zig");
+const executable_layout = @import("../common/executable_layout.zig");
 
 const MULTIBYTE_NOP_PREFIX = "\x0f\x1f";
 
@@ -56,7 +56,7 @@ pub const Candidate = struct {
 };
 
 /// Locates bounded RVA tables selecting sibling copies into the same scratch field.
-pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: format.Section) ![]Candidate {
+pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: executable_layout.Section) ![]Candidate {
     const text = (try pe.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
     const code = executable[text.offset..][0..text.size];
     const data = executable[section.offset..][0..section.size];

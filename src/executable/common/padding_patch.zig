@@ -1,12 +1,12 @@
 //! In-place resizing for recognized x86-64 string consumers.
 
-const x86_constants = @import("x86_constants.zig");
+const x86_constants = @import("../x86/x86_constants.zig");
 const BranchIndex = @import("branch_index.zig");
 const std = @import("std");
-const decoder = @import("x86_decoder.zig");
-const elf = @import("elf.zig");
-const pe = @import("pe.zig");
-const format = @import("format.zig");
+const decoder = @import("../x86/x86_decoder.zig");
+const elf = @import("../elf/elf.zig");
+const pe = @import("../pe/pe.zig");
+const executable_layout = @import("executable_layout.zig");
 
 const MUTATE_ARGUMENT_SETUP_PREFIX = "\x31\xd2\x48\x89\xde" ++ x86_constants.LEA_RCX_RIP_PREFIX;
 
@@ -28,12 +28,12 @@ pub const Reference = struct {
 };
 
 /// Collects and orders references for the entire string section in one scan.
-pub fn collectReferences(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, is_elf: bool) ![]Reference {
+pub fn collectReferences(allocator: std.mem.Allocator, executable: []const u8, section: executable_layout.Section, is_elf: bool) ![]Reference {
     return collectReferencesAndBranches(allocator, executable, section, is_elf, null);
 }
 
 /// Collects direct branches alongside string references for executable patching.
-pub fn collectReferencesAndBranches(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, is_elf: bool, branches: ?*std.ArrayList(BranchIndex.DirectBranch)) ![]Reference {
+pub fn collectReferencesAndBranches(allocator: std.mem.Allocator, executable: []const u8, section: executable_layout.Section, is_elf: bool, branches: ?*std.ArrayList(BranchIndex.DirectBranch)) ![]Reference {
     var refs: std.ArrayList(Reference) = .empty;
     errdefer refs.deinit(allocator);
     if (is_elf) {
@@ -142,7 +142,7 @@ pub const RelocationLengths = struct {
 pub fn lengthOperand(
     bytes: []const u8,
     is_elf: bool,
-    section: format.Section,
+    section: executable_layout.Section,
     refs: []const Reference,
     start: usize,
     old_length: usize,
@@ -349,7 +349,7 @@ test "padding_patch: accepts only the verified length operand shape and value" {
 test "padding_patch: discovers an operand for an arbitrary PE literal" {
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
-    const consumer_offset = try @import("pe_fixture.zig").buildPaddingCandidate(&bytes, PE_CONSUMER, false);
+    const consumer_offset = try @import("../pe/pe_fixture.zig").buildPaddingCandidate(&bytes, PE_CONSUMER, false);
 
     const section = try pe.stringSection(&bytes);
     const refs = try collectReferences(allocator, &bytes, section, false);
@@ -364,8 +364,8 @@ test "padding_patch: discovers an operand for an arbitrary PE literal" {
 
 test "padding_patch: patch skips growth when another literal shares its length instruction" {
     const allocator = std.testing.allocator;
-    const patcher = @import("../patch_executable.zig");
-    const fixture = @import("pe_fixture.zig");
+    const patcher = @import("../../patch_executable.zig");
+    const fixture = @import("../pe/pe_fixture.zig");
     var isolated: [768]u8 = undefined;
     var shared: [768]u8 = undefined;
     _ = try fixture.buildPaddingCandidate(&isolated, PE_CONSUMER, false);
@@ -382,8 +382,8 @@ test "padding_patch: patch skips growth when another literal shares its length i
 
 test "padding_patch: shortens a verified PE literal and preserves the fallback for shared code" {
     const allocator = std.testing.allocator;
-    const patcher = @import("../patch_executable.zig");
-    const fixture = @import("pe_fixture.zig");
+    const patcher = @import("../../patch_executable.zig");
+    const fixture = @import("../pe/pe_fixture.zig");
     for ([_]bool{ false, true }) |shared| {
         var bytes: [768]u8 = undefined;
         _ = try fixture.buildPaddingCandidate(&bytes, PE_CONSUMER, shared);
@@ -400,8 +400,8 @@ test "padding_patch: shortens a verified PE literal and preserves the fallback f
 }
 
 test "padding_patch: recognizes direct PE append before and after the pointer load" {
-    const patcher = @import("../patch_executable.zig");
-    const fixture = @import("pe_fixture.zig");
+    const patcher = @import("../../patch_executable.zig");
+    const fixture = @import("../pe/pe_fixture.zig");
     for ([_]struct { before: bool, bypass: bool }{
         .{ .before = false, .bypass = false },
         .{ .before = true, .bypass = false },
@@ -418,9 +418,9 @@ test "padding_patch: recognizes direct PE append before and after the pointer lo
 
 test "padding_patch: relocates independent PE operands before a shared call" {
     const allocator = std.testing.allocator;
-    const patcher = @import("../patch_executable.zig");
+    const patcher = @import("../../patch_executable.zig");
     var bytes: [768]u8 = undefined;
-    try @import("pe_fixture.zig").buildJoinedStringCalls(&bytes, PE_APPEND_CONSUMER);
+    try @import("../pe/pe_fixture.zig").buildJoinedStringCalls(&bytes, PE_APPEND_CONSUMER);
     const result = try patcher.patchWithRelocation(allocator, &bytes, "Hello,Hello there friend\nOther,Other longer text");
     const output = result.expanded_image.?;
     defer allocator.free(output);
@@ -431,8 +431,8 @@ test "padding_patch: relocates independent PE operands before a shared call" {
 }
 
 test "padding_patch: tracks separated PE arguments without permitting entry between them" {
-    const patcher = @import("../patch_executable.zig");
-    const fixture = @import("pe_fixture.zig");
+    const patcher = @import("../../patch_executable.zig");
+    const fixture = @import("../pe/pe_fixture.zig");
     for ([_]bool{ false, true }) |before| {
         for ([_]bool{ false, true }) |bypass| {
             var bytes: [768]u8 = undefined;
@@ -445,8 +445,8 @@ test "padding_patch: tracks separated PE arguments without permitting entry betw
 }
 
 test "padding_patch: follows a Win64 length temporary only when it is restored before use" {
-    const patcher = @import("../patch_executable.zig");
-    const fixture = @import("pe_fixture.zig");
+    const patcher = @import("../../patch_executable.zig");
+    const fixture = @import("../pe/pe_fixture.zig");
     for ([_]bool{ false, true }) |reads_temporary| {
         var bytes: [768]u8 = undefined;
         const operand = try fixture.buildForwardedLengthCall(&bytes, PE_APPEND_CONSUMER, reads_temporary);
@@ -457,8 +457,8 @@ test "padding_patch: follows a Win64 length temporary only when it is restored b
 }
 
 test "padding_patch: PE pointer choices relocate together with equal or different lengths" {
-    const patcher = @import("../patch_executable.zig");
-    const fixture = @import("pe_fixture.zig");
+    const patcher = @import("../../patch_executable.zig");
+    const fixture = @import("../pe/pe_fixture.zig");
     const allocator = std.testing.allocator;
     for ([_]bool{ false, true }) |different| {
         var bytes: [768]u8 = undefined;
@@ -484,10 +484,10 @@ test "padding_patch: PE pointer choices relocate together with equal or differen
 }
 
 test "padding_patch: PE relocates a verified suffix independently of its parent" {
-    const patcher = @import("../patch_executable.zig");
+    const patcher = @import("../../patch_executable.zig");
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
-    try @import("pe_fixture.zig").buildSuffixLengthCall(&bytes, PE_APPEND_CONSUMER);
+    try @import("../pe/pe_fixture.zig").buildSuffixLengthCall(&bytes, PE_APPEND_CONSUMER);
     const result = try patcher.patchWithRelocation(allocator, &bytes, "Hello,A longer suffix");
     const output = result.expanded_image.?;
     defer allocator.free(output);
@@ -496,8 +496,8 @@ test "padding_patch: PE relocates a verified suffix independently of its parent"
 }
 
 test "padding_patch: shortens all PE references or leaves every length unchanged" {
-    const fixture = @import("pe_fixture.zig");
-    const patcher = @import("../patch_executable.zig");
+    const fixture = @import("../pe/pe_fixture.zig");
+    const patcher = @import("../../patch_executable.zig");
     for ([_]bool{ true, false }) |verified| {
         var bytes: [768]u8 = undefined;
         try fixture.buildJoinedStringCalls(&bytes, PE_APPEND_CONSUMER);
@@ -518,10 +518,10 @@ test "padding_patch: shortens all PE references or leaves every length unchanged
 }
 
 test "padding_patch: independent PE entries jump to arms with their own lengths" {
-    const patcher = @import("../patch_executable.zig");
+    const patcher = @import("../../patch_executable.zig");
     for ([_]bool{ false, true }) |bypass| {
         var bytes: [768]u8 = undefined;
-        try @import("pe_fixture.zig").buildPairedLengthCall(&bytes, PE_APPEND_CONSUMER);
+        try @import("../pe/pe_fixture.zig").buildPairedLengthCall(&bytes, PE_APPEND_CONSUMER);
         @memcpy(bytes[640..651], "\x90\x90\x48\x8d\x15\xf7\x0f\x00\x00\xeb\x07");
         if (bypass) @memcpy(bytes[640..642], "\xeb\x10");
         const allocator = std.testing.allocator;

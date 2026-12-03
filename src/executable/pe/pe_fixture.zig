@@ -1,5 +1,5 @@
 const std = @import("std");
-const format = @import("format.zig");
+const executable_layout = @import("../common/executable_layout.zig");
 const spec = @import("pe_constants.zig");
 
 const coff = std.coff;
@@ -17,7 +17,7 @@ pub fn build(bytes: []u8, offset: u32, data: []const u8) void {
 
     // Write the DOS signature and locate the PE header.
     @memcpy(bytes[0..spec.DOS_MAGIC.len], spec.DOS_MAGIC);
-    format.writeFixture(u32, bytes, coff.pe_pointer_offset, pe_offset);
+    executable_layout.writeFixture(u32, bytes, coff.pe_pointer_offset, pe_offset);
     @memcpy(bytes[pe_offset..][0..coff.pe_signature.len], coff.pe_signature);
 
     // Describe an AMD64 executable with one section in the COFF header.
@@ -26,13 +26,13 @@ pub fn build(bytes: []u8, offset: u32, data: []const u8) void {
     header.number_of_sections = 1;
     header.size_of_optional_header = @sizeOf(OptionalHeader);
     header.flags.EXECUTABLE_IMAGE = true;
-    format.writeFixture(coff.Header, bytes, coff_offset, header);
+    executable_layout.writeFixture(coff.Header, bytes, coff_offset, header);
 
     // Set the PE32+ magic and the extent of the headers.
     var optional = std.mem.zeroes(OptionalHeader);
     optional.standard.magic = .@"PE32+";
     optional.size_of_headers = headers_size;
-    format.writeFixture(OptionalHeader, bytes, optional_offset, optional);
+    executable_layout.writeFixture(OptionalHeader, bytes, optional_offset, optional);
 
     // Describe the read-only string section and copy its payload.
     var entry = std.mem.zeroes(coff.SectionHeader);
@@ -42,7 +42,7 @@ pub fn build(bytes: []u8, offset: u32, data: []const u8) void {
     entry.pointer_to_raw_data = offset;
     entry.flags.CNT_INITIALIZED_DATA = true;
     entry.flags.MEM_READ = true;
-    format.writeFixture(coff.SectionHeader, bytes, section_table_offset, entry);
+    executable_layout.writeFixture(coff.SectionHeader, bytes, section_table_offset, entry);
     @memcpy(bytes[offset..][0..data.len], data);
 }
 
@@ -56,23 +56,23 @@ pub fn buildWithReferences(bytes: []u8) !void {
     const directory_size = directory_count * @sizeOf(coff.ImageDataDirectory);
     const table_offset = directory_offset + directory_size;
 
-    var header = try format.read(coff.Header, bytes, coff_offset);
+    var header = try executable_layout.read(coff.Header, bytes, coff_offset);
     header.number_of_sections = 3;
     header.size_of_optional_header += directory_size;
-    format.writeFixture(coff.Header, bytes, coff_offset, header);
-    var optional = try format.read(OptionalHeader, bytes, optional_offset);
+    executable_layout.writeFixture(coff.Header, bytes, coff_offset, header);
+    var optional = try executable_layout.read(OptionalHeader, bytes, optional_offset);
     optional.image_base = 0x140000000;
     optional.size_of_headers = 512;
     optional.number_of_rva_and_sizes = directory_count;
-    format.writeFixture(OptionalHeader, bytes, optional_offset, optional);
+    executable_layout.writeFixture(OptionalHeader, bytes, optional_offset, optional);
 
-    var data = try format.read(coff.SectionHeader, bytes, directory_offset);
+    var data = try executable_layout.read(coff.SectionHeader, bytes, directory_offset);
     data.virtual_address = 0x2000;
     data.virtual_size = 24;
     data.size_of_raw_data = 24;
-    format.writeFixture(coff.SectionHeader, bytes, table_offset, data);
+    executable_layout.writeFixture(coff.SectionHeader, bytes, table_offset, data);
     @memset(bytes[directory_offset..table_offset], 0);
-    format.writeFixture(u64, bytes, 528, optional.image_base + 0x2002);
+    executable_layout.writeFixture(u64, bytes, 528, optional.image_base + 0x2002);
 
     // Three LEAs point to the first byte, an interior byte, and the terminator.
     const code = "\x48\x8d\x05\xf9\x0f\x00\x00" ++
@@ -85,7 +85,7 @@ pub fn buildWithReferences(bytes: []u8) !void {
     text.virtual_size = code.len;
     text.size_of_raw_data = code.len;
     text.flags.MEM_EXECUTE = true;
-    format.writeFixture(coff.SectionHeader, bytes, table_offset + @sizeOf(coff.SectionHeader), text);
+    executable_layout.writeFixture(coff.SectionHeader, bytes, table_offset + @sizeOf(coff.SectionHeader), text);
     @memcpy(bytes[544..][0..code.len], code);
 
     // One DIR64 fixup identifies the pointer above. The second entry pads the block.
@@ -96,10 +96,10 @@ pub fn buildWithReferences(bytes: []u8) !void {
     reloc.pointer_to_raw_data = 576;
     reloc.virtual_size = relocation_size;
     reloc.size_of_raw_data = relocation_size;
-    format.writeFixture(coff.SectionHeader, bytes, table_offset + 2 * @sizeOf(coff.SectionHeader), reloc);
-    format.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + 5 * @sizeOf(coff.ImageDataDirectory), .{ .virtual_address = reloc.virtual_address, .size = relocation_size });
-    format.writeFixture(coff.BaseRelocationDirectoryEntry, bytes, 576, .{ .page_rva = 0x2000, .block_size = relocation_size });
-    format.writeFixture(coff.BaseRelocation, bytes, 584, .{ .type = .DIR64, .offset = 16 });
+    executable_layout.writeFixture(coff.SectionHeader, bytes, table_offset + 2 * @sizeOf(coff.SectionHeader), reloc);
+    executable_layout.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + 5 * @sizeOf(coff.ImageDataDirectory), .{ .virtual_address = reloc.virtual_address, .size = relocation_size });
+    executable_layout.writeFixture(coff.BaseRelocationDirectoryEntry, bytes, 576, .{ .page_rva = 0x2000, .block_size = relocation_size });
+    executable_layout.writeFixture(coff.BaseRelocation, bytes, 584, .{ .type = .DIR64, .offset = 16 });
 }
 
 /// Builds a candidate whose length-setting instruction can also be reached from another literal.
@@ -109,7 +109,7 @@ pub fn buildPaddingCandidate(bytes: []u8, consumer: []const u8, shared: bool) !u
     // Disable the relocation directory and place a second literal past the candidate's padding.
     const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
     const directory_offset = optional_offset + @sizeOf(OptionalHeader);
-    format.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + 5 * @sizeOf(coff.ImageDataDirectory), .{
+    executable_layout.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + 5 * @sizeOf(coff.ImageDataDirectory), .{
         .virtual_address = 0,
         .size = 0,
     });
@@ -119,11 +119,11 @@ pub fn buildPaddingCandidate(bytes: []u8, consumer: []const u8, shared: bool) !u
     const second_reference = "\x48\x8d\x15\x05\x10\x00\x00\xe9\x07\x00\x00\x00";
     const call_site = "\x48\x8d\x15\xed\x0f\x00\x00\x41\xb8\x05\x00\x00\x00\xe9\x00\x00\x00\x00";
     const text_entry_offset = directory_offset + 6 * @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
-    var text = try format.read(coff.SectionHeader, bytes, text_entry_offset);
+    var text = try executable_layout.read(coff.SectionHeader, bytes, text_entry_offset);
     text.pointer_to_raw_data = 640;
     text.virtual_size = @intCast(second_reference.len + call_site.len + consumer.len);
     text.size_of_raw_data = text.virtual_size;
-    format.writeFixture(coff.SectionHeader, bytes, text_entry_offset, text);
+    executable_layout.writeFixture(coff.SectionHeader, bytes, text_entry_offset, text);
     const code = bytes[text.pointer_to_raw_data..][0..text.size_of_raw_data];
     @memset(code[0..second_reference.len], 0x90);
     if (shared) @memcpy(code[0..second_reference.len], second_reference);
@@ -135,11 +135,11 @@ pub fn buildPaddingCandidate(bytes: []u8, consumer: []const u8, shared: bool) !u
 /// Sets the PE file and virtual alignments for section-appending tests.
 pub fn setImageAlignments(bytes: []u8) !void {
     const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
-    var optional = try format.read(OptionalHeader, bytes, optional_offset);
+    var optional = try executable_layout.read(OptionalHeader, bytes, optional_offset);
     optional.file_alignment = 512;
     optional.section_alignment = 4096;
     optional.size_of_image = 0x4000;
-    format.writeFixture(OptionalHeader, bytes, optional_offset, optional);
+    executable_layout.writeFixture(OptionalHeader, bytes, optional_offset, optional);
 }
 
 /// Builds a dense three-cell string table and a separate relocated pointer.
@@ -151,36 +151,36 @@ pub fn buildPointerTable(bytes: []u8) !void {
 
     // Move the code-backed bytes out of the enlarged data section.
     const text_offset = table_offset + @sizeOf(coff.SectionHeader);
-    var text = try format.read(coff.SectionHeader, bytes, text_offset);
+    var text = try executable_layout.read(coff.SectionHeader, bytes, text_offset);
     @memcpy(bytes[640..][0..text.size_of_raw_data], bytes[544..][0..text.size_of_raw_data]);
     text.pointer_to_raw_data = 640;
-    format.writeFixture(coff.SectionHeader, bytes, text_offset, text);
+    executable_layout.writeFixture(coff.SectionHeader, bytes, text_offset, text);
 
     // Place three adjacent pointers, including a suffix, and one isolated pointer.
-    var data = try format.read(coff.SectionHeader, bytes, table_offset);
+    var data = try executable_layout.read(coff.SectionHeader, bytes, table_offset);
     data.virtual_size = 64;
     data.size_of_raw_data = 64;
-    format.writeFixture(coff.SectionHeader, bytes, table_offset, data);
+    executable_layout.writeFixture(coff.SectionHeader, bytes, table_offset, data);
     @memset(bytes[512..576], 0);
     const literals = "One\x00Two\x00Three\x00\x00\x00Four\x00";
     @memcpy(bytes[512..][0..literals.len], literals);
-    const optional = try format.read(OptionalHeader, bytes, optional_offset);
+    const optional = try executable_layout.read(OptionalHeader, bytes, optional_offset);
     const cells = [_]u12{ 24, 32, 40, 56 };
     for (cells, [_]u64{ 0, 4, 10, 16 }) |cell, target| {
-        format.writeFixture(u64, bytes, 512 + @as(usize, cell), optional.image_base + data.virtual_address + target);
+        executable_layout.writeFixture(u64, bytes, 512 + @as(usize, cell), optional.image_base + data.virtual_address + target);
     }
 
     // Replace the original fixup block with one entry per pointer.
     const relocation_size = 16;
     const reloc_offset = text_offset + @sizeOf(coff.SectionHeader);
-    var reloc = try format.read(coff.SectionHeader, bytes, reloc_offset);
+    var reloc = try executable_layout.read(coff.SectionHeader, bytes, reloc_offset);
     reloc.virtual_size = relocation_size;
     reloc.size_of_raw_data = relocation_size;
-    format.writeFixture(coff.SectionHeader, bytes, reloc_offset, reloc);
-    format.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + 5 * @sizeOf(coff.ImageDataDirectory), .{ .virtual_address = reloc.virtual_address, .size = relocation_size });
-    format.writeFixture(coff.BaseRelocationDirectoryEntry, bytes, 576, .{ .page_rva = data.virtual_address, .block_size = relocation_size });
+    executable_layout.writeFixture(coff.SectionHeader, bytes, reloc_offset, reloc);
+    executable_layout.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + 5 * @sizeOf(coff.ImageDataDirectory), .{ .virtual_address = reloc.virtual_address, .size = relocation_size });
+    executable_layout.writeFixture(coff.BaseRelocationDirectoryEntry, bytes, 576, .{ .page_rva = data.virtual_address, .block_size = relocation_size });
     for (cells, 0..) |cell, index| {
-        format.writeFixture(coff.BaseRelocation, bytes, 584 + index * @sizeOf(coff.BaseRelocation), .{ .type = .DIR64, .offset = cell });
+        executable_layout.writeFixture(coff.BaseRelocation, bytes, 584 + index * @sizeOf(coff.BaseRelocation), .{ .type = .DIR64, .offset = cell });
     }
 }
 
@@ -216,17 +216,17 @@ pub fn buildJoinedStringCalls(bytes: []u8, consumer: []const u8) !void {
     // Update the executable extent to include the longer caller sequence.
     const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
     const text_offset = optional_offset + @sizeOf(OptionalHeader) + 6 * @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
-    var text = try format.read(coff.SectionHeader, bytes, text_offset);
+    var text = try executable_layout.read(coff.SectionHeader, bytes, text_offset);
     text.virtual_size = @intCast(callers.len + consumer.len);
     text.size_of_raw_data = text.virtual_size;
-    format.writeFixture(coff.SectionHeader, bytes, text_offset, text);
+    executable_layout.writeFixture(coff.SectionHeader, bytes, text_offset, text);
 }
 
 /// Inserts Win64 RCX setup between the source pointer and byte count.
 pub fn buildSeparatedLengthCall(bytes: []u8, consumer: []const u8, before: bool, bypass: bool) !usize {
     const rcx_setup = "\x48\x8b\xcb";
     const target = try buildPaddingCandidate(bytes, consumer, false);
-    const lea_size = @import("x86_decoder.zig").RIP_LEA_SIZE;
+    const lea_size = @import("../x86/x86_decoder.zig").RIP_LEA_SIZE;
     const length_size = @import("pe.zig").R8D_LOAD_SIZE;
     const length = target - 5 - length_size;
     const source = length - lea_size;
@@ -242,13 +242,13 @@ pub fn buildSeparatedLengthCall(bytes: []u8, consumer: []const u8, before: bool,
 
     const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
     const text_offset = optional_offset + @sizeOf(OptionalHeader) + 6 * @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
-    var text = try format.read(coff.SectionHeader, bytes, text_offset);
+    var text = try executable_layout.read(coff.SectionHeader, bytes, text_offset);
     const end = text.pointer_to_raw_data + text.size_of_raw_data;
     std.mem.copyBackwards(u8, bytes[length + rcx_setup.len .. end + rcx_setup.len], bytes[length..end]);
     @memcpy(bytes[length..][0..rcx_setup.len], rcx_setup);
     text.virtual_size += rcx_setup.len;
     text.size_of_raw_data += rcx_setup.len;
-    format.writeFixture(coff.SectionHeader, bytes, text_offset, text);
+    executable_layout.writeFixture(coff.SectionHeader, bytes, text_offset, text);
     if (bypass) {
         const jump = source - 2;
         bytes[jump] = 0xeb;
@@ -276,7 +276,7 @@ pub fn buildForwardedLengthCall(bytes: []u8, consumer: []const u8, reads_tempora
     var body = (caller ++ "\x90\x90\x90\x41\x5f\xc3").*;
     @memcpy(body[caller.len..][0..restore.len], restore);
     try writeTestText(bytes, &body, consumer);
-    return 640 + @import("x86_decoder.zig").RIP_LEA_SIZE + 2;
+    return 640 + @import("../x86/x86_decoder.zig").RIP_LEA_SIZE + 2;
 }
 
 /// Points a regular explicit-length call at the interior of a longer literal.
@@ -293,10 +293,10 @@ pub fn buildSuffixLengthCall(bytes: []u8, consumer: []const u8) !void {
 fn writeTestText(bytes: []u8, caller: []const u8, consumer: []const u8) !void {
     const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
     const text_offset = optional_offset + @sizeOf(OptionalHeader) + 6 * @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
-    var text = try format.read(coff.SectionHeader, bytes, text_offset);
+    var text = try executable_layout.read(coff.SectionHeader, bytes, text_offset);
     text.virtual_size = @intCast(caller.len + consumer.len);
     text.size_of_raw_data = text.virtual_size;
-    format.writeFixture(coff.SectionHeader, bytes, text_offset, text);
+    executable_layout.writeFixture(coff.SectionHeader, bytes, text_offset, text);
     @memcpy(bytes[text.pointer_to_raw_data..][0..caller.len], caller);
     @memcpy(bytes[text.pointer_to_raw_data + caller.len ..][0..consumer.len], consumer);
 }
@@ -307,12 +307,12 @@ pub fn addRuntimeImport(bytes: []u8, name: []const u8) !u32 {
     const directory_offset = optional_offset + @sizeOf(OptionalHeader);
     const table_offset = directory_offset + 6 * @sizeOf(coff.ImageDataDirectory);
     const spare_offset = table_offset + 2 * @sizeOf(coff.SectionHeader);
-    var section = try format.read(coff.SectionHeader, bytes, spare_offset);
+    var section = try executable_layout.read(coff.SectionHeader, bytes, spare_offset);
     section.name = ".idata\x00\x00".*;
     section.pointer_to_raw_data = 1024;
     section.virtual_size = 128;
     section.size_of_raw_data = 128;
-    format.writeFixture(coff.SectionHeader, bytes, spare_offset, section);
+    executable_layout.writeFixture(coff.SectionHeader, bytes, spare_offset, section);
 
     // Write a descriptor and terminator, then the lookup table, IAT and names.
     const descriptor_size = 2 * @sizeOf(coff.ImportDirectoryEntry);
@@ -323,19 +323,19 @@ pub fn addRuntimeImport(bytes: []u8, name: []const u8) !u32 {
     const data = bytes[section.pointer_to_raw_data..][0..section.size_of_raw_data];
     @memset(data, 0);
     const rva = section.virtual_address;
-    format.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + spec.IMPORT_DIRECTORY_INDEX * @sizeOf(coff.ImageDataDirectory), .{
+    executable_layout.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + spec.IMPORT_DIRECTORY_INDEX * @sizeOf(coff.ImageDataDirectory), .{
         .virtual_address = rva,
         .size = descriptor_size,
     });
-    format.writeFixture(coff.ImportDirectoryEntry, data, 0, .{
+    executable_layout.writeFixture(coff.ImportDirectoryEntry, data, 0, .{
         .import_lookup_table_rva = rva + lookup,
         .import_address_table_rva = rva + iat,
         .name_rva = rva + dll,
         .time_date_stamp = 0,
         .forwarder_chain = 0,
     });
-    format.writeFixture(u64, data, lookup, rva + hint_name);
-    format.writeFixture(u64, data, iat, rva + hint_name);
+    executable_layout.writeFixture(u64, data, lookup, rva + hint_name);
+    executable_layout.writeFixture(u64, data, iat, rva + hint_name);
     const name_offset = hint_name + @offsetOf(coff.ImportHintNameEntry, "name");
     @memcpy(data[name_offset..][0..name.len], name);
     @memcpy(data[dll..][0.."VCRUNTIME140.dll".len], "VCRUNTIME140.dll");

@@ -1,11 +1,11 @@
 //! Recognizes two literal choices with a common explicit length on Win64.
 
-const x86_constants = @import("x86_constants.zig");
+const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
-const decoder = @import("x86_decoder.zig");
-const padding = @import("padding_patch.zig");
+const decoder = @import("../x86/x86_decoder.zig");
+const padding = @import("../common/padding_patch.zig");
 const pe = @import("pe.zig");
-const format = @import("format.zig");
+const executable_layout = @import("../common/executable_layout.zig");
 
 const JUMP_OVER_SECOND_LEA = "\xeb\x07";
 const TEST_AL_AL = "\x84\xc0";
@@ -74,7 +74,7 @@ pub fn verify(executable: []const u8, first: padding.Reference, second: padding.
 }
 
 /// Replaces the setup with two register-only paths that each set the matching byte count.
-pub fn writeStub(executable: []u8, candidate: Candidate, targets: [2]u64, lengths: [2]u32, stub: format.Section) !void {
+pub fn writeStub(executable: []u8, candidate: Candidate, targets: [2]u64, lengths: [2]u32, stub: executable_layout.Section) !void {
     const alternate_offset = candidate.second.file_offset - candidate.first.file_offset;
     const setup = executable[candidate.first.file_offset..][0 .. alternate_offset + RIP_LEA_SIZE + pe.R8D_LOAD_SIZE];
     const code = executable[stub.offset..][0..STUB_SIZE];

@@ -1,8 +1,8 @@
 //! Finds dictionary candidates in straight-line constant writes to an ELF buffer.
 
 const std = @import("std");
-const decoder = @import("x86_decoder.zig");
-const Dictionary = @import("../Dictionary.zig");
+const decoder = @import("../x86/x86_decoder.zig");
+const Dictionary = @import("../../Dictionary.zig");
 
 const REGISTER_COUNT = 16;
 const VECTOR_COUNT = 32;
@@ -248,7 +248,7 @@ pub fn scanCode(allocator: std.mem.Allocator, code: []const u8, code_address: u6
 
 test "elf_assembled_strings: reconstructs scalar and RIP-relative SIMD buffers" {
     const allocator = std.testing.allocator;
-    var dictionary = try @import("../load_csv_dictionary.zig").loadFromBytes(
+    var dictionary = try @import("../../load_csv_dictionary.zig").loadFromBytes(
         allocator,
         "Other skills,translation\nYou are terrified.,translation\n",
         .context_free,
@@ -270,7 +270,7 @@ test "elf_assembled_strings: reconstructs scalar and RIP-relative SIMD buffers" 
 
 test "elf_assembled_strings: does not join writes across jumps or base changes" {
     const allocator = std.testing.allocator;
-    var dictionary = try @import("../load_csv_dictionary.zig").loadFromBytes(allocator, "ABC,translation\n", .context_free);
+    var dictionary = try @import("../../load_csv_dictionary.zig").loadFromBytes(allocator, "ABC,translation\n", .context_free);
     defer dictionary.deinit();
     var matches: std.ArrayList(Match) = .empty;
     defer matches.deinit(allocator);

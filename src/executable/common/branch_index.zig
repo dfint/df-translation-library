@@ -1,7 +1,7 @@
 //! Indexes direct x86 branches for executable patch validation.
 
 const std = @import("std");
-const decoder = @import("x86_decoder.zig");
+const decoder = @import("../x86/x86_decoder.zig");
 
 /// Collects direct branches from a single executable section.
 pub fn scan(allocator: std.mem.Allocator, branches: *std.ArrayList(DirectBranch), code: []const u8, address: u64) !void {

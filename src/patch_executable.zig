@@ -1,31 +1,32 @@
 //! In-place localization of null-delimited literals in ELF64 and PE32+ files.
 
-const BranchIndex = @import("executable/branch_index.zig").BranchIndex;
+const branch_index = @import("executable/common/branch_index.zig");
+const BranchIndex = branch_index.BranchIndex;
 const std = @import("std");
 const Dictionary = @import("Dictionary.zig");
 const load_csv_dictionary = @import("load_csv_dictionary.zig");
 
-const elf = @import("executable/elf.zig");
-const pe = @import("executable/pe.zig");
-const pe_inline = @import("executable/pe_inline_copy.zig");
-const pe_menu = @import("executable/pe_menu_copy.zig");
-const pe_append = @import("executable/pe_append_copy.zig");
-const switch_length = @import("executable/pe_switch_length.zig");
-const pe_pair = @import("executable/pe_paired_length.zig");
-const relocation = @import("executable/relocation_patch.zig");
+const elf = @import("executable/elf/elf.zig");
+const pe = @import("executable/pe/pe.zig");
+const pe_inline = @import("executable/pe/pe_inline_copy.zig");
+const pe_menu = @import("executable/pe/pe_menu_copy.zig");
+const pe_append = @import("executable/pe/pe_append_copy.zig");
+const switch_length = @import("executable/pe/pe_switch_length.zig");
+const pe_pair = @import("executable/pe/pe_paired_length.zig");
+const relocation = @import("executable/common/relocation_patch.zig");
 pub const assessPeReference = relocation.assessPeReference;
-const checked_append = @import("executable/elf_checked_append.zig");
-const inline_copy = @import("executable/elf_inline_copy.zig");
-const allocated_copy = @import("executable/elf_allocated_copy.zig");
-const mutation_copy = @import("executable/elf_branch_mutation.zig");
-const elf_relocation = @import("executable/elf_relocation_patch.zig");
-const trace_intersections = @import("executable/trace_intersections.zig");
-const format = @import("executable/format.zig");
-pub const padding_patch = @import("executable/padding_patch.zig");
-const pe_spec = @import("executable/pe_constants.zig");
+const checked_append = @import("executable/elf/elf_checked_append.zig");
+const inline_copy = @import("executable/elf/elf_inline_copy.zig");
+const allocated_copy = @import("executable/elf/elf_allocated_copy.zig");
+const mutation_copy = @import("executable/elf/elf_branch_mutation.zig");
+const elf_relocation = @import("executable/elf/elf_relocation_patch.zig");
+const trace_intersections = @import("executable/common/trace_intersections.zig");
+const executable_layout = @import("executable/common/executable_layout.zig");
+pub const padding_patch = @import("executable/common/padding_patch.zig");
+const pe_spec = @import("executable/pe/pe_constants.zig");
 
 /// Locates the string section from the format headers.
-fn stringSection(bytes: []const u8) format.FormatError!format.Section {
+fn stringSection(bytes: []const u8) executable_layout.FormatError!executable_layout.Section {
     if (std.mem.startsWith(u8, bytes, std.elf.MAGIC)) return elf.stringSection(bytes);
     if (std.mem.startsWith(u8, bytes, pe_spec.DOS_MAGIC)) return pe.stringSection(bytes);
     return error.UnsupportedExecutable;
@@ -174,7 +175,7 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
 }
 
 /// Looks up translations for verified literals assembled in ELF instructions.
-fn planInlineCopies(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: format.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
+fn planInlineCopies(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: executable_layout.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
     const candidates = try inline_copy.find(allocator, branches, executable, section);
     defer allocator.free(candidates);
     for (candidates) |candidate| {
@@ -185,7 +186,7 @@ fn planInlineCopies(allocator: std.mem.Allocator, branches: *BranchIndex, execut
 }
 
 /// Looks up short translations for verified heap-backed ELF string objects.
-fn planAllocatedCopies(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: format.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
+fn planAllocatedCopies(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: executable_layout.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
     const candidates = try allocated_copy.find(allocator, branches, executable, section, dictionary);
     defer allocator.free(candidates);
     for (candidates) |candidate| {
@@ -206,7 +207,7 @@ fn planPeInlineCopies(allocator: std.mem.Allocator, branches: *BranchIndex, exec
 }
 
 /// Looks up translations for verified copies into the PE menu scratch buffer.
-fn planPeMenuCopies(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: format.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
+fn planPeMenuCopies(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: executable_layout.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
     const candidates = try pe_menu.find(allocator, branches, executable, section);
     defer allocator.free(candidates);
     for (candidates) |candidate| {
@@ -258,13 +259,13 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) Stat
 const ShorteningEdit = struct { fields: padding_patch.RelocationLengths, length: u32 };
 
 /// Plans code and data edits against the original bytes before any writes.
-fn planEdits(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: format.Section, entries: *Entries, dictionary: *const Dictionary, relocation_plan: ?*relocation.Plan, timings: ?*Timings, short_edits: *std.ArrayList(ShorteningEdit)) !usize {
+fn planEdits(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: executable_layout.Section, entries: *Entries, dictionary: *const Dictionary, relocation_plan: ?*relocation.Plan, timings: ?*Timings, short_edits: *std.ArrayList(ShorteningEdit)) !usize {
     const data = executable[section.offset..][0..section.size];
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     const needs_resize = relocation_plan != null or hasResizeCandidates(data, entries);
     if (relocation_plan == null and (entries.count() == 0 or (is_elf and !needs_resize))) return 0;
     var started = timestamp(timings);
-    var direct_branches: std.ArrayList(@import("executable/branch_index.zig").DirectBranch) = .empty;
+    var direct_branches: std.ArrayList(branch_index.DirectBranch) = .empty;
     defer direct_branches.deinit(allocator);
     const refs = try padding_patch.collectReferencesAndBranches(allocator, executable, section, is_elf, if (relocation_plan != null) &direct_branches else null);
     defer allocator.free(refs);
@@ -341,7 +342,7 @@ fn planEdits(allocator: std.mem.Allocator, branches: *BranchIndex, executable: [
 }
 
 /// Relocates longer literals in verified RBX-length switch arms.
-fn planSwitchArms(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: format.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, entries: *Entries, plan: *relocation.Plan) !void {
+fn planSwitchArms(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: executable_layout.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, entries: *Entries, plan: *relocation.Plan) !void {
     var candidates: std.ArrayList(switch_length.Candidate) = .empty;
     defer candidates.deinit(allocator);
     var iterator = entries.iterator();
@@ -371,7 +372,7 @@ fn planSwitchArms(allocator: std.mem.Allocator, branches: *BranchIndex, executab
 }
 
 /// Finds both alternatives and commits their length and pointer changes together.
-fn planPePairs(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: format.Section, refs: []const padding_patch.Reference, entries: *Entries, plan: *relocation.Plan) !void {
+fn planPePairs(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: executable_layout.Section, refs: []const padding_patch.Reference, entries: *Entries, plan: *relocation.Plan) !void {
     const data = executable[section.offset..][0..section.size];
     var candidates: std.ArrayList(pe_pair.Candidate) = .empty;
     defer candidates.deinit(allocator);
@@ -414,7 +415,7 @@ fn uniqueReference(refs: []const padding_patch.Reference, address: u64, length: 
 }
 
 /// Plans verified appends where both the inline copy and _M_mutate use the same literal.
-fn planBranchMutations(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: format.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, entries: *Entries, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
+fn planBranchMutations(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: executable_layout.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, entries: *Entries, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
     var candidates: std.ArrayList(mutation_copy.Candidate) = .empty;
     defer candidates.deinit(allocator);
     var iterator = entries.iterator();
@@ -443,7 +444,7 @@ fn planBranchMutations(allocator: std.mem.Allocator, branches: *BranchIndex, exe
 }
 
 /// Protects full literals even when a table points at one of their interior bytes.
-fn markTableEntries(section: format.Section, refs: []const padding_patch.Reference, entries: *Entries) void {
+fn markTableEntries(section: executable_layout.Section, refs: []const padding_patch.Reference, entries: *Entries) void {
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
@@ -520,7 +521,7 @@ fn compareTarget(address: u64, ref: padding_patch.Reference) std.math.Order {
 }
 
 /// Plans verified references to shared literals and their suffixes.
-fn planSuffixes(executable: []const u8, section: format.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, shared: *const std.AutoHashMap(u64, void), dictionary: *const Dictionary, plan: *relocation.Plan, imports: CStringImports, entries: *const Entries) !usize {
+fn planSuffixes(executable: []const u8, section: executable_layout.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, shared: *const std.AutoHashMap(u64, void), dictionary: *const Dictionary, plan: *relocation.Plan, imports: CStringImports, entries: *const Entries) !usize {
     const data = executable[section.offset..][0..section.size];
     var literals = std.mem.splitScalar(u8, data, 0);
     var offset: usize = 0;
@@ -585,7 +586,7 @@ fn hasResizeCandidates(data: []const u8, entries: *const Entries) bool {
 fn collectPaddingTraces(
     allocator: std.mem.Allocator,
     executable: []const u8,
-    section: format.Section,
+    section: executable_layout.Section,
     is_elf: bool,
     refs: []const padding_patch.Reference,
     index: *trace_intersections.Index,
@@ -629,7 +630,7 @@ test "patch_executable: patches unique literals in a moved section without chang
     const csv = "Hello,\x91\x92\r\nGame,Play\r\nNo,Long\r\nDup,OK\r\nempty,\r\nSuffix,Text";
     for ([_]usize{ 256, 289 }) |offset| {
         var bytes: [384]u8 = undefined;
-        @import("executable/pe_fixture.zig").build(&bytes, @intCast(offset), originals);
+        @import("executable/pe/pe_fixture.zig").build(&bytes, @intCast(offset), originals);
         const before = bytes;
         const stats = try patch(std.testing.allocator, &bytes, csv);
         try std.testing.expectEqualDeep(Stats{ .patched = 2, .shortened_with_spaces = 1, .too_long = 1, .ambiguous = 1 }, stats);
@@ -643,14 +644,14 @@ test "patch_executable: patches unique literals in a moved section without chang
 
 test "patch_executable: rejects a truncated string section before altering the image" {
     var bytes: [264]u8 = undefined;
-    @import("executable/pe_fixture.zig").build(&bytes, 256, "Hello\x00");
+    @import("executable/pe/pe_fixture.zig").build(&bytes, 256, "Hello\x00");
     const before = bytes;
     try std.testing.expectError(error.InvalidExecutable, patch(std.testing.allocator, bytes[0..260], "Hello,Hi"));
     try std.testing.expectEqualSlices(u8, &before, &bytes);
 }
 
 test "patch_executable: finds an unaligned ELF literal using the section name table" {
-    const fixture = @import("executable/elf_fixture.zig");
+    const fixture = @import("executable/elf/elf_fixture.zig");
     const offset = 288;
     const strings = "\x00Hello\x00Game\x00";
     var bytes: [336]u8 = undefined;
@@ -675,7 +676,7 @@ test "patch_executable: applies both replacement types within their planned byte
 
 test "patch_executable: protects every PE table target while translating an isolated pointer target" {
     var bytes: [768]u8 = undefined;
-    try @import("executable/pe_fixture.zig").buildPointerTable(&bytes);
+    try @import("executable/pe/pe_fixture.zig").buildPointerTable(&bytes);
 
     const stats = try patch(std.testing.allocator, &bytes, "One,Uno\nTwo,Dos\nThree,Third\nFour,Cinq");
     try std.testing.expectEqualDeep(Stats{ .patched = 1, .pointer_table = 3 }, stats);

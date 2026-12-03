@@ -1,13 +1,13 @@
 //! Recognizes short translations of GCC heap-backed std::string assembly.
 
-const x86_constants = @import("x86_constants.zig");
-const BranchIndex = @import("branch_index.zig").BranchIndex;
+const x86_constants = @import("../x86/x86_constants.zig");
+const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
 const elf = @import("elf.zig");
-const decoder = @import("x86_decoder.zig");
+const decoder = @import("../x86/x86_decoder.zig");
 const assembled = @import("elf_assembled_strings.zig");
-const Dictionary = @import("../Dictionary.zig");
-const format = @import("format.zig");
+const Dictionary = @import("../../Dictionary.zig");
+const executable_layout = @import("../common/executable_layout.zig");
 
 pub const PAYLOAD_SIZE = 16;
 const MAX_BODY_SIZE = 192;
@@ -150,7 +150,7 @@ const REP_LENGTH_OFFSET = REP_LENGTH_STORE_OFFSET + STORE_OBJECT_LENGTH_PREFIX.l
 const PARAGRAPH_CALL_OFFSET = REP_LENGTH_OFFSET + FIELD_SIZE;
 
 /// Matches a heap string fully copied by REP MOVSB or REP MOVSD before add_paragraph.
-fn matchRepCopy(body: []const u8, address: u64, file_offset: usize, length: u32, literals: []const u8, strings: format.Section) ?Candidate {
+fn matchRepCopy(body: []const u8, address: u64, file_offset: usize, length: u32, literals: []const u8, strings: executable_layout.Section) ?Candidate {
     if (body.len < PARAGRAPH_CALL_OFFSET + CALL_SIZE or length > 127 or
         body[REP_COUNT_LOAD_OFFSET] != MOV_ECX_IMM32_OPCODE or
         body[PARAGRAPH_FLAGS_LOAD_OFFSET] != MOV_EDX_IMM32_OPCODE or
@@ -186,7 +186,7 @@ fn matchRepCopy(body: []const u8, address: u64, file_offset: usize, length: u32,
 }
 
 /// Finds verified heap-backed constructions containing a dictionary original.
-pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, strings: format.Section, dictionary: *const Dictionary) ![]Candidate {
+pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, strings: executable_layout.Section, dictionary: *const Dictionary) ![]Candidate {
     const new_slot = (try elf.findImportSlot(executable, "_Znwm")) orelse return allocator.alloc(Candidate, 0);
     const code_section = (try elf.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
     var slots: [consumers.len]?u64 = undefined;
@@ -278,7 +278,7 @@ pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32) !
 }
 
 /// Copies a longer translation after the original stores and before setting the string length.
-pub fn writeStub(executable: []u8, candidate: Candidate, target: u64, length: u32, stub: format.Section) !void {
+pub fn writeStub(executable: []u8, candidate: Candidate, target: u64, length: u32, stub: executable_layout.Section) !void {
     const capacity_size = STORE_OBJECT_CAPACITY_PREFIX.len + FIELD_SIZE;
     const length_size = STORE_OBJECT_LENGTH_PREFIX.len + FIELD_SIZE;
     const offset = candidate.length_file_offset - STORE_OBJECT_LENGTH_PREFIX.len - capacity_size;
@@ -373,7 +373,7 @@ test "elf_allocated_copy: stub preserves capacity and bounds its final overlappi
         .length_file_offset = original.len - FIELD_SIZE,
         .original = "You are terrified.",
     };
-    const stub: format.Section = .{ .offset = original.len, .address = 0x2000, .size = code_size };
+    const stub: executable_layout.Section = .{ .offset = original.len, .address = 0x2000, .size = code_size };
     const target = 0x3000;
     try writeStub(&bytes, candidate, target, length, stub);
 
@@ -403,7 +403,7 @@ test "elf_allocated_copy: rep copy grows allocation and copies the terminator" {
         "\x48\x89\xee\x48\x8d\x3d\x00\x00\x00\x00" ++
         "\x48\xc7\x44\x24\x10\x1c\x00\x00\x00\x48\xc7\x44\x24\x08\x1c\x00\x00\x00\xe8\x00\x00\x00\x00").*;
     const original = "Cancel this scheduled order.";
-    const strings: format.Section = .{ .offset = 0, .address = 0x2000, .size = original.len + 1 };
+    const strings: executable_layout.Section = .{ .offset = 0, .address = 0x2000, .size = original.len + 1 };
     const candidate = matchRepCopy(&body, 0x1000, 0, original.len, original ++ "\x00", strings).?;
     body[15] = 6;
     try std.testing.expect(matchRepCopy(&body, 0x1000, 0, original.len, original ++ "\x00", strings) == null);

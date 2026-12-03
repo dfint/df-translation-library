@@ -1,11 +1,11 @@
 //! Recognizes ELF string consumers and their length fields.
 
-const x86_constants = @import("x86_constants.zig");
+const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
-const decoder = @import("x86_decoder.zig");
+const decoder = @import("../x86/x86_decoder.zig");
 const elf = @import("elf.zig");
-const padding = @import("padding_patch.zig");
-const intersections = @import("trace_intersections.zig");
+const padding = @import("../common/padding_patch.zig");
+const intersections = @import("../common/trace_intersections.zig");
 
 const LEA_RDI_RSP_DISP32_PREFIX = "\x48\x8d\xbc\x24";
 const MUTATION_ARGUMENT_SETUP_PREFIX = "\x31\xd2\x31\xf6" ++ x86_constants.LEA_RCX_RIP_PREFIX;
@@ -169,7 +169,7 @@ test "elf_relocation_patch: recognizes C-string append independently of call dis
 }
 
 test "elf_relocation_patch: shortens C strings only when all references use the full literal" {
-    const patcher = @import("../patch_executable.zig");
+    const patcher = @import("../../patch_executable.zig");
     for ([_]bool{ false, true }) |tail_jump| {
         for ([_]bool{ false, true }) |interior| {
             var bytes: [768]u8 = undefined;
@@ -207,7 +207,7 @@ test "elf_relocation_patch: stack mutation requires matching size and terminator
 }
 
 test "elf_relocation_patch: shortens the literal and finalizes its stack mutation" {
-    const patcher = @import("../patch_executable.zig");
+    const patcher = @import("../../patch_executable.zig");
     var bytes: [768]u8 = undefined;
     try @import("elf_fixture.zig").buildStackMutation(&bytes, padding.ELF_CONSUMER);
     const stats = try patcher.patch(std.testing.allocator, &bytes, "Hello,Hi");
@@ -250,7 +250,7 @@ test "elf_relocation_patch: compact append must call the strlen import" {
 }
 
 test "elf_relocation_patch: only a confirmed C-string reference redirects a suffix" {
-    const relocation = @import("relocation_patch.zig");
+    const relocation = @import("../common/relocation_patch.zig");
     const allocator = std.testing.allocator;
     const body = append_prefix ++ "\x12\x34\x56\x78" ++ append_after_strlen;
     var bytes: [768]u8 = undefined;

@@ -1,6 +1,6 @@
 //! Recognizes the GCC stack-string construction observed in DF 53.17.
 
-const x86_constants = @import("x86_constants.zig");
+const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
 
 pub const Fragment = struct {
