@@ -76,6 +76,11 @@ pub const CrossReference = struct {
 /// The range excludes the terminator. A linear sweep does not establish control flow.
 /// The caller owns the returned slice.
 pub fn findCrossReferences(allocator: std.mem.Allocator, bytes: []const u8, string_address: u64, string_size: u64) ![]CrossReference {
+    return findCrossReferencesAndBranches(allocator, bytes, string_address, string_size, null);
+}
+
+/// Collects string references and optionally records direct branches from the same sweep.
+pub fn findCrossReferencesAndBranches(allocator: std.mem.Allocator, bytes: []const u8, string_address: u64, string_size: u64, branches: ?*std.ArrayList(branch_index.DirectBranch)) ![]CrossReference {
     const image = try readImage(bytes);
     var refs: std.ArrayList(CrossReference) = .empty;
     defer refs.deinit(allocator);
@@ -93,6 +98,9 @@ pub fn findCrossReferences(allocator: std.mem.Allocator, bytes: []const u8, stri
                 continue;
             };
             defer offset += instruction.length;
+            if (branches) |edges| {
+                if (instruction.branch_target) |target| try edges.append(allocator, .{ .source = address, .target = target });
+            }
             const target = instruction.rip_relative_address orelse continue;
             if (target < string_address or target - string_address >= string_size) continue;
             try refs.append(allocator, .{

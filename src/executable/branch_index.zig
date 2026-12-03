@@ -47,9 +47,15 @@ pub const BranchIndex = struct {
         var branches: std.ArrayList(DirectBranch) = .empty;
         defer branches.deinit(allocator);
         try self.collect(allocator, bytes, &branches);
+        try self.adopt(allocator, &branches);
+        return self.branches.?;
+    }
+
+    /// Takes ownership of branches collected by the reference scan.
+    pub fn adopt(self: *BranchIndex, allocator: std.mem.Allocator, branches: *std.ArrayList(DirectBranch)) !void {
+        std.debug.assert(self.branches == null);
         std.mem.sort(DirectBranch, branches.items, {}, DirectBranch.lessThan);
         self.branches = try branches.toOwnedSlice(allocator);
-        return self.branches.?;
     }
 
     /// Marks inline patches with conflicting direct entries.

@@ -84,6 +84,7 @@ const ReferenceSearch = struct {
     string_rva: u32,
     string_size: u32,
     references: std.ArrayList(CrossReference) = .empty,
+    branches: ?*std.ArrayList(branch_index.DirectBranch) = null,
     branch_targets: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     /// Records a source if its target falls inside the requested byte range.
@@ -121,10 +122,15 @@ const ReferenceSearch = struct {
 /// DIR64 hits include table entries and describe pointers without classifying them.
 /// The caller owns the returned slice.
 pub fn findCrossReferences(allocator: std.mem.Allocator, bytes: []const u8, string_rva: u32, string_size: u32) ![]CrossReference {
+    return findCrossReferencesAndBranches(allocator, bytes, string_rva, string_size, null);
+}
+
+/// Collects string references and optionally records direct branches from the same sweep.
+pub fn findCrossReferencesAndBranches(allocator: std.mem.Allocator, bytes: []const u8, string_rva: u32, string_size: u32, branches: ?*std.ArrayList(branch_index.DirectBranch)) ![]CrossReference {
     const image = try readImage(bytes);
     if (string_size == 0) return allocator.alloc(CrossReference, 0);
     _ = try rvaToOffset(image, string_rva, string_size);
-    var search: ReferenceSearch = .{ .allocator = allocator, .image_base = image.optional.image_base, .string_rva = string_rva, .string_size = string_size };
+    var search: ReferenceSearch = .{ .allocator = allocator, .image_base = image.optional.image_base, .string_rva = string_rva, .string_size = string_size, .branches = branches };
     defer search.references.deinit(allocator);
     defer search.branch_targets.deinit(allocator);
 
@@ -179,6 +185,7 @@ fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: 
             offset += instruction.length;
         }
         if (instruction.branch_target) |target| {
+            if (search.branches) |edges| try edges.append(search.allocator, .{ .source = source, .target = target -% search.image_base });
             if (target >= search.image_base) {
                 if (std.math.cast(u32, target - search.image_base)) |rva| try search.branch_targets.put(search.allocator, rva, {});
             }

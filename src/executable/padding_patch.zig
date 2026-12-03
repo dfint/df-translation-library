@@ -1,6 +1,7 @@
 //! In-place resizing for recognized x86-64 string consumers.
 
 const x86_constants = @import("x86_constants.zig");
+const BranchIndex = @import("branch_index.zig");
 const std = @import("std");
 const decoder = @import("x86_decoder.zig");
 const elf = @import("elf.zig");
@@ -28,10 +29,15 @@ pub const Reference = struct {
 
 /// Collects and orders references for the entire string section in one scan.
 pub fn collectReferences(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, is_elf: bool) ![]Reference {
+    return collectReferencesAndBranches(allocator, executable, section, is_elf, null);
+}
+
+/// Collects direct branches alongside string references for executable patching.
+pub fn collectReferencesAndBranches(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, is_elf: bool, branches: ?*std.ArrayList(BranchIndex.DirectBranch)) ![]Reference {
     var refs: std.ArrayList(Reference) = .empty;
     errdefer refs.deinit(allocator);
     if (is_elf) {
-        const found = try elf.findCrossReferences(allocator, executable, section.address, section.size);
+        const found = try elf.findCrossReferencesAndBranches(allocator, executable, section.address, section.size, branches);
         defer allocator.free(found);
         for (found) |ref| try refs.append(allocator, .{
             .kind = .rip_relative,
@@ -42,7 +48,7 @@ pub fn collectReferences(allocator: std.mem.Allocator, executable: []const u8, s
             .code_remaining = ref.code_bytes_remaining,
         });
     } else {
-        const found = try pe.findCrossReferences(allocator, executable, @intCast(section.address), @intCast(section.size));
+        const found = try pe.findCrossReferencesAndBranches(allocator, executable, @intCast(section.address), @intCast(section.size), branches);
         defer allocator.free(found);
         for (found) |ref| try refs.append(allocator, .{
             .kind = if (ref.kind == .dir64) .dir64 else .rip_relative,

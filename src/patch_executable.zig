@@ -134,7 +134,6 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
     const relocation_plan = if (allow_relocation and (is_elf or plan.pe_layout != null)) &plan else null;
     var branches: BranchIndex = .{ .collect = if (is_elf) elf.collectBranches else pe.collectBranches };
     defer branches.deinit(allocator);
-    if (is_elf and allow_relocation) try checked_append.plan(allocator, &branches, executable, section, &dictionary, &plan);
     var short_edits: std.ArrayList(ShorteningEdit) = .empty;
     defer short_edits.deinit(allocator);
     const suffix_count = try planEdits(allocator, &branches, executable, section, &entries, &dictionary, relocation_plan, timings, &short_edits);
@@ -265,11 +264,17 @@ fn planEdits(allocator: std.mem.Allocator, branches: *BranchIndex, executable: [
     const needs_resize = relocation_plan != null or hasResizeCandidates(data, entries);
     if (relocation_plan == null and (entries.count() == 0 or (is_elf and !needs_resize))) return 0;
     var started = timestamp(timings);
-    const refs = try padding_patch.collectReferences(allocator, executable, section, is_elf);
+    var direct_branches: std.ArrayList(@import("executable/branch_index.zig").DirectBranch) = .empty;
+    defer direct_branches.deinit(allocator);
+    const refs = try padding_patch.collectReferencesAndBranches(allocator, executable, section, is_elf, if (relocation_plan != null) &direct_branches else null);
     defer allocator.free(refs);
     if (timings) |profile| profile.references = started.durationTo(timestamp(timings));
     if (!is_elf) markTableEntries(section, refs, entries);
     if (!needs_resize) return 0;
+    if (relocation_plan) |plan| {
+        if (section.size != 0 or is_elf) try branches.adopt(allocator, &direct_branches);
+        if (is_elf) try checked_append.plan(allocator, branches, executable, section, dictionary, plan);
+    }
     var index: trace_intersections.Index = .{};
     defer index.deinit(allocator);
     started = timestamp(timings);
