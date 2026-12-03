@@ -100,12 +100,18 @@ const wide_append_suffix = "\x48\x8b\x53\x08\x49\x89\xc4\x48\xb8\xff\xff\xff\xff
 const compact_assign_prefix = "\x41\x56\x41\x55\x41\x54\x49\x89\xf4\x55\x53\x48\x89\xfb\x48\x89\xf7";
 const compact_assign_suffix = "\x48\x8b\x3b\x4c\x8b\x6b\x08\x48\x89\xc5\x48\x8d\x43\x10\x48\x39\xc7";
 
+// Preserves the prefix in R14 and combines its measured length with the suffix length.
+const concat_prefix = "\x41\x57\x41\x56\x49\x89\xf6\x41\x55\x41\x54\x49\x89\xfc\x48\x89\xf7\x55\x49\x8d\x6c\x24\x10\x53\x48\x89\xd3\x48\x83\xec\x18";
+const concat_after_strlen = "\x41\xc6\x44\x24\x10\x00\x49\xc7\x44\x24\x08\x00\x00\x00\x00" ++
+    "\x4c\x8b\x7b\x08\x49\x89\xc5\x49\x89\x2c\x24\x49\x01\xc7\x49\x83\xff\x0f" ++ x86_constants.JA_REL32_PREFIX;
+
 /// Checks that a known string routine measures the literal with imported strlen.
 fn measuresCString(executable: []const u8, address: u64, body: []const u8, slot: u64) !bool {
     const patterns = .{
         .{ compact_append_prefix, compact_append_suffix },
         .{ wide_append_prefix, wide_append_suffix },
         .{ compact_assign_prefix, compact_assign_suffix },
+        .{ concat_prefix, concat_after_strlen },
     };
     const endbr = x86_constants.ENDBR64;
     const start: usize = if (std.mem.startsWith(u8, body, endbr)) endbr.len else 0;
@@ -220,35 +226,37 @@ test "elf_relocation_patch: shortens the literal and finalizes its stack mutatio
     try std.testing.expectEqual(@as(u8, 2), bytes[599]);
 }
 
-test "elf_relocation_patch: compact append must call the strlen import" {
+test "elf_relocation_patch: compact append and concat must call the strlen import" {
     const elf_fixture = @import("elf_fixture.zig");
-    const body = compact_append_prefix ++ "\xe8\x00\x00\x00\x00" ++ compact_append_suffix;
-    var bytes: [768]u8 = undefined;
-    try elf_fixture.buildCStringCandidate(&bytes, body, false, false);
+    inline for (.{ .{ compact_append_prefix, compact_append_suffix }, .{ concat_prefix, concat_after_strlen } }) |pattern| {
+        const body = pattern[0] ++ "\xe8\x00\x00\x00\x00" ++ pattern[1];
+        var bytes: [768]u8 = undefined;
+        try elf_fixture.buildCStringCandidate(&bytes, body, false, false);
 
-    // The wrapper's call lands after the suffix, at a synthetic PLT thunk.
-    const body_offset = 564;
-    const body_address = 0x1014;
-    const thunk_offset = body_offset + body.len;
-    const thunk_address = body_address + body.len;
-    const strlen_slot = 0x3000;
-    std.mem.writeInt(i32, bytes[body_offset + compact_append_prefix.len + 1 ..][0..4], compact_append_suffix.len, .little);
-    @memcpy(bytes[thunk_offset..][0..2], x86_constants.JMP_INDIRECT_RIP_PREFIX);
-    std.mem.writeInt(i32, bytes[thunk_offset + 2 ..][0..4], strlen_slot - (thunk_address + 6), .little);
+        // The wrapper's call lands after the suffix, at a synthetic PLT thunk.
+        const body_offset = 564;
+        const body_address = 0x1014;
+        const thunk_offset = body_offset + body.len;
+        const thunk_address = body_address + body.len;
+        const strlen_slot = 0x3000;
+        std.mem.writeInt(i32, bytes[body_offset + pattern[0].len + 1 ..][0..4], pattern[1].len, .little);
+        @memcpy(bytes[thunk_offset..][0..2], x86_constants.JMP_INDIRECT_RIP_PREFIX);
+        std.mem.writeInt(i32, bytes[thunk_offset + 2 ..][0..4], strlen_slot - (thunk_address + 6), .little);
 
-    const ref: padding.Reference = .{
-        .kind = .rip_relative,
-        .source = 0x1000,
-        .file_offset = 544,
-        .target = 0x2000,
-        .instruction_length = 7,
-        .code_remaining = 80,
-    };
-    try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot }));
-    try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot + 8 }));
-    const index = intersections.Index{};
-    try std.testing.expect(try relocationLengths(&bytes, ref, &index, ref.target, 5, 10, false, .{ .strlen = strlen_slot }) != null);
-    try std.testing.expect(try relocationLengths(&bytes, ref, &index, ref.target, 5, 10, false, .{ .strlen = strlen_slot + 8 }) == null);
+        const ref: padding.Reference = .{
+            .kind = .rip_relative,
+            .source = 0x1000,
+            .file_offset = 544,
+            .target = 0x2000,
+            .instruction_length = 7,
+            .code_remaining = 80,
+        };
+        try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot }));
+        try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot + 8 }));
+        const index = intersections.Index{};
+        try std.testing.expect(try relocationLengths(&bytes, ref, &index, ref.target, 5, 10, false, .{ .strlen = strlen_slot }) != null);
+        try std.testing.expect(try relocationLengths(&bytes, ref, &index, ref.target, 5, 10, false, .{ .strlen = strlen_slot + 8 }) == null);
+    }
 }
 
 test "elf_relocation_patch: only a confirmed C-string reference redirects a suffix" {
