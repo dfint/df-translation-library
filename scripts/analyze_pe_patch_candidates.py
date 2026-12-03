@@ -10,6 +10,8 @@ import struct
 
 POINTER_SIZE = 8
 RIP_LEA_SIZE = 7
+MOV_R8D_PREFIX = b"\x41\xb8"
+MOV_R8D_SIZE = 6
 REGISTERS = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
              "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
 
@@ -91,6 +93,20 @@ def trace_target(image, ref, trace):
     return hex(endpoint + 5 + struct.unpack_from("<i", image, offset + 1)[0])
 
 
+def adjacent_r8d(image, ref, original_length):
+    """Find adjacent mov r8d immediates matching the original byte length."""
+    offset = ref["source_file_offset"]
+    if reference_shape(image, ref) != "lea rdx":
+        return ()
+    sites = (("before_lea", offset - MOV_R8D_SIZE), ("after_lea", offset + RIP_LEA_SIZE))
+    return tuple(
+        position for position, start in sites
+        if 0 <= start <= len(image) - MOV_R8D_SIZE
+        and image[start:start + len(MOV_R8D_PREFIX)] == MOV_R8D_PREFIX
+        and struct.unpack_from("<I", image, start + len(MOV_R8D_PREFIX))[0] == original_length
+    )
+
+
 def group_growth(image, literals, references, traces, lengths):
     """Group unmatched growth sites by pointer register, endpoint and length encoding."""
     counts = Counter()
@@ -107,13 +123,14 @@ def group_growth(image, literals, references, traces, lengths):
                 continue
             source = ref["source_address"]
             shape = reference_shape(image, ref)
+            adjacent = adjacent_r8d(image, ref, literal["original_bytes"])
             for trace in traces[address, source] or [{"end": "no_trace"}]:
                 shapes = set()
                 for instruction, byte_offset, bit_size in lengths[address, source, trace.get("path")]:
                     offset = ref["source_file_offset"] + instruction - source
                     if 0 <= offset <= len(image) - byte_offset:
                         shapes.add(f"{image[offset:offset + byte_offset].hex()}:{bit_size}")
-                key = initial, status, shape, trace["end"], trace_target(image, ref, trace), tuple(sorted(shapes))
+                key = initial, status, shape, trace["end"], trace_target(image, ref, trace), tuple(sorted(shapes)), adjacent
                 if address in groups[key]:
                     continue
                 groups[key].add(address)
@@ -121,10 +138,11 @@ def group_growth(image, literals, references, traces, lengths):
                     examples[key].append({"text": literal["text"], "source": hex(source)})
     rows = []
     for key, addresses in sorted(groups.items(), key=lambda item: -len(item[1])):
-        initial, status, shape, ending, target, operands = key
+        initial, status, shape, ending, target, operands, adjacent = key
         rows.append({
             "initial_status": initial, "status": status, "reference_shape": shape,
             "trace_end": ending, "target_rva": target, "length_candidate_encodings": operands,
+            "adjacent_r8d_loads": adjacent,
             "distinct_literals": len(addresses), "examples": examples[key],
         })
     return dict(counts), rows

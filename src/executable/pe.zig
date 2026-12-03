@@ -59,6 +59,9 @@ pub fn stringSection(bytes: []const u8) format.FormatError!format.Section {
     return found orelse error.MissingStringSection;
 }
 
+pub const R8D_LOAD_PREFIX = "\x41\xb8";
+pub const R8D_LOAD_SIZE = 6;
+
 pub const CrossReference = struct {
     kind: enum { rip_relative, dir64 },
     source_rva: u32,
@@ -67,6 +70,7 @@ pub const CrossReference = struct {
     target_rva: u32,
     offset_in_string: u32,
     instruction_length: ?u8 = null,
+    preceding_r8d_load: bool = false,
 };
 
 const ReferenceSearch = struct {
@@ -75,6 +79,7 @@ const ReferenceSearch = struct {
     string_rva: u32,
     string_size: u32,
     references: std.ArrayList(CrossReference) = .empty,
+    branch_targets: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     /// Records a source if its target falls inside the requested byte range.
     fn record(search: *ReferenceSearch, reference: CrossReference) !void {
@@ -98,12 +103,16 @@ pub fn findCrossReferences(allocator: std.mem.Allocator, bytes: []const u8, stri
     _ = try rvaToOffset(image, string_rva, string_size);
     var search: ReferenceSearch = .{ .allocator = allocator, .image_base = image.optional.image_base, .string_rva = string_rva, .string_size = string_size };
     defer search.references.deinit(allocator);
+    defer search.branch_targets.deinit(allocator);
 
     const stride = @sizeOf(coff.SectionHeader);
     for (0..image.sections.len / stride) |index| {
         const entry = try format.read(coff.SectionHeader, image.sections, index * stride);
         if (entry.flags.MEM_EXECUTE and entry.size_of_raw_data != 0)
             try scanInstructions(&search, entry, bytes);
+    }
+    for (search.references.items) |*ref| {
+        if (ref.preceding_r8d_load and search.branch_targets.contains(ref.source_rva)) ref.preceding_r8d_load = false;
     }
     try scanRelocations(&search, image, bytes);
     return search.references.toOwnedSlice(allocator);
@@ -127,14 +136,24 @@ fn rvaToOffset(image: Image, rva: u32, size: u32) format.FormatError!u64 {
 fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: []const u8) !void {
     const code = try format.region(bytes, entry.pointer_to_raw_data, @min(entry.virtual_size, entry.size_of_raw_data));
     var offset: usize = 0;
+    var preceding_r8d_load = false;
     while (offset < code.len) {
         const source = std.math.cast(u32, @as(u64, entry.virtual_address) + offset) orelse return error.InvalidExecutable;
         const address = std.math.add(u64, search.image_base, source) catch return error.InvalidExecutable;
         const instruction = decoder.decode(code[offset..], address) catch {
             offset += 1;
+            preceding_r8d_load = false;
             continue;
         };
-        defer offset += instruction.length;
+        defer {
+            preceding_r8d_load = instruction.length == R8D_LOAD_SIZE and std.mem.startsWith(u8, code[offset..], R8D_LOAD_PREFIX);
+            offset += instruction.length;
+        }
+        if (instruction.branch_target) |target| {
+            if (target >= search.image_base) {
+                if (std.math.cast(u32, target - search.image_base)) |rva| try search.branch_targets.put(search.allocator, rva, {});
+            }
+        }
         const target = instruction.rip_relative_address orelse continue;
         if (target < search.image_base) continue;
         const target_rva = std.math.cast(u32, target - search.image_base) orelse continue;
@@ -146,6 +165,7 @@ fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: 
             .offset_in_string = 0,
             .code_bytes_remaining = code.len - offset,
             .instruction_length = instruction.length,
+            .preceding_r8d_load = preceding_r8d_load and std.mem.startsWith(u8, code[offset..], "\x48\x8d\x15"),
         });
     }
 }

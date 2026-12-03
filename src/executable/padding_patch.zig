@@ -14,6 +14,7 @@ pub const Reference = struct {
     instruction_length: ?u8,
     code_remaining: usize,
     pointer_table: bool = false,
+    preceding_r8d_load: bool = false,
 
     /// Orders references by target, then by file position for repeatable output.
     fn lessThan(_: void, left: Reference, right: Reference) bool {
@@ -46,6 +47,7 @@ pub fn collectReferences(allocator: std.mem.Allocator, executable: []const u8, s
             .target = ref.target_rva,
             .instruction_length = ref.instruction_length,
             .code_remaining = ref.code_bytes_remaining,
+            .preceding_r8d_load = ref.preceding_r8d_load,
         });
         markPointerTables(refs.items);
     }
@@ -184,24 +186,53 @@ pub fn elfReplaceLengthOperand(executable: []const u8, ref: Reference, old_lengt
     return .{ .file_offset = start + immediate.byte_offset, .address = address + immediate.byte_offset };
 }
 
-/// Checks the Win64 thunk where the pointer and length precede a tail jump.
+const PE_STRING_ARGUMENT_MASK: u16 = (1 << 2) | (1 << 8);
+
+/// Finds an adjacent R8D load whose value reaches a recognized Win64 consumer.
 pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?Edit {
-    if (ref.code_remaining < 18) return null;
-    const code = bytes[ref.file_offset..][0..18];
+    const lea_size = decoder.RIP_LEA_SIZE;
+    if (ref.code_remaining < lea_size) return null;
+    const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, "\x48\x8d\x15")) return null;
-    const branch = decoder.decode(code[13..], ref.source + 13) catch return null;
-    if (branch.flow != .jump) return null;
-    const target = branch.branch_target orelse return null;
-    const body = (try pe.codeAt(bytes, target)) orelse return null;
-    if (!std.mem.startsWith(u8, body, PE_CONSUMER)) return null;
-    const operand = checkLength(code[7..13], ref.file_offset + 7, ref.source + 7, old_length) orelse return null;
-    return .{ .file_offset = operand, .address = ref.source + (operand - ref.file_offset) };
+
+    const after = checkLength(code[lea_size..], ref.file_offset + lea_size, ref.source + lea_size, old_length);
+    const operand = after orelse beforePeLength(bytes, ref, old_length) orelse return null;
+    var cursor: usize = if (after != null) lea_size + pe.R8D_LOAD_SIZE else lea_size;
+    for (0..12) |_| {
+        if (cursor >= code.len) return null;
+        const step = decoder.decode(code[cursor..], ref.source + cursor) catch return null;
+        if (step.flow == .call or step.flow == .jump) {
+            const target = step.branch_target orelse return null;
+            const body = (try pe.codeAt(bytes, target)) orelse return null;
+            if (step.flow == .jump and (after == null or cursor != lea_size + pe.R8D_LOAD_SIZE)) return null;
+            if (!std.mem.startsWith(u8, body, PE_CONSUMER) and
+                !(step.flow == .call and std.mem.startsWith(u8, body, PE_APPEND_CONSUMER))) return null;
+            const address: u64 = if (after != null)
+                ref.source + (operand - ref.file_offset)
+            else
+                ref.source - (ref.file_offset - operand);
+            return .{ .file_offset = operand, .address = address };
+        }
+        if (step.flow != .next or step.effects.registers_accessed & PE_STRING_ARGUMENT_MASK != 0) return null;
+        cursor += step.length;
+    }
+    return null;
+}
+
+/// Checks the preceding instruction boundary recorded by the PE reference scan.
+fn beforePeLength(bytes: []const u8, ref: Reference, old_length: usize) ?usize {
+    if (!ref.preceding_r8d_load or ref.file_offset < pe.R8D_LOAD_SIZE or ref.source < pe.R8D_LOAD_SIZE) return null;
+    const start = ref.file_offset - pe.R8D_LOAD_SIZE;
+    return checkLength(bytes[start..ref.file_offset], start, ref.source - pe.R8D_LOAD_SIZE, old_length);
 }
 
 // SysV basic_string::_M_mutate calculates the new allocation size using r8.
 pub const ELF_CONSUMER = "\xf3\x0f\x1e\xfa\x41\x57\x41\x56\x4d\x89\xc6\x41\x55\x41\x54\x49\x89\xf4\x48\x01\xd6\x55\x4c\x89\xc5\x53\x48\x89\xfb\x48\x29\xd5\x4c\x8d\x6b\x10\x48\x83\xec\x28\x48\x8b\x47\x08\x48\x89\x74\x24\x18\x48\x89\xc7\x48\x01\xc5";
 // Win64 string assignment compares r8 with capacity and stores it as the new size.
 const PE_CONSUMER = "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x56\x57\x41\x57\x48\x83\xec\x20\x48\x8b\x69\x18\x49\x8b\xf0\x4c\x8b\xfa\x48\x8b\xd9\x4c\x3b\xc5\x77\x21\x48\x8b\xf9\x48\x83\xfd\x0f\x76\x03\x48\x8b\x39\x48\x89\x71\x10";
+
+// Win64 append adds R8 to the current string length and copies from RDX.
+const PE_APPEND_CONSUMER = "\x48\x89\x5c\x24\x18\x55\x56\x57\x41\x55\x41\x56\x48\x83\xec\x20\x48\x8b\x69\x18\x49\x8b\xf0\x4c\x8b\x71\x10\x48\x8b\xc5\x49\x2b\xc6\x4c\x8b\xea\x48\x8b\xf9\x4c\x3b\xc0\x77\x29\x4b\x8d\x04\x06\x48\x89\x41\x10";
 
 /// Compares the requested target with a reference for binary search.
 fn targetOrder(target: u64, ref: Reference) std.math.Order {
@@ -273,5 +304,22 @@ test "padding_patch: shortens a verified PE literal and preserves the fallback f
         }, stats);
         try std.testing.expectEqualSlices(u8, if (shared) "Hi   \x00" else "Hi\x00\x00\x00\x00", bytes[section.offset..][0..6]);
         try std.testing.expectEqual(@as(u32, if (shared) 5 else 2), std.mem.readInt(u32, bytes[661..][0..4], .little));
+    }
+}
+
+test "padding_patch: recognizes direct PE append before and after the pointer load" {
+    const patcher = @import("../patch_executable.zig");
+    const fixture = @import("pe_fixture.zig");
+    for ([_]struct { before: bool, bypass: bool }{
+        .{ .before = false, .bypass = false },
+        .{ .before = true, .bypass = false },
+        .{ .before = true, .bypass = true },
+    }) |shape| {
+        var bytes: [768]u8 = undefined;
+        try fixture.buildDirectStringCall(&bytes, PE_APPEND_CONSUMER, shape.before, shape.bypass);
+        const stats = try patcher.patch(std.testing.allocator, &bytes, "Hello,Hi");
+        try std.testing.expectEqual(@as(usize, if (shape.bypass) 0 else 1), stats.shortened_without_spaces);
+        const operand: usize = if (shape.before) 648 else 661;
+        try std.testing.expectEqual(@as(u32, if (shape.bypass) 5 else 2), std.mem.readInt(u32, bytes[operand..][0..4], .little));
     }
 }

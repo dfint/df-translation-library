@@ -183,3 +183,21 @@ pub fn buildPointerTable(bytes: []u8) !void {
         format.writeFixture(coff.BaseRelocation, bytes, 584 + index * @sizeOf(coff.BaseRelocation), .{ .type = .DIR64, .offset = cell });
     }
 }
+
+/// Builds a direct string call with an optional preceding length load and bypass edge.
+pub fn buildDirectStringCall(bytes: []u8, consumer: []const u8, before: bool, bypass: bool) !void {
+    const target = try buildPaddingCandidate(bytes, consumer, false);
+
+    // Turn the tail jump into a call at the same address and keep its displacement.
+    bytes[target - 5] = 0xe8;
+    if (before) {
+        // Move the length load before the LEA while preserving both existing addresses.
+        const length = bytes[target - 11 ..][0..6].*;
+        @memcpy(bytes[target - 24 ..][0..6], &length);
+        @memset(bytes[target - 11 ..][0..6], 0x90);
+    }
+    if (bypass) {
+        // A separate edge enters the LEA without passing through the length load.
+        @memcpy(bytes[target - 30 ..][0..2], "\xeb\x0a");
+    }
+}
