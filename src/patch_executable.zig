@@ -111,7 +111,7 @@ pub fn patchWithRelocationTimed(
     );
 }
 
-/// Plans all edits against the original image before applying them.
+/// Patches the executable by planning edits against the original image, then applying them.
 fn patchImage(
     allocator: std.mem.Allocator,
     executable: []u8,
