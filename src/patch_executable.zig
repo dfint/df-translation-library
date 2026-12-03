@@ -7,6 +7,7 @@ const load_csv_dictionary = @import("load_csv_dictionary.zig");
 const elf = @import("executable/elf.zig");
 const pe = @import("executable/pe.zig");
 const pe_inline = @import("executable/pe_inline_copy.zig");
+const pe_menu = @import("executable/pe_menu_copy.zig");
 const pe_pair = @import("executable/pe_paired_length.zig");
 const relocation = @import("executable/relocation_patch.zig");
 pub const assessPeReference = relocation.assessPeReference;
@@ -134,13 +135,17 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
         try planInlineCopies(allocator, executable, section, &dictionary, &plan);
         try planAllocatedCopies(allocator, executable, section, &dictionary, &plan);
     }
-    if (plan.pe_layout != null) try planPeInlineCopies(allocator, executable, &dictionary, &plan);
+    if (plan.pe_layout != null) {
+        try planPeInlineCopies(allocator, executable, &dictionary, &plan);
+        try planPeMenuCopies(allocator, executable, section, &dictionary, &plan);
+    }
     const expanded = try plan.apply(executable);
     const destination = expanded orelse executable;
 
     var stats = applyTranslations(destination, destination[section.offset..][0..section.size], &entries);
     stats.out_of_line_copies = plan.stub_count;
-    const copied = plan.inline_copies.items.len + plan.allocated_copies.items.len + plan.pe_inline_copies.items.len;
+    const copied = plan.inline_copies.items.len + plan.allocated_copies.items.len +
+        plan.pe_inline_copies.items.len + plan.pe_menu_copies.items.len;
     stats.inline_copies = copied + plan.mutation_copies.items.len - plan.stub_count;
     stats.patched += suffix_count + copied;
     stats.relocated += suffix_count + copied;
@@ -176,6 +181,16 @@ fn planPeInlineCopies(allocator: std.mem.Allocator, executable: []const u8, dict
         const original = candidate.original[0..candidate.original_len];
         const translation = (try dictionary.get(.{ .original_string = original })) orelse continue;
         _ = try plan.recordPeInlineCopy(candidate, translation);
+    }
+}
+
+/// Looks up translations for verified copies into the PE menu scratch buffer.
+fn planPeMenuCopies(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
+    const candidates = try pe_menu.find(allocator, executable, section);
+    defer allocator.free(candidates);
+    for (candidates) |candidate| {
+        const translation = (try dictionary.get(.{ .original_string = candidate.original[0..candidate.original_len] })) orelse continue;
+        try plan.recordPeMenuCopy(candidate, translation);
     }
 }
 
@@ -516,6 +531,7 @@ test {
     _ = checked_append;
     _ = allocated_copy;
     _ = mutation_copy;
+    _ = pe_menu;
 }
 
 test "patch_executable: applies both replacement types within their planned byte ranges" {

@@ -301,6 +301,34 @@ const HEAP_ALLOCATE_OFFSET = HEAP_SETUP_OFFSET + HEAP_C_STRING_SETUP.len;
 const HEAP_SCAN_OFFSET = HEAP_ALLOCATE_OFFSET + DIRECT_CALL_SIZE;
 const HEAP_ASSIGN_OFFSET = HEAP_SCAN_OFFSET + HEAP_C_STRING_SCAN.len;
 
+// Win64 operator+(const char*, const std::string&) measures the prefix in RBX.
+const C_STRING_CONCAT_SCAN =
+    "\x40\x53\x55\x56\x41\x56\x41\x57\x48\x83\xec\x30\x48\x8b\xf2\x4d\x8b\xf0\x33\xd2\x4c\x8b\xf9" ++
+    "\x48\xc7\xc3\xff\xff\xff\xff\x66\x90\x48\xff\xc3\x38\x14\x1e\x75\xf8" ++
+    "\x49\x8b\x68\x10\x48\xb9\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x8b\xc1\x48\x2b\xc5\x48\x3b\xc3\x0f\x82";
+// Selects the source string storage and reserves prefix length plus source length.
+const C_STRING_CONCAT_ALLOCATE =
+    "\x49\x83\x78\x18\x0f\x48\x89\x7c\x24\x60\x4c\x89\x64\x24\x68\x4c\x89\x6c\x24\x70\x76\x03\x4d\x8b\x30" ++
+    "\x0f\x57\xc0\x4c\x8d\x2c\x2b\x41\x0f\x11\x07\xbf\x0f\x00\x00\x00\x49\x89\x57\x10\x49\x89\x57\x18" ++
+    "\x4d\x8b\xe7\x4c\x3b\xef\x76\x2c\x49\x8b\xfd\x48\x83\xcf\x0f\x48\x3b\xf9\x76\x05\x48\x8b\xf9\xeb\x0c" ++
+    "\xb8\x16\x00\x00\x00\x48\x3b\xf8\x48\x0f\x42\xf8\x48\x8d\x4f\x01";
+const C_STRING_CONCAT_PREFIX_COPY =
+    "\x4c\x8b\xe0\x49\x89\x07\x4c\x8b\xc3\x4d\x89\x6f\x10\x48\x8b\xd6\x49\x89\x7f\x18\x49\x8b\xcc";
+const C_STRING_CONCAT_SUFFIX_COPY = "\x49\x8d\x0c\x1c\x4c\x8b\xc5\x49\x8b\xd6";
+const C_STRING_CONCAT_ALLOCATOR =
+    "\x48\x83\xec\x28\x48\x85\xc9\x75\x07\x33\xc0\x48\x83\xc4\x28\xc3\x48\x81\xf9\x00\x10\x00\x00\x72\x31";
+const C_STRING_CONCAT_RETURN =
+    "\x48\x8b\x7c\x24\x60\x49\x8b\xc7\x43\xc6\x04\x2c\x00\x4c\x8b\x6c\x24\x70\x4c\x8b\x64\x24\x68" ++
+    "\x48\x83\xc4\x30\x41\x5f\x41\x5e\x5e\x5d\x5b\xc3";
+const CONCAT_CAPACITY_OFFSET = C_STRING_CONCAT_SCAN.len + @sizeOf(i32);
+const CONCAT_ALLOCATE_OFFSET = CONCAT_CAPACITY_OFFSET + C_STRING_CONCAT_ALLOCATE.len;
+const CONCAT_PREFIX_OFFSET = CONCAT_ALLOCATE_OFFSET + DIRECT_CALL_SIZE;
+const CONCAT_FIRST_COPY_OFFSET = CONCAT_PREFIX_OFFSET + C_STRING_CONCAT_PREFIX_COPY.len;
+const CONCAT_SUFFIX_OFFSET = CONCAT_FIRST_COPY_OFFSET + DIRECT_CALL_SIZE;
+const CONCAT_SECOND_COPY_OFFSET = CONCAT_SUFFIX_OFFSET + C_STRING_CONCAT_SUFFIX_COPY.len;
+const CONCAT_RETURN_OFFSET = CONCAT_SECOND_COPY_OFFSET + DIRECT_CALL_SIZE;
+const CONCAT_END = CONCAT_RETURN_OFFSET + C_STRING_CONCAT_RETURN.len;
+
 // MSVC assignment compares R8 with capacity and stores it as the new byte count.
 pub const STRING_ASSIGN_PREFIX = "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x56\x57\x41\x57\x48\x83\xec\x20\x48\x8b\x69\x18\x49\x8b\xf0\x4c\x8b\xfa\x48\x8b\xd9\x4c\x3b\xc5\x77\x21\x48\x8b\xf9\x48\x83\xfd\x0f\x76\x03\x48\x8b\x39\x48\x89\x71\x10";
 
@@ -325,11 +353,10 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
         if (step.flow == .call or step.flow == .jump) {
             const target = step.branch_target orelse return .control_flow;
             const body = (try codeAt(bytes, target)) orelse return .control_flow;
-            const after_call = C_STRING_CONSTRUCTOR.len + @sizeOf(i32);
             const recognized = std.mem.startsWith(u8, body, C_STRING_LENGTH_LOOP) or isCStringStream(body) or
-                (std.mem.startsWith(u8, body, C_STRING_CONSTRUCTOR) and body.len >= after_call and
-                    std.mem.startsWith(u8, body[after_call..], C_STRING_CONSTRUCTOR_RETURN));
-            if (recognized or try isHeapCStringWrapper(bytes, target, body)) return .recognized;
+                isCStringConstructor(body);
+            if (recognized or try isHeapCStringWrapper(bytes, target, body) or
+                try isCStringConcat(bytes, target, body)) return .recognized;
             if (step.flow != .jump) return .unsupported_consumer;
             offset = forwardCodeOffset(source, code, offset, target, body) orelse return .unsupported_consumer;
             continue;
@@ -339,6 +366,89 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
         offset += step.length;
     }
     return .control_flow;
+}
+
+/// Recognizes a Win64 string constructor that derives its byte count from NUL.
+pub fn isCStringConstructor(body: []const u8) bool {
+    const after_call = C_STRING_CONSTRUCTOR.len + @sizeOf(i32);
+    return std.mem.startsWith(u8, body, C_STRING_CONSTRUCTOR) and body.len >= after_call and
+        std.mem.startsWith(u8, body[after_call..], C_STRING_CONSTRUCTOR_RETURN);
+}
+
+/// Confirms prefix measurement, allocation, and both copies to the combined buffer.
+fn isCStringConcat(bytes: []const u8, address: u64, body: []const u8) !bool {
+    if (body.len < CONCAT_END or !std.mem.startsWith(u8, body, C_STRING_CONCAT_SCAN) or
+        std.mem.readInt(i32, body[C_STRING_CONCAT_SCAN.len..][0..4], .little) != CONCAT_END - CONCAT_CAPACITY_OFFSET or
+        !std.mem.startsWith(u8, body[CONCAT_CAPACITY_OFFSET..], C_STRING_CONCAT_ALLOCATE) or
+        !std.mem.startsWith(u8, body[CONCAT_PREFIX_OFFSET..], C_STRING_CONCAT_PREFIX_COPY) or
+        !std.mem.startsWith(u8, body[CONCAT_SUFFIX_OFFSET..], C_STRING_CONCAT_SUFFIX_COPY) or
+        !std.mem.startsWith(u8, body[CONCAT_RETURN_OFFSET..], C_STRING_CONCAT_RETURN)) return false;
+
+    if (!try callsWithPrefix(bytes, address, body, CONCAT_ALLOCATE_OFFSET, C_STRING_CONCAT_ALLOCATOR)) return false;
+    const first = directCallTarget(body, address, CONCAT_FIRST_COPY_OFFSET) orelse return false;
+    const second = directCallTarget(body, address, CONCAT_SECOND_COPY_OFFSET) orelse return false;
+    if (first != second) return false;
+    const thunk = (try codeAt(bytes, first)) orelse return false;
+    if (!std.mem.startsWith(u8, thunk, "\xff\x25")) return false;
+    const jump = decoder.decode(thunk, first) catch return false;
+    const slot = jump.rip_relative_address orelse return false;
+    return isNamedImport(bytes, std.math.cast(u32, slot) orelse return false, "VCRUNTIME140.dll", "memcpy");
+}
+
+/// Reads the target of a direct rel32 call.
+fn directCallTarget(body: []const u8, address: u64, offset: usize) ?u64 {
+    if (body[offset] != 0xe8) return null;
+    const call = decoder.decode(body[offset..], address + offset) catch return null;
+    return call.branch_target;
+}
+
+/// Resolves an import-address slot through its descriptor and lookup-table entry.
+fn isNamedImport(bytes: []const u8, slot: u32, dll: []const u8, symbol: []const u8) bool {
+    const image = readImage(bytes) catch return false;
+    if (image.optional.number_of_rva_and_sizes <= spec.IMPORT_DIRECTORY_INDEX) return false;
+    const directory = format.read(coff.ImageDataDirectory, image.directories, spec.IMPORT_DIRECTORY_INDEX * @sizeOf(coff.ImageDataDirectory)) catch return false;
+    if (directory.size < @sizeOf(coff.ImportDirectoryEntry)) return false;
+    const start = rvaToOffset(image, directory.virtual_address, directory.size) catch return false;
+    const descriptors = format.region(bytes, start, directory.size) catch return false;
+    const entry_size = @sizeOf(coff.ImportDirectoryEntry);
+    for (0..descriptors.len / entry_size) |index| {
+        const descriptor = format.read(coff.ImportDirectoryEntry, descriptors, index * entry_size) catch return false;
+        if (descriptor.name_rva == 0) break;
+        if (descriptor.import_address_table_rva == 0 or slot < descriptor.import_address_table_rva) continue;
+        const name = importName(bytes, image, descriptor.name_rva, dll.len + 1) orelse continue;
+        if (name[dll.len] != 0 or !std.ascii.eqlIgnoreCase(name[0..dll.len], dll)) continue;
+        if (matchesImportSlot(bytes, image, descriptor, slot, symbol)) return true;
+    }
+    return false;
+}
+
+/// Checks a slot within an uninterrupted, file-backed PE32+ import lookup table.
+fn matchesImportSlot(bytes: []const u8, image: Image, descriptor: coff.ImportDirectoryEntry, slot: u32, symbol: []const u8) bool {
+    const Lookup = coff.ImportLookupTableEntry(.@"PE32+");
+    const stride = @sizeOf(Lookup);
+    const relative = slot - descriptor.import_address_table_rva;
+    if (relative % stride != 0) return false;
+    const size = std.math.add(u32, relative, stride) catch return false;
+    const table = if (descriptor.import_lookup_table_rva == 0)
+        descriptor.import_address_table_rva
+    else
+        descriptor.import_lookup_table_rva;
+    const start = rvaToOffset(image, table, size) catch return false;
+    const entries = format.region(bytes, start, size) catch return false;
+    for (0..relative / stride) |index| {
+        if ((format.read(u64, entries, index * stride) catch return false) == 0) return false;
+    }
+    const entry = format.read(Lookup, entries, relative) catch return false;
+    if (entry.is_ordinal or entry._ != 0 or entry.payload.hint_name_rva == 0) return false;
+    const hint_size = @offsetOf(coff.ImportHintNameEntry, "name");
+    const name = importName(bytes, image, entry.payload.hint_name_rva, hint_size + symbol.len + 1) orelse return false;
+    return name[name.len - 1] == 0 and std.mem.eql(u8, name[hint_size .. name.len - 1], symbol);
+}
+
+/// Reads an import name from a file-backed RVA range.
+fn importName(bytes: []const u8, image: Image, rva: u32, size: usize) ?[]const u8 {
+    const offset = rvaToOffset(image, rva, std.math.cast(u32, size) orelse return null) catch return null;
+    return format.region(bytes, offset, size) catch null;
 }
 
 /// Verifies the null guard, byte scan, and direct handoff to MSVC string assignment.
@@ -357,9 +467,8 @@ fn isHeapCStringWrapper(image: []const u8, address: u64, body: []const u8) !bool
 
 /// Checks that a relative call resolves to a file-backed function with the expected instructions.
 fn callsWithPrefix(image: []const u8, address: u64, body: []const u8, offset: usize, prefix: []const u8) !bool {
-    if (body[offset] != 0xe8) return false;
-    const call = decoder.decode(body[offset..], address + offset) catch return false;
-    const target = (try codeAt(image, call.branch_target orelse return false)) orelse return false;
+    const rva = directCallTarget(body, address, offset) orelse return false;
+    const target = (try codeAt(image, rva)) orelse return false;
     return std.mem.startsWith(u8, target, prefix);
 }
 
@@ -422,6 +531,37 @@ test "pe: relocates strings passed to a heap wrapper only with the verified NUL 
         _ = try fixture.buildPaddingCandidate(&original, &body, false);
         try fixture.setImageAlignments(&original);
         const result = try patcher.patchWithRelocation(allocator, &original, "Hello,Longer text for the heap object");
+        defer if (result.expanded_image) |output| allocator.free(output);
+        try std.testing.expectEqual(@as(usize, if (shape == .verified) 1 else 0), result.stats.relocated);
+    }
+}
+
+test "pe: relocates a concatenation prefix only when the measured length reaches memcpy" {
+    const allocator = std.testing.allocator;
+    const patcher = @import("../patch_executable.zig");
+    const fixture = @import("pe_fixture.zig");
+    const call = "\xe8\x00\x00\x00\x00";
+    const body = C_STRING_CONCAT_SCAN ++ "\x00\x00\x00\x00" ++ C_STRING_CONCAT_ALLOCATE ++ call ++
+        C_STRING_CONCAT_PREFIX_COPY ++ call ++ C_STRING_CONCAT_SUFFIX_COPY ++ call ++ C_STRING_CONCAT_RETURN;
+    const thunk = "\xff\x25\x00\x00\x00\x00";
+    for ([_]enum { verified, wrong_copy_length, wrong_import }{ .verified, .wrong_copy_length, .wrong_import }) |shape| {
+        var consumer = (body ++ thunk ++ C_STRING_CONCAT_ALLOCATOR).*;
+        std.mem.writeInt(i32, consumer[C_STRING_CONCAT_SCAN.len..][0..4], CONCAT_END - CONCAT_CAPACITY_OFFSET, .little);
+        std.mem.writeInt(i32, consumer[CONCAT_ALLOCATE_OFFSET + 1 ..][0..4], body.len + thunk.len - CONCAT_PREFIX_OFFSET, .little);
+        std.mem.writeInt(i32, consumer[CONCAT_FIRST_COPY_OFFSET + 1 ..][0..4], body.len - CONCAT_SUFFIX_OFFSET, .little);
+        std.mem.writeInt(i32, consumer[CONCAT_SECOND_COPY_OFFSET + 1 ..][0..4], body.len - CONCAT_RETURN_OFFSET, .little);
+        if (shape == .wrong_copy_length) consumer[CONCAT_PREFIX_OFFSET + 7] ^= 1;
+
+        var original: [1152]u8 = undefined;
+        const consumer_offset = try fixture.buildPaddingCandidate(&original, &consumer, false);
+        try fixture.setImageAlignments(&original);
+        const slot = try fixture.addRuntimeImport(&original, if (shape == .wrong_import) "memmove" else "memcpy");
+        const code = (try codeAt(&original, 0x1000)).?;
+        const text_file_offset = @intFromPtr(code.ptr) - @intFromPtr(&original);
+        const thunk_address = 0x1000 + consumer_offset - text_file_offset + body.len;
+        std.mem.writeInt(i32, original[consumer_offset + body.len + 2 ..][0..4], @intCast(slot - thunk_address - thunk.len), .little);
+
+        const result = try patcher.patchWithRelocation(allocator, &original, "Hello,A much longer prefix");
         defer if (result.expanded_image) |output| allocator.free(output);
         try std.testing.expectEqual(@as(usize, if (shape == .verified) 1 else 0), result.stats.relocated);
     }

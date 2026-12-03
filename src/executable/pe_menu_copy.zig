@@ -1,0 +1,225 @@
+//! Replaces split C-string copies into a verified shared PE menu buffer.
+
+const std = @import("std");
+const decoder = @import("x86_decoder.zig");
+const inline_copy = @import("pe_inline_copy.zig");
+const pe = @import("pe.zig");
+const format = @import("format.zig");
+
+const DISPATCH = "\x4a\x63\x0c\x28\x83\xf9";
+const TABLE_BASE = "\x4c\x8d\x0d";
+const TABLE_LOAD = "\x41\x8b\x8c\x89";
+const TABLE_JUMP = "\x49\x03\xc9\xff\xe1";
+const BUFFER = "\x49\x8d\x98";
+const BUFFER_SIZE = BUFFER.len + @sizeOf(i32);
+const DISPATCH_LIMIT = 16;
+const ARM_WINDOW = 2048;
+const MAX_ORIGINAL = 33;
+const CALL_SIZE = 5;
+const NUL_SCAN = "\x48\xc7\xc0\xff\xff\xff\xff";
+const COUNT = "\x48\xff\xc0\x80\x3c\x03\x00\x75\xf7";
+const CENTER = "\xff\xc8\xd1\xf8\x46\x8d\x04\x36\x41\xd1\xf8\x44\x2b\xc0\x41\x8b\xd7";
+const SCREEN = "\x48\x8d\x0d";
+const CONSTRUCT = "\x48\x8b\xd3\x48\x8d\x4d\xd0";
+const DRAW = "\x90\x45\x33\xc9\x41\xb0\x01\x48\x8d\x55\xd0";
+
+const Chunk = struct { load: []const u8, store: []const u8, width: usize, offset: usize };
+const chunks = [_]Chunk{
+    .{ .load = "\x0f\x10\x05", .store = "\x0f\x11\x03", .width = 16, .offset = 0 },
+    .{ .load = "\x0f\x10\x0d", .store = "\x0f\x11\x4b\x10", .width = 16, .offset = 16 },
+    .{ .load = "\xf2\x0f\x10\x05", .store = "\xf2\x0f\x11\x03", .width = 8, .offset = 0 },
+    .{ .load = "\x8b\x05", .store = "\x89\x03", .width = 4, .offset = 0 },
+    .{ .load = "\x8b\x05", .store = "\x89\x43\x10", .width = 4, .offset = 16 },
+    .{ .load = "\x0f\xb6\x05", .store = "\x88\x43\x04", .width = 1, .offset = 4 },
+    .{ .load = "\x0f\xb6\x05", .store = "\x88\x43\x08", .width = 1, .offset = 8 },
+    .{ .load = "\x0f\xb6\x05", .store = "\x88\x43\x10", .width = 1, .offset = 16 },
+    .{ .load = "\x0f\xb6\x05", .store = "\x88\x43\x14", .width = 1, .offset = 20 },
+    .{ .load = "\x0f\xb6\x05", .store = "\x88\x43\x20", .width = 1, .offset = 32 },
+};
+
+pub const Candidate = struct {
+    address: u64,
+    file_offset: usize,
+    span: usize,
+    original: [MAX_ORIGINAL]u8,
+    original_len: usize,
+    capacity: usize = 0,
+    blocked: bool = false,
+
+    /// Rejects entries that bypass the verified dispatch to this scratch buffer.
+    pub fn blocksBranch(self: Candidate, _: u64, target: u64) bool {
+        return target >= self.address - BUFFER_SIZE and target < self.address + self.span;
+    }
+};
+
+/// Locates bounded RVA tables selecting sibling copies into the same scratch field.
+pub fn find(allocator: std.mem.Allocator, executable: []const u8, section: format.Section) ![]Candidate {
+    const text = (try pe.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
+    const code = executable[text.offset..][0..text.size];
+    const data = executable[section.offset..][0..section.size];
+    var candidates: std.ArrayList(Candidate) = .empty;
+    defer candidates.deinit(allocator);
+    var cursor: usize = 0;
+    while (std.mem.indexOfPos(u8, code, cursor, DISPATCH)) |offset| {
+        cursor = offset + DISPATCH.len;
+        const address = text.address + offset;
+        const table = try findTable(executable, code[offset..], address) orelse continue;
+        var family: [DISPATCH_LIMIT]Candidate = undefined;
+        var count: usize = 0;
+        var field: ?i32 = null;
+        var capacity: usize = 0;
+        for (0..table.len / @sizeOf(u32)) |i| {
+            const target = std.mem.readInt(u32, table[i * 4 ..][0..4], .little);
+            if (target <= address or target - address > ARM_WINDOW) break;
+            const case = (try pe.codeAt(executable, target)) orelse break;
+            if (case.len < BUFFER_SIZE or !std.mem.startsWith(u8, case, BUFFER)) break;
+            const displacement = std.mem.readInt(i32, case[BUFFER.len..][0..4], .little);
+            if (field != null and field != displacement) break;
+            field = displacement;
+            const start = case[BUFFER_SIZE..];
+            const copy_address = @as(u64, target) + BUFFER_SIZE;
+            const candidate = recover(start, copy_address, @intFromPtr(start.ptr) - @intFromPtr(executable.ptr), data, section.address) orelse break;
+            if (!try verifyTail(executable, start[candidate.span..], candidate.address + candidate.span)) break;
+            capacity = @max(capacity, candidate.original_len + 1);
+            family[count] = candidate;
+            count += 1;
+        }
+        if (count != table.len / @sizeOf(u32)) continue;
+        for (family[0..count]) |*candidate| candidate.capacity = capacity;
+        try candidates.appendSlice(allocator, family[0..count]);
+    }
+    if (candidates.items.len != 0) try pe.markInlineBranchEntries(executable, Candidate, candidates.items);
+    return candidates.toOwnedSlice(allocator);
+}
+
+/// Resolves the image-base-relative jump table following the unsigned bounds check.
+fn findTable(executable: []const u8, code: []const u8, address: u64) !?[]const u8 {
+    const limit_offset = DISPATCH.len;
+    const branch_offset = limit_offset + 1;
+    const base_offset = branch_offset + 6;
+    const table_offset = base_offset + decoder.RIP_LEA_SIZE;
+    const jump_offset = table_offset + TABLE_LOAD.len + @sizeOf(u32);
+    if (code.len < jump_offset + TABLE_JUMP.len or code[limit_offset] >= DISPATCH_LIMIT or
+        !std.mem.startsWith(u8, code[branch_offset..], "\x0f\x87") or
+        !std.mem.startsWith(u8, code[base_offset..], TABLE_BASE) or
+        !std.mem.startsWith(u8, code[table_offset..], TABLE_LOAD) or
+        !std.mem.startsWith(u8, code[jump_offset..], TABLE_JUMP)) return null;
+    const base = decoder.decode(code[base_offset..], address + base_offset) catch return null;
+    if (base.rip_relative_address != 0) return null;
+    const table_rva = std.mem.readInt(u32, code[table_offset + TABLE_LOAD.len ..][0..4], .little);
+    const table = (try pe.codeAt(executable, table_rva)) orelse return null;
+    const size = (@as(usize, code[limit_offset]) + 1) * @sizeOf(u32);
+    return if (table.len >= size) table[0..size] else null;
+}
+
+/// Reassembles consecutive loads and stores and requires an explicit copied NUL.
+fn recover(code: []const u8, address: u64, file_offset: usize, data: []const u8, data_rva: u64) ?Candidate {
+    var original: [MAX_ORIGINAL]u8 = @splat(0);
+    var cursor: usize = 0;
+    var length: usize = 0;
+    while (length < original.len) {
+        const chunk = matchChunk(code[cursor..], length) orelse break;
+        const instruction = decoder.decode(code[cursor..], address + cursor) catch return null;
+        const target = instruction.rip_relative_address orelse return null;
+        if (target < data_rva or target - data_rva > data.len or chunk.width > data.len - (target - data_rva) or
+            chunk.width > original.len - length) return null;
+        @memcpy(original[length..][0..chunk.width], data[@intCast(target - data_rva)..][0..chunk.width]);
+        length += chunk.width;
+        cursor += instruction.length + chunk.store.len;
+    }
+    if (length < 2 or original[length - 1] != 0 or std.mem.indexOfScalar(u8, original[0 .. length - 1], 0) != null)
+        return null;
+    return .{ .address = address, .file_offset = file_offset, .span = cursor, .original = original, .original_len = length - 1 };
+}
+
+/// Checks a load and adjacent store to the next byte of the common buffer.
+fn matchChunk(code: []const u8, offset: usize) ?Chunk {
+    for (chunks) |chunk| {
+        const load_size = chunk.load.len + @sizeOf(i32);
+        if (chunk.offset == offset and code.len >= load_size + chunk.store.len and
+            std.mem.startsWith(u8, code, chunk.load) and std.mem.startsWith(u8, code[load_size..], chunk.store)) return chunk;
+    }
+    return null;
+}
+
+/// Confirms centering by length and construction and drawing of the same label.
+fn verifyTail(executable: []const u8, code: []const u8, address: u64) !bool {
+    if (!std.mem.startsWith(u8, code, NUL_SCAN)) return false;
+    var cursor: usize = NUL_SCAN.len;
+    const padding = decoder.decode(code[cursor..], address + cursor) catch return false;
+    if (code[cursor] == 0x90 or std.mem.startsWith(u8, code[cursor..], "\x0f\x1f")) cursor += padding.length;
+    if (!std.mem.startsWith(u8, code[cursor..], COUNT ++ CENTER ++ SCREEN)) return false;
+    cursor += COUNT.len + CENTER.len + decoder.RIP_LEA_SIZE + CALL_SIZE;
+    if (cursor >= code.len or !std.mem.startsWith(u8, code[cursor..], CONSTRUCT)) return false;
+    cursor += CONSTRUCT.len;
+    const constructor = (try callCode(executable, code, address, cursor)) orelse return false;
+    if (!pe.isCStringConstructor(constructor)) return false;
+    cursor += CALL_SIZE;
+    if (!std.mem.startsWith(u8, code[cursor..], DRAW ++ SCREEN)) return false;
+    cursor += DRAW.len + decoder.RIP_LEA_SIZE;
+    const consumer = (try callCode(executable, code, address, cursor)) orelse return false;
+    return inline_copy.isTextConsumer(consumer);
+}
+
+/// Resolves a direct call in the menu rendering sequence.
+fn callCode(executable: []const u8, code: []const u8, address: u64, offset: usize) !?[]const u8 {
+    if (offset >= code.len or code[offset] != 0xe8) return null;
+    const call = decoder.decode(code[offset..], address + offset) catch return null;
+    return pe.codeAt(executable, call.branch_target orelse return null);
+}
+
+/// Chooses a copy that fits the instruction span and the proven scratch capacity.
+pub fn payloadWidth(candidate: Candidate, length: usize) ?usize {
+    if (length == 0 or length >= candidate.capacity or length >= 32) return null;
+    const width: usize = if (length < 16) 16 else if (length < 20) 20 else 32;
+    const code_size: usize = switch (width) {
+        16 => 10,
+        20 => 19,
+        32 => 21,
+        else => return null,
+    };
+    return if (width <= candidate.capacity and code_size <= candidate.span) width else null;
+}
+
+/// Emits straight-line loads from the translation and preserves the original NUL scan.
+pub fn write(executable: []u8, candidate: Candidate, target: u64, width: usize) !void {
+    const code = executable[candidate.file_offset..][0..candidate.span];
+    @memset(code, 0x90);
+    try writeLoad(code, candidate.address, target, "\x0f\x10\x05", "\x0f\x11\x03");
+    switch (width) {
+        16 => {},
+        20 => try writeLoad(code[10..], candidate.address + 10, target + 16, "\x8b\x05", "\x89\x43\x10"),
+        32 => try writeLoad(code[10..], candidate.address + 10, target + 16, "\x0f\x10\x05", "\x0f\x11\x43\x10"),
+        else => return error.InvalidStringReference,
+    }
+}
+
+/// Writes a RIP-relative load with its adjacent buffer store.
+fn writeLoad(code: []u8, address: u64, target: u64, load: []const u8, store: []const u8) !void {
+    const load_size = load.len + @sizeOf(i32);
+    const displacement = std.math.cast(i32, @as(i128, target) - address - load_size) orelse return error.InvalidStringReference;
+    @memcpy(code[0..load.len], load);
+    std.mem.writeInt(i32, code[load.len..][0..4], displacement, .little);
+    @memcpy(code[load_size..][0..store.len], store);
+}
+
+test "pe_menu_copy: grows a sixteen-byte label using the proven shared capacity" {
+    const code = "\x0f\x10\x05\xf9\x0f\x00\x00\x0f\x11\x03" ++
+        "\x0f\xb6\x05\xff\x0f\x00\x00\x88\x43\x10";
+    const original = "ABCDEFGHIJKLMNOP\x00";
+    var candidate = recover(code, 0x1000, 0, original, 0x2000).?;
+    try std.testing.expectEqualStrings(original[0..16], candidate.original[0..candidate.original_len]);
+    candidate.capacity = 17;
+    try std.testing.expect(payloadWidth(candidate, 17) == null);
+    candidate.capacity = 33;
+    const width = payloadWidth(candidate, 17).?;
+    try std.testing.expectEqual(@as(usize, 20), width);
+    try std.testing.expect(payloadWidth(candidate, 20) == null);
+    var patched = code.*;
+    try write(&patched, candidate, 0x3000, width);
+    const head = try decoder.decode(&patched, candidate.address);
+    const tail = try decoder.decode(patched[10..], candidate.address + 10);
+    try std.testing.expectEqual(@as(?u64, 0x3000), head.rip_relative_address);
+    try std.testing.expectEqual(@as(?u64, 0x3010), tail.rip_relative_address);
+    try std.testing.expectEqualSlices(u8, "\x89\x43\x10\x90", patched[16..]);
+}

@@ -113,6 +113,11 @@ fn verifyConsumer(executable: []const u8, candidate: Candidate, tail: []const u8
     const call = decoder.decode(tail[cursor..], candidate.address + candidate.span + cursor) catch return false;
     if (call.flow != .call) return false;
     const code = (try pe.codeAt(executable, call.branch_target orelse return false)) orelse return false;
+    return isTextConsumer(code);
+}
+
+/// Recognizes the shared Win64 text rendering consumer.
+pub fn isTextConsumer(code: []const u8) bool {
     const check_offset = CONSUMER_PROLOGUE.len + @sizeOf(i32);
     return std.mem.startsWith(u8, code, CONSUMER_PROLOGUE) and code.len >= check_offset and
         std.mem.startsWith(u8, code[check_offset..], CONSUMER_STRING_USE);

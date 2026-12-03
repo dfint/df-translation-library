@@ -300,3 +300,44 @@ fn writeTestText(bytes: []u8, caller: []const u8, consumer: []const u8) !void {
     @memcpy(bytes[text.pointer_to_raw_data..][0..caller.len], caller);
     @memcpy(bytes[text.pointer_to_raw_data + caller.len ..][0..consumer.len], consumer);
 }
+
+/// Adds one named runtime import in the spare section of the PE fixture.
+pub fn addRuntimeImport(bytes: []u8, name: []const u8) !u32 {
+    const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
+    const directory_offset = optional_offset + @sizeOf(OptionalHeader);
+    const table_offset = directory_offset + 6 * @sizeOf(coff.ImageDataDirectory);
+    const spare_offset = table_offset + 2 * @sizeOf(coff.SectionHeader);
+    var section = try format.read(coff.SectionHeader, bytes, spare_offset);
+    section.name = ".idata\x00\x00".*;
+    section.pointer_to_raw_data = 1024;
+    section.virtual_size = 128;
+    section.size_of_raw_data = 128;
+    format.writeFixture(coff.SectionHeader, bytes, spare_offset, section);
+
+    // Write a descriptor and terminator, then the lookup table, IAT and names.
+    const descriptor_size = 2 * @sizeOf(coff.ImportDirectoryEntry);
+    const lookup = descriptor_size;
+    const iat = lookup + 2 * @sizeOf(u64);
+    const hint_name = iat + 2 * @sizeOf(u64);
+    const dll = hint_name + 16;
+    const data = bytes[section.pointer_to_raw_data..][0..section.size_of_raw_data];
+    @memset(data, 0);
+    const rva = section.virtual_address;
+    format.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + spec.IMPORT_DIRECTORY_INDEX * @sizeOf(coff.ImageDataDirectory), .{
+        .virtual_address = rva,
+        .size = descriptor_size,
+    });
+    format.writeFixture(coff.ImportDirectoryEntry, data, 0, .{
+        .import_lookup_table_rva = rva + lookup,
+        .import_address_table_rva = rva + iat,
+        .name_rva = rva + dll,
+        .time_date_stamp = 0,
+        .forwarder_chain = 0,
+    });
+    format.writeFixture(u64, data, lookup, rva + hint_name);
+    format.writeFixture(u64, data, iat, rva + hint_name);
+    const name_offset = hint_name + @offsetOf(coff.ImportHintNameEntry, "name");
+    @memcpy(data[name_offset..][0..name.len], name);
+    @memcpy(data[dll..][0.."VCRUNTIME140.dll".len], "VCRUNTIME140.dll");
+    return rva + iat;
+}
