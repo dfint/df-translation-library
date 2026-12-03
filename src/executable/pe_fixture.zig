@@ -201,3 +201,23 @@ pub fn buildDirectStringCall(bytes: []u8, consumer: []const u8, before: bool, by
         @memcpy(bytes[target - 30 ..][0..2], "\xeb\x0a");
     }
 }
+
+/// Builds two independent pointer and length loads that join at one direct call.
+pub fn buildJoinedStringCalls(bytes: []u8, consumer: []const u8) !void {
+    _ = try buildPaddingCandidate(bytes, consumer, false);
+    try setImageAlignments(bytes);
+
+    // Both paths jump or fall through to the call after setting their own arguments.
+    const callers = "\x48\x8d\x15\x05\x10\x00\x00\x41\xb8\x05\x00\x00\x00\xeb\x0d" ++
+        "\x48\x8d\x15\xea\x0f\x00\x00\x41\xb8\x05\x00\x00\x00\xe8\x00\x00\x00\x00";
+    @memcpy(bytes[640..][0..callers.len], callers);
+    @memcpy(bytes[640 + callers.len ..][0..consumer.len], consumer);
+
+    // Update the executable extent to include the longer caller sequence.
+    const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
+    const text_offset = optional_offset + @sizeOf(OptionalHeader) + 6 * @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
+    var text = try format.read(coff.SectionHeader, bytes, text_offset);
+    text.virtual_size = @intCast(callers.len + consumer.len);
+    text.size_of_raw_data = text.virtual_size;
+    format.writeFixture(coff.SectionHeader, bytes, text_offset, text);
+}

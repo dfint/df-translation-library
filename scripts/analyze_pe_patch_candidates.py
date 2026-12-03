@@ -107,15 +107,49 @@ def adjacent_r8d(image, ref, original_length):
     )
 
 
-def group_growth(image, literals, references, traces, lengths):
+def translation_section(image):
+    """Return the RVA and virtual size of the patcher's PE translation section."""
+    pe_offset, = struct.unpack_from("<I", image, 60)
+    count, = struct.unpack_from("<H", image, pe_offset + 6)
+    optional_size, = struct.unpack_from("<H", image, pe_offset + 20)
+    start = pe_offset + 24 + optional_size
+    for index in range(count):
+        name, size, address = struct.unpack_from("<8sII", image, start + index * 40)
+        if name.rstrip(b"\0") == b".dftr":
+            return address, size
+    raise ValueError("patched image has no .dftr section")
+
+
+def was_patched(original, patched, section, literal, refs):
+    """Detect an in-place resize or a redirected RIP-relative LEA."""
+    offset = literal["file_offset"]
+    end = offset + literal["original_bytes"] + 1
+    if original[offset:end] != patched[offset:end]:
+        return True
+    base, size = section
+    for ref in refs:
+        if ref["reference_kind"] != "rip_relative" or reference_shape(original, ref) != "lea rdx":
+            continue
+        offset = ref["source_file_offset"]
+        displacement, = struct.unpack_from("<i", patched, offset + 3)
+        target = ref["source_address"] + RIP_LEA_SIZE + displacement
+        if base <= target < base + size:
+            return True
+    return False
+
+
+def group_growth(image, literals, references, traces, lengths, patched=None):
     """Group unmatched growth sites by pointer register, endpoint and length encoding."""
     counts = Counter()
     groups = defaultdict(set)
     examples = defaultdict(list)
+    section = translation_section(patched) if patched is not None else None
     for address, literal in literals.items():
         status = literal["status"]
         initial = literal["status_without_overlap"]
         if initial not in {"length_analysis_required", "too_long"} or status == "patchable_with_padding":
+            continue
+        if patched is not None and was_patched(image, patched, section, literal, references[address]):
             continue
         counts[status] += 1
         for ref in references[address]:
@@ -153,13 +187,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("original", type=Path)
     parser.add_argument("report", type=Path)
+    parser.add_argument("--patched", type=Path, help="Exclude literals already translated in this PE")
     args = parser.parse_args()
     with args.report.open() as report:
         literals, references, traces, lengths, summary = read_report(report)
     if summary is None:
         parser.error("report has no summary record")
     runs = pointer_runs(literals, references)
-    counts, groups = group_growth(args.original.read_bytes(), literals, references, traces, lengths)
+    patched = args.patched.read_bytes() if args.patched else None
+    counts, groups = group_growth(args.original.read_bytes(), literals, references, traces, lengths, patched)
     tables = [run for run in runs if len(run["cells"]) >= 2]
     print(json.dumps({
         "analyzer_summary": summary,

@@ -200,11 +200,15 @@ fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: form
         const entry = item.value_ptr;
         const address = section.address + entry.offset;
         const old_length = item.key_ptr.len;
-        if (entry.ambiguous or entry.pointer_table or entry.translation.len == old_length or shared.contains(address)) continue;
-        if (try padding_patch.lengthOperand(executable, is_elf, section, refs, entry.offset, old_length, entry.translation.len)) |edit| {
-            if (!index.touchesOtherOwner(edit.address, 4, address)) {
-                entry.length_operand = edit.file_offset;
-                continue;
+        if (entry.ambiguous or entry.pointer_table or entry.translation.len == old_length) continue;
+        const shared_code = shared.contains(address);
+        if (shared_code and (is_elf or relocation_plan == null or entry.translation.len < old_length)) continue;
+        if (!shared_code) {
+            if (try padding_patch.lengthOperand(executable, is_elf, section, refs, entry.offset, old_length, entry.translation.len)) |edit| {
+                if (!index.touchesOtherOwner(edit.address, 4, address)) {
+                    entry.length_operand = edit.file_offset;
+                    continue;
+                }
             }
         }
         if (entry.translation.len < old_length) {

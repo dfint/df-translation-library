@@ -204,14 +204,20 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
         if (step.flow == .call or step.flow == .jump) {
             const target = step.branch_target orelse return null;
             const body = (try pe.codeAt(bytes, target)) orelse return null;
-            if (step.flow == .jump and (after == null or cursor != lea_size + pe.R8D_LOAD_SIZE)) return null;
-            if (!std.mem.startsWith(u8, body, PE_CONSUMER) and
-                !(step.flow == .call and std.mem.startsWith(u8, body, PE_APPEND_CONSUMER))) return null;
-            const address: u64 = if (after != null)
-                ref.source + (operand - ref.file_offset)
-            else
-                ref.source - (ref.file_offset - operand);
-            return .{ .file_offset = operand, .address = address };
+            if (std.mem.startsWith(u8, body, PE_CONSUMER) or std.mem.startsWith(u8, body, PE_APPEND_CONSUMER)) {
+                const address: u64 = if (after != null)
+                    ref.source + (operand - ref.file_offset)
+                else
+                    ref.source - (ref.file_offset - operand);
+                return .{ .file_offset = operand, .address = address };
+            }
+            // A forward branch may join a common call site without changing the arguments.
+            if (step.flow != .jump or target <= ref.source + cursor or target - ref.source >= code.len)
+                return null;
+            const next: usize = @intCast(target - ref.source);
+            if (body.ptr != code[next..].ptr) return null;
+            cursor = next;
+            continue;
         }
         if (step.flow != .next or step.effects.registers_accessed & PE_STRING_ARGUMENT_MASK != 0) return null;
         cursor += step.length;
@@ -322,4 +328,18 @@ test "padding_patch: recognizes direct PE append before and after the pointer lo
         const operand: usize = if (shape.before) 648 else 661;
         try std.testing.expectEqual(@as(u32, if (shape.bypass) 5 else 2), std.mem.readInt(u32, bytes[operand..][0..4], .little));
     }
+}
+
+test "padding_patch: relocates independent PE operands before a shared call" {
+    const allocator = std.testing.allocator;
+    const patcher = @import("../patch_executable.zig");
+    var bytes: [768]u8 = undefined;
+    try @import("pe_fixture.zig").buildJoinedStringCalls(&bytes, PE_APPEND_CONSUMER);
+    const result = try patcher.patchWithRelocation(allocator, &bytes, "Hello,Hello there friend\nOther,Other longer text");
+    const output = result.expanded_image.?;
+    defer allocator.free(output);
+    try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
+    try std.testing.expectEqualSlices(u8, bytes[668..673], output[668..673]);
+    try std.testing.expectEqual(@as(u32, 17), std.mem.readInt(u32, output[649..653], .little));
+    try std.testing.expectEqual(@as(u32, 18), std.mem.readInt(u32, output[664..668], .little));
 }
