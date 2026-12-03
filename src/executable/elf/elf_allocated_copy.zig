@@ -45,6 +45,7 @@ pub const Candidate = struct {
     original: []const u8,
     rep_copy: bool = false,
     menu: ?MenuShape = null,
+    sso_allocator: ?u64 = null,
     blocked: bool = false,
 };
 
@@ -201,6 +202,73 @@ fn matchRepCopy(body: []const u8, address: u64, file_offset: usize, length: u32,
         .length_file_offset = file_offset + REP_LENGTH_OFFSET,
         .original = text[0..length],
         .rep_copy = true,
+    };
+}
+
+const SSO_COPY_COUNT = "\x48\x89\x1c\x24\xb9";
+const SSO_COPY_ARGUMENTS = "\x48\x89\xdf\xba";
+const SSO_COPY = "\xf3\xa4";
+const SSO_NUL_STORE = "\xc6\x44\x24";
+const SSO_CLEANUP = "\x48\x8b\x3c\x24\x48\x39\xdf\x74\x0e\x48\x8b\x44\x24\x10\x48\x8d\x70\x01";
+const SSO_FLAGS = SSO_COPY_COUNT.len + FIELD_SIZE + SSO_COPY_ARGUMENTS.len;
+const SSO_LOAD = SSO_FLAGS + FIELD_SIZE;
+const SSO_DRAW = SSO_LOAD + decoder.RIP_LEA_SIZE + SSO_COPY.len;
+const SSO_LENGTH_STORE = SSO_DRAW + PARAGRAPH_ARGUMENT_SETUP_PREFIX.len + FIELD_SIZE;
+const SSO_LENGTH = SSO_LENGTH_STORE + STORE_OBJECT_LENGTH_PREFIX.len;
+const SSO_NUL = SSO_LENGTH + FIELD_SIZE;
+const SSO_CALL = SSO_NUL + SSO_NUL_STORE.len + 2;
+
+/// Locates the executable import thunk for requests made by the copy stub.
+fn findAllocationThunk(executable: []const u8, slot: u64) !?u64 {
+    for ([_][]const u8{ ".plt.sec", ".plt" }) |name| {
+        const section = (try elf.namedCodeSection(executable, name)) orelse continue;
+        const code = executable[section.offset..][0..section.size];
+        var cursor: usize = 0;
+        while (std.mem.indexOfPos(u8, code, cursor, x86_constants.JMP_INDIRECT_RIP_PREFIX)) |offset| {
+            const address = section.address + offset;
+            if (try elf.isImportThunk(executable, address, slot)) return address;
+            cursor = offset + x86_constants.JMP_INDIRECT_RIP_PREFIX.len;
+        }
+    }
+    return null;
+}
+
+/// Validates the inline copy, explicit string length, and conditional sized deletion.
+fn matchParagraphSso(executable: []const u8, code: []const u8, address: u64, file_offset: usize, strings: executable_layout.Section, allocator_thunk: u64, paragraph_slot: u64, delete_slot: u64) !?Candidate {
+    const cleanup = SSO_CALL + CALL_SIZE;
+    const deletion = cleanup + SSO_CLEANUP.len;
+    if (code.len < deletion + CALL_SIZE or
+        !std.mem.startsWith(u8, code, SSO_COPY_COUNT) or
+        !std.mem.startsWith(u8, code[SSO_COPY_COUNT.len + FIELD_SIZE ..], SSO_COPY_ARGUMENTS) or
+        !std.mem.startsWith(u8, code[SSO_LOAD..], x86_constants.LEA_RSI_RIP_PREFIX) or
+        !std.mem.startsWith(u8, code[SSO_DRAW - SSO_COPY.len ..], SSO_COPY ++ PARAGRAPH_ARGUMENT_SETUP_PREFIX) or
+        !std.mem.startsWith(u8, code[SSO_LENGTH_STORE..], STORE_OBJECT_LENGTH_PREFIX) or
+        !std.mem.startsWith(u8, code[SSO_NUL..], SSO_NUL_STORE) or
+        !std.mem.startsWith(u8, code[cleanup..], SSO_CLEANUP)) return null;
+    const length = std.mem.readInt(u32, code[SSO_LENGTH..][0..4], .little);
+    if (length == 0 or length >= PAYLOAD_SIZE or
+        std.mem.readInt(u32, code[SSO_COPY_COUNT.len..][0..4], .little) != length or
+        code[SSO_NUL + SSO_NUL_STORE.len] != PAYLOAD_SIZE + length or code[SSO_CALL - 1] != 0) return null;
+
+    for ([_]usize{ SSO_CALL, deletion }, [_]u64{ paragraph_slot, delete_slot }) |offset, slot| {
+        const call = decoder.decode(code[offset..], address + offset) catch return null;
+        if (call.flow != .call or call.length != CALL_SIZE or
+            !try elf.isImportThunk(executable, call.branch_target orelse return null, slot)) return null;
+    }
+    const lea = decoder.decode(code[SSO_LOAD..], address + SSO_LOAD) catch return null;
+    const source = lea.rip_relative_address orelse return null;
+    if (source < strings.address or source - strings.address >= strings.size) return null;
+    const offset: usize = @intCast(source - strings.address);
+    const text = executable[strings.offset + offset ..][0 .. strings.size - offset];
+    if (text.len <= length or text[length] != 0 or std.mem.indexOfScalar(u8, text[0..length], 0) != null) return null;
+    return .{
+        .block = address,
+        .address = address,
+        .span = SSO_CALL,
+        .load_file_offset = file_offset + SSO_LOAD,
+        .length_file_offset = file_offset + SSO_LENGTH,
+        .original = text[0..length],
+        .sso_allocator = allocator_thunk,
     };
 }
 
@@ -412,6 +480,19 @@ pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []
         }
     }
 
+    if (slots[0]) |paragraph_slot| {
+        if (try elf.findImportSlot(executable, "_ZdlPvm")) |delete_slot| {
+            if (try findAllocationThunk(executable, new_slot)) |allocator_thunk| {
+                cursor = 0;
+                while (std.mem.indexOfPos(u8, code, cursor, SSO_COPY_COUNT)) |start| {
+                    cursor = start + SSO_COPY_COUNT.len;
+                    const candidate = (try matchParagraphSso(executable, code[start..], code_section.address + start, code_section.offset + start, strings, allocator_thunk, paragraph_slot, delete_slot)) orelse continue;
+                    if (try dictionary.get(.{ .original_string = candidate.original }) != null) try candidates.append(allocator, candidate);
+                }
+            }
+        }
+    }
+
     if (slots[1]) |render_slot|
         try collectMenuLabels(allocator, executable, code_section, strings, dictionary, new_slot, render_slot, &candidates);
 
@@ -431,6 +512,15 @@ fn isConsumer(executable: []const u8, target: u64, slots: []const ?u64) !bool {
 
 /// Redirects the first load to a NUL-padded replacement and updates only string length.
 pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32) !void {
+    if (candidate.sso_allocator != null) {
+        const start = candidate.load_file_offset - SSO_LOAD;
+        const displacement = decoder.ripLeaDisplacement(candidate.address + SSO_LOAD, target) orelse return error.InvalidStringReference;
+        std.mem.writeInt(u32, executable[start + SSO_COPY_COUNT.len ..][0..4], length + 1, .little);
+        std.mem.writeInt(i32, executable[candidate.load_file_offset + x86_constants.LEA_RSI_RIP_PREFIX.len ..][0..4], displacement, .little);
+        std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..4], length, .little);
+        @memset(executable[start + SSO_NUL .. start + SSO_CALL], 0x90);
+        return;
+    }
     if (candidate.rep_copy) {
         const start = candidate.load_file_offset - REP_SOURCE_LEA_OFFSET;
         const displacement = decoder.ripLeaDisplacement(candidate.address + REP_SOURCE_LEA_OFFSET, target) orelse return error.InvalidStringReference;
@@ -470,6 +560,39 @@ pub fn writeMenuOperands(executable: []u8, candidate: Candidate, translation: []
         @memset(dest[end -| text_offset..], 0);
         text_offset += tail.width;
     }
+}
+
+const SSO_STUB_ALLOCATE = "\xbf";
+const SSO_STUB_FLAGS = "\xba";
+const SSO_STUB_CAPACITY = STORE_OBJECT_POINTER ++ STORE_OBJECT_CAPACITY_PREFIX;
+const SSO_STUB_COPY = SSO_STUB_ALLOCATE.len + FIELD_SIZE + CALL_SIZE + SSO_STUB_CAPACITY.len + FIELD_SIZE + SSO_STUB_FLAGS.len + FIELD_SIZE;
+
+/// Reserves room for an inline-to-heap promotion and the bounded payload copy.
+pub fn paragraphStubSize(length: usize) usize {
+    return SSO_STUB_COPY + copyStubSize(length);
+}
+
+/// Promotes an inline string to owned heap storage before the original render and cleanup.
+pub fn writeParagraphStub(executable: []u8, candidate: Candidate, target: u64, length: u32, stub: executable_layout.Section) !void {
+    const allocate = candidate.sso_allocator orelse return error.InvalidStringReference;
+    const start = candidate.load_file_offset - SSO_LOAD;
+    const code = executable[stub.offset..][0..stub.size];
+    @memcpy(code[0..SSO_STUB_ALLOCATE.len], SSO_STUB_ALLOCATE);
+    std.mem.writeInt(u32, code[SSO_STUB_ALLOCATE.len..][0..4], length + 1, .little);
+    const call = SSO_STUB_ALLOCATE.len + FIELD_SIZE;
+    try writeJump(code[call..][0..CALL_SIZE], stub.address + call, allocate);
+    code[call] = 0xe8;
+    const capacity = call + CALL_SIZE;
+    @memcpy(code[capacity..][0..SSO_STUB_CAPACITY.len], SSO_STUB_CAPACITY);
+    std.mem.writeInt(u32, code[capacity + SSO_STUB_CAPACITY.len ..][0..4], length, .little);
+    const flags = SSO_STUB_COPY - FIELD_SIZE - SSO_STUB_FLAGS.len;
+    @memcpy(code[flags..][0..SSO_STUB_FLAGS.len], SSO_STUB_FLAGS);
+    @memcpy(code[flags + SSO_STUB_FLAGS.len ..][0..FIELD_SIZE], executable[start + SSO_FLAGS ..][0..FIELD_SIZE]);
+    try writePayloadCopy(code[SSO_STUB_COPY..], stub.address + SSO_STUB_COPY, target, length, candidate.address + SSO_DRAW);
+    try writeJump(executable[start..][0..JUMP_SIZE], candidate.address, stub.address);
+    @memset(executable[start + JUMP_SIZE .. start + SSO_DRAW], 0x90);
+    @memset(executable[start + SSO_NUL .. start + SSO_CALL], 0x90);
+    std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..4], length, .little);
 }
 
 /// Copies a longer translation after the original stores and before setting the string length.
@@ -642,4 +765,30 @@ test "elf_allocated_copy: menu tails preserve instruction widths and terminate s
     try std.testing.expectEqualSlices(u8, "\x00\x00\x00\x00", bytes[second.offset..][0..second.width]);
     try std.testing.expectEqual(@as(u8, 0xff), bytes[first.offset - 1]);
     try std.testing.expectEqual(@as(u8, 0xff), bytes[second.offset + second.width]);
+}
+
+test "elf_allocated_copy: a longer paragraph copy installs heap fields and resumes rendering" {
+    var bytes: [512]u8 = @splat(0);
+    const candidate: Candidate = .{
+        .block = 0x1000,
+        .address = 0x1000,
+        .span = SSO_CALL,
+        .load_file_offset = SSO_LOAD,
+        .length_file_offset = SSO_LENGTH,
+        .original = "Travel.",
+        .sso_allocator = 0x2000,
+    };
+    const length = 24;
+    const stub = executable_layout.Section{ .address = 0x3000, .offset = 128, .size = paragraphStubSize(length) };
+    std.mem.writeInt(u32, bytes[SSO_FLAGS..][0..4], 24, .little);
+    try writeParagraphStub(&bytes, candidate, 0x4000, length, stub);
+    const entry = try decoder.decode(&bytes, candidate.address);
+    try std.testing.expectEqual(@as(?u64, stub.address), entry.branch_target);
+    const body = bytes[stub.offset..][0..stub.size];
+    const call = try decoder.decode(body[5..], stub.address + 5);
+    try std.testing.expectEqual(@as(?u64, 0x2000), call.branch_target);
+    try std.testing.expectEqual(@as(u32, length + 1), std.mem.readInt(u32, body[1..5], .little));
+    try std.testing.expectEqual(@as(u32, length), std.mem.readInt(u32, bytes[SSO_LENGTH..][0..4], .little));
+    const jump = try decoder.decode(body[body.len - JUMP_SIZE ..], stub.address + body.len - JUMP_SIZE);
+    try std.testing.expectEqual(@as(?u64, candidate.address + SSO_DRAW), jump.branch_target);
 }

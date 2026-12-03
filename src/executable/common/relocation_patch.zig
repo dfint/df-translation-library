@@ -328,13 +328,16 @@ pub const Plan = struct {
 
     /// Records an ELF translation whose text and NUL fit in the original allocation.
     pub fn recordAllocatedCopy(self: *Plan, candidate: allocated_copy.Candidate, translation: []const u8) !bool {
-        if (candidate.blocked or translation.len == 0 or (if (candidate.rep_copy) translation.len >= std.math.maxInt(i32) else translation.len > candidate.original.len) or
+        if (candidate.blocked or translation.len == 0 or (if (candidate.rep_copy or candidate.sso_allocator != null) translation.len >= std.math.maxInt(i32) else translation.len > candidate.original.len) or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         const out_of_line = !candidate.rep_copy and candidate.menu == null and translation.len >= allocated_copy.PAYLOAD_SIZE;
         const minimum_width: usize = if (candidate.rep_copy) 0 else allocated_copy.PAYLOAD_SIZE;
         const width = @max(translation.len + 1, minimum_width);
         const code_size = if (out_of_line)
-            try std.math.add(usize, self.inline_code_size, allocated_copy.stubSize(translation.len))
+            try std.math.add(usize, self.inline_code_size, if (candidate.sso_allocator != null)
+                allocated_copy.paragraphStubSize(translation.len)
+            else
+                allocated_copy.stubSize(translation.len))
         else
             self.inline_code_size;
         const offset = self.payload.items.len;
@@ -465,11 +468,19 @@ pub const Plan = struct {
             const address = try std.math.add(u64, image.address, copy.payload_offset);
             if (copy.stub_offset) |offset| {
                 const code = image.code.?;
-                try allocated_copy.writeStub(image.bytes, copy.candidate, address, copy.length, .{
-                    .address = code.address + offset,
-                    .offset = code.offset + offset,
-                    .size = allocated_copy.stubSize(copy.length),
-                });
+                if (copy.candidate.sso_allocator != null) {
+                    try allocated_copy.writeParagraphStub(image.bytes, copy.candidate, address, copy.length, .{
+                        .address = code.address + offset,
+                        .offset = code.offset + offset,
+                        .size = allocated_copy.paragraphStubSize(copy.length),
+                    });
+                } else {
+                    try allocated_copy.writeStub(image.bytes, copy.candidate, address, copy.length, .{
+                        .address = code.address + offset,
+                        .offset = code.offset + offset,
+                        .size = allocated_copy.stubSize(copy.length),
+                    });
+                }
             } else {
                 try allocated_copy.write(image.bytes, copy.candidate, address, copy.length);
                 allocated_copy.writeMenuOperands(image.bytes, copy.candidate, self.payload.items[copy.payload_offset..][0..copy.length]);
