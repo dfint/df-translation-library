@@ -107,34 +107,73 @@ def adjacent_r8d(image, ref, original_length):
     )
 
 
-def translation_section(image):
-    """Return the RVA and virtual size of the patcher's PE translation section."""
+def pe_sections(image):
+    """Map PE section names to RVA, virtual size, raw offset and raw size."""
     pe_offset, = struct.unpack_from("<I", image, 60)
     count, = struct.unpack_from("<H", image, pe_offset + 6)
     optional_size, = struct.unpack_from("<H", image, pe_offset + 20)
     start = pe_offset + 24 + optional_size
+    sections = {}
     for index in range(count):
-        name, size, address = struct.unpack_from("<8sII", image, start + index * 40)
-        if name.rstrip(b"\0") == b".dftr":
-            return address, size
-    raise ValueError("patched image has no .dftr section")
+        name, size, address, raw_size, offset = struct.unpack_from("<8sIIII", image, start + index * 40)
+        sections[name.rstrip(b"\0")] = address, size, offset, raw_size
+    return sections
 
 
-def was_patched(original, patched, section, literal, refs):
-    """Detect an in-place resize or a redirected RIP-relative LEA."""
+def section_bytes(image, section, address, size):
+    """Read a range only when it belongs to the named file-backed section."""
+    base, virtual_size, offset, raw_size = section
+    relative = address - base
+    if relative < 0 or relative + size > min(virtual_size, raw_size):
+        return None
+    start = offset + relative
+    return image[start:start + size]
+
+
+def redirected_payload(image, sections, address, offset, expected_length):
+    """Find the translation targeted by a direct LEA or a verified .dfcp arm."""
+    code = image[offset:offset + RIP_LEA_SIZE]
+    if len(code) != RIP_LEA_SIZE:
+        return None
+    if code[0] == 0xE9:
+        if b".dfcp" not in sections:
+            return None
+        address += 5 + struct.unpack_from("<i", code, 1)[0]
+        code = section_bytes(image, sections[b".dfcp"], address, 18)
+        # The first reference of a paired patch goes through the relocated test.
+        # The taken arm is the one that used the first reference in the original.
+        if code is not None and code[:2] in (b"\x84\xc0", b"\x85\xc0") and code[2:4] == b"\x74\x12":
+            address += 4 + code[3]
+            code = section_bytes(image, sections[b".dfcp"], address, 18)
+        if code is None or code[:3] != b"\x48\x8d\x15" or code[7:9] != MOV_R8D_PREFIX or code[13] != 0xE9:
+            return None
+        if struct.unpack_from("<I", code, 9)[0] != expected_length:
+            return None
+        continuation = address + 18 + struct.unpack_from("<i", code, 14)[0]
+        if section_bytes(image, sections[b".text"], continuation, 1) is None:
+            return None
+    elif code[:3] not in (b"\x48\x8d\x15", b"\x4c\x8d\x05"):
+        return None
+    return address + RIP_LEA_SIZE + struct.unpack_from("<i", code, 3)[0]
+
+
+def was_patched(original, patched, sections, literal, refs):
+    """Detect an in-place resize or a reference redirected to a translation."""
     offset = literal["file_offset"]
     end = offset + literal["original_bytes"] + 1
     if original[offset:end] != patched[offset:end]:
         return True
-    base, size = section
+    length = literal["translation_bytes"]
     for ref in refs:
-        if ref["reference_kind"] != "rip_relative" or reference_shape(original, ref) != "lea rdx":
+        if ref["reference_kind"] != "rip_relative" or ref["offset_in_string"]:
             continue
-        offset = ref["source_file_offset"]
-        displacement, = struct.unpack_from("<i", patched, offset + 3)
-        target = ref["source_address"] + RIP_LEA_SIZE + displacement
-        if base <= target < base + size:
-            return True
+        if reference_shape(original, ref) not in ("lea rdx", "lea r8"):
+            continue
+        target = redirected_payload(patched, sections, ref["source_address"], ref["source_file_offset"], length)
+        if target is not None:
+            payload = section_bytes(patched, sections[b".dftr"], target, length + 1)
+            if payload is not None and payload.endswith(b"\0") and b"\0" not in payload[:-1]:
+                return True
     return False
 
 
@@ -145,13 +184,13 @@ def group_growth(image, literals, references, traces, lengths, patched=None):
     examples = defaultdict(list)
     blockers = defaultdict(Counter)
     unsupported_targets = defaultdict(set)
-    section = translation_section(patched) if patched is not None else None
+    sections = pe_sections(patched) if patched is not None else None
     for address, literal in literals.items():
         status = literal["status"]
         initial = literal["status_without_overlap"]
         if initial not in {"length_analysis_required", "too_long"} or status == "patchable_with_padding":
             continue
-        if patched is not None and was_patched(image, patched, section, literal, references[address]):
+        if patched is not None and was_patched(image, patched, sections, literal, references[address]):
             continue
         counts[status] += 1
         rejected = {
