@@ -247,7 +247,7 @@ pub const Plan = struct {
             return lengths;
         }
         if (self.elf_relocation_imports.memcpy) |slot| {
-            if (try elf_consumer.countedAppendLengthOperand(executable, ref, old_length, slot, self.elf_branches)) |operand| {
+            if (try elf_consumer.countedAppendLengthOperand(executable, ref, old_length, slot, self.elf_relocation_imports.allocate, self.elf_branches)) |operand| {
                 if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
                 return .{ .argument = operand.file_offset };
             }

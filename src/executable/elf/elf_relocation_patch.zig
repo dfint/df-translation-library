@@ -109,7 +109,7 @@ const STREAM_TEXT_AND_LENGTH_REGISTERS: u16 = (1 << 6) | (1 << 2);
 
 const CountedConsumer = union(enum) {
     ostream: u64,
-    append: u64,
+    append: struct { memcpy: u64, allocate: ?u64 },
 };
 
 /// Finds a byte count that reaches the imported stream writer with the literal in RSI.
@@ -118,8 +118,8 @@ pub fn ostreamLengthOperand(bytes: []const u8, ref: padding.Reference, old_lengt
 }
 
 /// Finds a byte count that reaches the explicit-length append with the literal in RSI.
-pub fn countedAppendLengthOperand(bytes: []const u8, ref: padding.Reference, old_length: usize, memcpy_slot: u64, branches: []const branch_index.DirectBranch) !?padding.Edit {
-    return countedLengthOperand(bytes, ref, old_length, .{ .append = memcpy_slot }, branches);
+pub fn countedAppendLengthOperand(bytes: []const u8, ref: padding.Reference, old_length: usize, memcpy_slot: u64, allocate_slot: ?u64, branches: []const branch_index.DirectBranch) !?padding.Edit {
+    return countedLengthOperand(bytes, ref, old_length, .{ .append = .{ .memcpy = memcpy_slot, .allocate = allocate_slot } }, branches);
 }
 
 /// Checks the pointer and byte count along a guarded, straight-line argument setup.
@@ -148,7 +148,8 @@ fn countedLengthOperand(bytes: []const u8, ref: padding.Reference, old_length: u
             if (branch_index.hasInteriorEntry(branches, start, address + step.length)) return null;
             const matched = switch (consumer) {
                 .ostream => |slot| try elf.isImportThunk(bytes, target, slot),
-                .append => |slot| try isCountedAppend(bytes, target, slot),
+                .append => |slots| (try isCountedAppend(bytes, target, slots.memcpy)) or
+                    (try isFragmentAppend(bytes, target, slots.memcpy, slots.allocate)),
             };
             return if (matched) operand else null;
         }
@@ -195,6 +196,56 @@ fn isCountedAppend(bytes: []const u8, address: u64, memcpy_slot: u64) !bool {
         directTarget(grow_code, growth, grow_finish + counted_append_growth_finish.len, .jump) != address + finish + counted_append_growth_finish.len) return false;
     const mutate = directTarget(grow_code, growth, counted_append_growth.len, .call) orelse return false;
     return std.mem.startsWith(u8, (try elf.codeAt(bytes, mutate)) orelse return false, padding.ELF_CONSUMER);
+}
+
+const fragment_append_setup = "\x41\x57\x49\x89\xf0\x41\x56\x4c\x8d\x77\x10\x41\x55\x41\x54\x49\x89\xd4\x55\x53\x48\x89" ++
+    "\xfb\x48\x83\xec\x18\x4c\x8b\x6f\x08\x48\x8b\x2f\x4d\x8d\x7c\x15\x00\x4c\x39\xf5\x74";
+const fragment_append_capacity = "\x48\x8b\x47\x10\x49\x39\xc7\x77";
+const fragment_append_copy_setup = "\x4d\x85\xe4\x74\x1d\x4a\x8d\x7c\x2d\x00\x49\x83\xfc\x01\x0f\x84";
+const fragment_append_copy_arguments = "\x4c\x89\xe2\x4c\x89\xc6";
+const fragment_append_finish = "\x48\x8b\x2b\x4c\x89\x7b\x08\x42\xc6\x44\x3d\x00\x00";
+const fragment_growth_setup = "\x4d\x85\xff\x0f\x88";
+const fragment_capacity_double = "\x48\x01\xc0\x48\x89\x04\x24\x49\x39\xc7\x0f\x82";
+const fragment_capacity_allocate = "\x4c\x89\x3c\x24\x48\x8b\x3c\x24\x48\x83\xc7\x01\x0f\x88";
+const fragment_save_source = "\x4c\x89\x44\x24\x08";
+const fragment_growth_copy = "\x4d\x85\xc0\x74\x1b\x4d\x85\xe4\x74\x16\x4a\x8d\x7c\x2d\x00\x49\x83\xfc\x01\x74\x67\x4c" ++
+    "\x89\xe2\x4c\x89\xc6";
+
+/// Verifies the game-specific explicit-length append, including the copy after growth.
+fn isFragmentAppend(bytes: []const u8, address: u64, memcpy_slot: u64, allocate_slot: ?u64) !bool {
+    const allocation = allocate_slot orelse return false;
+    const code = (try elf.codeAt(bytes, address)) orelse return false;
+    const capacity = fragment_append_setup.len + 1;
+    const growth_edge = capacity + fragment_append_capacity.len - 1;
+    const copy_setup = growth_edge + 2;
+    const copy_arguments = copy_setup + fragment_append_copy_setup.len + @sizeOf(i32);
+    const copy = copy_arguments + fragment_append_copy_arguments.len;
+    const finish = copy + 5;
+    if (code.len < finish + fragment_append_finish.len or
+        !std.mem.startsWith(u8, code, fragment_append_setup) or
+        !std.mem.startsWith(u8, code[capacity..], fragment_append_capacity) or
+        !std.mem.startsWith(u8, code[copy_setup..], fragment_append_copy_setup) or
+        !std.mem.startsWith(u8, code[copy_arguments..], fragment_append_copy_arguments) or
+        !std.mem.startsWith(u8, code[finish..], fragment_append_finish)) return false;
+    if (!try elf.isImportThunk(bytes, directTarget(code, address, copy, .call) orelse return false, memcpy_slot)) return false;
+
+    const grow = directTarget(code, address, growth_edge, .conditional) orelse return false;
+    const growth = (try elf.codeAt(bytes, grow)) orelse return false;
+    const double = fragment_growth_setup.len + @sizeOf(i32);
+    const allocate = double + fragment_capacity_double.len + @sizeOf(i32);
+    const save = allocate + fragment_capacity_allocate.len + @sizeOf(i32);
+    const allocation_call = save + fragment_save_source.len;
+    if (growth.len < allocation_call + 5 or
+        !std.mem.startsWith(u8, growth, fragment_growth_setup) or
+        !std.mem.startsWith(u8, growth[double..], fragment_capacity_double) or
+        !std.mem.startsWith(u8, growth[allocate..], fragment_capacity_allocate) or
+        !std.mem.startsWith(u8, growth[save..], fragment_save_source)) return false;
+    if (!try elf.isImportThunk(bytes, directTarget(growth, grow, allocation_call, .call) orelse return false, allocation)) return false;
+    const search_start = allocation_call + 5;
+    const search_end = @min(growth.len, search_start + 96);
+    const tail = std.mem.indexOf(u8, growth[search_start..search_end], fragment_growth_copy) orelse return false;
+    const tail_call = search_start + tail + fragment_growth_copy.len;
+    return elf.isImportThunk(bytes, directTarget(growth, grow, tail_call, .call) orelse return false, memcpy_slot);
 }
 
 /// Matches a zero-extending load of the original byte count into RDX.
@@ -904,11 +955,11 @@ test "elf_relocation_patch: counted append checks the literal length and call pa
     @memcpy(bytes[544..][0..caller.len], caller);
     const ref = padding.Reference{ .kind = .rip_relative, .source = 0x1005, .file_offset = 549, .target = 0x2000, .instruction_length = 7, .code_remaining = 15, .previous_instruction_length = 5 };
     const slot = 0x1014 + main.len + grow.len + thunk.len;
-    const operand = (try countedAppendLengthOperand(&bytes, ref, 5, slot, &.{})).?;
+    const operand = (try countedAppendLengthOperand(&bytes, ref, 5, slot, null, &.{})).?;
     try std.testing.expectEqual(@as(usize, 545), operand.file_offset);
-    try std.testing.expect(try countedAppendLengthOperand(&bytes, ref, 4, slot, &.{}) == null);
-    try std.testing.expect(try countedAppendLengthOperand(&bytes, ref, 5, slot, &.{.{ .source = 0x1200, .target = 0x1005 }}) == null);
-    try std.testing.expect(try countedAppendLengthOperand(&bytes, ref, 5, slot + 8, &.{}) == null);
+    try std.testing.expect(try countedAppendLengthOperand(&bytes, ref, 4, slot, null, &.{}) == null);
+    try std.testing.expect(try countedAppendLengthOperand(&bytes, ref, 5, slot, null, &.{.{ .source = 0x1200, .target = 0x1005 }}) == null);
+    try std.testing.expect(try countedAppendLengthOperand(&bytes, ref, 5, slot + 8, null, &.{}) == null);
 }
 
 test "elf_relocation_patch: wide C-string assignment checks its imports and growth path" {
@@ -946,4 +997,32 @@ test "elf_relocation_patch: wide C-string assignment checks its imports and grow
     try std.testing.expect(!try usesWideCStringAssign(&bytes, ref, imports, &.{.{ .source = 0x1100, .target = 0x1007 }}));
     bytes[stub_offset + setup.len + edits[3]] ^= 1;
     try std.testing.expect(!try usesWideCStringAssign(&bytes, ref, imports, &.{}));
+}
+
+test "elf_relocation_patch: fragment append verifies allocation and copies on both paths" {
+    const fixture = @import("elf_fixture.zig");
+    const rel32 = "\x00\x00\x00\x00";
+    const call = "\xe8" ++ rel32;
+    const thunk = "\xff\x25" ++ rel32;
+    const main = fragment_append_setup ++ "\x00" ++ fragment_append_capacity ++ "\x00" ++
+        fragment_append_copy_setup ++ rel32 ++ fragment_append_copy_arguments ++ call ++ fragment_append_finish;
+    const growth = fragment_growth_setup ++ rel32 ++ fragment_capacity_double ++ rel32 ++
+        fragment_capacity_allocate ++ rel32 ++ fragment_save_source ++ call ++ fragment_growth_copy ++ call;
+    var body = (main ++ growth ++ thunk ++ thunk).*;
+    const branch = fragment_append_setup.len + 1 + fragment_append_capacity.len;
+    body[branch] = @intCast(main.len - branch - 1);
+    const allocator_call = main.len + growth.len - fragment_growth_copy.len - 2 * call.len;
+    const thunks = main.len + growth.len;
+    const offsets = [_]usize{ main.len - fragment_append_finish.len - 4, allocator_call + 1, thunks - 4 };
+    const targets = [_]usize{ thunks, thunks + thunk.len, thunks };
+    for (offsets, targets) |offset, target| {
+        std.mem.writeInt(i32, body[offset..][0..4], @as(i32, @intCast(target)) - @as(i32, @intCast(offset + 4)), .little);
+    }
+    var bytes: [1024]u8 = undefined;
+    try fixture.buildCStringCandidate(&bytes, &body, false, false);
+    const function = 0x1014;
+    const slot = function + thunks + thunk.len;
+    try std.testing.expect(try isFragmentAppend(&bytes, function, slot, slot + thunk.len));
+    bytes[564 + offsets[2]] ^= 1;
+    try std.testing.expect(!try isFragmentAppend(&bytes, function, slot, slot + thunk.len));
 }
