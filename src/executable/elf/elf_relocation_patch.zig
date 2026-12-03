@@ -437,6 +437,70 @@ fn isOrdersAppend(bytes: []const u8, address: u64, code: []const u8, imports: CS
     return elf.isImportThunk(bytes, directTarget(copy_body, copy, arguments + orders_copy_arguments.len, .call) orelse return false, memcpy_slot);
 }
 
+const wide_assign_setup = "\x41\x56\x41\x55\x49\x89\xf5\x41\x54\x49\x89\xfc\x48\x89\xf7\x55\x53";
+const wide_assign_inline_check = "\x49\x8b\x3c\x24\x4d\x8b\x74\x24\x08\x48\x89\xc3\x49\x8d\x44\x24\x10\x48\x39\xc7\x0f\x84";
+const wide_assign_capacity = "\x49\x8b\x44\x24\x10\x48\x39\xc3\x0f\x87";
+const wide_assign_copy_check = "\x4c\x39\xef\x76\x39\x48\x85\xdb\x74\x19\x48\x83\xfb\x01\x0f\x84";
+const wide_assign_copy_arguments = "\x48\x89\xda\x4c\x89\xee";
+const wide_assign_finish = "\x49\x8b\x3c\x24\x49\x89\x5c\x24\x08\x4c\x89\xe0\xc6\x04\x1f\x00\x5b\x5d\x41\x5c\x41\x5d";
+const wide_assign_growth = "\x49\x89\xd8\x4c\x89\xe9\x4c\x89\xf2\x31\xf6\x4c\x89\xe7";
+const wide_assign_growth_finish = "\x49\x8b\x3c\x24";
+
+/// Verifies the wide C-string assignment and its two length-dependent copy paths.
+fn isWideCStringAssign(bytes: []const u8, address: u64, code: []const u8, imports: CStringImports) !bool {
+    const strlen_slot = imports.strlen orelse return false;
+    const memcpy_slot = imports.memcpy orelse return false;
+    const endbr = x86_constants.ENDBR64;
+    const start: usize = if (std.mem.startsWith(u8, code, endbr)) endbr.len else 0;
+    const strlen = start + wide_assign_setup.len;
+    const inline_check = strlen + 5;
+    const capacity = inline_check + wide_assign_inline_check.len + @sizeOf(i32);
+    const growth_edge = capacity + wide_assign_capacity.len - 2;
+    const copy_check = capacity + wide_assign_capacity.len + @sizeOf(i32);
+    const copy_arguments = copy_check + wide_assign_copy_check.len + @sizeOf(i32);
+    const copy = copy_arguments + wide_assign_copy_arguments.len;
+    const finish = copy + 5;
+    if (code.len < finish + wide_assign_finish.len or
+        !std.mem.startsWith(u8, code[start..], wide_assign_setup) or
+        !std.mem.startsWith(u8, code[inline_check..], wide_assign_inline_check) or
+        !std.mem.startsWith(u8, code[capacity..], wide_assign_capacity) or
+        !std.mem.startsWith(u8, code[copy_check..], wide_assign_copy_check) or
+        !std.mem.startsWith(u8, code[copy_arguments..], wide_assign_copy_arguments) or
+        !std.mem.startsWith(u8, code[finish..], wide_assign_finish)) return false;
+    if (!try elf.isImportThunk(bytes, directTarget(code, address, strlen, .call) orelse return false, strlen_slot) or
+        !try elf.isImportThunk(bytes, directTarget(code, address, copy, .call) orelse return false, memcpy_slot)) return false;
+
+    const growth = directTarget(code, address, growth_edge, .conditional) orelse return false;
+    const grow_code = (try elf.codeAt(bytes, growth)) orelse return false;
+    const grow_finish = wide_assign_growth.len + 5;
+    if (grow_code.len < grow_finish + wide_assign_growth_finish.len or
+        !std.mem.startsWith(u8, grow_code, wide_assign_growth) or
+        !std.mem.startsWith(u8, grow_code[grow_finish..], wide_assign_growth_finish) or
+        directTarget(grow_code, growth, grow_finish + wide_assign_growth_finish.len, .jump) != address + finish + wide_assign_growth_finish.len) return false;
+    const mutate = directTarget(grow_code, growth, wide_assign_growth.len, .call) orelse return false;
+    return std.mem.startsWith(u8, (try elf.codeAt(bytes, mutate)) orelse return false, padding.ELF_CONSUMER);
+}
+
+/// Checks that this LEA reaches the verified assignment without another entry or RSI access.
+pub fn usesWideCStringAssign(bytes: []const u8, ref: padding.Reference, imports: CStringImports, branches: []const branch_index.DirectBranch) !bool {
+    const code = bytes[ref.file_offset..][0..ref.code_remaining];
+    if (!std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) return false;
+    var offset: usize = decoder.RIP_LEA_SIZE;
+    for (0..12) |_| {
+        if (offset >= code.len) return false;
+        const address = ref.source + offset;
+        const step = decoder.decode(code[offset..], address) catch return false;
+        if (step.flow == .call or step.flow == .jump) {
+            const target = step.branch_target orelse return false;
+            if (branch_index.hasInteriorEntry(branches, ref.source, address + step.length)) return false;
+            return isWideCStringAssign(bytes, target, (try elf.codeAt(bytes, target)) orelse return false, imports);
+        }
+        if (step.flow != .next or step.effects.registers_accessed & (@as(u16, 1) << 6) != 0) return false;
+        offset += step.length;
+    }
+    return false;
+}
+
 /// Checks for C-string consumers recognized directly by their implementation.
 pub fn usesNullTerminator(executable: []const u8, ref: padding.Reference) !bool {
     return usesNullTerminatorWithImports(executable, ref, .{});
@@ -844,4 +908,35 @@ test "elf_relocation_patch: counted append checks the literal length and call pa
     try std.testing.expect(try countedAppendLengthOperand(&bytes, ref, 4, slot, &.{}) == null);
     try std.testing.expect(try countedAppendLengthOperand(&bytes, ref, 5, slot, &.{.{ .source = 0x1200, .target = 0x1005 }}) == null);
     try std.testing.expect(try countedAppendLengthOperand(&bytes, ref, 5, slot + 8, &.{}) == null);
+}
+
+test "elf_relocation_patch: wide C-string assignment checks its imports and growth path" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const rel32 = "\x00\x00\x00\x00";
+    const call = "\xe8" ++ rel32;
+    const jump = "\xe9" ++ rel32;
+    const thunk = "\xff\x25" ++ rel32;
+    const main = x86_constants.ENDBR64 ++ wide_assign_setup ++ call ++ wide_assign_inline_check ++ rel32 ++
+        wide_assign_capacity ++ rel32 ++ wide_assign_copy_check ++ rel32 ++ wide_assign_copy_arguments ++ call ++ wide_assign_finish;
+    const grow = wide_assign_growth ++ call ++ wide_assign_growth_finish ++ jump;
+    const thunks = main.len + grow.len;
+    var body = (main ++ grow ++ thunk ++ thunk ++ padding.ELF_CONSUMER).*;
+    const strlen = x86_constants.ENDBR64.len + wide_assign_setup.len;
+    const growth_edge = strlen + call.len + wide_assign_inline_check.len + rel32.len + wide_assign_capacity.len;
+    const finish = main.len - wide_assign_finish.len;
+    const edits = [_]usize{ strlen + 1, growth_edge, finish - 4, main.len + wide_assign_growth.len + 1, thunks - 4 };
+    const targets = [_]usize{ thunks, main.len, thunks + thunk.len, thunks + 2 * thunk.len, finish + wide_assign_growth_finish.len };
+    for (edits, targets) |edit, target| {
+        std.mem.writeInt(i32, body[edit..][0..4], @as(i32, @intCast(target)) - @as(i32, @intCast(edit + 4)), .little);
+    }
+
+    var bytes: [1024]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, &body, false, false);
+    const ref = padding.Reference{ .kind = .rip_relative, .source = 0x1000, .file_offset = 544, .target = 0x2000, .instruction_length = 7, .code_remaining = 20 };
+    const slot = 0x1014 + thunks + thunk.len;
+    const imports: CStringImports = .{ .strlen = slot, .memcpy = slot + thunk.len };
+    try std.testing.expect(try usesWideCStringAssign(&bytes, ref, imports, &.{}));
+    try std.testing.expect(!try usesWideCStringAssign(&bytes, ref, imports, &.{.{ .source = 0x1100, .target = 0x1007 }}));
+    bytes[564 + edits[3]] ^= 1;
+    try std.testing.expect(!try usesWideCStringAssign(&bytes, ref, imports, &.{}));
 }

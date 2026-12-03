@@ -346,6 +346,7 @@ fn planEdits(allocator: std.mem.Allocator, branches: *BranchIndex, executable: [
     if (is_elf) {
         if (relocation_plan) |plan| {
             try planBranchMutations(allocator, branches, executable, section, refs, &index, entries, dictionary, plan);
+            try planElfAssignments(executable, section, refs, &index, entries, plan);
             return planSuffixes(executable, section, refs, &index, &shared, dictionary, plan, imports, entries);
         }
     } else if (relocation_plan) |plan| {
@@ -354,6 +355,20 @@ fn planEdits(allocator: std.mem.Allocator, branches: *BranchIndex, executable: [
         return planSuffixes(executable, section, refs, &index, &shared, dictionary, plan, imports, entries);
     }
     return 0;
+}
+
+/// Redirects verified C-string assignments left over after full-literal planning.
+fn planElfAssignments(executable: []const u8, section: executable_layout.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, entries: *Entries, plan: *relocation.Plan) !void {
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        const old_length = item.key_ptr.len;
+        if (entry.relocated or entry.ambiguous or entry.length_operand != null or entry.translation.len <= old_length) continue;
+        const address = section.address + entry.offset;
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+        const matching = padding_patch.referencesFor(refs, &cursor, address, 1);
+        entry.relocated = try plan.recordElfAssignments(executable, matching, index, address, old_length, entry.translation);
+    }
 }
 
 /// Relocates longer literals in branches with a verified inherited length.

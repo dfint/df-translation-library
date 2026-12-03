@@ -23,6 +23,7 @@ const ReferenceSelection = union(enum) {
     all,
     independent: elf_consumer.CStringImports,
     elf_replace_suffix,
+    elf_assign,
 };
 
 const ReferenceEdit = struct {
@@ -138,6 +139,12 @@ pub const Plan = struct {
         return self.recordReferences(executable, refs, index, owner, refs[0].target, old_length, translation, .elf_replace_suffix, null);
     }
 
+    /// Redirects confirmed assignment uses without moving the source literal.
+    pub fn recordElfAssignments(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, translation: []const u8) !bool {
+        if (self.pe_layout != null or std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        return self.recordReferences(executable, refs, index, owner, owner, old_length, translation, .elf_assign, null);
+    }
+
     /// Validates pointer and length edits before staging a replacement.
     fn recordReferences(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, address: u64, old_length: usize, translation: []const u8, selection: ReferenceSelection, switch_source: ?u64) !bool {
         if (refs.len == 0 or translation.len > std.math.maxInt(u32)) return false;
@@ -200,6 +207,8 @@ pub const Plan = struct {
             }
             if (selection == .elf_replace_suffix) return null;
         }
+        if (selection == .elf_assign)
+            return if (try elf_consumer.usesWideCStringAssign(executable, ref, self.elf_relocation_imports, self.elf_branches)) .{} else null;
         if (self.checked_appends.get(ref.source)) |limit|
             return if (new_length <= limit and std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) .{} else null;
         if (self.elf_relocation_imports.counted_ostream_insert) |slot| {
