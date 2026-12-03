@@ -99,6 +99,11 @@ pub fn buildCStringCandidate(bytes: []u8, body: []const u8, interior: bool, tail
     if (tail_jump) bytes[551] = 0xe9;
     if (interior) @memcpy(bytes[557..564], "\x48\x8d\x05\xee\xef\xff\xff");
 
+    // Extend the code section when the synthetic consumer needs more room.
+    const text_offset = @sizeOf(Header) + 3 * @sizeOf(SectionHeader);
+    var text = try executable_layout.read(SectionHeader, bytes, text_offset);
+    text.size = @max(text.size, 564 - 544 + body.len);
+    executable_layout.writeFixture(SectionHeader, bytes, text_offset, text);
     // Place the consumer at the direct call's target in the existing code section.
     @memcpy(bytes[564..][0..body.len], body);
 }

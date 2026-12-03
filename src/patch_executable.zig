@@ -295,6 +295,8 @@ fn planEdits(allocator: std.mem.Allocator, branches: *BranchIndex, executable: [
         if (is_elf) plan.elf_branches = branches.branches.?;
         plan.elf_relocation_imports = .{
             .strlen = imports.strlen,
+            .allocate = imports.allocate,
+            .memcpy = imports.memcpy,
             .ostream_insert = imports.ostream_insert,
             .counted_ostream_insert = imports.counted_ostream_insert,
         };

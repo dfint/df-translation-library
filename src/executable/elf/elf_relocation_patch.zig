@@ -87,12 +87,16 @@ pub const CStringImports = struct {
     strlen: ?u64 = null,
     ostream_insert: ?u64 = null,
     checked_append: ?u64 = null,
+    memcpy: ?u64 = null,
+    allocate: ?u64 = null,
     counted_ostream_insert: ?u64 = null,
 };
 
 /// Resolves the C-string consumers used by the executable's PLT.
 pub fn findCStringImports(executable: []const u8) !CStringImports {
     return .{
+        .memcpy = try elf.findImportSlot(executable, "memcpy"),
+        .allocate = try elf.findImportSlot(executable, "_Znwm"),
         .strlen = try elf.findImportSlot(executable, "strlen"),
         .checked_append = try elf.findImportSlot(executable, "__strcat_chk"),
         .counted_ostream_insert = try elf.findImportSlot(executable, "_ZSt16__ostream_insertIcSt11char_traitsIcEERSt13basic_ostreamIT_T0_ES6_PKS3_l"),
@@ -183,6 +187,78 @@ fn measuresCString(executable: []const u8, address: u64, body: []const u8, slot:
     return false;
 }
 
+// Constructs a heap-owned string for the widget from a NUL-terminated RSI argument.
+const health_allocate_setup = "\x41\x57\x41\x56\x41\x55\x49\x89\xf5\x41\x54\x49\x89\xfc\xbf\x20\x00\x00\x00\x55\x53\x48\x83" ++
+    "\xec\x18\x64\x48\x8b\x04\x25\x28\x00\x00\x00\x48\x89\x44\x24\x08\x31\xc0";
+const health_strlen_setup = "\x4c\x89\xef\x4c\x8d\x70\x10\x48\xc7\x40\x08\x00\x00\x00\x00\x48\x89\xc3\x4c\x89\x30\xc6\x40" ++
+    "\x10\x00\x48\x89\x04\x24";
+const health_length_check = "\x48\x89\xc5\x48\x83\xf8\x0f\x77";
+const health_finish = "\x48\x89\x6b\x08\x41\xc6\x07\x00\x49\x8b\x74\x24\x08\x49\x3b\x74\x24\x10";
+const health_copy_check = "\x48\x83\xf8\x01\x74";
+const health_copy_setup = "\x48\x89\xc2\x4c\x89\xee\x4c\x89\xf7";
+const health_grow_setup = "\x49\x89\xc0\x4c\x89\xe9\x31\xd2\x31\xf6\x48\x89\xdf";
+const health_grow_finish = "\x4c\x8b\x3b\x49\x01\xef";
+const health_single_byte_copy = "\x41\x0f\xb6\x45\x00\x88\x43\x10";
+
+/// Reads an expected direct transfer from a bounded instruction window.
+fn directTarget(code: []const u8, address: u64, offset: usize, flow: decoder.Flow) ?u64 {
+    if (offset >= code.len) return null;
+    const step = decoder.decode(code[offset..], address + offset) catch return null;
+    return if (step.flow == flow) step.branch_target else null;
+}
+
+/// Matches the health description wrapper and verifies both string storage paths.
+fn isHealthDescriptionConsumer(bytes: []const u8, address: u64, body: []const u8, imports: CStringImports) !bool {
+    const allocate_slot = imports.allocate orelse return false;
+    const strlen_slot = imports.strlen orelse return false;
+    const memcpy_slot = imports.memcpy orelse return false;
+    const allocate = health_allocate_setup.len;
+    const strlen_setup = allocate + 5;
+    const strlen = strlen_setup + health_strlen_setup.len;
+    const length_check = strlen + 5;
+    const heap_branch = length_check + health_length_check.len - 1;
+    const inline_setup = heap_branch + 2;
+    const inline_compare = "\x4d\x8d\x3c\x06\x4d\x39\xf5\x0f\x84";
+    const zero_check = inline_setup + inline_compare.len + @sizeOf(i32);
+    const zero_length_test = "\x48\x85\xc0\x75";
+    const copy_branch = zero_check + zero_length_test.len - 1;
+    const finish = copy_branch + 2;
+    if (body.len < finish + health_finish.len or
+        !std.mem.startsWith(u8, body, health_allocate_setup) or
+        !std.mem.startsWith(u8, body[strlen_setup..], health_strlen_setup) or
+        !std.mem.startsWith(u8, body[length_check..], health_length_check) or
+        !std.mem.startsWith(u8, body[inline_setup..], inline_compare) or
+        !std.mem.startsWith(u8, body[zero_check..], zero_length_test) or
+        !std.mem.startsWith(u8, body[finish..], health_finish)) return false;
+
+    if (!try elf.isImportThunk(bytes, directTarget(body, address, allocate, .call) orelse return false, allocate_slot) or
+        !try elf.isImportThunk(bytes, directTarget(body, address, strlen, .call) orelse return false, strlen_slot)) return false;
+    const heap = directTarget(body, address, heap_branch, .conditional) orelse return false;
+    const copy = directTarget(body, address, copy_branch, .conditional) orelse return false;
+    const grow_code = (try elf.codeAt(bytes, heap)) orelse return false;
+    const copy_code = (try elf.codeAt(bytes, copy)) orelse return false;
+    const grow_call = health_grow_setup.len;
+    const grow_finish = grow_call + 5;
+    const single_branch = health_copy_check.len - 1;
+    const copy_setup = single_branch + 2;
+    const copy_call = copy_setup + health_copy_setup.len;
+    if (grow_code.len < grow_finish + health_grow_finish.len or
+        !std.mem.startsWith(u8, grow_code, health_grow_setup) or
+        !std.mem.startsWith(u8, grow_code[grow_finish..], health_grow_finish) or
+        copy_code.len < copy_call + 5 or !std.mem.startsWith(u8, copy_code, health_copy_check) or
+        !std.mem.startsWith(u8, copy_code[copy_setup..], health_copy_setup)) return false;
+    const mutate = directTarget(grow_code, heap, grow_call, .call) orelse return false;
+    const mutate_code = (try elf.codeAt(bytes, mutate)) orelse return false;
+    if (!std.mem.startsWith(u8, mutate_code, padding.ELF_CONSUMER) or
+        !try elf.isImportThunk(bytes, directTarget(copy_code, copy, copy_call, .call) orelse return false, memcpy_slot)) return false;
+    const single = directTarget(copy_code, copy, single_branch, .conditional) orelse return false;
+    const single_code = (try elf.codeAt(bytes, single)) orelse return false;
+    return std.mem.startsWith(u8, single_code, health_single_byte_copy) and
+        directTarget(single_code, single, health_single_byte_copy.len, .jump) == address + finish and
+        directTarget(grow_code, heap, grow_finish + health_grow_finish.len, .jump) == address + finish and
+        directTarget(copy_code, copy, copy_call + 5, .jump) == address + finish;
+}
+
 /// Checks for C-string consumers recognized directly by their implementation.
 pub fn usesNullTerminator(executable: []const u8, ref: padding.Reference) !bool {
     return usesNullTerminatorWithImports(executable, ref, .{});
@@ -203,6 +279,7 @@ pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Refere
             const target = step.branch_target orelse return false;
             const body = (try elf.codeAt(executable, target)) orelse return false;
             if (!from_rdx) {
+                if (try isHealthDescriptionConsumer(executable, target, body, imports)) return true;
                 if (std.mem.startsWith(u8, body, assign_prefix) or isCStringAppend(body) or
                     (step.flow == .call and std.mem.startsWith(u8, body, constructor_prefix))) return true;
                 if (imports.checked_append) |slot| {
@@ -443,4 +520,44 @@ test "elf_relocation_patch: counted stream output requires both arguments to rea
         const bypass = 0x1000 + @max(pointer_offset, length_offset) - 544;
         try std.testing.expect(try ostreamLengthOperand(&bytes, ref, original_length, slot, &.{.{ .source = 0x1100, .target = bypass }}) == null);
     }
+}
+
+test "elf_relocation_patch: health text requires the expected imports and copy paths" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const call = "\xe8\x00\x00\x00\x00";
+    const jump = "\xe9\x00\x00\x00\x00";
+    const inline_setup = "\x4d\x8d\x3c\x06\x4d\x39\xf5\x0f\x84\x00\x00\x00\x00\x48\x85\xc0\x75\x00";
+    const main = health_allocate_setup ++ call ++ health_strlen_setup ++ call ++ health_length_check ++ "\x00" ++ inline_setup ++ health_finish;
+    const grow = health_grow_setup ++ call ++ health_grow_finish ++ jump;
+    const copy = health_copy_check ++ "\x00" ++ health_copy_setup ++ call ++ jump;
+    const single = health_single_byte_copy ++ jump;
+    const thunk = "\xff\x25\x00\x00\x00\x00";
+    const thunks = main.len + grow.len + copy.len + single.len;
+    const finish = main.len - health_finish.len;
+    var body = (main ++ grow ++ copy ++ single ++ thunk ++ thunk ++ thunk ++ padding.ELF_CONSUMER).*;
+    const grow_edge = finish - inline_setup.len - 1;
+    const single_edge = main.len + grow.len + health_copy_check.len;
+    body[grow_edge] = @intCast(main.len - grow_edge - 1);
+    body[finish - 1] = @intCast(main.len + grow.len - finish);
+    body[single_edge] = @intCast(main.len + grow.len + copy.len - single_edge - 1);
+    const sites = [_]usize{
+        health_allocate_setup.len,        health_allocate_setup.len + call.len + health_strlen_setup.len,
+        main.len + health_grow_setup.len, main.len + grow.len + health_copy_check.len + 1 + health_copy_setup.len,
+        main.len + grow.len - jump.len,   main.len + grow.len + copy.len - jump.len,
+        thunks - jump.len,
+    };
+    const targets = [_]usize{ thunks, thunks + thunk.len, thunks + 3 * thunk.len, thunks + 2 * thunk.len, finish, finish, finish };
+    for (sites, targets) |site, target| {
+        const relative = @as(i32, @intCast(target)) - @as(i32, @intCast(site + call.len));
+        std.mem.writeInt(i32, body[site + 1 ..][0..4], relative, .little);
+    }
+
+    var bytes: [1024]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, &body, false, false);
+    const ref = padding.Reference{ .kind = .rip_relative, .source = 0x1000, .file_offset = 544, .target = 0x2000, .instruction_length = 7, .code_remaining = 20 };
+    const allocate_slot = ref.source + (564 - 544) + thunks + thunk.len;
+    const imports: CStringImports = .{ .allocate = allocate_slot, .strlen = allocate_slot + thunk.len, .memcpy = allocate_slot + 2 * thunk.len };
+    try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, imports));
+    bytes[564 + sites[3] + 1] ^= 1;
+    try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, imports));
 }
