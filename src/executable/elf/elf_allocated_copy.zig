@@ -62,9 +62,25 @@ const Assembly = struct {
     consumer: u64,
 };
 
+/// Finds the first vector load after bounded tail stores or register setup.
+fn findHeadLoad(code: []const u8, address: u64, original_length: u32) ?usize {
+    var cursor: usize = LOAD_OFFSET;
+    for (0..8) |_| {
+        if (cursor >= code.len) return null;
+        const tail = code[cursor..];
+        if (std.mem.startsWith(u8, tail, MOVDQA_XMM0_RIP_PREFIX))
+            return if (tail.len >= SIMD_LOAD_INSTRUCTION_SIZE) cursor else null;
+        const instruction = decoder.decode(tail, address + cursor) catch return null;
+        if (instruction.flow != .next or instruction.effects.registers_written & (RAX_BIT | RSP_BIT) != 0 or
+            instruction.vector.accessed != 0 or !safeInstruction(instruction, tail, original_length)) return null;
+        cursor += instruction.length;
+    }
+    return null;
+}
+
 /// Verifies the initial vector store and final heap string fields.
-fn matchBody(code: []const u8, address: u64, original_length: u32) ?Assembly {
-    var cursor: usize = LOAD_OFFSET + SIMD_LOAD_INSTRUCTION_SIZE;
+fn matchBody(code: []const u8, address: u64, original_length: u32, load_offset: usize) ?Assembly {
+    var cursor = load_offset + SIMD_LOAD_INSTRUCTION_SIZE;
     var stores_head = false;
     var original_vector_live = true;
     while (cursor < code.len) {
@@ -220,8 +236,8 @@ pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []
             if (try dictionary.get(.{ .original_string = candidate.original }) != null) try candidates.append(allocator, candidate);
             continue;
         }
-        if (!std.mem.startsWith(u8, body[LOAD_OFFSET..], MOVDQA_XMM0_RIP_PREFIX)) continue;
-        const shape = matchBody(body, address, original_length) orelse continue;
+        const load_offset = findHeadLoad(body, address, original_length) orelse continue;
+        const shape = matchBody(body, address, original_length, load_offset) orelse continue;
         if (!try isConsumer(executable, shape.consumer, &slots)) continue;
         recovered.clearRetainingCapacity();
         try assembled.scanCode(allocator, body[LOAD_OFFSET..shape.end], address + LOAD_OFFSET, literals, strings.address, dictionary, &recovered);
@@ -232,7 +248,7 @@ pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []
                 .block = address,
                 .address = address,
                 .span = shape.length_offset + FIELD_SIZE,
-                .load_file_offset = code_section.offset + start + LOAD_OFFSET,
+                .load_file_offset = code_section.offset + start + load_offset,
                 .length_file_offset = code_section.offset + start + shape.length_offset,
                 .original = match.text,
             });
@@ -267,7 +283,8 @@ pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32) !
         std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..4], length, .little);
         return;
     }
-    const displacement = std.math.cast(i32, @as(i128, target) - candidate.address - LOAD_OFFSET - SIMD_LOAD_INSTRUCTION_SIZE) orelse
+    const load_offset = candidate.load_file_offset - (candidate.length_file_offset - (candidate.span - FIELD_SIZE));
+    const displacement = std.math.cast(i32, @as(i128, target) - candidate.address - load_offset - SIMD_LOAD_INSTRUCTION_SIZE) orelse
         return error.InvalidStringReference;
     const load = executable[candidate.load_file_offset..][0..SIMD_LOAD_INSTRUCTION_SIZE];
     if (!std.mem.startsWith(u8, load, MOVDQA_XMM0_RIP_PREFIX)) return error.InvalidStringReference;
@@ -330,12 +347,12 @@ test "elf_allocated_copy: verifies object bookkeeping after the vector and tail 
     const fields = STORE_OBJECT_POINTER ++ STORE_OBJECT_CAPACITY_PREFIX ++ "\x12\x00\x00\x00" ++
         STORE_OBJECT_LENGTH_PREFIX ++ "\x12\x00\x00\x00\xe8\x00\x00\x00\x00";
     const body = prefix ++ tail_stores ++ RESULT_STORE ++ fields;
-    const shape = matchBody(body, 0, 18).?;
+    const shape = matchBody(body, 0, 18, LOAD_OFFSET).?;
     try std.testing.expectEqual(prefix.len + tail_stores.len + RESULT_STORE.len, shape.end);
     try std.testing.expectEqual(body.len - CALL_SIZE - FIELD_SIZE, shape.length_offset);
-    try std.testing.expect(matchBody(body, 0, 19) == null);
+    try std.testing.expect(matchBody(body, 0, 19, LOAD_OFFSET) == null);
     // Reject a second use of the vector whose bytes are going to change.
-    try std.testing.expect(matchBody(prefix ++ tail_stores ++ "\x0f\x11\x40\x10" ++ RESULT_STORE ++ fields, 0, 18) == null);
+    try std.testing.expect(matchBody(prefix ++ tail_stores ++ "\x0f\x11\x40\x10" ++ RESULT_STORE ++ fields, 0, 18, LOAD_OFFSET) == null);
 }
 
 test "elf_allocated_copy: changes vector source and size while retaining heap capacity" {
@@ -352,7 +369,7 @@ test "elf_allocated_copy: changes vector source and size while retaining heap ca
     };
     const target = 0x2345;
     try write(&bytes, patch, target, 11);
-    const instruction = try decoder.decode(&bytes, patch.address + LOAD_OFFSET);
+    const instruction = try decoder.decode(&bytes, patch.address);
     try std.testing.expectEqual(@as(?u64, target), instruction.rip_relative_address);
     try std.testing.expectEqual(@as(u8, 0xf3), bytes[0]);
     try std.testing.expectEqualSlices(u8, original[SIMD_LOAD_INSTRUCTION_SIZE .. bytes.len - FIELD_SIZE], bytes[SIMD_LOAD_INSTRUCTION_SIZE .. bytes.len - FIELD_SIZE]);
@@ -418,4 +435,12 @@ test "elf_allocated_copy: rep copy grows allocation and copies the terminator" {
     try std.testing.expectEqualSlices(u8, "\xf3\xa4\x90\x90\x90\x90", body[38..44]);
     try std.testing.expectEqual(@as(u32, 45), std.mem.readInt(u32, body[59..63], .little));
     try std.testing.expectEqual(@as(u32, 45), std.mem.readInt(u32, body[68..72], .little));
+}
+
+test "elf_allocated_copy: finds the vector load after an early terminator store" {
+    const prefix: [LOAD_OFFSET]u8 = @splat(0);
+    const load = MOVDQA_XMM0_RIP_PREFIX ++ "\x00\x00\x00\x00";
+    const early_nul = "\xc6\x40\x18\x00";
+    try std.testing.expectEqual(@as(?usize, LOAD_OFFSET + early_nul.len), findHeadLoad(&(prefix ++ early_nul.* ++ load.*), 0, 24));
+    try std.testing.expectEqual(@as(?usize, null), findHeadLoad(&(prefix ++ "\xc6\x40\x08\x00".* ++ load.*), 0, 24));
 }
