@@ -53,6 +53,7 @@ pub const Candidate = struct {
     kept: [WINDOW]u8,
     kept_len: usize,
     blocked: bool = false,
+    destination: enum { rsi, rbp } = .rsi,
 };
 
 const Parse = struct {
@@ -208,7 +209,8 @@ pub fn payloadWidth(candidate: Candidate, size: usize) ?usize {
 
 /// Returns the size of the copy and retained instructions.
 pub fn instructionSize(candidate: Candidate, width: usize) usize {
-    return candidate.kept_len + if (width == 32) @as(usize, 21) else 10;
+    return candidate.kept_len + (if (candidate.destination == .rbp) @as(usize, 1) else 0) +
+        (if (width == 32) @as(usize, 21) else 10);
 }
 
 /// Returns the padded payload width when the copy and bookkeeping fit in the site.
@@ -243,14 +245,18 @@ pub fn writeStub(executable: []u8, candidate: Candidate, target: u64, width: usi
 /// Emits the fixed-width copy and the non-string instructions at the chosen address.
 fn writeCopy(code: []u8, source: u64, candidate: Candidate, target: u64, width: usize) !void {
     const load = if (width == 8) "\x48\x8b\x15" else "\x0f\x10\x05";
-    const store = if (width == 8) "\x48\x89\x16" else "\x0f\x11\x06";
     try writeLoad(code, load, source, target);
-    @memcpy(code[7..10], store);
-    var end: usize = 10;
+    const store = switch (candidate.destination) {
+        .rsi => if (width == 8) "\x48\x89\x16" else "\x0f\x11\x06",
+        .rbp => if (width == 8) "\x48\x89\x55\x00" else "\x0f\x11\x45\x00",
+    };
+    @memcpy(code[7..][0..store.len], store);
+    var end: usize = 7 + store.len;
     if (width == 32) {
-        try writeLoad(code[10..], load, source + 10, target + 16);
-        @memcpy(code[17..21], "\x0f\x11\x46\x10");
-        end = 21;
+        try writeLoad(code[end..], load, source + end, target + 16);
+        const tail = if (candidate.destination == .rsi) "\x0f\x11\x46\x10" else "\x0f\x11\x45\x10";
+        @memcpy(code[end + 7 ..][0..tail.len], tail);
+        end += 7 + tail.len;
     }
     @memcpy(code[end..][0..candidate.kept_len], candidate.kept[0..candidate.kept_len]);
 }

@@ -8,6 +8,7 @@ const elf = @import("executable/elf.zig");
 const pe = @import("executable/pe.zig");
 const relocation = @import("executable/relocation_patch.zig");
 pub const assessPeReference = relocation.assessPeReference;
+const checked_append = @import("executable/elf_checked_append.zig");
 const inline_copy = @import("executable/elf_inline_copy.zig");
 const elf_relocation = @import("executable/elf_relocation_patch.zig");
 const trace_intersections = @import("executable/trace_intersections.zig");
@@ -123,6 +124,7 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
     defer plan.deinit();
     if (allow_relocation and !is_elf) plan.pe_layout = try pe.translationLayout(executable);
     const relocation_plan = if (allow_relocation and (is_elf or plan.pe_layout != null)) &plan else null;
+    if (is_elf and allow_relocation) try checked_append.plan(allocator, executable, section, &dictionary, &plan);
     const suffix_count = try planEdits(allocator, executable, section, &entries, &dictionary, relocation_plan, timings);
     if (is_elf and allow_relocation) try planInlineCopies(allocator, executable, section, &dictionary, &plan);
     const expanded = try plan.apply(executable);
@@ -402,6 +404,7 @@ test {
     _ = padding_patch;
     _ = relocation;
     _ = elf_relocation;
+    _ = checked_append;
 }
 
 test "patch_executable: applies both replacement types within their planned byte ranges" {

@@ -253,3 +253,67 @@ pub fn markInlineBranchEntries(bytes: []const u8, comptime Candidate: type, cand
         }
     }
 }
+
+/// Resolves a named dynamic import to the GOT slot used by its PLT entry.
+pub fn findImportSlot(bytes: []const u8, name: []const u8) !?u64 {
+    const image = try readImage(bytes);
+    const stride = @sizeOf(SectionHeader);
+    const Rela = std.elf.Elf64.Rela;
+    const Symbol = std.elf.Elf64.Sym;
+    for (0..image.sections.len / stride) |index| {
+        const entry = try format.read(SectionHeader, image.sections, index * stride);
+        if (entry.type != .RELA or entry.entsize != @sizeOf(Rela)) continue;
+        const symbols = try format.read(SectionHeader, image.sections, @as(u64, entry.link) * stride);
+        if (symbols.type != .DYNSYM or symbols.entsize != @sizeOf(Symbol)) continue;
+        const names = try format.read(SectionHeader, image.sections, @as(u64, symbols.link) * stride);
+        if (names.type != .STRTAB) continue;
+        const symbol_data = try format.region(bytes, symbols.offset, symbols.size);
+        const name_data = try format.region(bytes, names.offset, names.size);
+        const relocations = try format.region(bytes, entry.offset, entry.size);
+        for (0..relocations.len / @sizeOf(Rela)) |i| {
+            const relocation = try format.read(Rela, relocations, i * @sizeOf(Rela));
+            if (relocation.info.type != @backingInt(std.elf.R_X86_64.JUMP_SLOT)) continue;
+            const symbol = try format.read(Symbol, symbol_data, @as(u64, relocation.info.sym) * @sizeOf(Symbol));
+            if (symbol.name >= name_data.len) return error.InvalidExecutable;
+            if (std.mem.eql(u8, std.mem.sliceTo(name_data[symbol.name..], 0), name)) return relocation.offset;
+        }
+    }
+    return null;
+}
+
+/// Checks that a direct target is a PLT jump through the expected GOT slot.
+pub fn isImportThunk(bytes: []const u8, address: u64, slot: u64) !bool {
+    var code = (try codeAt(bytes, address)) orelse return false;
+    const endbr = "\xf3\x0f\x1e\xfa";
+    const skip = if (std.mem.startsWith(u8, code, endbr)) endbr.len else 0;
+    code = code[skip..];
+    if (!std.mem.startsWith(u8, code, "\xff\x25") and !std.mem.startsWith(u8, code, "\xf2\xff\x25")) return false;
+    const jump = decoder.decode(code, address + skip) catch return false;
+    return jump.flow == .jump and jump.rip_relative_address == slot;
+}
+
+/// Rejects direct branches into a traced region from instructions outside that region.
+pub fn hasExternalBranchEntry(bytes: []const u8, region: *const std.AutoHashMap(u64, bool)) !bool {
+    const image = try readImage(bytes);
+    const stride = @sizeOf(SectionHeader);
+    for (0..image.sections.len / stride) |index| {
+        const entry = try format.read(SectionHeader, image.sections, index * stride);
+        if (!isCode(entry)) continue;
+        const code = try codeBytes(bytes, entry);
+        var offset: usize = 0;
+        while (offset < code.len) {
+            const source = entry.addr + offset;
+            const instruction = decoder.decode(code[offset..], source) catch {
+                offset += 1;
+                continue;
+            };
+            offset += instruction.length;
+            if (instruction.branch_target) |target| {
+                if (region.get(target)) |boundary| {
+                    if (!boundary or !region.contains(source)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}

@@ -35,6 +35,7 @@ pub const Plan = struct {
     inline_copies: std.ArrayList(InlineCopy) = .empty,
     inline_code_size: usize = 0,
     stub_count: usize = 0,
+    checked_appends: std.AutoHashMapUnmanaged(u64, usize) = .empty,
 
     /// Releases the planned translations and their code edits.
     pub fn deinit(self: *Plan) void {
@@ -42,6 +43,7 @@ pub const Plan = struct {
         self.replacements.deinit(self.allocator);
         self.payload.deinit(self.allocator);
         self.inline_copies.deinit(self.allocator);
+        self.checked_appends.deinit(self.allocator);
     }
 
     /// Records a move only when every reference uses a recognized consumer.
@@ -65,7 +67,10 @@ pub const Plan = struct {
                 if (decoder.ripLeaDisplacement(ref.source, target) == null) return false;
                 const assessment = try assessPeReference(executable, ref, index, owner, old_length);
                 break :lengths if (assessment == .supported) assessment.supported else null;
-            } else try elf_consumer.relocationLengths(executable, ref, index, owner, old_length, translation.len, refs.len == 1 and owner == address);
+            } else if (self.checked_appends.get(ref.source)) |limit|
+                if (translation.len <= limit and std.mem.startsWith(u8, code, "\x48\x8d\x35")) padding.RelocationLengths{} else null
+            else
+                try elf_consumer.relocationLengths(executable, ref, index, owner, old_length, translation.len, refs.len == 1 and owner == address);
             edit.* = .{ .reference = ref, .lengths = lengths orelse return false };
         }
 
