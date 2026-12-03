@@ -1,8 +1,9 @@
-//! Plans redirection of ELF string literals with recognized consumers.
+//! Plans redirection of string literals with recognized consumers.
 
 const std = @import("std");
 const decoder = @import("x86_decoder.zig");
 const elf = @import("elf.zig");
+const pe = @import("pe.zig");
 const padding = @import("padding_patch.zig");
 const intersections = @import("trace_intersections.zig");
 
@@ -21,6 +22,7 @@ const Replacement = struct {
 pub const Plan = struct {
     allocator: std.mem.Allocator,
     payload: std.ArrayList(u8) = .empty,
+    pe_layout: ?pe.TranslationLayout = null,
     replacements: std.ArrayList(Replacement) = .empty,
 
     /// Frees candidate translations and their planned code edits.
@@ -43,6 +45,19 @@ pub const Plan = struct {
             const code = executable[ref.file_offset..][0..ref.code_remaining];
             if (code[0] & 0xf8 != 0x48 or code[1] != 0x8d or code[2] & 0xc7 != 0x05)
                 return false;
+            if (self.pe_layout) |layout| {
+                const target = try std.math.add(u64, layout.address, self.payload.items.len);
+                if (pe.stringDisplacement(ref.source, target) == null) return false;
+                const length = try padding.peLengthOperand(executable, ref, old_length);
+                if (length) |operand| {
+                    if (index.touchesOtherOwner(operand.address, 4, owner)) return false;
+                } else if (!try pe.usesNullTerminator(executable, ref.source, code)) return false;
+                edit.* = .{
+                    .reference = relocationReference(ref, address),
+                    .length = if (length) |operand| operand.file_offset else null,
+                };
+                continue;
+            }
             const length = try padding.elfLengthOperand(executable, ref, old_length) orelse
                 try padding.elfReplaceLengthOperand(executable, ref, old_length);
             const mutation = if (length == null and refs.len == 1 and owner == address)
@@ -78,22 +93,33 @@ pub const Plan = struct {
     /// Creates the section and applies the confirmed edits to the new image.
     pub fn apply(self: Plan, bytes: []const u8) !?[]u8 {
         if (self.payload.items.len == 0) return null;
-        const result = try elf.addTranslationSection(self.allocator, bytes, self.payload.items);
-        errdefer self.allocator.free(result.bytes);
+        const image: struct { bytes: []u8, address: u64 } = if (self.pe_layout) |layout| image: {
+            const result = try pe.addTranslationSection(self.allocator, bytes, layout, self.payload.items);
+            break :image .{ .bytes = result, .address = @as(u64, layout.address) };
+        } else image: {
+            const result = try elf.addTranslationSection(self.allocator, bytes, self.payload.items);
+            break :image .{ .bytes = result.bytes, .address = result.section.address };
+        };
+        errdefer self.allocator.free(image.bytes);
         for (self.replacements.items) |replacement| {
-            const address = try std.math.add(u64, result.section.address, replacement.payload_offset);
+            const address = try std.math.add(u64, image.address, replacement.payload_offset);
             for (replacement.edits) |edit| {
-                try elf.redirectStringReference(result.bytes, edit.reference, address);
+                const ref = edit.reference;
+                if (self.pe_layout != null) {
+                    try pe.redirectStringReference(image.bytes, ref.source_address, ref.source_file_offset, ref.target_address, address);
+                } else {
+                    try elf.redirectStringReference(image.bytes, ref, address);
+                }
                 if (edit.length) |offset| {
-                    std.mem.writeInt(u32, result.bytes[offset..][0..4], replacement.length, .little);
+                    std.mem.writeInt(u32, image.bytes[offset..][0..4], replacement.length, .little);
                 }
                 if (edit.finalization) |finalization| {
-                    std.mem.writeInt(u32, result.bytes[finalization.size..][0..4], replacement.length, .little);
-                    result.bytes[finalization.terminator] = @intCast(replacement.length);
+                    std.mem.writeInt(u32, image.bytes[finalization.size..][0..4], replacement.length, .little);
+                    image.bytes[finalization.terminator] = @intCast(replacement.length);
                 }
             }
         }
-        return result.bytes;
+        return image.bytes;
     }
 };
 

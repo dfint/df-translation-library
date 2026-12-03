@@ -131,3 +131,13 @@ pub fn buildPaddingCandidate(bytes: []u8, consumer: []const u8, shared: bool) !u
     @memcpy(code[second_reference.len + call_site.len ..], consumer);
     return text.pointer_to_raw_data + second_reference.len + call_site.len;
 }
+
+/// Sets the PE file and virtual alignments for section-appending tests.
+pub fn setImageAlignments(bytes: []u8) !void {
+    const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
+    var optional = try format.read(OptionalHeader, bytes, optional_offset);
+    optional.file_alignment = 512;
+    optional.section_alignment = 4096;
+    optional.size_of_image = 0x4000;
+    format.writeFixture(OptionalHeader, bytes, optional_offset, optional);
+}

@@ -139,7 +139,7 @@ pub fn elfReplaceLengthOperand(executable: []const u8, ref: Reference, old_lengt
 }
 
 /// Checks the Win64 thunk where the pointer and length precede a tail jump.
-fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?Edit {
+pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?Edit {
     if (ref.code_remaining < 18) return null;
     const code = bytes[ref.file_offset..][0..18];
     if (!std.mem.startsWith(u8, code, "\x48\x8d\x15")) return null;

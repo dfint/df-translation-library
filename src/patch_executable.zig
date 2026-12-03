@@ -77,7 +77,7 @@ pub const PatchResult = struct {
     expanded_image: ?[]u8 = null,
 };
 
-/// Applies translations and returns an owned expanded ELF image when strings are moved.
+/// Applies translations and returns an owned expanded executable image when strings are moved.
 pub fn patchWithRelocation(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !PatchResult {
     return patchImage(allocator, executable, csv, true);
 }
@@ -95,7 +95,8 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     var plan: relocation.Plan = .{ .allocator = allocator };
     defer plan.deinit();
-    const relocation_plan = if (is_elf and allow_relocation) &plan else null;
+    if (allow_relocation and !is_elf) plan.pe_layout = try pe.translationLayout(executable);
+    const relocation_plan = if (allow_relocation and (is_elf or plan.pe_layout != null)) &plan else null;
     const suffix_count = try planEdits(allocator, executable, section, &entries, &dictionary, relocation_plan);
     const expanded = try plan.apply(executable);
     const destination = expanded orelse executable;
@@ -180,7 +181,10 @@ fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: form
             entry.relocated = try plan.record(executable, matching, &index, address, address, old_length, entry.translation);
         }
     }
-    return if (relocation_plan) |plan| planLongSuffixes(executable, section, refs, &index, &shared, dictionary, plan) else 0;
+    if (is_elf) {
+        if (relocation_plan) |plan| return planLongSuffixes(executable, section, refs, &index, &shared, dictionary, plan);
+    }
+    return 0;
 }
 
 /// Checks that every reference consumes the full literal through a recognized C-string call.

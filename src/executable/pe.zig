@@ -270,3 +270,129 @@ test "pe: shortens a recognized C string only if RDX is untouched" {
         try std.testing.expectEqualSlices(u8, if (uses_rdx) "Hi   \x00" else "Hi\x00\x00\x00\x00", bytes[512..518]);
     }
 }
+
+pub const TranslationLayout = struct {
+    header_offset: usize,
+    section_offset: usize,
+    raw_offset: u32,
+    address: u32,
+};
+
+/// Locates room for an appended read-only section without moving existing bytes.
+pub fn translationLayout(bytes: []const u8) !?TranslationLayout {
+    const image = try readImage(bytes);
+    const optional = image.optional;
+    if (!std.math.isPowerOfTwo(optional.file_alignment) or
+        !std.math.isPowerOfTwo(optional.section_alignment) or
+        optional.section_alignment < spec.MIN_SECTION_ALIGNMENT or
+        optional.section_alignment < optional.file_alignment) return null;
+
+    const directory_size = @sizeOf(coff.ImageDataDirectory);
+    if (optional.number_of_rva_and_sizes > spec.SECURITY_DIRECTORY_INDEX) {
+        const security = try format.read(coff.ImageDataDirectory, image.directories, spec.SECURITY_DIRECTORY_INDEX * directory_size);
+        if (security.virtual_address != 0 or security.size != 0) return null;
+    }
+
+    const stride = @sizeOf(coff.SectionHeader);
+    const header_offset = @as(usize, try format.read(u32, bytes, coff.pe_pointer_offset)) + coff.pe_signature.len;
+    const section_offset = @intFromPtr(image.sections.ptr) - @intFromPtr(bytes.ptr) + image.sections.len;
+    const header = try format.read(coff.Header, bytes, header_offset);
+    if (header.number_of_sections >= spec.MAX_IMAGE_SECTIONS or
+        section_offset + stride > optional.size_of_headers or
+        std.mem.indexOfNone(u8, bytes[section_offset..][0..stride], &.{0}) != null) return null;
+
+    var virtual_end: u64 = optional.size_of_image;
+    for (0..image.sections.len / stride) |index| {
+        const entry = try format.read(coff.SectionHeader, image.sections, index * stride);
+        if (std.mem.eql(u8, &entry.name, spec.TRANSLATION_SECTION_NAME)) return null;
+        if (entry.size_of_raw_data != 0) {
+            if (entry.pointer_to_raw_data < optional.size_of_headers) return null;
+            _ = try format.region(bytes, entry.pointer_to_raw_data, entry.size_of_raw_data);
+        }
+        virtual_end = @max(virtual_end, @as(u64, entry.virtual_address) + @max(entry.virtual_size, entry.size_of_raw_data));
+    }
+    return .{
+        .header_offset = header_offset,
+        .section_offset = section_offset,
+        .raw_offset = alignField(bytes.len, optional.file_alignment) orelse return null,
+        .address = alignField(virtual_end, optional.section_alignment) orelse return null,
+    };
+}
+
+/// Aligns an extent and checks that it still fits in a PE header field.
+fn alignField(value: u64, alignment: u32) ?u32 {
+    if (value > std.math.maxInt(u32)) return null;
+    return std.math.cast(u32, std.mem.alignForward(u64, value, alignment));
+}
+
+/// Appends the payload and updates the COFF and optional headers.
+pub fn addTranslationSection(allocator: std.mem.Allocator, bytes: []const u8, layout: TranslationLayout, payload: []const u8) ![]u8 {
+    const optional_offset = layout.header_offset + @sizeOf(coff.Header);
+    var header = try format.read(coff.Header, bytes, layout.header_offset);
+    var optional = try format.read(OptionalHeader, bytes, optional_offset);
+    const raw_size = alignField(payload.len, optional.file_alignment) orelse return error.InvalidExecutable;
+    optional.size_of_image = alignField(@as(u64, layout.address) + raw_size, optional.section_alignment) orelse return error.InvalidExecutable;
+    optional.standard.size_of_initialized_data = try std.math.add(u32, optional.standard.size_of_initialized_data, raw_size);
+    optional.checksum = 0;
+    header.number_of_sections += 1;
+    const output_size = try std.math.add(u32, layout.raw_offset, raw_size);
+    const result = try allocator.alloc(u8, output_size);
+    @memcpy(result[0..bytes.len], bytes);
+    @memset(result[bytes.len..], 0);
+    @memcpy(result[layout.raw_offset..][0..payload.len], payload);
+    format.write(coff.Header, result, layout.header_offset, header);
+    format.write(OptionalHeader, result, optional_offset, optional);
+    var entry = std.mem.zeroes(coff.SectionHeader);
+    entry.name = spec.TRANSLATION_SECTION_NAME.*;
+    entry.virtual_size = @intCast(payload.len);
+    entry.virtual_address = layout.address;
+    entry.size_of_raw_data = raw_size;
+    entry.pointer_to_raw_data = layout.raw_offset;
+    entry.flags.CNT_INITIALIZED_DATA = true;
+    entry.flags.MEM_READ = true;
+    format.write(coff.SectionHeader, result, layout.section_offset, entry);
+    return result;
+}
+
+/// Computes the displacement of a seven-byte RIP-relative LEA in RVA coordinates.
+pub fn stringDisplacement(source: u64, target: u64) ?i32 {
+    return std.math.cast(i32, @as(i128, target) - @as(i128, source) - 7);
+}
+
+/// Redirects a validated instruction within its original executable section.
+pub fn redirectStringReference(bytes: []u8, source: u64, offset: usize, original_target: u64, target: u64) !void {
+    const code = (try codeAt(bytes, source)) orelse return error.InvalidStringReference;
+    const instruction = try format.region(bytes, offset, 7);
+    if (code.ptr != instruction.ptr or code.len < 7 or !std.mem.startsWith(u8, instruction, "\x48\x8d\x15"))
+        return error.InvalidStringReference;
+    const decoded = try decoder.decode(instruction, source);
+    if (decoded.length != 7 or decoded.rip_relative_address != original_target) return error.InvalidStringReference;
+    const displacement = stringDisplacement(source, target) orelse return error.StringReferenceOutOfRange;
+    std.mem.writeInt(i32, bytes[offset + 3 ..][0..4], displacement, .little);
+}
+
+test "pe: relocates a long C-string translation into an aligned read-only section" {
+    const allocator = std.testing.allocator;
+    const fixture = @import("pe_fixture.zig");
+    const patcher = @import("../patch_executable.zig");
+    var original: [768]u8 = undefined;
+    _ = try fixture.buildPaddingCandidate(&original, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00", false);
+    try fixture.setImageAlignments(&original);
+    const layout = (try translationLayout(&original)).?;
+    const before = original;
+    const translation = "A much longer translation";
+    const result = try patcher.patchWithRelocation(allocator, &original, "Hello," ++ translation);
+    const output = result.expanded_image.?;
+    defer allocator.free(output);
+    try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
+    try std.testing.expectEqualSlices(u8, &before, &original);
+    try std.testing.expectEqualSlices(u8, "Hello\x00", output[512..518]);
+    try std.testing.expectEqualSlices(u8, translation ++ "\x00", output[layout.raw_offset..][0 .. translation.len + 1]);
+    const entry = try format.read(coff.SectionHeader, output, layout.section_offset);
+    try std.testing.expectEqualSlices(u8, spec.TRANSLATION_SECTION_NAME, &entry.name);
+    try std.testing.expectEqual(@as(u32, 512), entry.size_of_raw_data);
+    try std.testing.expect(entry.flags.MEM_READ and !entry.flags.MEM_WRITE and !entry.flags.MEM_EXECUTE);
+    const lea = try decoder.decode(output[652..], 0x100c);
+    try std.testing.expectEqual(@as(?u64, layout.address), lea.rip_relative_address);
+    try std.testing.expectEqual(@as(?TranslationLayout, null), try translationLayout(output));
+}
