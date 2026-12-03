@@ -130,6 +130,35 @@ def section_bytes(image, section, address, size):
     return image[start:start + size]
 
 
+def cmov_payload(original, image, sections, ref, expected_length):
+    """Follow either recorded LEA of a conditional pointer/length pair."""
+    offset = ref["source_file_offset"]
+    address = ref["source_address"]
+    alternate = original[offset:offset + 3] == b"\x48\x8d\x0d"
+    if alternate:
+        offset -= 18
+        address -= 18
+    if offset < 0 or image[offset] != 0xE9:
+        return None
+    arm = original[offset:offset + 29]
+    if (len(arm) != 29 or arm[:3] != b"\x48\x8d\x15" or arm[7:9] not in (b"\x84\xc0", b"\x85\xc0")
+            or arm[9] != 0xB9 or arm[14:16] != b"\x44\x0f" or arm[17] != 0xC1
+            or arm[18:21] != b"\x48\x8d\x0d" or arm[25:27] != b"\x48\x0f" or arm[28] != 0xD1
+            or arm[16] != arm[27] or arm[16] >> 4 != 4):
+        return None
+    stub_address = address + 5 + struct.unpack_from("<i", image, offset + 1)[0]
+    stub = section_bytes(image, sections[b".dfcp"], stub_address, 40)
+    if (stub is None or stub[:2] != MOV_R8D_PREFIX or stub[6:9] != arm[:3]
+            or stub[13:16] != arm[7:10] or stub[20:24] != arm[14:18]
+            or stub[24:27] != arm[18:21] or stub[31:35] != arm[25:29]
+            or stub[35] != 0xE9 or stub_address + 40 + struct.unpack_from("<i", stub, 36)[0] != address + 29):
+        return None
+    load, operand = (24, 16) if alternate else (6, 2)
+    if struct.unpack_from("<I", stub, operand)[0] != expected_length:
+        return None
+    return stub_address + load + RIP_LEA_SIZE + struct.unpack_from("<i", stub, load + 3)[0]
+
+
 def redirected_payload(image, sections, address, offset, expected_length):
     """Find the translation targeted by a direct LEA or a verified .dfcp arm."""
     code = image[offset:offset + RIP_LEA_SIZE]
@@ -145,11 +174,19 @@ def redirected_payload(image, sections, address, offset, expected_length):
         if code is not None and code[:2] in (b"\x84\xc0", b"\x85\xc0") and code[2:4] == b"\x74\x12":
             address += 4 + code[3]
             code = section_bytes(image, sections[b".dfcp"], address, 18)
-        if code is None or code[:3] != b"\x48\x8d\x15" or code[7:9] != MOV_R8D_PREFIX or code[13] != 0xE9:
+        if code is None or code[:3] != b"\x48\x8d\x15" or code[7:9] != MOV_R8D_PREFIX:
+            return None
+        jump = 13
+        if code[13:15] == b"\x41\xbf":
+            code = section_bytes(image, sections[b".dfcp"], address, 27)
+            if code is None or code[19] not in (0x48, 0x49) or code[20] != 0x8B or code[21] & 0xF8 != 0xC8:
+                return None
+            jump = 22
+        if code[jump] != 0xE9:
             return None
         if struct.unpack_from("<I", code, 9)[0] != expected_length:
             return None
-        continuation = address + 18 + struct.unpack_from("<i", code, 14)[0]
+        continuation = address + jump + 5 + struct.unpack_from("<i", code, jump + 1)[0]
         if section_bytes(image, sections[b".text"], continuation, 1) is None:
             return None
     elif code[:3] not in (b"\x48\x8d\x15", b"\x4c\x8d\x05"):
@@ -167,9 +204,12 @@ def was_patched(original, patched, sections, literal, refs):
     for ref in refs:
         if ref["reference_kind"] != "rip_relative" or ref["offset_in_string"]:
             continue
-        if reference_shape(original, ref) not in ("lea rdx", "lea r8"):
-            continue
-        target = redirected_payload(patched, sections, ref["source_address"], ref["source_file_offset"], length)
+        shape = reference_shape(original, ref)
+        target = None
+        if shape in ("lea rdx", "lea rcx") and b".dfcp" in sections:
+            target = cmov_payload(original, patched, sections, ref, length)
+        if target is None and shape in ("lea rdx", "lea r8"):
+            target = redirected_payload(patched, sections, ref["source_address"], ref["source_file_offset"], length)
         if target is not None:
             payload = section_bytes(patched, sections[b".dftr"], target, length + 1)
             if payload is not None and payload.endswith(b"\0") and b"\0" not in payload[:-1]:

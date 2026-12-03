@@ -100,7 +100,59 @@ def call_destination(original, code_section, endpoint):
     return endpoint + 5 + struct.unpack_from("<i", original, index + 1)[0]
 
 
-def classify(original, installed, section, literal, refs):
+def mapped_bytes(image, section, address, count):
+    """Read bytes only when the full range belongs to this ELF section."""
+    size, base, offset = section
+    start = address - base
+    if not 0 <= start <= size - count:
+        return b""
+    return image[offset + start:offset + start + count]
+
+
+def paragraph_stub_patched(original, installed, patched_layout, ref, literal):
+    """Check an inline paragraph promoted to heap storage by a generated copy block."""
+    if ".dfcp" not in patched_layout:
+        return False
+    source = ref["source_address"]
+    p = ref["source_file_offset"]
+    setup_size = 17
+    start = p - setup_size
+    if (start < 0 or original[start:start + 5] != b"\x48\x89\x1c\x24\xb9"
+            or original[p + 7:p + 9] != b"\xf3\xa4" or installed[start] != 0xE9):
+        return False
+    length = literal["translation_bytes"]
+    if length < 16 or struct.unpack_from("<I", installed, p + 24)[0] != length:
+        return False
+
+    address = source - setup_size + 5 + struct.unpack_from("<i", installed, start + 1)[0]
+    copy_start = 28
+    chunk_size = 15
+    chunks = length // 16 + 1
+    jump = copy_start + chunks * chunk_size
+    stub = mapped_bytes(installed, patched_layout[".dfcp"], address, jump + 5)
+    if (not stub or stub[0] != 0xBF or stub[5] != 0xE8
+            or stub[10:19] != b"\x48\x89\x04\x24\x48\xc7\x44\x24\x10"
+            or stub[23] != 0xBA or stub[jump] != 0xE9
+            or struct.unpack_from("<I", stub, 1)[0] != length + 1
+            or struct.unpack_from("<I", stub, 19)[0] != length
+            or address + jump + 5 + struct.unpack_from("<i", stub, jump + 1)[0] != source + 9):
+        return False
+    first = None
+    for index in range(chunks):
+        step = copy_start + index * chunk_size
+        if stub[step:step + 4] != b"\xf3\x0f\x6f\x05" or stub[step + 8:step + 11] != b"\x0f\x11\x80":
+            return False
+        target = address + step + 8 + struct.unpack_from("<i", stub, step + 4)[0]
+        displacement = min(16 * index, length + 1 - 16)
+        if first is None:
+            first = target
+        if target != first + displacement or struct.unpack_from("<I", stub, step + 11)[0] != displacement:
+            return False
+    payload = mapped_bytes(installed, patched_layout[".dftr"], first, length + 1)
+    return payload.endswith(b"\0") and b"\0" not in payload[:-1]
+
+
+def classify(original, installed, patched_layout, literal, refs):
     """Determines whether the full literal was replaced and why it may remain."""
     offset = literal["file_offset"]
     encoded = literal["text"]
@@ -109,13 +161,16 @@ def classify(original, installed, section, literal, refs):
     if original[offset:end] != text + b"\0":
         raise ValueError(f"report does not match original ELF at offset {offset:#x}")
 
-    size, address, _ = section
+    size, address, _ = patched_layout[".dftr"]
     if any(
         ref["offset_in_string"] == 0
         and (target := lea_target(installed, ref)) is not None
         and address <= target < address + size
         for ref in refs
     ):
+        return "relocated"
+
+    if any(ref["offset_in_string"] == 0 and paragraph_stub_patched(original, installed, patched_layout, ref, literal) for ref in refs):
         return "relocated"
 
     if installed[offset:end] != original[offset:end]:
@@ -129,7 +184,7 @@ def classify(original, installed, section, literal, refs):
     return "other_reference_shapes"
 
 
-def summarize(original, installed, original_layout, new_section, names, report):
+def summarize(original, installed, original_layout, patched_layout, names, report):
     """Aggregates unresolved reference shapes and call endpoints per literal."""
     literals, references, traces = load_report(report)
     reasons = collections.Counter()
@@ -139,7 +194,7 @@ def summarize(original, installed, original_layout, new_section, names, report):
     opcode_counts = collections.defaultdict(set)
     for address, literal in literals.items():
         refs = references[address]
-        reason = classify(original, installed, new_section, literal, refs)
+        reason = classify(original, installed, patched_layout, literal, refs)
         reasons[reason] += 1
         if reason != "other_reference_shapes":
             continue
@@ -208,7 +263,7 @@ def main():
         parser.error("expected matching ELF code layouts and a translation section in the patched file")
     original = args.original.read_bytes()
     installed = args.patched.read_bytes()
-    result = summarize(original, installed, original_layout, translation,
+    result = summarize(original, installed, original_layout, patched_layout,
                        symbol_names(args.original, original_layout), args.report)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
