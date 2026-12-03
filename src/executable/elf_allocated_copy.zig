@@ -19,6 +19,10 @@ const OBJECT_POINTER = "\x48\x89\x04\x24";
 const OBJECT_CAPACITY = "\x48\xc7\x44\x24\x10";
 const OBJECT_LENGTH = "\x48\xc7\x44\x24\x08";
 const FIELD_SIZE = 4;
+const JUMP_SIZE = 5;
+const STUB_LOAD = "\xf3\x0f\x6f\x05";
+const STUB_STORE = "\x0f\x11\x80";
+const CHUNK_CODE_SIZE = STUB_LOAD.len + FIELD_SIZE + STUB_STORE.len + FIELD_SIZE;
 const RAX_SLOT = 1;
 const RAX_BIT = 1 << (RAX_SLOT - 1);
 const RSP_BIT = 1 << 4;
@@ -37,6 +41,13 @@ pub const Candidate = struct {
     original: []const u8,
     blocked: bool = false,
 };
+
+/// Returns the size of a stub that copies the translation including its NUL.
+pub fn stubSize(length: usize) usize {
+    const chunks = length / PAYLOAD_SIZE + 1;
+    return chunks * CHUNK_CODE_SIZE +
+        OBJECT_CAPACITY.len + FIELD_SIZE + JUMP_SIZE;
+}
 
 const Assembly = struct {
     end: usize,
@@ -180,6 +191,48 @@ pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32) !
     std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..FIELD_SIZE], length, .little);
 }
 
+/// Copies a longer translation after the original stores and before setting the string length.
+pub fn writeStub(executable: []u8, candidate: Candidate, target: u64, length: u32, stub: format.Section) !void {
+    const capacity_size = OBJECT_CAPACITY.len + FIELD_SIZE;
+    const length_size = OBJECT_LENGTH.len + FIELD_SIZE;
+    const offset = candidate.length_file_offset - OBJECT_LENGTH.len - capacity_size;
+    const address = candidate.address + candidate.span - length_size - capacity_size;
+    const capacity = executable[offset..][0..capacity_size];
+    if (!std.mem.startsWith(u8, capacity, OBJECT_CAPACITY)) return error.InvalidStringReference;
+
+    const code = executable[stub.offset..][0..stub.size];
+    @memcpy(code[0..capacity_size], capacity);
+    // The following known consumer takes no vector arguments, so XMM0 is dead here.
+    const count: usize = @as(usize, length) + 1;
+    var cursor: usize = capacity_size;
+    var copied: usize = 0;
+    while (copied < count) : (copied += PAYLOAD_SIZE) {
+        // Overlap the last chunk so every store stays within the original buffer.
+        const start = @min(copied, count - PAYLOAD_SIZE);
+        const load = code[cursor..][0 .. STUB_LOAD.len + FIELD_SIZE];
+        @memcpy(load[0..STUB_LOAD.len], STUB_LOAD);
+        const relative = std.math.cast(i32, @as(i128, target) + start - stub.address - cursor - load.len) orelse
+            return error.InvalidStringReference;
+        std.mem.writeInt(i32, load[STUB_LOAD.len..][0..FIELD_SIZE], relative, .little);
+        cursor += load.len;
+        @memcpy(code[cursor..][0..STUB_STORE.len], STUB_STORE);
+        std.mem.writeInt(u32, code[cursor + STUB_STORE.len ..][0..FIELD_SIZE], @intCast(start), .little);
+        cursor += STUB_STORE.len + FIELD_SIZE;
+    }
+    try writeJump(code[cursor..][0..JUMP_SIZE], stub.address + cursor, address + capacity_size);
+    try writeJump(capacity[0..JUMP_SIZE], address, stub.address);
+    @memset(capacity[JUMP_SIZE..], 0x90);
+    std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..FIELD_SIZE], length, .little);
+}
+
+/// Writes a direct near jump without changing registers or flags.
+fn writeJump(code: []u8, address: u64, target: u64) !void {
+    const displacement = std.math.cast(i32, @as(i128, target) - address - JUMP_SIZE) orelse
+        return error.InvalidStringReference;
+    code[0] = 0xe9;
+    std.mem.writeInt(i32, code[1..][0..FIELD_SIZE], displacement, .little);
+}
+
 test "elf_allocated_copy: verifies object bookkeeping after the vector and tail stores" {
     const prefix = "\xbf\x13\x00\x00\x00" ++ ALLOCATION ++ "\x00\x00\x00\x00" ++ LOAD ++ "\x00\x00\x00\x00";
     const tail_stores = "\x66\xc7\x40\x10d.\xc6\x40\x12\x00";
@@ -213,4 +266,41 @@ test "elf_allocated_copy: changes vector source and size while retaining heap ca
     try std.testing.expectEqual(@as(u8, 0xf3), bytes[0]);
     try std.testing.expectEqualSlices(u8, original[LOAD_SIZE .. bytes.len - FIELD_SIZE], bytes[LOAD_SIZE .. bytes.len - FIELD_SIZE]);
     try std.testing.expectEqual(@as(u32, 11), std.mem.readInt(u32, bytes[bytes.len - FIELD_SIZE ..][0..FIELD_SIZE], .little));
+}
+
+test "elf_allocated_copy: stub preserves capacity and bounds its final overlapping store" {
+    const original = OBJECT_CAPACITY ++ "\x12\x00\x00\x00" ++ OBJECT_LENGTH ++ "\x12\x00\x00\x00";
+    const length = 17;
+    const code_size = comptime stubSize(length);
+    var bytes: [original.len + code_size]u8 = undefined;
+    @memcpy(bytes[0..original.len], original);
+    const candidate: Candidate = .{
+        .block = 0x1000,
+        .address = 0x1000,
+        .span = original.len,
+        .load_file_offset = 0,
+        .length_file_offset = original.len - FIELD_SIZE,
+        .original = "You are terrified.",
+    };
+    const stub: format.Section = .{ .offset = original.len, .address = 0x2000, .size = code_size };
+    const target = 0x3000;
+    try writeStub(&bytes, candidate, target, length, stub);
+
+    const entry = try decoder.decode(&bytes, candidate.address);
+    try std.testing.expectEqual(@as(?u64, stub.address), entry.branch_target);
+    try std.testing.expectEqual(@as(u32, length), std.mem.readInt(u32, bytes[candidate.length_file_offset..][0..FIELD_SIZE], .little));
+    const code = bytes[stub.offset..];
+    const capacity_size = OBJECT_CAPACITY.len + FIELD_SIZE;
+    try std.testing.expectEqualSlices(u8, original[0..capacity_size], code[0..capacity_size]);
+    for ([_]u64{ 0, 2 }, 0..) |displacement, index| {
+        const cursor = capacity_size + index * CHUNK_CODE_SIZE;
+        const load = try decoder.decode(code[cursor..], stub.address + cursor);
+        try std.testing.expectEqual(@as(?u64, target + displacement), load.rip_relative_address);
+        const store = try decoder.decode(code[cursor + load.length ..], stub.address + cursor + load.length);
+        try std.testing.expectEqual(@as(i64, @intCast(displacement)), store.effects.displacement);
+        try std.testing.expectEqual(@as(u16, PAYLOAD_SIZE), store.effects.memory_width);
+    }
+    const return_offset = code.len - JUMP_SIZE;
+    const back = try decoder.decode(code[return_offset..], stub.address + return_offset);
+    try std.testing.expectEqual(@as(?u64, candidate.address + capacity_size), back.branch_target);
 }

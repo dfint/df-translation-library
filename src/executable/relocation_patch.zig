@@ -39,6 +39,7 @@ const AllocatedCopy = struct {
     candidate: allocated_copy.Candidate,
     payload_offset: usize,
     length: u32,
+    stub_offset: ?usize,
 };
 
 pub const Plan = struct {
@@ -126,20 +127,29 @@ pub const Plan = struct {
         return true;
     }
 
-    /// Records an ELF translation whose text and NUL fit in the original vector store.
+    /// Records an ELF translation whose text and NUL fit in the original allocation.
     pub fn recordAllocatedCopy(self: *Plan, candidate: allocated_copy.Candidate, translation: []const u8) !bool {
-        if (candidate.blocked or translation.len == 0 or translation.len >= allocated_copy.PAYLOAD_SIZE or
+        if (candidate.blocked or translation.len == 0 or translation.len > candidate.original.len or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        const out_of_line = translation.len >= allocated_copy.PAYLOAD_SIZE;
+        const width = if (out_of_line) translation.len + 1 else allocated_copy.PAYLOAD_SIZE;
+        const code_size = if (out_of_line)
+            try std.math.add(usize, self.inline_code_size, allocated_copy.stubSize(translation.len))
+        else
+            self.inline_code_size;
         const offset = self.payload.items.len;
-        try self.payload.ensureUnusedCapacity(self.allocator, allocated_copy.PAYLOAD_SIZE);
+        try self.payload.ensureUnusedCapacity(self.allocator, width);
         try self.allocated_copies.ensureUnusedCapacity(self.allocator, 1);
         self.payload.appendSliceAssumeCapacity(translation);
-        self.payload.appendNTimesAssumeCapacity(0, allocated_copy.PAYLOAD_SIZE - translation.len);
+        self.payload.appendNTimesAssumeCapacity(0, width - translation.len);
         self.allocated_copies.appendAssumeCapacity(.{
             .candidate = candidate,
             .payload_offset = offset,
             .length = @intCast(translation.len),
+            .stub_offset = if (out_of_line) self.inline_code_size else null,
         });
+        self.inline_code_size = code_size;
+        self.stub_count += @intFromBool(out_of_line);
         return true;
     }
 
@@ -208,7 +218,16 @@ pub const Plan = struct {
         }
         for (self.allocated_copies.items) |copy| {
             const address = try std.math.add(u64, image.address, copy.payload_offset);
-            try allocated_copy.write(image.bytes, copy.candidate, address, copy.length);
+            if (copy.stub_offset) |offset| {
+                const code = image.code.?;
+                try allocated_copy.writeStub(image.bytes, copy.candidate, address, copy.length, .{
+                    .address = code.address + offset,
+                    .offset = code.offset + offset,
+                    .size = allocated_copy.stubSize(copy.length),
+                });
+            } else {
+                try allocated_copy.write(image.bytes, copy.candidate, address, copy.length);
+            }
         }
         return image.bytes;
     }
