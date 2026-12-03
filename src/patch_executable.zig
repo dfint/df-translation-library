@@ -131,13 +131,15 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
     defer plan.deinit();
     if (allow_relocation and !is_elf) plan.pe_layout = try pe.translationLayout(executable);
     const relocation_plan = if (allow_relocation and (is_elf or plan.pe_layout != null)) &plan else null;
-    if (is_elf and allow_relocation) try checked_append.plan(allocator, executable, section, &dictionary, &plan);
+    var branches: elf.BranchIndex = .{};
+    defer branches.deinit(allocator);
+    if (is_elf and allow_relocation) try checked_append.plan(allocator, &branches, executable, section, &dictionary, &plan);
     var short_edits: std.ArrayList(ShorteningEdit) = .empty;
     defer short_edits.deinit(allocator);
-    const suffix_count = try planEdits(allocator, executable, section, &entries, &dictionary, relocation_plan, timings, &short_edits);
+    const suffix_count = try planEdits(allocator, &branches, executable, section, &entries, &dictionary, relocation_plan, timings, &short_edits);
     if (is_elf and allow_relocation) {
-        try planInlineCopies(allocator, executable, section, &dictionary, &plan);
-        try planAllocatedCopies(allocator, executable, section, &dictionary, &plan);
+        try planInlineCopies(allocator, &branches, executable, section, &dictionary, &plan);
+        try planAllocatedCopies(allocator, &branches, executable, section, &dictionary, &plan);
     }
     if (plan.pe_layout != null) {
         try planPeInlineCopies(allocator, executable, &dictionary, &plan);
@@ -172,8 +174,8 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
 }
 
 /// Looks up translations for verified literals assembled in ELF instructions.
-fn planInlineCopies(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
-    const candidates = try inline_copy.find(allocator, executable, section);
+fn planInlineCopies(allocator: std.mem.Allocator, branches: *elf.BranchIndex, executable: []const u8, section: format.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
+    const candidates = try inline_copy.find(allocator, branches, executable, section);
     defer allocator.free(candidates);
     for (candidates) |candidate| {
         const original = candidate.original[0..candidate.original_len];
@@ -183,8 +185,8 @@ fn planInlineCopies(allocator: std.mem.Allocator, executable: []const u8, sectio
 }
 
 /// Looks up short translations for verified heap-backed ELF string objects.
-fn planAllocatedCopies(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
-    const candidates = try allocated_copy.find(allocator, executable, section, dictionary);
+fn planAllocatedCopies(allocator: std.mem.Allocator, branches: *elf.BranchIndex, executable: []const u8, section: format.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
+    const candidates = try allocated_copy.find(allocator, branches, executable, section, dictionary);
     defer allocator.free(candidates);
     for (candidates) |candidate| {
         const translation = (try dictionary.get(.{ .original_string = candidate.original })) orelse continue;
@@ -256,7 +258,7 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) Stat
 const ShorteningEdit = struct { fields: padding_patch.RelocationLengths, length: u32 };
 
 /// Plans code and data edits against the original bytes before any writes.
-fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, entries: *Entries, dictionary: *const Dictionary, relocation_plan: ?*relocation.Plan, timings: ?*Timings, short_edits: *std.ArrayList(ShorteningEdit)) !usize {
+fn planEdits(allocator: std.mem.Allocator, branches: *elf.BranchIndex, executable: []const u8, section: format.Section, entries: *Entries, dictionary: *const Dictionary, relocation_plan: ?*relocation.Plan, timings: ?*Timings, short_edits: *std.ArrayList(ShorteningEdit)) !usize {
     const data = executable[section.offset..][0..section.size];
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     const needs_resize = relocation_plan != null or hasResizeCandidates(data, entries);
@@ -321,7 +323,7 @@ fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: form
     }
     if (is_elf) {
         if (relocation_plan) |plan| {
-            try planBranchMutations(allocator, executable, section, refs, &index, entries, dictionary, plan);
+            try planBranchMutations(allocator, branches, executable, section, refs, &index, entries, dictionary, plan);
             return planSuffixes(executable, section, refs, &index, &shared, dictionary, plan, imports, entries);
         }
     } else if (relocation_plan) |plan| {
@@ -406,7 +408,7 @@ fn uniqueReference(refs: []const padding_patch.Reference, address: u64, length: 
 }
 
 /// Plans verified appends where both the inline copy and _M_mutate use the same literal.
-fn planBranchMutations(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, entries: *Entries, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
+fn planBranchMutations(allocator: std.mem.Allocator, branches: *elf.BranchIndex, executable: []const u8, section: format.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, entries: *Entries, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
     var candidates: std.ArrayList(mutation_copy.Candidate) = .empty;
     defer candidates.deinit(allocator);
     var iterator = entries.iterator();
@@ -423,7 +425,7 @@ fn planBranchMutations(allocator: std.mem.Allocator, executable: []const u8, sec
             try candidates.append(allocator, candidate);
     }
     if (candidates.items.len == 0) return;
-    try elf.markInlineBranchEntries(executable, mutation_copy.Candidate, candidates.items);
+    try branches.markInlineBranchEntries(allocator, executable, mutation_copy.Candidate, candidates.items);
     for (candidates.items) |candidate| {
         if (candidate.blocked) continue;
         const offset: usize = @intCast(candidate.ref.target - section.address);

@@ -286,7 +286,7 @@ fn fitsChain(prefix: usize, first: usize, separator: usize, last: usize, capacit
 }
 
 /// Plans matching initializers and checks how much each append may grow.
-pub fn plan(allocator: std.mem.Allocator, executable: []const u8, strings: format.Section, dictionary: *const Dictionary, result: *Plan) !void {
+pub fn plan(allocator: std.mem.Allocator, branches: *elf.BranchIndex, executable: []const u8, strings: format.Section, dictionary: *const Dictionary, result: *Plan) !void {
     const text = (try elf.namedCodeSection(executable, ".text")) orelse return;
     const append_slot = (try elf.findImportSlot(executable, "__strcat_chk")) orelse return;
     const random_slot = (try elf.findImportSlot(executable, "_Z10mt_trandomv")) orelse return;
@@ -320,7 +320,7 @@ pub fn plan(allocator: std.mem.Allocator, executable: []const u8, strings: forma
             if (!try addPath(&members, path)) break;
             try appends.append(allocator, append);
         }
-        if (appends.items.len == 0 or appends.items.len != paths.paths.len or try elf.hasExternalBranchEntry(executable, &members)) continue;
+        if (appends.items.len == 0 or appends.items.len != paths.paths.len or try branches.hasExternalBranchEntry(allocator, executable, &members)) continue;
 
         const first_count = appends.items.len;
         var full_chain = false;
@@ -338,7 +338,7 @@ pub fn plan(allocator: std.mem.Allocator, executable: []const u8, strings: forma
                 try stageBound(executable, dictionary, appends.items[first_count..][0..1]),
                 try stageBound(executable, dictionary, appends.items[first_count + 1 ..]),
                 capacity,
-            ) and !try elf.hasExternalBranchEntry(executable, &chain_members);
+            ) and !try branches.hasExternalBranchEntry(allocator, executable, &chain_members);
         }
         if (!full_chain) appends.shrinkRetainingCapacity(first_count);
 
@@ -354,7 +354,7 @@ pub fn plan(allocator: std.mem.Allocator, executable: []const u8, strings: forma
             .kept_len = 0,
             .destination = .rbp,
         };
-        try elf.markInlineBranchEntries(executable, inline_copy.Candidate, (&candidate)[0..1]);
+        try branches.markInlineBranchEntries(allocator, executable, inline_copy.Candidate, (&candidate)[0..1]);
         if (!try result.recordInlineCopy(candidate, translation)) continue;
         for (appends.items) |append| {
             const original_append = executable[append.source_offset..][0..append.original_len];

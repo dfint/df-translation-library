@@ -246,34 +246,6 @@ pub fn namedCodeSection(bytes: []const u8, name: []const u8) format.FormatError!
     return null;
 }
 
-/// Marks candidate ranges with direct control-flow entries after their block entry.
-pub fn markInlineBranchEntries(bytes: []const u8, comptime Candidate: type, candidates: []Candidate) !void {
-    const image = try readImage(bytes);
-    const stride = @sizeOf(SectionHeader);
-    for (0..image.sections.len / stride) |index| {
-        const entry = try format.read(SectionHeader, image.sections, index * stride);
-        if (!isCode(entry)) continue;
-        const code = try codeBytes(bytes, entry);
-        var offset: usize = 0;
-        while (offset < code.len) {
-            const source = entry.addr + offset;
-            const instruction = decoder.decode(code[offset..], source) catch {
-                offset += 1;
-                continue;
-            };
-            offset += instruction.length;
-            const target = instruction.branch_target orelse continue;
-            for (candidates) |*candidate| {
-                if (@hasDecl(Candidate, "blocksBranch")) {
-                    if (candidate.blocksBranch(source, target)) candidate.blocked = true;
-                } else if (target > candidate.block and target < candidate.address + candidate.span) {
-                    candidate.blocked = true;
-                }
-            }
-        }
-    }
-}
-
 /// Resolves a named dynamic import to the GOT slot used by its PLT entry.
 pub fn findImportSlot(bytes: []const u8, name: []const u8) !?u64 {
     const image = try readImage(bytes);
@@ -314,28 +286,106 @@ pub fn isImportThunk(bytes: []const u8, address: u64, slot: u64) !bool {
     return jump.flow == .jump and jump.rip_relative_address == slot;
 }
 
-/// Rejects direct branches into a traced region from instructions outside that region.
-pub fn hasExternalBranchEntry(bytes: []const u8, region: *const std.AutoHashMap(u64, bool)) !bool {
-    const image = try readImage(bytes);
-    const stride = @sizeOf(SectionHeader);
-    for (0..image.sections.len / stride) |index| {
-        const entry = try format.read(SectionHeader, image.sections, index * stride);
-        if (!isCode(entry)) continue;
-        const code = try codeBytes(bytes, entry);
-        var offset: usize = 0;
-        while (offset < code.len) {
-            const source = entry.addr + offset;
-            const instruction = decoder.decode(code[offset..], source) catch {
-                offset += 1;
-                continue;
-            };
-            offset += instruction.length;
-            if (instruction.branch_target) |target| {
-                if (region.get(target)) |boundary| {
-                    if (!boundary or !region.contains(source)) return true;
+const DirectBranch = struct {
+    source: u64,
+    target: u64,
+
+    /// Orders direct branches by destination for range and exact lookups.
+    fn lessThan(_: void, lhs: DirectBranch, rhs: DirectBranch) bool {
+        return lhs.target < rhs.target;
+    }
+
+    /// Compares a search destination against an indexed branch.
+    fn targetOrder(target: u64, branch: DirectBranch) std.math.Order {
+        return std.math.order(target, branch.target);
+    }
+};
+
+pub const BranchIndex = struct {
+    branches: ?[]DirectBranch = null,
+
+    /// Releases the lazily constructed branch index.
+    pub fn deinit(self: BranchIndex, allocator: std.mem.Allocator) void {
+        if (self.branches) |branches| allocator.free(branches);
+    }
+
+    /// Decodes the original executable sections once and sorts direct branches.
+    fn get(self: *BranchIndex, allocator: std.mem.Allocator, bytes: []const u8) ![]const DirectBranch {
+        if (self.branches) |branches| return branches;
+        var branches: std.ArrayList(DirectBranch) = .empty;
+        defer branches.deinit(allocator);
+        const image = try readImage(bytes);
+        const stride = @sizeOf(SectionHeader);
+        for (0..image.sections.len / stride) |index| {
+            const entry = try format.read(SectionHeader, image.sections, index * stride);
+            if (!isCode(entry)) continue;
+            const code = try codeBytes(bytes, entry);
+            var offset: usize = 0;
+            while (offset < code.len) {
+                const source = entry.addr + offset;
+                const instruction = decoder.decode(code[offset..], source) catch {
+                    offset += 1;
+                    continue;
+                };
+                offset += instruction.length;
+                if (instruction.branch_target) |target| try branches.append(allocator, .{ .source = source, .target = target });
+            }
+        }
+        std.mem.sort(DirectBranch, branches.items, {}, DirectBranch.lessThan);
+        self.branches = try branches.toOwnedSlice(allocator);
+        return self.branches.?;
+    }
+
+    /// Marks inline patches with conflicting direct entries.
+    pub fn markInlineBranchEntries(self: *BranchIndex, allocator: std.mem.Allocator, bytes: []const u8, comptime Candidate: type, candidates: []Candidate) !void {
+        if (candidates.len == 0) return;
+        const branches = try self.get(allocator, bytes);
+        for (candidates) |*candidate| {
+            if (@hasDecl(Candidate, "blocksBranch")) {
+                for (branches) |branch| {
+                    if (candidate.blocksBranch(branch.source, branch.target)) {
+                        candidate.blocked = true;
+                        break;
+                    }
                 }
+            } else {
+                const first = std.sort.upperBound(DirectBranch, branches, candidate.block, DirectBranch.targetOrder);
+                candidate.blocked = candidate.blocked or
+                    (first < branches.len and branches[first].target < candidate.address + candidate.span);
             }
         }
     }
-    return false;
+
+    /// Checks whether a branch enters a traced region from outside or lands mid-instruction.
+    pub fn hasExternalBranchEntry(self: *BranchIndex, allocator: std.mem.Allocator, bytes: []const u8, region: *const std.AutoHashMap(u64, bool)) !bool {
+        const branches = try self.get(allocator, bytes);
+        var keys = region.iterator();
+        while (keys.next()) |entry| {
+            const target = entry.key_ptr.*;
+            const first = std.sort.lowerBound(DirectBranch, branches, target, DirectBranch.targetOrder);
+            for (branches[first..]) |branch| {
+                if (branch.target != target) break;
+                if (!entry.value_ptr.* or !region.contains(branch.source)) return true;
+            }
+        }
+        return false;
+    }
+};
+
+test "elf: branch index checks all sources at the same destination" {
+    const allocator = std.testing.allocator;
+    var edges = [_]DirectBranch{
+        .{ .source = 10, .target = 20 },
+        .{ .source = 30, .target = 20 },
+    };
+    var branches: BranchIndex = .{ .branches = &edges };
+    var region = std.AutoHashMap(u64, bool).init(allocator);
+    defer region.deinit();
+    try region.put(10, true);
+    try region.put(20, true);
+    try std.testing.expect(try branches.hasExternalBranchEntry(allocator, "", &region));
+    try region.put(30, true);
+    try std.testing.expect(!try branches.hasExternalBranchEntry(allocator, "", &region));
+    try region.put(20, false);
+    try std.testing.expect(try branches.hasExternalBranchEntry(allocator, "", &region));
 }

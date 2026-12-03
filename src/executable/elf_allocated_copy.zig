@@ -185,7 +185,7 @@ fn matchRepCopy(body: []const u8, address: u64, file_offset: usize, length: u32,
 }
 
 /// Finds verified heap-backed constructions containing a dictionary original.
-pub fn find(allocator: std.mem.Allocator, executable: []const u8, strings: format.Section, dictionary: *const Dictionary) ![]Candidate {
+pub fn find(allocator: std.mem.Allocator, branches: *elf.BranchIndex, executable: []const u8, strings: format.Section, dictionary: *const Dictionary) ![]Candidate {
     const new_slot = (try elf.findImportSlot(executable, "_Znwm")) orelse return allocator.alloc(Candidate, 0);
     const code_section = (try elf.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
     var slots: [consumers.len]?u64 = undefined;
@@ -239,7 +239,7 @@ pub fn find(allocator: std.mem.Allocator, executable: []const u8, strings: forma
     }
 
     if (candidates.items.len != 0)
-        try elf.markInlineBranchEntries(executable, Candidate, candidates.items);
+        try branches.markInlineBranchEntries(allocator, executable, Candidate, candidates.items);
     return candidates.toOwnedSlice(allocator);
 }
 
