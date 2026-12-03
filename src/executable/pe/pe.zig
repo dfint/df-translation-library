@@ -360,6 +360,56 @@ fn isR8CStringAppendWrapper(bytes: []const u8, address: u64, body: []const u8) !
     return std.mem.startsWith(u8, append, STRING_APPEND_PREFIX);
 }
 
+const R8_C_STRING_CONSTRUCTOR_WRAPPER_PREFIX =
+    "\x40\x53\x48\x83\xec\x20\x8b\x02\x48\x8b\xd9\x89\x01\x0f\x57\xc0" ++
+    "\x48\x83\xc1\x08\x4d\x8b\xc8\x33\xc0\x49\xc7\xc0\xff\xff\xff\xff" ++
+    "\x0f\x11\x01\x48\x89\x41\x10\x48\x89\x41\x18\x0f\x1f\x44\x00\x00" ++
+    "\x49\xff\xc0\x43\x38\x04\x01\x75\xf7\x49\x8b\xd1";
+const R8_C_STRING_CONSTRUCTOR_WRAPPER_RETURN = "\x48\x8b\xc3\x48\x83\xc4\x20\x5b\xc3";
+
+// Both paths copy the measured byte count and terminate the destination at that count.
+const LENGTH_CONSTRUCTOR_INLINE_SETUP =
+    "\x48\x89\x6c\x24\x10\x48\x89\x74\x24\x18\x48\x89\x7c\x24\x20\x41\x56\x48\x83\xec\x20" ++
+    "\x48\xbd\xff\xff\xff\xff\xff\xff\xff\x7f\x49\x8b\xf8\x4c\x8b\xf2\x48\x8b\xf1\x4c\x3b\xc5" ++
+    "\x0f\x87\x81\x00\x00\x00\x49\x83\xf8\x0f\x77\x17\x4c\x89\x41\x10\x48\xc7\x41\x18\x0f\x00\x00\x00";
+const LENGTH_CONSTRUCTOR_HEAP_SETUP =
+    "\xc6\x04\x37\x00\xeb\x4e\x48\x8b\xc7\x48\x89\x5c\x24\x30\x48\x83\xc8\x0f\x48\x3b\xc5" ++
+    "\x77\x0f\xb9\x16\x00\x00\x00\x48\x8b\xe8\x48\x3b\xc1\x48\x0f\x42\xe9\x48\x8d\x4d\x01";
+const LENGTH_CONSTRUCTOR_HEAP_COPY_SETUP =
+    "\x4c\x8b\xc7\x48\x89\x06\x49\x8b\xd6\x48\x89\x7e\x10\x48\x8b\xc8\x48\x89\x6e\x18\x48\x8b\xd8";
+const LENGTH_CONSTRUCTOR_RETURN =
+    "\xc6\x04\x3b\x00\x48\x8b\x5c\x24\x30\x48\x8b\x6c\x24\x38\x48\x8b\x74\x24\x40" ++
+    "\x48\x8b\x7c\x24\x48\x48\x83\xc4\x20\x41\x5e\xc3";
+const LENGTH_CONSTRUCTOR_ALLOCATOR_PREFIX =
+    "\x48\x83\xec\x28\x48\x85\xc9\x75\x07\x33\xc0\x48\x83\xc4\x28\xc3\x48\x81\xf9\x00\x10\x00\x00";
+
+/// Confirms the NUL scan, capacity calculation and memcpy on both constructor paths.
+fn isR8CStringConstructorWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
+    const wrapper_call = R8_C_STRING_CONSTRUCTOR_WRAPPER_PREFIX.len;
+    const wrapper_return = wrapper_call + DIRECT_CALL_SIZE;
+    if (body.len < wrapper_return + R8_C_STRING_CONSTRUCTOR_WRAPPER_RETURN.len or
+        !std.mem.startsWith(u8, body, R8_C_STRING_CONSTRUCTOR_WRAPPER_PREFIX) or
+        !std.mem.startsWith(u8, body[wrapper_return..], R8_C_STRING_CONSTRUCTOR_WRAPPER_RETURN)) return false;
+    const target = directCallTarget(body, address, wrapper_call) orelse return false;
+    const constructor = (try codeAt(bytes, target)) orelse return false;
+
+    const inline_call = LENGTH_CONSTRUCTOR_INLINE_SETUP.len;
+    const heap_setup = inline_call + DIRECT_CALL_SIZE;
+    const allocation_call = heap_setup + LENGTH_CONSTRUCTOR_HEAP_SETUP.len;
+    const copy_setup = allocation_call + DIRECT_CALL_SIZE;
+    const heap_call = copy_setup + LENGTH_CONSTRUCTOR_HEAP_COPY_SETUP.len;
+    const return_offset = heap_call + DIRECT_CALL_SIZE;
+    if (constructor.len < return_offset + LENGTH_CONSTRUCTOR_RETURN.len or
+        !std.mem.startsWith(u8, constructor, LENGTH_CONSTRUCTOR_INLINE_SETUP) or
+        !std.mem.startsWith(u8, constructor[heap_setup..], LENGTH_CONSTRUCTOR_HEAP_SETUP) or
+        !std.mem.startsWith(u8, constructor[copy_setup..], LENGTH_CONSTRUCTOR_HEAP_COPY_SETUP) or
+        !std.mem.startsWith(u8, constructor[return_offset..], LENGTH_CONSTRUCTOR_RETURN)) return false;
+    if (!try callsWithPrefix(bytes, target, constructor, allocation_call, LENGTH_CONSTRUCTOR_ALLOCATOR_PREFIX)) return false;
+    const first = directCallTarget(constructor, target, inline_call) orelse return false;
+    const second = directCallTarget(constructor, target, heap_call) orelse return false;
+    return first == second and try isMemcpyThunk(bytes, first);
+}
+
 const RDX_MASK: u16 = 1 << 2;
 const R8_MASK: u16 = 1 << 8;
 
@@ -387,7 +437,8 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
             const target = step.branch_target orelse return .control_flow;
             const body = (try codeAt(bytes, target)) orelse return .control_flow;
             if (from_r8) {
-                if (try isR8CStringAppendWrapper(bytes, target, body)) return .recognized;
+                if (try isR8CStringAppendWrapper(bytes, target, body) or
+                    try isR8CStringConstructorWrapper(bytes, target, body)) return .recognized;
             } else {
                 if (std.mem.startsWith(u8, body, C_STRING_LENGTH_LOOP) or isCStringStream(body) or
                     isCStringConstructor(body) or try isHeapCStringWrapper(bytes, target, body) or
@@ -423,10 +474,14 @@ fn isCStringConcat(bytes: []const u8, address: u64, body: []const u8) !bool {
     if (!try callsWithPrefix(bytes, address, body, CONCAT_ALLOCATE_OFFSET, C_STRING_CONCAT_ALLOCATOR)) return false;
     const first = directCallTarget(body, address, CONCAT_FIRST_COPY_OFFSET) orelse return false;
     const second = directCallTarget(body, address, CONCAT_SECOND_COPY_OFFSET) orelse return false;
-    if (first != second) return false;
-    const thunk = (try codeAt(bytes, first)) orelse return false;
+    return first == second and try isMemcpyThunk(bytes, first);
+}
+
+/// Checks that a direct thunk resolves to the runtime memcpy import.
+fn isMemcpyThunk(bytes: []const u8, address: u64) !bool {
+    const thunk = (try codeAt(bytes, address)) orelse return false;
     if (!std.mem.startsWith(u8, thunk, x86_constants.JMP_INDIRECT_RIP_PREFIX)) return false;
-    const jump = decoder.decode(thunk, first) catch return false;
+    const jump = decoder.decode(thunk, address) catch return false;
     const slot = jump.rip_relative_address orelse return false;
     return isNamedImport(bytes, std.math.cast(u32, slot) orelse return false, "VCRUNTIME140.dll", "memcpy");
 }
@@ -838,4 +893,33 @@ test "pe: R8 C-string wrapper must receive the pointer and call append" {
     @memcpy(code[0..x86_constants.LEA_R8_RIP_PREFIX.len], x86_constants.LEA_R8_RIP_PREFIX);
     bytes[wrapper + R8_C_STRING_APPEND_WRAPPER_PREFIX.len + 4] = 0x90;
     try std.testing.expectEqual(CStringPath.unsupported_consumer, try classifyCStringPath(&bytes, lea_rva, code));
+}
+
+test "pe: R8 constructor requires memcpy on both buffer paths" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const call = "\xe8\x00\x00\x00\x00";
+    const thunk = x86_constants.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00";
+    const wrapper = R8_C_STRING_CONSTRUCTOR_WRAPPER_PREFIX ++ call ++ R8_C_STRING_CONSTRUCTOR_WRAPPER_RETURN;
+    const constructor = LENGTH_CONSTRUCTOR_INLINE_SETUP ++ call ++ LENGTH_CONSTRUCTOR_HEAP_SETUP ++ call ++
+        LENGTH_CONSTRUCTOR_HEAP_COPY_SETUP ++ call ++ LENGTH_CONSTRUCTOR_RETURN;
+    var body = (wrapper ++ constructor ++ thunk ++ LENGTH_CONSTRUCTOR_ALLOCATOR_PREFIX).*;
+    const wrapper_call = R8_C_STRING_CONSTRUCTOR_WRAPPER_PREFIX.len;
+    const inline_call = wrapper.len + LENGTH_CONSTRUCTOR_INLINE_SETUP.len;
+    const allocator_call = inline_call + call.len + LENGTH_CONSTRUCTOR_HEAP_SETUP.len;
+    const heap_call = allocator_call + call.len + LENGTH_CONSTRUCTOR_HEAP_COPY_SETUP.len;
+    const thunk_offset = wrapper.len + constructor.len;
+    for ([_]usize{ wrapper_call, inline_call, allocator_call, heap_call }, [_]usize{ wrapper.len, thunk_offset, thunk_offset + thunk.len, thunk_offset }) |site, target| {
+        std.mem.writeInt(i32, body[site + 1 ..][0..4], @intCast(target - site - call.len), .little);
+    }
+
+    var bytes: [1152]u8 = undefined;
+    const file_offset = try pe_fixture.buildPaddingCandidate(&bytes, &body, false);
+    const slot = try pe_fixture.addRuntimeImport(&bytes, "memcpy");
+    const address = 0x1000 + file_offset - 640;
+    std.mem.writeInt(i32, bytes[file_offset + thunk_offset + x86_constants.JMP_INDIRECT_RIP_PREFIX.len ..][0..4], @intCast(slot - address - thunk_offset - thunk.len), .little);
+
+    const mapped = (try codeAt(&bytes, address)).?;
+    try std.testing.expect(try isR8CStringConstructorWrapper(&bytes, address, mapped));
+    bytes[file_offset + heap_call + 1] ^= 1;
+    try std.testing.expect(!try isR8CStringConstructorWrapper(&bytes, address, mapped));
 }
