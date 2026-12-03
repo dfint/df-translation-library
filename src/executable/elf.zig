@@ -187,20 +187,9 @@ test {
 
 /// Redirects a decoded RIP-relative LEA without changing its size or destination register.
 pub fn redirectStringReference(bytes: []u8, reference: CrossReference, target_address: u64) !void {
-    const instruction_size = 7;
-    if (reference.instruction_length != instruction_size) return error.UnsupportedStringReference;
+    if (reference.instruction_length != decoder.RIP_LEA_SIZE) return error.UnsupportedStringReference;
     const mapped = (try codeAt(bytes, reference.source_address)) orelse return error.InvalidStringReference;
-    const instruction = try format.region(bytes, reference.source_file_offset, instruction_size);
-    if (mapped.len < instruction_size or mapped.ptr != instruction.ptr) return error.InvalidStringReference;
-    if (instruction[0] & 0xf8 != 0x48 or instruction[1] != 0x8d or instruction[2] & 0xc7 != 0x05)
-        return error.UnsupportedStringReference;
-    const decoded = try decoder.decode(instruction, reference.source_address);
-    if (decoded.length != instruction_size or decoded.rip_relative_address != reference.target_address)
-        return error.InvalidStringReference;
-
-    const next_address = try std.math.add(u64, reference.source_address, instruction_size);
-    const displacement = std.math.cast(i32, @as(i128, target_address) - next_address) orelse return error.StringReferenceOutOfRange;
-    std.mem.writeInt(i32, bytes[reference.source_file_offset + 3 ..][0..4], displacement, .little);
+    try decoder.redirectRipLea(bytes, mapped, reference.source_address, reference.source_file_offset, reference.target_address, target_address);
 }
 
 test "elf: redirects one confirmed LEA and rejects an out-of-range target before writing" {

@@ -156,3 +156,28 @@ test "x86_decoder: decodes the ELF engraving length and reference" {
     try std.testing.expectEqual(@as(?u64, 0x20f23c8), reference.rip_relative_address);
     try std.testing.expectError(error.InvalidInstruction, decode(code[reference_offset..][0..3], address + reference_offset));
 }
+
+pub const RIP_LEA_SIZE = 7;
+
+/// Recognizes the encoding of a 64-bit LEA with a 32-bit RIP displacement.
+pub fn isRipLea(code: []const u8) bool {
+    return code.len >= RIP_LEA_SIZE and code[0] & 0xf8 == 0x48 and
+        code[1] == 0x8d and code[2] & 0xc7 == 0x05;
+}
+
+/// Returns the signed displacement between addresses in the same coordinate system.
+pub fn ripLeaDisplacement(source: u64, target: u64) ?i32 {
+    return std.math.cast(i32, @as(i128, target) - @as(i128, source) - RIP_LEA_SIZE);
+}
+
+/// Checks the mapping and original target before changing the LEA displacement.
+pub fn redirectRipLea(bytes: []u8, mapped: []const u8, source: u64, offset: usize, original_target: u64, target: u64) !void {
+    const instruction = try @import("format.zig").region(bytes, offset, RIP_LEA_SIZE);
+    if (mapped.len < RIP_LEA_SIZE or mapped.ptr != instruction.ptr) return error.InvalidStringReference;
+    if (!isRipLea(instruction)) return error.UnsupportedStringReference;
+    const decoded = try decode(instruction, source);
+    if (decoded.length != RIP_LEA_SIZE or decoded.rip_relative_address != original_target) return error.InvalidStringReference;
+
+    const displacement = ripLeaDisplacement(source, target) orelse return error.StringReferenceOutOfRange;
+    std.mem.writeInt(i32, bytes[offset + 3 ..][0..4], displacement, .little);
+}

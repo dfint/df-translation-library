@@ -1,0 +1,151 @@
+//! Plans and applies relocations for both executable formats.
+
+const std = @import("std");
+const decoder = @import("x86_decoder.zig");
+const elf = @import("elf.zig");
+const elf_consumer = @import("elf_relocation_patch.zig");
+const pe = @import("pe.zig");
+const padding = @import("padding_patch.zig");
+const intersections = @import("trace_intersections.zig");
+
+const ReferenceEdit = struct {
+    reference: padding.Reference,
+    lengths: padding.RelocationLengths,
+};
+
+const Replacement = struct {
+    payload_offset: usize,
+    length: u32,
+    edits: []const ReferenceEdit,
+};
+
+pub const Plan = struct {
+    allocator: std.mem.Allocator,
+    payload: std.ArrayList(u8) = .empty,
+    pe_layout: ?pe.TranslationLayout = null,
+    replacements: std.ArrayList(Replacement) = .empty,
+
+    /// Releases the planned translations and their code edits.
+    pub fn deinit(self: *Plan) void {
+        for (self.replacements.items) |replacement| self.allocator.free(replacement.edits);
+        self.replacements.deinit(self.allocator);
+        self.payload.deinit(self.allocator);
+    }
+
+    /// Records a move only when every reference uses a recognized consumer.
+    pub fn record(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, address: u64, old_length: usize, translation: []const u8) !bool {
+        if (refs.len == 0 or translation.len > std.math.maxInt(u32)) return false;
+        const offset = self.payload.items.len;
+        const edits = try self.allocator.alloc(ReferenceEdit, refs.len);
+        var keep = false;
+        defer if (!keep) self.allocator.free(edits);
+
+        for (refs, edits) |ref, *edit| {
+            if (ref.target != address or ref.kind != .rip_relative or
+                ref.instruction_length != decoder.RIP_LEA_SIZE or ref.code_remaining < decoder.RIP_LEA_SIZE)
+                return false;
+            if (index.touchesOtherOwner(ref.source, decoder.RIP_LEA_SIZE, owner)) return false;
+            const code = executable[ref.file_offset..][0..ref.code_remaining];
+            if (!decoder.isRipLea(code)) return false;
+
+            const lengths = if (self.pe_layout) |layout| lengths: {
+                const target = try std.math.add(u64, layout.address, offset);
+                if (decoder.ripLeaDisplacement(ref.source, target) == null) return false;
+                break :lengths try peLengths(executable, ref, code, index, owner, old_length);
+            } else try elf_consumer.relocationLengths(executable, ref, index, owner, old_length, translation.len, refs.len == 1 and owner == address);
+            edit.* = .{ .reference = ref, .lengths = lengths orelse return false };
+        }
+
+        try self.payload.ensureUnusedCapacity(self.allocator, translation.len + 1);
+        try self.replacements.ensureUnusedCapacity(self.allocator, 1);
+        self.payload.appendSliceAssumeCapacity(translation);
+        self.payload.appendAssumeCapacity(0);
+        self.replacements.appendAssumeCapacity(.{ .payload_offset = offset, .length = @intCast(translation.len), .edits = edits });
+        keep = true;
+        return true;
+    }
+
+    /// Creates the format-specific section and applies the confirmed edits.
+    pub fn apply(self: Plan, bytes: []const u8) !?[]u8 {
+        if (self.payload.items.len == 0) return null;
+        const image: struct { bytes: []u8, address: u64 } = if (self.pe_layout) |layout| image: {
+            const result = try pe.addTranslationSection(self.allocator, bytes, layout, self.payload.items);
+            break :image .{ .bytes = result, .address = layout.address };
+        } else image: {
+            const result = try elf.addTranslationSection(self.allocator, bytes, self.payload.items);
+            break :image .{ .bytes = result.bytes, .address = result.section.address };
+        };
+        errdefer self.allocator.free(image.bytes);
+        const codeAt = if (self.pe_layout != null) &pe.codeAt else &elf.codeAt;
+        for (self.replacements.items) |replacement| {
+            const address = try std.math.add(u64, image.address, replacement.payload_offset);
+            for (replacement.edits) |edit| {
+                const ref = edit.reference;
+                const mapped = (try codeAt(image.bytes, ref.source)) orelse return error.InvalidStringReference;
+                try decoder.redirectRipLea(image.bytes, mapped, ref.source, ref.file_offset, ref.target, address);
+                if (edit.lengths.argument) |offset| {
+                    std.mem.writeInt(u32, image.bytes[offset..][0..4], replacement.length, .little);
+                }
+                if (edit.lengths.finalization) |finalization| {
+                    std.mem.writeInt(u32, image.bytes[finalization.size..][0..4], replacement.length, .little);
+                    image.bytes[finalization.terminator] = @intCast(replacement.length);
+                }
+            }
+        }
+        return image.bytes;
+    }
+};
+
+/// Finds a verified Win64 length operand or a consumer which measures its input.
+fn peLengths(executable: []const u8, ref: padding.Reference, code: []const u8, index: *const intersections.Index, owner: u64, old_length: usize) !?padding.RelocationLengths {
+    if (try padding.peLengthOperand(executable, ref, old_length)) |operand| {
+        if (index.touchesOtherOwner(operand.address, 4, owner)) return null;
+        return .{ .argument = operand.file_offset };
+    }
+    return if (try pe.usesNullTerminator(executable, ref.source, code)) .{} else null;
+}
+
+test "relocation_patch: maps a translation and rewrites a validated reference" {
+    const allocator = std.testing.allocator;
+    const format = @import("format.zig");
+    const Header = std.elf.Elf64.Ehdr;
+    const Program = std.elf.Elf64.Phdr;
+    var original: [768]u8 = undefined;
+    try @import("elf_fixture.zig").buildWithReferences(&original);
+    var header = try format.read(Header, &original, 0);
+    header.ehsize = @sizeOf(Header);
+    header.phoff = 320;
+    header.phentsize = @sizeOf(Program);
+    header.phnum = 1;
+    format.writeFixture(Header, &original, 0, header);
+    format.writeFixture(Program, &original, header.phoff, .{
+        .type = .LOAD,
+        .flags = .{ .R = true, .X = true },
+        .offset = 0,
+        .vaddr = 0,
+        .paddr = 0,
+        .filesz = original.len,
+        .memsz = 0x4000,
+        .@"align" = 4096,
+    });
+
+    var plan: Plan = .{ .allocator = allocator };
+    defer plan.deinit();
+    try plan.payload.appendSlice(allocator, "New text\x00");
+    const edits = try allocator.dupe(ReferenceEdit, &.{
+        .{
+            .reference = .{ .source = 0x1000, .file_offset = 544, .target = 0x2000, .instruction_length = 7, .kind = .rip_relative, .code_remaining = 7 },
+            .lengths = .{},
+        },
+    });
+    plan.replacements.append(allocator, .{ .payload_offset = 0, .length = 8, .edits = edits }) catch |err| {
+        allocator.free(edits);
+        return err;
+    };
+    const result = (try plan.apply(&original)).?;
+    defer allocator.free(result);
+    const instruction = try decoder.decode(result[544..], 0x1000);
+    try std.testing.expectEqual(@as(?u64, 0x4070), instruction.rip_relative_address);
+    try std.testing.expectEqualSlices(u8, "New text\x00", result[0x1070..][0..9]);
+    try std.testing.expectEqualSlices(u8, original[512..518], result[512..518]);
+}

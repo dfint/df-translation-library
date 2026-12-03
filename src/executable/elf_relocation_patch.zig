@@ -1,142 +1,30 @@
-//! Plans redirection of string literals with recognized consumers.
+//! Recognizes ELF string consumers and their length fields.
 
 const std = @import("std");
 const decoder = @import("x86_decoder.zig");
 const elf = @import("elf.zig");
-const pe = @import("pe.zig");
 const padding = @import("padding_patch.zig");
 const intersections = @import("trace_intersections.zig");
 
-const ReferenceEdit = struct {
-    reference: elf.CrossReference,
-    length: ?usize,
-    finalization: ?MutationFinalization = null,
-};
-
-const Replacement = struct {
-    payload_offset: usize,
-    length: u32,
-    edits: []const ReferenceEdit,
-};
-
-pub const Plan = struct {
-    allocator: std.mem.Allocator,
-    payload: std.ArrayList(u8) = .empty,
-    pe_layout: ?pe.TranslationLayout = null,
-    replacements: std.ArrayList(Replacement) = .empty,
-
-    /// Frees candidate translations and their planned code edits.
-    pub fn deinit(self: *Plan) void {
-        for (self.replacements.items) |replacement| self.allocator.free(replacement.edits);
-        self.replacements.deinit(self.allocator);
-        self.payload.deinit(self.allocator);
-    }
-
-    /// Plans a move only if every reference in the given range is a supported use.
-    pub fn record(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, address: u64, old_length: usize, translation: []const u8) !bool {
-        if (refs.len == 0 or translation.len > std.math.maxInt(u32)) return false;
-        const edits = try self.allocator.alloc(ReferenceEdit, refs.len);
-        var keep = false;
-        defer if (!keep) self.allocator.free(edits);
-        for (refs, edits) |ref, *edit| {
-            if (ref.target != address or ref.kind != .rip_relative or ref.instruction_length != 7 or ref.code_remaining < 7)
-                return false;
-            if (index.touchesOtherOwner(ref.source, 7, owner)) return false;
-            const code = executable[ref.file_offset..][0..ref.code_remaining];
-            if (code[0] & 0xf8 != 0x48 or code[1] != 0x8d or code[2] & 0xc7 != 0x05)
-                return false;
-            if (self.pe_layout) |layout| {
-                const target = try std.math.add(u64, layout.address, self.payload.items.len);
-                if (pe.stringDisplacement(ref.source, target) == null) return false;
-                const length = try padding.peLengthOperand(executable, ref, old_length);
-                if (length) |operand| {
-                    if (index.touchesOtherOwner(operand.address, 4, owner)) return false;
-                } else if (!try pe.usesNullTerminator(executable, ref.source, code)) return false;
-                edit.* = .{
-                    .reference = relocationReference(ref, address),
-                    .length = if (length) |operand| operand.file_offset else null,
-                };
-                continue;
-            }
-            const length = try padding.elfLengthOperand(executable, ref, old_length) orelse
-                try padding.elfReplaceLengthOperand(executable, ref, old_length);
-            const mutation = if (length == null and refs.len == 1 and owner == address)
-                try stackMutation(executable, ref, old_length, translation.len)
-            else
-                null;
-            if (mutation) |match| {
-                if (index.touchesOtherOwner(ref.source - MUTATION_PREFIX_SIZE, MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE, owner)) return false;
-                edit.* = .{
-                    .reference = relocationReference(ref, address),
-                    .length = match.argument,
-                    .finalization = match.finalization,
-                };
-                continue;
-            }
-            if (length) |operand| {
-                if (index.touchesOtherOwner(operand.address, 4, owner)) return false;
-            } else if (!try usesNullTerminator(executable, ref)) return false;
-            edit.* = .{
-                .reference = relocationReference(ref, address),
-                .length = if (length) |operand| operand.file_offset else null,
-            };
-        }
-
-        const offset = self.payload.items.len;
-        try self.payload.appendSlice(self.allocator, translation);
-        try self.payload.append(self.allocator, 0);
-        try self.replacements.append(self.allocator, .{ .payload_offset = offset, .length = @intCast(translation.len), .edits = edits });
-        keep = true;
-        return true;
-    }
-
-    /// Creates the section and applies the confirmed edits to the new image.
-    pub fn apply(self: Plan, bytes: []const u8) !?[]u8 {
-        if (self.payload.items.len == 0) return null;
-        const image: struct { bytes: []u8, address: u64 } = if (self.pe_layout) |layout| image: {
-            const result = try pe.addTranslationSection(self.allocator, bytes, layout, self.payload.items);
-            break :image .{ .bytes = result, .address = @as(u64, layout.address) };
-        } else image: {
-            const result = try elf.addTranslationSection(self.allocator, bytes, self.payload.items);
-            break :image .{ .bytes = result.bytes, .address = result.section.address };
-        };
-        errdefer self.allocator.free(image.bytes);
-        for (self.replacements.items) |replacement| {
-            const address = try std.math.add(u64, image.address, replacement.payload_offset);
-            for (replacement.edits) |edit| {
-                const ref = edit.reference;
-                if (self.pe_layout != null) {
-                    try pe.redirectStringReference(image.bytes, ref.source_address, ref.source_file_offset, ref.target_address, address);
-                } else {
-                    try elf.redirectStringReference(image.bytes, ref, address);
-                }
-                if (edit.length) |offset| {
-                    std.mem.writeInt(u32, image.bytes[offset..][0..4], replacement.length, .little);
-                }
-                if (edit.finalization) |finalization| {
-                    std.mem.writeInt(u32, image.bytes[finalization.size..][0..4], replacement.length, .little);
-                    image.bytes[finalization.terminator] = @intCast(replacement.length);
-                }
-            }
-        }
-        return image.bytes;
-    }
-};
-
-const MutationFinalization = struct { size: usize, terminator: usize };
-const StackMutation = struct { argument: usize, finalization: MutationFinalization };
+const StackMutation = struct { argument: usize, finalization: padding.RelocationLengths.Finalization };
 const MUTATION_PREFIX_SIZE = 18;
 const MUTATION_SUFFIX_SIZE = 39;
 
-/// Converts the collected reference into an ELF relocation edit.
-fn relocationReference(ref: padding.Reference, address: u64) elf.CrossReference {
-    return .{
-        .source_address = ref.source,
-        .source_file_offset = ref.file_offset,
-        .instruction_length = 7,
-        .target_address = address,
-        .offset_in_string = 0,
-    };
+/// Finds the length fields for a recognized ELF consumer and checks shared code.
+pub fn relocationLengths(executable: []const u8, ref: padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, new_length: usize, allow_mutation: bool) !?padding.RelocationLengths {
+    const length = try padding.elfLengthOperand(executable, ref, old_length) orelse
+        try padding.elfReplaceLengthOperand(executable, ref, old_length);
+    if (length) |operand| {
+        if (index.touchesOtherOwner(operand.address, 4, owner)) return null;
+        return .{ .argument = operand.file_offset };
+    }
+    if (allow_mutation) {
+        if (try stackMutation(executable, ref, old_length, new_length)) |match| {
+            if (index.touchesOtherOwner(ref.source - MUTATION_PREFIX_SIZE, MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE, owner)) return null;
+            return .{ .argument = match.argument, .finalization = match.finalization };
+        }
+    }
+    return if (try usesNullTerminator(executable, ref)) .{} else null;
 }
 
 /// Matches an empty-range _M_mutate followed by direct finalization of the same stack object.
@@ -230,51 +118,6 @@ test "elf_relocation_patch: shortens C strings only when all references use the 
             try std.testing.expectEqualSlices(u8, original_code[544..557], bytes[544..557]);
         }
     }
-}
-
-test "elf_relocation_patch: maps a translation and rewrites a validated reference" {
-    const allocator = std.testing.allocator;
-    const format = @import("format.zig");
-    const Header = std.elf.Elf64.Ehdr;
-    const Program = std.elf.Elf64.Phdr;
-    var original: [768]u8 = undefined;
-    try @import("elf_fixture.zig").buildWithReferences(&original);
-    var header = try format.read(Header, &original, 0);
-    header.ehsize = @sizeOf(Header);
-    header.phoff = 320;
-    header.phentsize = @sizeOf(Program);
-    header.phnum = 1;
-    format.writeFixture(Header, &original, 0, header);
-    format.writeFixture(Program, &original, header.phoff, .{
-        .type = .LOAD,
-        .flags = .{ .R = true, .X = true },
-        .offset = 0,
-        .vaddr = 0,
-        .paddr = 0,
-        .filesz = original.len,
-        .memsz = 0x4000,
-        .@"align" = 4096,
-    });
-
-    var plan: Plan = .{ .allocator = allocator };
-    defer plan.deinit();
-    try plan.payload.appendSlice(allocator, "New text\x00");
-    const edits = try allocator.dupe(ReferenceEdit, &.{
-        .{
-            .reference = .{ .source_address = 0x1000, .source_file_offset = 544, .target_address = 0x2000, .instruction_length = 7, .offset_in_string = 0 },
-            .length = null,
-        },
-    });
-    plan.replacements.append(allocator, .{ .payload_offset = 0, .length = 8, .edits = edits }) catch |err| {
-        allocator.free(edits);
-        return err;
-    };
-    const result = (try plan.apply(&original)).?;
-    defer allocator.free(result);
-    const instruction = try decoder.decode(result[544..], 0x1000);
-    try std.testing.expectEqual(@as(?u64, 0x4070), instruction.rip_relative_address);
-    try std.testing.expectEqualSlices(u8, "New text\x00", result[0x1070..][0..9]);
-    try std.testing.expectEqualSlices(u8, original[512..518], result[512..518]);
 }
 
 test "elf_relocation_patch: stack mutation requires matching size and terminator operands" {

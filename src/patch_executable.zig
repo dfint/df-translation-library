@@ -6,7 +6,8 @@ const load_csv_dictionary = @import("load_csv_dictionary.zig");
 
 const elf = @import("executable/elf.zig");
 const pe = @import("executable/pe.zig");
-const relocation = @import("executable/elf_relocation_patch.zig");
+const relocation = @import("executable/relocation_patch.zig");
+const elf_relocation = @import("executable/elf_relocation_patch.zig");
 const trace_intersections = @import("executable/trace_intersections.zig");
 const format = @import("executable/format.zig");
 pub const padding_patch = @import("executable/padding_patch.zig");
@@ -197,7 +198,7 @@ pub fn canShortenCString(executable: []const u8, refs: []const padding_patch.Ref
         if (ref.kind != .rip_relative or ref.instruction_length != 7 or ref.target != address or
             index.touchesOtherOwner(ref.source, 7, address)) return false;
         const recognized = if (is_elf)
-            try relocation.usesNullTerminator(executable, ref)
+            try elf_relocation.usesNullTerminator(executable, ref)
         else
             try pe.usesNullTerminator(executable, ref.source, executable[ref.file_offset..][0..ref.code_remaining]);
         if (!recognized) return false;
@@ -331,6 +332,7 @@ test "patch_executable: finds an unaligned ELF literal using the section name ta
 test {
     _ = padding_patch;
     _ = relocation;
+    _ = elf_relocation;
 }
 
 test "patch_executable: applies both replacement types within their planned byte ranges" {

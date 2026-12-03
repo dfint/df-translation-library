@@ -354,23 +354,6 @@ pub fn addTranslationSection(allocator: std.mem.Allocator, bytes: []const u8, la
     return result;
 }
 
-/// Computes the displacement of a seven-byte RIP-relative LEA in RVA coordinates.
-pub fn stringDisplacement(source: u64, target: u64) ?i32 {
-    return std.math.cast(i32, @as(i128, target) - @as(i128, source) - 7);
-}
-
-/// Redirects a validated instruction within its original executable section.
-pub fn redirectStringReference(bytes: []u8, source: u64, offset: usize, original_target: u64, target: u64) !void {
-    const code = (try codeAt(bytes, source)) orelse return error.InvalidStringReference;
-    const instruction = try format.region(bytes, offset, 7);
-    if (code.ptr != instruction.ptr or code.len < 7 or !std.mem.startsWith(u8, instruction, "\x48\x8d\x15"))
-        return error.InvalidStringReference;
-    const decoded = try decoder.decode(instruction, source);
-    if (decoded.length != 7 or decoded.rip_relative_address != original_target) return error.InvalidStringReference;
-    const displacement = stringDisplacement(source, target) orelse return error.StringReferenceOutOfRange;
-    std.mem.writeInt(i32, bytes[offset + 3 ..][0..4], displacement, .little);
-}
-
 test "pe: relocates a long C-string translation into an aligned read-only section" {
     const allocator = std.testing.allocator;
     const fixture = @import("pe_fixture.zig");

@@ -70,6 +70,12 @@ pub const Edit = struct {
     address: u64,
 };
 
+pub const RelocationLengths = struct {
+    pub const Finalization = struct { size: usize, terminator: usize };
+    argument: ?usize = null,
+    finalization: ?Finalization = null,
+};
+
 /// Locates the length operand for a unique direct reference to a recognized string consumer.
 pub fn lengthOperand(
     bytes: []const u8,
