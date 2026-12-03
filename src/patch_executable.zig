@@ -143,6 +143,14 @@ fn timestamp(timings: ?*const Timings) std.Io.Timestamp {
     return if (timings) |profile| .now(profile.io, .awake) else .zero;
 }
 
+/// Shared inputs for planning edits against the original executable.
+const PatchPlanningContext = struct {
+    branches: *BranchIndex,
+    executable: []const u8,
+    section: executable_layout.Section,
+    dictionary: *const Dictionary,
+};
+
 /// Plans all edits against the original image before applying them.
 fn patchImage(
     allocator: std.mem.Allocator,
@@ -168,34 +176,23 @@ fn patchImage(
     defer branches.deinit(allocator);
     var short_edits: std.ArrayList(ShorteningEdit) = .empty;
     defer short_edits.deinit(allocator);
+    const context: PatchPlanningContext = .{
+        .branches = &branches,
+        .executable = executable,
+        .section = section,
+        .dictionary = &dictionary,
+    };
     const suffix_count = try planEdits(
         allocator,
-        &branches,
-        executable,
-        section,
+        &context,
         &entries,
-        &dictionary,
         relocation_plan,
         timings,
         &short_edits,
     );
     if (is_elf and allow_relocation) {
-        try planInlineCopies(
-            allocator,
-            &branches,
-            executable,
-            section,
-            &dictionary,
-            &plan,
-        );
-        try planAllocatedCopies(
-            allocator,
-            &branches,
-            executable,
-            section,
-            &dictionary,
-            &plan,
-        );
+        try planInlineCopies(allocator, &context, &plan);
+        try planAllocatedCopies(allocator, &context, &plan);
     }
     if (plan.pe_layout != null) {
         const heap_copies = try pe_heap.find(
@@ -210,21 +207,8 @@ fn patchImage(
             const translation = (try dictionary.get(.{ .original_string = candidate.original })) orelse continue;
             try plan.recordPeHeapCopy(candidate, translation);
         }
-        try planPeInlineCopies(
-            allocator,
-            &branches,
-            executable,
-            &dictionary,
-            &plan,
-        );
-        try planPeMenuCopies(
-            allocator,
-            &branches,
-            executable,
-            section,
-            &dictionary,
-            &plan,
-        );
+        try planPeInlineCopies(allocator, &context, &plan);
+        try planPeMenuCopies(allocator, &context, &plan);
     }
     const append_edits = if (allow_relocation and !is_elf)
         try pe_append.plan(
@@ -264,17 +248,14 @@ fn patchImage(
 /// Looks up translations for verified literals assembled in ELF instructions.
 fn planInlineCopies(
     allocator: std.mem.Allocator,
-    branches: *BranchIndex,
-    executable: []const u8,
-    section: executable_layout.Section,
-    dictionary: *const Dictionary,
+    context: *const PatchPlanningContext,
     plan: *relocation.Plan,
 ) !void {
-    const candidates = try inline_copy.find(allocator, branches, executable, section);
+    const candidates = try inline_copy.find(allocator, context.branches, context.executable, context.section);
     defer allocator.free(candidates);
     for (candidates) |candidate| {
         const original = candidate.original[0..candidate.original_len];
-        const translation = (try dictionary.get(.{ .original_string = original })) orelse continue;
+        const translation = (try context.dictionary.get(.{ .original_string = original })) orelse continue;
         _ = try plan.recordInlineCopy(candidate, translation);
     }
 }
@@ -282,22 +263,19 @@ fn planInlineCopies(
 /// Looks up short translations for verified heap-backed ELF string objects.
 fn planAllocatedCopies(
     allocator: std.mem.Allocator,
-    branches: *BranchIndex,
-    executable: []const u8,
-    section: executable_layout.Section,
-    dictionary: *const Dictionary,
+    context: *const PatchPlanningContext,
     plan: *relocation.Plan,
 ) !void {
     const candidates = try allocated_copy.find(
         allocator,
-        branches,
-        executable,
-        section,
-        dictionary,
+        context.branches,
+        context.executable,
+        context.section,
+        context.dictionary,
     );
     defer allocator.free(candidates);
     for (candidates) |candidate| {
-        const translation = (try dictionary.get(.{ .original_string = candidate.original })) orelse continue;
+        const translation = (try context.dictionary.get(.{ .original_string = candidate.original })) orelse continue;
         _ = try plan.recordAllocatedCopy(candidate, translation);
     }
 }
@@ -305,16 +283,14 @@ fn planAllocatedCopies(
 /// Looks up translations for verified PE inline string objects.
 fn planPeInlineCopies(
     allocator: std.mem.Allocator,
-    branches: *BranchIndex,
-    executable: []const u8,
-    dictionary: *const Dictionary,
+    context: *const PatchPlanningContext,
     plan: *relocation.Plan,
 ) !void {
-    const candidates = try pe_inline.find(allocator, branches, executable);
+    const candidates = try pe_inline.find(allocator, context.branches, context.executable);
     defer allocator.free(candidates);
     for (candidates) |candidate| {
         const original = candidate.original[0..candidate.original_len];
-        const translation = (try dictionary.get(.{ .original_string = original })) orelse continue;
+        const translation = (try context.dictionary.get(.{ .original_string = original })) orelse continue;
         _ = try plan.recordPeInlineCopy(candidate, translation);
     }
 }
@@ -322,16 +298,13 @@ fn planPeInlineCopies(
 /// Looks up translations for verified copies into the PE menu scratch buffer.
 fn planPeMenuCopies(
     allocator: std.mem.Allocator,
-    branches: *BranchIndex,
-    executable: []const u8,
-    section: executable_layout.Section,
-    dictionary: *const Dictionary,
+    context: *const PatchPlanningContext,
     plan: *relocation.Plan,
 ) !void {
-    const candidates = try pe_menu.find(allocator, branches, executable, section);
+    const candidates = try pe_menu.find(allocator, context.branches, context.executable, context.section);
     defer allocator.free(candidates);
     for (candidates) |candidate| {
-        const translation = (try dictionary.get(
+        const translation = (try context.dictionary.get(
             .{ .original_string = candidate.original[0..candidate.original_len] },
         )) orelse continue;
         try plan.recordPeMenuCopy(candidate, translation);
@@ -383,15 +356,16 @@ const ShorteningEdit = struct { fields: padding_patch.RelocationLengths, length:
 /// Plans code and data edits against the original bytes before any writes.
 fn planEdits(
     allocator: std.mem.Allocator,
-    branches: *BranchIndex,
-    executable: []const u8,
-    section: executable_layout.Section,
+    context: *const PatchPlanningContext,
     entries: *Entries,
-    dictionary: *const Dictionary,
     relocation_plan: ?*relocation.Plan,
     timings: ?*Timings,
     short_edits: *std.ArrayList(ShorteningEdit),
 ) !usize {
+    const branches = context.branches;
+    const executable = context.executable;
+    const section = context.section;
+    const dictionary = context.dictionary;
     const data = executable[section.offset..][0..section.size];
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     const needs_resize = relocation_plan != null or hasResizeCandidates(data, entries);
@@ -535,30 +509,24 @@ fn planEdits(
         if (relocation_plan) |plan| {
             try planBranchMutations(
                 allocator,
-                branches,
-                executable,
-                section,
+                context,
                 refs,
                 &index,
                 entries,
-                dictionary,
                 plan,
             );
             try planElfAssignments(
-                executable,
-                section,
+                context,
                 refs,
                 &index,
                 entries,
                 plan,
             );
             return planSuffixes(
-                executable,
-                section,
+                context,
                 refs,
                 &index,
                 &shared,
-                dictionary,
                 plan,
                 imports,
                 entries,
@@ -567,9 +535,7 @@ fn planEdits(
     } else if (relocation_plan) |plan| {
         try planSwitchArms(
             allocator,
-            branches,
-            executable,
-            section,
+            context,
             refs,
             &index,
             entries,
@@ -577,29 +543,23 @@ fn planEdits(
         );
         try planPePairs(
             allocator,
-            branches,
-            executable,
-            section,
+            context,
             refs,
             entries,
             plan,
         );
         try planPeCmovPairs(
             allocator,
-            branches,
-            executable,
-            section,
+            context,
             refs,
             entries,
             plan,
         );
         return planSuffixes(
-            executable,
-            section,
+            context,
             refs,
             &index,
             &shared,
-            dictionary,
             plan,
             imports,
             entries,
@@ -610,13 +570,14 @@ fn planEdits(
 
 /// Redirects verified C-string assignments left over after full-literal planning.
 fn planElfAssignments(
-    executable: []const u8,
-    section: executable_layout.Section,
+    context: *const PatchPlanningContext,
     refs: []const padding_patch.Reference,
     index: *const trace_intersections.Index,
     entries: *Entries,
     plan: *relocation.Plan,
 ) !void {
+    const executable = context.executable;
+    const section = context.section;
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
@@ -640,14 +601,15 @@ fn planElfAssignments(
 /// Relocates longer literals in branches with a verified inherited length.
 fn planSwitchArms(
     allocator: std.mem.Allocator,
-    branches: *BranchIndex,
-    executable: []const u8,
-    section: executable_layout.Section,
+    context: *const PatchPlanningContext,
     refs: []const padding_patch.Reference,
     index: *const trace_intersections.Index,
     entries: *Entries,
     plan: *relocation.Plan,
 ) !void {
+    const branches = context.branches;
+    const executable = context.executable;
+    const section = context.section;
     var candidates: std.ArrayList(switch_length.Candidate) = .empty;
     defer candidates.deinit(allocator);
     var iterator = entries.iterator();
@@ -698,13 +660,14 @@ fn planSwitchArms(
 /// Finds both alternatives and commits their length and pointer changes together.
 fn planPePairs(
     allocator: std.mem.Allocator,
-    branches: *BranchIndex,
-    executable: []const u8,
-    section: executable_layout.Section,
+    context: *const PatchPlanningContext,
     refs: []const padding_patch.Reference,
     entries: *Entries,
     plan: *relocation.Plan,
 ) !void {
+    const branches = context.branches;
+    const executable = context.executable;
+    const section = context.section;
     const data = executable[section.offset..][0..section.size];
     var candidates: std.ArrayList(pe_pair.Candidate) = .empty;
     defer candidates.deinit(allocator);
@@ -749,13 +712,14 @@ fn planPePairs(
 /// Plans both translations for a confirmed conditional pointer and length selection.
 fn planPeCmovPairs(
     allocator: std.mem.Allocator,
-    branches: *BranchIndex,
-    executable: []const u8,
-    section: executable_layout.Section,
+    context: *const PatchPlanningContext,
     refs: []const padding_patch.Reference,
     entries: *Entries,
     plan: *relocation.Plan,
 ) !void {
+    const branches = context.branches;
+    const executable = context.executable;
+    const section = context.section;
     const data = executable[section.offset..][0..section.size];
     var candidates: std.ArrayList(pe_cmov.Candidate) = .empty;
     defer candidates.deinit(allocator);
@@ -807,15 +771,16 @@ fn uniqueReference(refs: []const padding_patch.Reference, address: u64, length: 
 /// Plans verified appends where both the inline copy and _M_mutate use the same literal.
 fn planBranchMutations(
     allocator: std.mem.Allocator,
-    branches: *BranchIndex,
-    executable: []const u8,
-    section: executable_layout.Section,
+    context: *const PatchPlanningContext,
     refs: []const padding_patch.Reference,
     index: *const trace_intersections.Index,
     entries: *Entries,
-    dictionary: *const Dictionary,
     plan: *relocation.Plan,
 ) !void {
+    const branches = context.branches;
+    const executable = context.executable;
+    const section = context.section;
+    const dictionary = context.dictionary;
     var candidates: std.ArrayList(mutation_copy.Candidate) = .empty;
     defer candidates.deinit(allocator);
     var iterator = entries.iterator();
@@ -966,16 +931,17 @@ fn compareTarget(address: u64, ref: padding_patch.Reference) std.math.Order {
 
 /// Plans verified references to shared literals and their suffixes.
 fn planSuffixes(
-    executable: []const u8,
-    section: executable_layout.Section,
+    context: *const PatchPlanningContext,
     refs: []const padding_patch.Reference,
     index: *const trace_intersections.Index,
     shared: *const std.AutoHashMap(u64, void),
-    dictionary: *const Dictionary,
     plan: *relocation.Plan,
     imports: CStringImports,
     entries: *const Entries,
 ) !usize {
+    const executable = context.executable;
+    const section = context.section;
+    const dictionary = context.dictionary;
     const data = executable[section.offset..][0..section.size];
     var literals = std.mem.splitScalar(u8, data, 0);
     var offset: usize = 0;
