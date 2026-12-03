@@ -224,6 +224,7 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
     var cursor: usize = lea_size;
     var follows_jump = false;
     var temporary: u16 = 0;
+    var forwarded_rax = false;
     for (0..12) |_| {
         if (cursor >= code.len) return null;
         const step = decoder.decode(code[cursor..], ref.source + cursor) catch return null;
@@ -231,7 +232,10 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
             const target = step.branch_target orelse return null;
             const body = (try pe.codeAt(bytes, target)) orelse return null;
             if (isPeLengthConsumer(body)) {
-                if (temporary != 0 and !(step.flow == .call and
+                if (forwarded_rax) {
+                    // MSVC append overwrites RAX before its first use.
+                    if (!std.mem.startsWith(u8, body, PE_APPEND_CONSUMER)) return null;
+                } else if (temporary != 0 and !(step.flow == .call and
                     try peTemporaryDies(bytes, ref.source + cursor + step.length, temporary))) return null;
                 return operand;
             }
@@ -246,6 +250,14 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
             cursor + step.length <= ref.next_entry_distance)
         {
             if (operand == null) {
+                if (try peRaxLengthTransfer(bytes, ref, code, cursor, step, old_length)) |transfer_end| {
+                    operand = .{ .file_offset = ref.file_offset + cursor + 1, .address = ref.source + cursor + 1 };
+                    temporary = RAX_MASK;
+                    forwarded_rax = true;
+                    follows_jump = true;
+                    cursor = transfer_end;
+                    continue;
+                }
                 if (peForwardedLength(code[cursor..], ref.file_offset + cursor, ref.source + cursor, old_length)) |forwarded| {
                     if (cursor + forwarded.size <= pe.LENGTH_SETUP_WINDOW and cursor + forwarded.size <= ref.next_entry_distance) {
                         operand = forwarded.operand;
@@ -266,6 +278,26 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
         cursor += step.length;
     }
     return null;
+}
+
+const RAX_MASK: u16 = 1;
+const MOV_EAX_IMM32_SIZE = 1 + @sizeOf(u32);
+const MOV_R8_RAX = "\x4c\x8b\xc0";
+
+/// Follows a verified MOV EAX, imm32 to a local, possibly shared MOV R8, RAX.
+fn peRaxLengthTransfer(bytes: []const u8, ref: Reference, code: []const u8, cursor: usize, load: decoder.Instruction, old_length: usize) !?usize {
+    if (load.length != MOV_EAX_IMM32_SIZE or code[cursor] != x86_constants.MOV_EAX_IMM32_OPCODE or
+        std.mem.readInt(u32, code[cursor + 1 ..][0..4], .little) != old_length) return null;
+    var transfer = cursor + load.length;
+    if (transfer >= code.len) return null;
+    const next = decoder.decode(code[transfer..], ref.source + transfer) catch return null;
+    if (next.flow == .jump) {
+        const target = next.branch_target orelse return null;
+        const mapped = (try pe.codeAt(bytes, target)) orelse return null;
+        transfer = pe.forwardCodeOffset(ref.source, code, transfer, target, mapped) orelse return null;
+    }
+    if (!std.mem.startsWith(u8, code[transfer..], MOV_R8_RAX)) return null;
+    return transfer + MOV_R8_RAX.len;
 }
 
 const ForwardedLength = struct { operand: Edit, register: u16, size: usize };
@@ -545,4 +577,27 @@ test "padding_patch: independent PE entries jump to arms with their own lengths"
             try std.testing.expectEqual(@as(?u64, 0x1018), continuation.branch_target);
         }
     }
+}
+
+test "padding_patch: PE append keeps independent EAX lengths at a shared R8 transfer" {
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
+    const translation = "A much longer greeting";
+    const second = "A different longer string";
+    const allocator = std.testing.allocator;
+    var bytes: [768]u8 = undefined;
+    try pe_fixture.buildJoinedRaxLengthCall(&bytes, PE_APPEND_CONSUMER);
+    const result = try patch_executable.patchWithRelocation(allocator, &bytes, "Hello," ++ translation ++ "\nOther," ++ second);
+    const output = result.expanded_image.?;
+    defer allocator.free(output);
+    try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
+    try std.testing.expectEqual(@as(u32, translation.len), std.mem.readInt(u32, output[652..656], .little));
+    try std.testing.expectEqual(@as(u32, second.len), std.mem.readInt(u32, output[666..670], .little));
+    try std.testing.expectEqualSlices(u8, bytes[670..678], output[670..678]);
+
+    // Enter the second length load directly, skipping the matching literal load.
+    bytes[643] = 0x15;
+    const blocked = try patch_executable.patchWithRelocation(allocator, &bytes, "Other," ++ second);
+    try std.testing.expectEqual(@as(usize, 0), blocked.stats.relocated);
+    try std.testing.expect(blocked.expanded_image == null);
 }

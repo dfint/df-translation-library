@@ -269,6 +269,17 @@ pub fn buildPairedLengthCall(bytes: []u8, consumer: []const u8) !void {
     try writeTestText(bytes, caller, consumer);
 }
 
+/// Builds two independent literal choices with a common transfer of the byte count to R8.
+pub fn buildJoinedRaxLengthCall(bytes: []u8, consumer: []const u8) !void {
+    _ = try buildPaddingCandidate(bytes, consumer, false);
+    try setImageAlignments(bytes);
+    const caller = "\x84\xc0\x74\x0e" ++
+        "\x48\x8d\x15\xf5\x0f\x00\x00\xb8\x05\x00\x00\x00\xeb\x0c" ++
+        "\x48\x8d\x15\xf3\x0f\x00\x00\xb8\x05\x00\x00\x00" ++
+        "\x4c\x8b\xc0\xe8\x00\x00\x00\x00";
+    try writeTestText(bytes, caller, consumer);
+}
+
 /// Sets R8D via R15D and optionally reads the temporary after the string call.
 pub fn buildForwardedLengthCall(bytes: []u8, consumer: []const u8, reads_temporary: bool) !usize {
     _ = try buildPaddingCandidate(bytes, consumer, false);
