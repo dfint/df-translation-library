@@ -269,6 +269,18 @@ pub fn buildPairedLengthCall(bytes: []u8, consumer: []const u8) !void {
     try writeTestText(bytes, caller, consumer);
 }
 
+/// Builds the guarded conditional selection with unequal original byte counts.
+pub fn buildCmovLengthCall(bytes: []u8, consumer: []const u8) !void {
+    _ = try buildPaddingCandidate(bytes, consumer, false);
+    try setImageAlignments(bytes);
+    @memcpy(bytes[524..529], "Else\x00");
+    const caller = "\x41\xb8\x05\x00\x00\x00\x41\x39\xaf\xb8\x00\x00\x00\x75\x24" ++
+        "\x41\x8b\x87\xbc\x00\x00\x00\x48\x8d\x15\xe3\x0f\x00\x00\x85\xc0" ++
+        "\xb9\x04\x00\x00\x00\x44\x0f\x4e\xc1\x48\x8d\x0d\xdd\x0f\x00\x00\x48\x0f\x4e\xd1" ++
+        "\x49\x8b\xce\xe8\x00\x00\x00\x00";
+    try writeTestText(bytes, caller, consumer);
+}
+
 /// Builds one jumping and one fallthrough arm that share the original R8D load.
 pub fn buildSharedImmediateLengthArms(bytes: []u8, consumer: []const u8) !void {
     _ = try buildPaddingCandidate(bytes, consumer, false);

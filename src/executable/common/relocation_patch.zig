@@ -12,6 +12,7 @@ const pe = @import("../pe/pe.zig");
 const pe_heap = @import("../pe/pe_heap_copy.zig");
 const pe_inline = @import("../pe/pe_inline_copy.zig");
 const switch_length = @import("../pe/pe_switch_length.zig");
+const pe_cmov = @import("../pe/pe_cmov_length.zig");
 const pe_pair = @import("../pe/pe_paired_length.zig");
 const pe_menu = @import("../pe/pe_menu_copy.zig");
 const pe_append = @import("../pe/pe_append_copy.zig");
@@ -80,8 +81,21 @@ const MutationCopy = struct {
     stub_offset: usize,
 };
 
+const PePairSelection = union(enum) {
+    branch: pe_pair.Candidate,
+    cmov: pe_cmov.Candidate,
+
+    /// Returns the reserved executable size for the chosen pair.
+    fn stubSize(self: PePairSelection) usize {
+        return switch (self) {
+            .branch => pe_pair.STUB_SIZE,
+            .cmov => pe_cmov.STUB_SIZE,
+        };
+    }
+};
+
 const PePairStub = struct {
-    candidate: pe_pair.Candidate,
+    selection: PePairSelection,
     offsets: [2]usize,
     lengths: [2]u32,
     stub_offset: usize,
@@ -270,20 +284,7 @@ pub const Plan = struct {
             std.mem.indexOfScalar(u8, first, 0) != null or std.mem.indexOfScalar(u8, second, 0) != null) return false;
         const first_offset = self.payload.items.len;
         const second_offset = first_offset + first.len + 1;
-        if (first.len != second.len) {
-            if (!layout.has_code_header) return false;
-            const code_size = try std.math.add(usize, self.inline_code_size, pe_pair.STUB_SIZE);
-            try self.payload.ensureUnusedCapacity(self.allocator, first.len + second.len + 2);
-            try self.pe_pair_stubs.append(self.allocator, .{
-                .candidate = candidate,
-                .offsets = .{ first_offset, second_offset },
-                .lengths = .{ @intCast(first.len), @intCast(second.len) },
-                .stub_offset = self.inline_code_size,
-            });
-            self.appendPePairPayload(first, second);
-            self.inline_code_size = code_size;
-            return true;
-        }
+        if (first.len != second.len) return self.recordPePairStub(.{ .branch = candidate }, first, second);
         if (decoder.ripLeaDisplacement(candidate.first.source, @as(u64, layout.address) + first_offset) == null or
             decoder.ripLeaDisplacement(candidate.second.source, @as(u64, layout.address) + second_offset) == null) return false;
         const first_edits = try self.allocator.dupe(ReferenceEdit, &.{.{
@@ -298,6 +299,32 @@ pub const Plan = struct {
         self.appendPePairPayload(first, second);
         self.replacements.appendAssumeCapacity(.{ .payload_offset = first_offset, .length = @intCast(first.len), .edits = first_edits });
         self.replacements.appendAssumeCapacity(.{ .payload_offset = second_offset, .length = @intCast(second.len), .edits = second_edits });
+        return true;
+    }
+
+    /// Stages both translated values for a verified conditional move.
+    pub fn recordPeCmovPair(self: *Plan, candidate: pe_cmov.Candidate, first: []const u8, second: []const u8) !bool {
+        if (candidate.blocked or @max(first.len, second.len) > std.math.maxInt(u32) or
+            std.mem.indexOfScalar(u8, first, 0) != null or std.mem.indexOfScalar(u8, second, 0) != null) return false;
+        return self.recordPePairStub(.{ .cmov = candidate }, first, second);
+    }
+
+    /// Reserves both translations and the executable block together.
+    fn recordPePairStub(self: *Plan, selection: PePairSelection, first: []const u8, second: []const u8) !bool {
+        const layout = self.pe_layout orelse return false;
+        if (!layout.has_code_header) return false;
+        const first_offset = self.payload.items.len;
+        const second_offset = first_offset + first.len + 1;
+        const code_size = try std.math.add(usize, self.inline_code_size, selection.stubSize());
+        try self.payload.ensureUnusedCapacity(self.allocator, first.len + second.len + 2);
+        try self.pe_pair_stubs.append(self.allocator, .{
+            .selection = selection,
+            .offsets = .{ first_offset, second_offset },
+            .lengths = .{ @intCast(first.len), @intCast(second.len) },
+            .stub_offset = self.inline_code_size,
+        });
+        self.appendPePairPayload(first, second);
+        self.inline_code_size = code_size;
         return true;
     }
 
@@ -536,14 +563,19 @@ pub const Plan = struct {
         }
         for (self.pe_pair_stubs.items) |copy| {
             const code = image.code.?;
-            try pe_pair.writeStub(image.bytes, copy.candidate, .{
+            const targets = [2]u64{
                 try std.math.add(u64, image.address, copy.offsets[0]),
                 try std.math.add(u64, image.address, copy.offsets[1]),
-            }, copy.lengths, .{
+            };
+            const stub: executable_layout.Section = .{
                 .address = code.address + copy.stub_offset,
                 .offset = code.offset + copy.stub_offset,
-                .size = pe_pair.STUB_SIZE,
-            });
+                .size = copy.selection.stubSize(),
+            };
+            switch (copy.selection) {
+                .branch => |candidate| try pe_pair.writeStub(image.bytes, candidate, targets, copy.lengths, stub),
+                .cmov => |candidate| try pe_cmov.writeStub(image.bytes, candidate, targets, copy.lengths, stub),
+            }
         }
         for (self.switch_arms.items) |arm| {
             const target = image.address + arm.offset;

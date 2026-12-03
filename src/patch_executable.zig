@@ -13,6 +13,7 @@ const pe_inline = @import("executable/pe/pe_inline_copy.zig");
 const pe_menu = @import("executable/pe/pe_menu_copy.zig");
 const pe_append = @import("executable/pe/pe_append_copy.zig");
 const switch_length = @import("executable/pe/pe_switch_length.zig");
+const pe_cmov = @import("executable/pe/pe_cmov_length.zig");
 const pe_pair = @import("executable/pe/pe_paired_length.zig");
 const relocation = @import("executable/common/relocation_patch.zig");
 pub const assessPeReference = relocation.assessPeReference;
@@ -359,6 +360,7 @@ fn planEdits(allocator: std.mem.Allocator, branches: *BranchIndex, executable: [
     } else if (relocation_plan) |plan| {
         try planSwitchArms(allocator, branches, executable, section, refs, &index, entries, plan);
         try planPePairs(allocator, branches, executable, section, refs, entries, plan);
+        try planPeCmovPairs(allocator, branches, executable, section, refs, entries, plan);
         return planSuffixes(executable, section, refs, &index, &shared, dictionary, plan, imports, entries);
     }
     return 0;
@@ -445,6 +447,40 @@ fn planPePairs(allocator: std.mem.Allocator, branches: *BranchIndex, executable:
         const second = entries.getPtr(std.mem.sliceTo(data[@intCast(candidate.second.target - section.address)..], 0)) orelse continue;
         if (first.relocated or second.relocated) continue;
         if (!try plan.recordPePair(candidate, first.translation, second.translation)) continue;
+        first.relocated = true;
+        second.relocated = true;
+    }
+}
+
+/// Plans both translations for a confirmed conditional pointer and length selection.
+fn planPeCmovPairs(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: executable_layout.Section, refs: []const padding_patch.Reference, entries: *Entries, plan: *relocation.Plan) !void {
+    const data = executable[section.offset..][0..section.size];
+    var candidates: std.ArrayList(pe_cmov.Candidate) = .empty;
+    defer candidates.deinit(allocator);
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        const original = item.key_ptr.*;
+        if (entry.relocated or entry.ambiguous or entry.pointer_table or entry.length_operand != null or entry.shorten_at_nul) continue;
+        const first = uniqueReference(refs, section.address + entry.offset, original.len) orelse continue;
+        const candidate = (try pe_cmov.recognize(executable, first, original.len)) orelse continue;
+        if (candidate.alternate_target < section.address or candidate.alternate_target - section.address >= data.len) continue;
+        const offset: usize = @intCast(candidate.alternate_target - section.address);
+        const alternate = std.mem.sliceTo(data[offset..], 0);
+        if (alternate.len != candidate.alternate_length) continue;
+        const other = entries.get(alternate) orelse continue;
+        if (other.offset != offset or other.relocated or other.ambiguous or other.pointer_table or
+            other.length_operand != null or other.shorten_at_nul) continue;
+        const second = uniqueReference(refs, candidate.alternate_target, alternate.len) orelse continue;
+        if (second.source != candidate.alternate_source or second.source == first.source or second.target == first.target) continue;
+        try candidates.append(allocator, candidate);
+    }
+    try branches.markInlineBranchEntries(allocator, executable, pe_cmov.Candidate, candidates.items);
+    for (candidates.items) |candidate| {
+        const first = entries.getPtr(std.mem.sliceTo(data[@intCast(candidate.first.target - section.address)..], 0)) orelse continue;
+        const second = entries.getPtr(std.mem.sliceTo(data[@intCast(candidate.alternate_target - section.address)..], 0)) orelse continue;
+        if (first.relocated or second.relocated) continue;
+        if (!try plan.recordPeCmovPair(candidate, first.translation, second.translation)) continue;
         first.relocated = true;
         second.relocated = true;
     }
