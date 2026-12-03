@@ -391,8 +391,12 @@ fn isR8CStringConstructorWrapper(bytes: []const u8, address: u64, body: []const 
         !std.mem.startsWith(u8, body, R8_C_STRING_CONSTRUCTOR_WRAPPER_PREFIX) or
         !std.mem.startsWith(u8, body[wrapper_return..], R8_C_STRING_CONSTRUCTOR_WRAPPER_RETURN)) return false;
     const target = directCallTarget(body, address, wrapper_call) orelse return false;
-    const constructor = (try codeAt(bytes, target)) orelse return false;
+    return isLengthConstructor(bytes, target);
+}
 
+/// Checks both storage paths of the explicit-length MSVC string constructor.
+fn isLengthConstructor(bytes: []const u8, target: u64) !bool {
+    const constructor = (try codeAt(bytes, target)) orelse return false;
     const inline_call = LENGTH_CONSTRUCTOR_INLINE_SETUP.len;
     const heap_setup = inline_call + DIRECT_CALL_SIZE;
     const allocation_call = heap_setup + LENGTH_CONSTRUCTOR_HEAP_SETUP.len;
@@ -408,6 +412,67 @@ fn isR8CStringConstructorWrapper(bytes: []const u8, address: u64, body: []const 
     const first = directCallTarget(constructor, target, inline_call) orelse return false;
     const second = directCallTarget(constructor, target, heap_call) orelse return false;
     return first == second and try isMemcpyThunk(bytes, first);
+}
+
+// The interface wrapper passes the address of the saved R8 argument to the label builder.
+const R8_UI_LABEL_WRAPPER_SETUP =
+    "\x48\x89\x5c\x24\x08\x4c\x89\x44\x24\x18\x48\x89\x54\x24\x10\x56\x57\x41\x56\x48\x83\xec\x40" ++
+    "\x4c\x8b\xf2\x48\x8b\xf1\x33\xdb\x89\x5c\x24\x20\x48\x8d\x54\x24\x70\x49\x8b\xce";
+const UI_LABEL_COOKIE_SETUP =
+    "\x48\x89\x5c\x24\x18\x48\x89\x6c\x24\x20\x56\x57\x41\x56\x48\x83\xec\x60\x48\x8b\x05";
+const UI_LABEL_ALLOCATE_SETUP =
+    "\x48\x33\xc4\x48\x89\x44\x24\x58\x48\x8b\xda\x48\x8b\xf1\x48\x89\x4c\x24\x28\x33\xed\xb9\x90" ++
+    "\x01\x00\x00";
+const UI_LABEL_OBJECT_SETUP =
+    "\x4c\x8b\xf0\x48\x89\x44\x24\x28\x0f\x57\xc0\x0f\x11\x00\xc7\x40\x08\x01\x00\x00\x00\xc7\x40" ++
+    "\x0c\x01\x00\x00\x00\x48\x8d\x05";
+const UI_LABEL_LENGTH_SCAN =
+    "\x49\x89\x06\x49\x8d\x7e\x10\x48\x89\x7c\x24\x30\x48\x8b\x13\x0f\x11\x44\x24\x38\x48\x89\x6c" ++
+    "\x24\x48\x48\x89\x6c\x24\x50\x49\xc7\xc0\xff\xff\xff\xff\x49\xff\xc0\x42\x80\x3c\x02\x00\x75" ++
+    "\xf6\x48\x8d\x4c\x24\x38";
+const UI_LABEL_BASE_SETUP =
+    "\x90\x48\x8b\xcf";
+const UI_LABEL_TYPE_SETUP =
+    "\x90\x48\x8d\x05";
+const UI_LABEL_ASSIGN_SETUP =
+    "\x48\x89\x07\x48\x8d\x8f\x50\x01\x00\x00\x0f\x57\xc0\x0f\x11\x01\x48\x89\x69\x10\x48\xc7\x41" ++
+    "\x18\x0f\x00\x00\x00\xc6\x01\x00\xc7\x87\x72\x01\x00\x00\x00\x00\x01\x00\x48\x89\xaf\x78\x01" ++
+    "\x00\x00\x66\xc7\x87\x70\x01\x00\x00\x07\x00\x48\x8d\x44\x24\x38\x48\x3b\xc8\x74\x1b\x48\x8d" ++
+    "\x54\x24\x38\x48\x83\x7c\x24\x50\x0f\x48\x0f\x47\x54\x24\x38\x4c\x8b\x44\x24\x48";
+
+/// Verifies the saved pointer, NUL scan, and construction and assignment of the label.
+fn isR8UiLabelWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
+    const wrapper_call = R8_UI_LABEL_WRAPPER_SETUP.len;
+    if (body.len < wrapper_call + DIRECT_CALL_SIZE or
+        !std.mem.startsWith(u8, body, R8_UI_LABEL_WRAPPER_SETUP)) return false;
+    const target = directCallTarget(body, address, wrapper_call) orelse return false;
+    const builder = (try codeAt(bytes, target)) orelse return false;
+
+    const allocate_setup = UI_LABEL_COOKIE_SETUP.len + @sizeOf(i32);
+    const allocation = allocate_setup + UI_LABEL_ALLOCATE_SETUP.len;
+    const object_setup = allocation + DIRECT_CALL_SIZE;
+    const scan = object_setup + UI_LABEL_OBJECT_SETUP.len + @sizeOf(i32);
+    const constructor = scan + UI_LABEL_LENGTH_SCAN.len;
+    const base_setup = constructor + DIRECT_CALL_SIZE;
+    const base_call = base_setup + UI_LABEL_BASE_SETUP.len;
+    const type_setup = base_call + DIRECT_CALL_SIZE;
+    const assign_setup = type_setup + UI_LABEL_TYPE_SETUP.len + @sizeOf(i32);
+    const assign = assign_setup + UI_LABEL_ASSIGN_SETUP.len;
+    if (builder.len < assign + DIRECT_CALL_SIZE or
+        !std.mem.startsWith(u8, builder, UI_LABEL_COOKIE_SETUP) or
+        !std.mem.startsWith(u8, builder[allocate_setup..], UI_LABEL_ALLOCATE_SETUP) or
+        !std.mem.startsWith(u8, builder[object_setup..], UI_LABEL_OBJECT_SETUP) or
+        !std.mem.startsWith(u8, builder[scan..], UI_LABEL_LENGTH_SCAN) or
+        !std.mem.startsWith(u8, builder[base_setup..], UI_LABEL_BASE_SETUP) or
+        !std.mem.startsWith(u8, builder[type_setup..], UI_LABEL_TYPE_SETUP) or
+        !std.mem.startsWith(u8, builder[assign_setup..], UI_LABEL_ASSIGN_SETUP)) return false;
+
+    const base_target = directCallTarget(builder, target, base_call) orelse return false;
+    if ((try codeAt(bytes, base_target)) == null) return false;
+    const constructor_target = directCallTarget(builder, target, constructor) orelse return false;
+    return (try callsWithPrefix(bytes, target, builder, allocation, HEAP_C_STRING_ALLOCATOR)) and
+        (try isLengthConstructor(bytes, constructor_target)) and
+        (try callsWithPrefix(bytes, target, builder, assign, STRING_ASSIGN_PREFIX));
 }
 
 const RDX_MASK: u16 = 1 << 2;
@@ -438,7 +503,8 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
             const body = (try codeAt(bytes, target)) orelse return .control_flow;
             if (from_r8) {
                 if (try isR8CStringAppendWrapper(bytes, target, body) or
-                    try isR8CStringConstructorWrapper(bytes, target, body)) return .recognized;
+                    try isR8CStringConstructorWrapper(bytes, target, body) or
+                    try isR8UiLabelWrapper(bytes, target, body)) return .recognized;
             } else {
                 if (std.mem.startsWith(u8, body, C_STRING_LENGTH_LOOP) or isCStringStream(body) or
                     isCStringConstructor(body) or try isHeapCStringWrapper(bytes, target, body) or
@@ -954,4 +1020,65 @@ test "pe: separates an explicit-length full literal from its interior reference"
         try std.testing.expectEqual(@as(u32, translation.len), std.mem.readInt(u32, output[consumer - DIRECT_CALL_SIZE - 4 ..][0..4], .little));
         try std.testing.expectEqualSlices(u8, translation ++ "\x00", output[layout.raw_offset..][0 .. translation.len + 1]);
     }
+}
+
+test "pe: relocates the UI label passed through a saved R8 argument" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
+    const call = "\xe8\x00\x00\x00\x00";
+    const rip_displacement = "\x00\x00\x00\x00";
+    const thunk = x86_constants.JMP_INDIRECT_RIP_PREFIX ++ rip_displacement;
+    const wrapper = R8_UI_LABEL_WRAPPER_SETUP ++ call;
+    const allocate_setup = UI_LABEL_COOKIE_SETUP ++ rip_displacement ++ UI_LABEL_ALLOCATE_SETUP;
+    const scan = UI_LABEL_OBJECT_SETUP ++ rip_displacement ++ UI_LABEL_LENGTH_SCAN;
+    const assign_setup = UI_LABEL_BASE_SETUP ++ call ++ UI_LABEL_TYPE_SETUP ++ rip_displacement ++ UI_LABEL_ASSIGN_SETUP;
+    const builder = allocate_setup ++ call ++ scan ++ call ++ assign_setup ++ call;
+    const constructor = LENGTH_CONSTRUCTOR_INLINE_SETUP ++ call ++ LENGTH_CONSTRUCTOR_HEAP_SETUP ++ call ++
+        LENGTH_CONSTRUCTOR_HEAP_COPY_SETUP ++ call ++ LENGTH_CONSTRUCTOR_RETURN;
+    const constructor_offset = wrapper.len + builder.len;
+    const thunk_offset = constructor_offset + constructor.len;
+    const heap_allocator_offset = thunk_offset + thunk.len;
+    const object_allocator_offset = heap_allocator_offset + LENGTH_CONSTRUCTOR_ALLOCATOR_PREFIX.len;
+    const assign_offset = object_allocator_offset + HEAP_C_STRING_ALLOCATOR.len;
+    const base_offset = assign_offset + STRING_ASSIGN_PREFIX.len;
+    var body = (wrapper ++ builder ++ constructor ++ thunk ++ LENGTH_CONSTRUCTOR_ALLOCATOR_PREFIX ++
+        HEAP_C_STRING_ALLOCATOR ++ STRING_ASSIGN_PREFIX ++ "\xc3").*;
+
+    const inline_copy = constructor_offset + LENGTH_CONSTRUCTOR_INLINE_SETUP.len;
+    const heap_allocate = inline_copy + call.len + LENGTH_CONSTRUCTOR_HEAP_SETUP.len;
+    const heap_copy = heap_allocate + call.len + LENGTH_CONSTRUCTOR_HEAP_COPY_SETUP.len;
+    const object_allocate = wrapper.len + allocate_setup.len;
+    const construct_label = object_allocate + call.len + scan.len;
+    const build_base = construct_label + call.len + UI_LABEL_BASE_SETUP.len;
+    const assign_label = wrapper.len + builder.len - call.len;
+    const calls = [_]usize{ R8_UI_LABEL_WRAPPER_SETUP.len, object_allocate, construct_label, build_base, assign_label, inline_copy, heap_allocate, heap_copy };
+    const targets = [_]usize{ wrapper.len, object_allocator_offset, constructor_offset, base_offset, assign_offset, thunk_offset, heap_allocator_offset, thunk_offset };
+    for (calls, targets) |site, target| {
+        std.mem.writeInt(i32, body[site + 1 ..][0..4], @intCast(@as(i64, @intCast(target)) - @as(i64, @intCast(site + call.len))), .little);
+    }
+
+    var bytes: [1664]u8 = undefined;
+    const wrapper_offset = try pe_fixture.buildPaddingCandidate(&bytes, &body, false);
+    try pe_fixture.setImageAlignments(&bytes);
+    const slot = try pe_fixture.addRuntimeImport(&bytes, "memcpy");
+    const address = 0x1000 + wrapper_offset - 640;
+    std.mem.writeInt(i32, bytes[wrapper_offset + thunk_offset + x86_constants.JMP_INDIRECT_RIP_PREFIX.len ..][0..4], @intCast(slot - address - thunk_offset - thunk.len), .little);
+    const lea_offset = 652;
+    @memcpy(bytes[lea_offset..][0..x86_constants.LEA_R8_RIP_PREFIX.len], x86_constants.LEA_R8_RIP_PREFIX);
+    @memset(bytes[lea_offset + decoder.RIP_LEA_SIZE ..][0..R8D_LOAD_SIZE], 0x90);
+
+    const translation = "A longer interface label";
+    const result = try patch_executable.patchWithRelocation(std.testing.allocator, &bytes, "Hello," ++ translation);
+    const output = result.expanded_image.?;
+    defer std.testing.allocator.free(output);
+    try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
+    const layout = (try translationLayout(&bytes)).?;
+    try std.testing.expectEqualSlices(u8, translation ++ "\x00", output[layout.raw_offset..][0 .. translation.len + 1]);
+
+    const mapped = (try codeAt(&bytes, address)).?;
+    bytes[wrapper_offset + construct_label + 1] ^= 1;
+    try std.testing.expect(!try isR8UiLabelWrapper(&bytes, address, mapped));
+    bytes[wrapper_offset + construct_label + 1] ^= 1;
+    bytes[wrapper_offset + assign_label + 1] ^= 1;
+    try std.testing.expect(!try isR8UiLabelWrapper(&bytes, address, mapped));
 }

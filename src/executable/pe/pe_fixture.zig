@@ -311,7 +311,7 @@ pub fn addRuntimeImport(bytes: []u8, name: []const u8) !u32 {
     const spare_offset = table_offset + 2 * @sizeOf(coff.SectionHeader);
     var section = try executable_layout.read(coff.SectionHeader, bytes, spare_offset);
     section.name = ".idata\x00\x00".*;
-    section.pointer_to_raw_data = 1024;
+    section.pointer_to_raw_data = @intCast(bytes.len - 128);
     section.virtual_size = 128;
     section.size_of_raw_data = 128;
     executable_layout.writeFixture(coff.SectionHeader, bytes, spare_offset, section);
