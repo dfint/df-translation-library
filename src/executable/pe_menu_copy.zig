@@ -1,6 +1,7 @@
 //! Replaces split C-string copies into a verified shared PE menu buffer.
 
 const x86_constants = @import("x86_constants.zig");
+const BranchIndex = @import("branch_index.zig").BranchIndex;
 const std = @import("std");
 const decoder = @import("x86_decoder.zig");
 const inline_copy = @import("pe_inline_copy.zig");
@@ -55,7 +56,7 @@ pub const Candidate = struct {
 };
 
 /// Locates bounded RVA tables selecting sibling copies into the same scratch field.
-pub fn find(allocator: std.mem.Allocator, executable: []const u8, section: format.Section) ![]Candidate {
+pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: format.Section) ![]Candidate {
     const text = (try pe.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
     const code = executable[text.offset..][0..text.size];
     const data = executable[section.offset..][0..section.size];
@@ -90,7 +91,7 @@ pub fn find(allocator: std.mem.Allocator, executable: []const u8, section: forma
         for (family[0..count]) |*candidate| candidate.capacity = capacity;
         try candidates.appendSlice(allocator, family[0..count]);
     }
-    if (candidates.items.len != 0) try pe.markInlineBranchEntries(executable, Candidate, candidates.items);
+    if (candidates.items.len != 0) try branches.markInlineBranchEntries(allocator, executable, Candidate, candidates.items);
     return candidates.toOwnedSlice(allocator);
 }
 

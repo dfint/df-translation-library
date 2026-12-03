@@ -1,5 +1,6 @@
 //! Translates a bounded prefix and the branches that append to it in a PE scratch buffer.
 
+const BranchIndex = @import("branch_index.zig").BranchIndex;
 const std = @import("std");
 const decoder = @import("x86_decoder.zig");
 const pe = @import("pe.zig");
@@ -75,7 +76,7 @@ pub const Edit = struct {
 };
 
 /// Discovers bounded append chains and stages only replacements that fit each original path.
-pub fn plan(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, dictionary: *const Dictionary, can_write_stub: bool) ![]Edit {
+pub fn plan(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: format.Section, dictionary: *const Dictionary, can_write_stub: bool) ![]Edit {
     const text = (try pe.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Edit, 0);
     const code = executable[text.offset..][0..text.size];
     const data = executable[section.offset..][0..section.size];
@@ -89,7 +90,7 @@ pub fn plan(allocator: std.mem.Allocator, executable: []const u8, section: forma
         try families.append(allocator, family);
         cursor = @intCast(family.end - text.address);
     }
-    if (families.items.len != 0) try pe.markInlineBranchEntries(executable, Family, families.items);
+    if (families.items.len != 0) try branches.markInlineBranchEntries(allocator, executable, Family, families.items);
 
     var edits: std.ArrayList(Edit) = .empty;
     defer edits.deinit(allocator);

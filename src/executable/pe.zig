@@ -1,6 +1,7 @@
 //! PE32+ section lookup.
 
 const x86_constants = @import("x86_constants.zig");
+const branch_index = @import("branch_index.zig");
 const std = @import("std");
 const format = @import("format.zig");
 const decoder = @import("x86_decoder.zig");
@@ -750,30 +751,14 @@ pub fn namedCodeSection(bytes: []const u8, name: []const u8) !?format.Section {
     return null;
 }
 
-/// Marks replacements whose interiors are reached by a direct PE branch.
-pub fn markInlineBranchEntries(bytes: []const u8, comptime Candidate: type, candidates: []Candidate) !void {
+/// Collects direct branches from PE executable sections using RVAs.
+pub fn collectBranches(allocator: std.mem.Allocator, bytes: []const u8, branches: *std.ArrayList(branch_index.DirectBranch)) !void {
     const image = try readImage(bytes);
     const stride = @sizeOf(coff.SectionHeader);
     for (0..image.sections.len / stride) |index| {
         const entry = try format.read(coff.SectionHeader, image.sections, index * stride);
         if (!entry.flags.MEM_EXECUTE) continue;
         const code = try format.region(bytes, entry.pointer_to_raw_data, @min(entry.virtual_size, entry.size_of_raw_data));
-        var offset: usize = 0;
-        while (offset < code.len) {
-            const source = @as(u64, entry.virtual_address) + offset;
-            const instruction = decoder.decode(code[offset..], source) catch {
-                offset += 1;
-                continue;
-            };
-            offset += instruction.length;
-            const target = instruction.branch_target orelse continue;
-            for (candidates) |*candidate| {
-                if (@hasDecl(Candidate, "blocksBranch")) {
-                    if (candidate.blocksBranch(source, target)) candidate.blocked = true;
-                } else if (target > candidate.address and target - candidate.address < candidate.span) {
-                    candidate.blocked = true;
-                }
-            }
-        }
+        try branch_index.scan(allocator, branches, code, entry.virtual_address);
     }
 }

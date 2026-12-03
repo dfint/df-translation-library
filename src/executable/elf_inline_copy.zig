@@ -1,6 +1,7 @@
 //! Recognizes bounded copies into the shared ELF menu-label buffer.
 
 const x86_constants = @import("x86_constants.zig");
+const BranchIndex = @import("branch_index.zig").BranchIndex;
 const std = @import("std");
 const elf = @import("elf.zig");
 const decoder = @import("x86_decoder.zig");
@@ -165,7 +166,7 @@ fn parseCandidate(code: []const u8, address: u64, file_offset: usize, data: []co
 }
 
 /// Finds menu labels sharing the verified buffer and blocks direct entries into the edits.
-pub fn find(allocator: std.mem.Allocator, branches: *elf.BranchIndex, executable: []const u8, strings: format.Section) ![]Candidate {
+pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, strings: format.Section) ![]Candidate {
     const text = (try elf.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
     const code = executable[text.offset..][0..text.size];
     const data = executable[strings.offset..][0..strings.size];

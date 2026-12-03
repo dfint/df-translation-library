@@ -1,5 +1,6 @@
 //! In-place localization of null-delimited literals in ELF64 and PE32+ files.
 
+const BranchIndex = @import("executable/branch_index.zig").BranchIndex;
 const std = @import("std");
 const Dictionary = @import("Dictionary.zig");
 const load_csv_dictionary = @import("load_csv_dictionary.zig");
@@ -131,7 +132,7 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
     defer plan.deinit();
     if (allow_relocation and !is_elf) plan.pe_layout = try pe.translationLayout(executable);
     const relocation_plan = if (allow_relocation and (is_elf or plan.pe_layout != null)) &plan else null;
-    var branches: elf.BranchIndex = .{};
+    var branches: BranchIndex = .{ .collect = if (is_elf) elf.collectBranches else pe.collectBranches };
     defer branches.deinit(allocator);
     if (is_elf and allow_relocation) try checked_append.plan(allocator, &branches, executable, section, &dictionary, &plan);
     var short_edits: std.ArrayList(ShorteningEdit) = .empty;
@@ -142,11 +143,11 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
         try planAllocatedCopies(allocator, &branches, executable, section, &dictionary, &plan);
     }
     if (plan.pe_layout != null) {
-        try planPeInlineCopies(allocator, executable, &dictionary, &plan);
-        try planPeMenuCopies(allocator, executable, section, &dictionary, &plan);
+        try planPeInlineCopies(allocator, &branches, executable, &dictionary, &plan);
+        try planPeMenuCopies(allocator, &branches, executable, section, &dictionary, &plan);
     }
     const append_edits = if (allow_relocation and !is_elf)
-        try pe_append.plan(allocator, executable, section, &dictionary, if (plan.pe_layout) |layout| layout.has_code_header else false)
+        try pe_append.plan(allocator, &branches, executable, section, &dictionary, if (plan.pe_layout) |layout| layout.has_code_header else false)
     else
         &.{};
     defer if (allow_relocation and !is_elf) allocator.free(append_edits);
@@ -174,7 +175,7 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
 }
 
 /// Looks up translations for verified literals assembled in ELF instructions.
-fn planInlineCopies(allocator: std.mem.Allocator, branches: *elf.BranchIndex, executable: []const u8, section: format.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
+fn planInlineCopies(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: format.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
     const candidates = try inline_copy.find(allocator, branches, executable, section);
     defer allocator.free(candidates);
     for (candidates) |candidate| {
@@ -185,7 +186,7 @@ fn planInlineCopies(allocator: std.mem.Allocator, branches: *elf.BranchIndex, ex
 }
 
 /// Looks up short translations for verified heap-backed ELF string objects.
-fn planAllocatedCopies(allocator: std.mem.Allocator, branches: *elf.BranchIndex, executable: []const u8, section: format.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
+fn planAllocatedCopies(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: format.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
     const candidates = try allocated_copy.find(allocator, branches, executable, section, dictionary);
     defer allocator.free(candidates);
     for (candidates) |candidate| {
@@ -195,8 +196,8 @@ fn planAllocatedCopies(allocator: std.mem.Allocator, branches: *elf.BranchIndex,
 }
 
 /// Looks up translations for verified PE inline string objects.
-fn planPeInlineCopies(allocator: std.mem.Allocator, executable: []const u8, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
-    const candidates = try pe_inline.find(allocator, executable);
+fn planPeInlineCopies(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
+    const candidates = try pe_inline.find(allocator, branches, executable);
     defer allocator.free(candidates);
     for (candidates) |candidate| {
         const original = candidate.original[0..candidate.original_len];
@@ -206,8 +207,8 @@ fn planPeInlineCopies(allocator: std.mem.Allocator, executable: []const u8, dict
 }
 
 /// Looks up translations for verified copies into the PE menu scratch buffer.
-fn planPeMenuCopies(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
-    const candidates = try pe_menu.find(allocator, executable, section);
+fn planPeMenuCopies(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: format.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
+    const candidates = try pe_menu.find(allocator, branches, executable, section);
     defer allocator.free(candidates);
     for (candidates) |candidate| {
         const translation = (try dictionary.get(.{ .original_string = candidate.original[0..candidate.original_len] })) orelse continue;
@@ -258,7 +259,7 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) Stat
 const ShorteningEdit = struct { fields: padding_patch.RelocationLengths, length: u32 };
 
 /// Plans code and data edits against the original bytes before any writes.
-fn planEdits(allocator: std.mem.Allocator, branches: *elf.BranchIndex, executable: []const u8, section: format.Section, entries: *Entries, dictionary: *const Dictionary, relocation_plan: ?*relocation.Plan, timings: ?*Timings, short_edits: *std.ArrayList(ShorteningEdit)) !usize {
+fn planEdits(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: format.Section, entries: *Entries, dictionary: *const Dictionary, relocation_plan: ?*relocation.Plan, timings: ?*Timings, short_edits: *std.ArrayList(ShorteningEdit)) !usize {
     const data = executable[section.offset..][0..section.size];
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     const needs_resize = relocation_plan != null or hasResizeCandidates(data, entries);
@@ -327,15 +328,15 @@ fn planEdits(allocator: std.mem.Allocator, branches: *elf.BranchIndex, executabl
             return planSuffixes(executable, section, refs, &index, &shared, dictionary, plan, imports, entries);
         }
     } else if (relocation_plan) |plan| {
-        try planSwitchArms(allocator, executable, section, refs, &index, entries, plan);
-        try planPePairs(allocator, executable, section, refs, entries, plan);
+        try planSwitchArms(allocator, branches, executable, section, refs, &index, entries, plan);
+        try planPePairs(allocator, branches, executable, section, refs, entries, plan);
         return planSuffixes(executable, section, refs, &index, &shared, dictionary, plan, imports, entries);
     }
     return 0;
 }
 
 /// Relocates longer literals in verified RBX-length switch arms.
-fn planSwitchArms(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, entries: *Entries, plan: *relocation.Plan) !void {
+fn planSwitchArms(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: format.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, entries: *Entries, plan: *relocation.Plan) !void {
     var candidates: std.ArrayList(switch_length.Candidate) = .empty;
     defer candidates.deinit(allocator);
     var iterator = entries.iterator();
@@ -352,7 +353,7 @@ fn planSwitchArms(allocator: std.mem.Allocator, executable: []const u8, section:
         }
     }
     if (candidates.items.len == 0) return;
-    try pe.markInlineBranchEntries(executable, switch_length.Candidate, candidates.items);
+    try branches.markInlineBranchEntries(allocator, executable, switch_length.Candidate, candidates.items);
     for (candidates.items) |candidate| {
         const offset = section.offset + candidate.ref.target - section.address;
         const original = std.mem.sliceTo(executable[offset..], 0);
@@ -365,7 +366,7 @@ fn planSwitchArms(allocator: std.mem.Allocator, executable: []const u8, section:
 }
 
 /// Finds both alternatives and commits their length and pointer changes together.
-fn planPePairs(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, refs: []const padding_patch.Reference, entries: *Entries, plan: *relocation.Plan) !void {
+fn planPePairs(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: format.Section, refs: []const padding_patch.Reference, entries: *Entries, plan: *relocation.Plan) !void {
     const data = executable[section.offset..][0..section.size];
     var candidates: std.ArrayList(pe_pair.Candidate) = .empty;
     defer candidates.deinit(allocator);
@@ -389,7 +390,7 @@ fn planPePairs(allocator: std.mem.Allocator, executable: []const u8, section: fo
     }
 
     if (candidates.items.len == 0) return;
-    try pe.markInlineBranchEntries(executable, pe_pair.Candidate, candidates.items);
+    try branches.markInlineBranchEntries(allocator, executable, pe_pair.Candidate, candidates.items);
     for (candidates.items) |candidate| {
         const first = entries.getPtr(std.mem.sliceTo(data[@intCast(candidate.first.target - section.address)..], 0)) orelse continue;
         const second = entries.getPtr(std.mem.sliceTo(data[@intCast(candidate.second.target - section.address)..], 0)) orelse continue;
@@ -408,7 +409,7 @@ fn uniqueReference(refs: []const padding_patch.Reference, address: u64, length: 
 }
 
 /// Plans verified appends where both the inline copy and _M_mutate use the same literal.
-fn planBranchMutations(allocator: std.mem.Allocator, branches: *elf.BranchIndex, executable: []const u8, section: format.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, entries: *Entries, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
+fn planBranchMutations(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: format.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, entries: *Entries, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
     var candidates: std.ArrayList(mutation_copy.Candidate) = .empty;
     defer candidates.deinit(allocator);
     var iterator = entries.iterator();

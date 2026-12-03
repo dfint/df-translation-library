@@ -1,6 +1,7 @@
 //! Copies verified short Win64 string objects from the PE translation section.
 
 const x86_constants = @import("x86_constants.zig");
+const BranchIndex = @import("branch_index.zig").BranchIndex;
 const std = @import("std");
 const decoder = @import("x86_decoder.zig");
 const pe = @import("pe.zig");
@@ -124,7 +125,7 @@ pub fn isTextConsumer(code: []const u8) bool {
 }
 
 /// Finds recognized complete SSO initializers and checks their control-flow entries.
-pub fn find(allocator: std.mem.Allocator, executable: []const u8) ![]Candidate {
+pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8) ![]Candidate {
     const text = (try pe.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
     const code = executable[text.offset..][0..text.size];
     var candidates: std.ArrayList(Candidate) = .empty;
@@ -137,7 +138,7 @@ pub fn find(allocator: std.mem.Allocator, executable: []const u8) ![]Candidate {
         try candidates.append(allocator, candidate);
         cursor = offset + candidate.span;
     }
-    if (candidates.items.len != 0) try pe.markInlineBranchEntries(executable, Candidate, candidates.items);
+    if (candidates.items.len != 0) try branches.markInlineBranchEntries(allocator, executable, Candidate, candidates.items);
     return candidates.toOwnedSlice(allocator);
 }
 

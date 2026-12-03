@@ -1,6 +1,7 @@
 //! Recognizes an initialized C-string prefix followed by checked append branches.
 
 const x86_constants = @import("x86_constants.zig");
+const BranchIndex = @import("branch_index.zig").BranchIndex;
 const std = @import("std");
 const elf = @import("elf.zig");
 const decoder = @import("x86_decoder.zig");
@@ -286,7 +287,7 @@ fn fitsChain(prefix: usize, first: usize, separator: usize, last: usize, capacit
 }
 
 /// Plans matching initializers and checks how much each append may grow.
-pub fn plan(allocator: std.mem.Allocator, branches: *elf.BranchIndex, executable: []const u8, strings: format.Section, dictionary: *const Dictionary, result: *Plan) !void {
+pub fn plan(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, strings: format.Section, dictionary: *const Dictionary, result: *Plan) !void {
     const text = (try elf.namedCodeSection(executable, ".text")) orelse return;
     const append_slot = (try elf.findImportSlot(executable, "__strcat_chk")) orelse return;
     const random_slot = (try elf.findImportSlot(executable, "_Z10mt_trandomv")) orelse return;
