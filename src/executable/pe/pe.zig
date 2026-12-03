@@ -394,6 +394,11 @@ fn isR8CStringConstructorWrapper(bytes: []const u8, address: u64, body: []const 
     return isLengthConstructor(bytes, target);
 }
 
+/// Checks the allocator used for heap-backed MSVC strings.
+pub fn isHeapStringAllocator(bytes: []const u8, address: u64) !bool {
+    return std.mem.startsWith(u8, (try codeAt(bytes, address)) orelse return false, LENGTH_CONSTRUCTOR_ALLOCATOR_PREFIX);
+}
+
 /// Checks both storage paths of the explicit-length MSVC string constructor.
 fn isLengthConstructor(bytes: []const u8, target: u64) !bool {
     const constructor = (try codeAt(bytes, target)) orelse return false;

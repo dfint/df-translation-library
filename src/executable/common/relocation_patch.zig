@@ -9,6 +9,7 @@ const allocated_copy = @import("../elf/elf_allocated_copy.zig");
 const mutation_copy = @import("../elf/elf_branch_mutation.zig");
 const elf_consumer = @import("../elf/elf_relocation_patch.zig");
 const pe = @import("../pe/pe.zig");
+const pe_heap = @import("../pe/pe_heap_copy.zig");
 const pe_inline = @import("../pe/pe_inline_copy.zig");
 const switch_length = @import("../pe/pe_switch_length.zig");
 const pe_pair = @import("../pe/pe_paired_length.zig");
@@ -42,6 +43,13 @@ const InlineCopy = struct {
     payload_offset: usize,
     width: usize,
     stub_offset: ?usize,
+};
+
+const PeHeapCopy = struct {
+    candidate: pe_heap.Candidate,
+    payload_offset: usize,
+    length: u32,
+    stub_offset: usize,
 };
 
 const PeInlineCopy = struct {
@@ -89,6 +97,7 @@ pub const Plan = struct {
     inline_copies: std.ArrayList(InlineCopy) = .empty,
     allocated_copies: std.ArrayList(AllocatedCopy) = .empty,
     mutation_copies: std.ArrayList(MutationCopy) = .empty,
+    pe_heap_copies: std.ArrayList(PeHeapCopy) = .empty,
     pe_inline_copies: std.ArrayList(PeInlineCopy) = .empty,
     pe_menu_copies: std.ArrayList(PeMenuCopy) = .empty,
     pe_append_stubs: std.ArrayList(PeAppendStub) = .empty,
@@ -106,6 +115,7 @@ pub const Plan = struct {
         self.inline_copies.deinit(self.allocator);
         self.allocated_copies.deinit(self.allocator);
         self.mutation_copies.deinit(self.allocator);
+        self.pe_heap_copies.deinit(self.allocator);
         self.pe_inline_copies.deinit(self.allocator);
         self.pe_menu_copies.deinit(self.allocator);
         self.pe_append_stubs.deinit(self.allocator);
@@ -374,6 +384,27 @@ pub const Plan = struct {
         self.stub_count += 1;
     }
 
+    /// Stages a complete heap-text copy and its code block.
+    pub fn recordPeHeapCopy(self: *Plan, candidate: pe_heap.Candidate, translation: []const u8) !void {
+        const layout = self.pe_layout orelse return;
+        if (!layout.has_code_header or candidate.blocked or translation.len == 0 or translation.len >= 4096 or
+            std.mem.indexOfScalar(u8, translation, 0) != null) return;
+
+        const offset = self.payload.items.len;
+        const code_size = try std.math.add(usize, self.inline_code_size, pe_heap.STUB_SIZE);
+        try self.payload.ensureUnusedCapacity(self.allocator, translation.len + 1);
+        try self.pe_heap_copies.append(self.allocator, .{
+            .candidate = candidate,
+            .payload_offset = offset,
+            .length = @intCast(translation.len),
+            .stub_offset = self.inline_code_size,
+        });
+        self.payload.appendSliceAssumeCapacity(translation);
+        self.payload.appendAssumeCapacity(0);
+        self.inline_code_size = code_size;
+        self.stub_count += 1;
+    }
+
     /// Records a PE copy whose translation fits in the original inline object.
     pub fn recordPeInlineCopy(self: *Plan, candidate: pe_inline.Candidate, translation: []const u8) !bool {
         const layout = self.pe_layout orelse return false;
@@ -447,6 +478,14 @@ pub const Plan = struct {
             } else {
                 try inline_copy.write(image.bytes, copy.candidate, address, copy.width);
             }
+        }
+        for (self.pe_heap_copies.items) |copy| {
+            const code = image.code.?;
+            try pe_heap.write(image.bytes, copy.candidate, image.address + copy.payload_offset, copy.length, .{
+                .address = code.address + copy.stub_offset,
+                .offset = code.offset + copy.stub_offset,
+                .size = pe_heap.STUB_SIZE,
+            });
         }
         for (self.pe_inline_copies.items) |copy| {
             const address = try std.math.add(u64, image.address, copy.payload_offset);

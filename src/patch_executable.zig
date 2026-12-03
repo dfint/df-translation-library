@@ -8,6 +8,7 @@ const load_csv_dictionary = @import("load_csv_dictionary.zig");
 
 const elf = @import("executable/elf/elf.zig");
 const pe = @import("executable/pe/pe.zig");
+const pe_heap = @import("executable/pe/pe_heap_copy.zig");
 const pe_inline = @import("executable/pe/pe_inline_copy.zig");
 const pe_menu = @import("executable/pe/pe_menu_copy.zig");
 const pe_append = @import("executable/pe/pe_append_copy.zig");
@@ -143,6 +144,12 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
         try planAllocatedCopies(allocator, &branches, executable, section, &dictionary, &plan);
     }
     if (plan.pe_layout != null) {
+        const heap_copies = try pe_heap.find(allocator, &branches, executable, section, &dictionary);
+        defer allocator.free(heap_copies);
+        for (heap_copies) |candidate| {
+            const translation = (try dictionary.get(.{ .original_string = candidate.original })) orelse continue;
+            try plan.recordPeHeapCopy(candidate, translation);
+        }
         try planPeInlineCopies(allocator, &branches, executable, &dictionary, &plan);
         try planPeMenuCopies(allocator, &branches, executable, section, &dictionary, &plan);
     }
@@ -167,7 +174,7 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
     var stats = applyTranslations(destination, destination[section.offset..][0..section.size], &entries);
     stats.out_of_line_copies = plan.stub_count + plan.pe_append_stubs.items.len;
     const copied = plan.inline_copies.items.len + plan.allocated_copies.items.len +
-        plan.pe_inline_copies.items.len + plan.pe_menu_copies.items.len;
+        plan.pe_inline_copies.items.len + plan.pe_menu_copies.items.len + plan.pe_heap_copies.items.len;
     stats.inline_copies = copied + plan.mutation_copies.items.len + append_edits.len - stats.out_of_line_copies;
     stats.patched += suffix_count + copied + append_edits.len;
     stats.relocated += suffix_count + copied;
