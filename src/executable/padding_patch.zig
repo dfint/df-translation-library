@@ -502,3 +502,27 @@ test "padding_patch: shortens all PE references or leaves every length unchanged
         try std.testing.expectEqual(@as(u32, if (verified) 2 else 4), std.mem.readInt(u32, bytes[664..668], .little));
     }
 }
+
+test "padding_patch: independent PE entries jump to arms with their own lengths" {
+    const patcher = @import("../patch_executable.zig");
+    for ([_]bool{ false, true }) |bypass| {
+        var bytes: [768]u8 = undefined;
+        try @import("pe_fixture.zig").buildPairedLengthCall(&bytes, PE_APPEND_CONSUMER);
+        @memcpy(bytes[640..651], "\x90\x90\x48\x8d\x15\xf7\x0f\x00\x00\xeb\x07");
+        if (bypass) @memcpy(bytes[640..642], "\xeb\x10");
+        const allocator = std.testing.allocator;
+        const result = try patcher.patchWithRelocation(allocator, &bytes, "Hello,Hello long\nOther,Other much longer");
+        defer if (result.expanded_image) |image| allocator.free(image);
+        try std.testing.expectEqual(@as(usize, if (bypass) 0 else 2), result.stats.relocated);
+        if (bypass) continue;
+        const output = result.expanded_image.?;
+        for ([_]usize{ 642, 651 }, [_]u32{ 10, 17 }) |offset, length| {
+            const jump = try decoder.decode(output[offset..], 0x1000 + offset - 640);
+            const address = jump.branch_target.?;
+            const arm = (try pe.codeAt(output, address)).?;
+            try std.testing.expectEqual(length, std.mem.readInt(u32, arm[9..13], .little));
+            const continuation = try decoder.decode(arm[13..], address + 13);
+            try std.testing.expectEqual(@as(?u64, 0x1018), continuation.branch_target);
+        }
+    }
+}
