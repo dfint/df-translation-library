@@ -213,3 +213,42 @@ test "elf: redirects one confirmed LEA and rejects an out-of-range target before
     try std.testing.expectEqualSlices(u8, original[551..], bytes[551..]);
     try std.testing.expectError(error.InvalidStringReference, redirectStringReference(&bytes, ref, 0x4000));
 }
+
+/// Finds an allocated, executable file-backed section by name.
+pub fn namedCodeSection(bytes: []const u8, name: []const u8) format.FormatError!?format.Section {
+    const image = try readImage(bytes);
+    const stride = @sizeOf(SectionHeader);
+    for (0..image.sections.len / stride) |index| {
+        const entry = try format.read(SectionHeader, image.sections, index * stride);
+        if (!isCode(entry)) continue;
+        if (entry.name >= image.names.len) return error.InvalidExecutable;
+        if (!std.mem.eql(u8, std.mem.sliceTo(image.names[entry.name..], 0), name)) continue;
+        const code = try codeBytes(bytes, entry);
+        return .{ .offset = @intCast(entry.offset), .size = code.len, .address = entry.addr };
+    }
+    return null;
+}
+
+/// Marks candidate ranges with direct control-flow entries after their block entry.
+pub fn markInlineBranchEntries(bytes: []const u8, comptime Candidate: type, candidates: []Candidate) !void {
+    const image = try readImage(bytes);
+    const stride = @sizeOf(SectionHeader);
+    for (0..image.sections.len / stride) |index| {
+        const entry = try format.read(SectionHeader, image.sections, index * stride);
+        if (!isCode(entry)) continue;
+        const code = try codeBytes(bytes, entry);
+        var offset: usize = 0;
+        while (offset < code.len) {
+            const instruction = decoder.decode(code[offset..], entry.addr + offset) catch {
+                offset += 1;
+                continue;
+            };
+            offset += instruction.length;
+            const target = instruction.branch_target orelse continue;
+            for (candidates) |*candidate| {
+                if (target > candidate.block and target < candidate.address + candidate.span)
+                    candidate.blocked = true;
+            }
+        }
+    }
+}

@@ -50,6 +50,7 @@ pub fn patchExecutable(
         "Shorter translations: padded with spaces {d}, without added spaces {d}\n",
         .{ stats.shortened_with_spaces, stats.shortened_without_spaces },
     );
+    if (stats.inline_copies != 0) try stdout.interface.print("Inline string copies: {d}\n", .{stats.inline_copies});
     if (show_timings) try stdout.interface.print(
         "Patch timings (ms): references {d}, traces {d}, intersections {d}, planning {d}\n",
         .{ timings.references.toMilliseconds(), timings.traces.toMilliseconds(), timings.intersections.toMilliseconds(), timings.planning.toMilliseconds() },

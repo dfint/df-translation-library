@@ -3,6 +3,7 @@
 const std = @import("std");
 const decoder = @import("x86_decoder.zig");
 const elf = @import("elf.zig");
+const inline_copy = @import("elf_inline_copy.zig");
 const elf_consumer = @import("elf_relocation_patch.zig");
 const pe = @import("pe.zig");
 const padding = @import("padding_patch.zig");
@@ -19,17 +20,25 @@ const Replacement = struct {
     edits: []const ReferenceEdit,
 };
 
+const InlineCopy = struct {
+    candidate: inline_copy.Candidate,
+    payload_offset: usize,
+    width: usize,
+};
+
 pub const Plan = struct {
     allocator: std.mem.Allocator,
     payload: std.ArrayList(u8) = .empty,
     pe_layout: ?pe.TranslationLayout = null,
     replacements: std.ArrayList(Replacement) = .empty,
+    inline_copies: std.ArrayList(InlineCopy) = .empty,
 
     /// Releases the planned translations and their code edits.
     pub fn deinit(self: *Plan) void {
         for (self.replacements.items) |replacement| self.allocator.free(replacement.edits);
         self.replacements.deinit(self.allocator);
         self.payload.deinit(self.allocator);
+        self.inline_copies.deinit(self.allocator);
     }
 
     /// Records a move only when every reference uses a recognized consumer.
@@ -66,6 +75,19 @@ pub const Plan = struct {
         return true;
     }
 
+    /// Stages the padded payload and the code patch for a verified inline copy.
+    pub fn recordInlineCopy(self: *Plan, candidate: inline_copy.Candidate, translation: []const u8) !bool {
+        if (std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        const width = inline_copy.copyWidth(candidate, translation.len) orelse return false;
+        const offset = self.payload.items.len;
+        try self.payload.ensureUnusedCapacity(self.allocator, width);
+        try self.inline_copies.ensureUnusedCapacity(self.allocator, 1);
+        self.payload.appendSliceAssumeCapacity(translation);
+        self.payload.appendNTimesAssumeCapacity(0, width - translation.len);
+        self.inline_copies.appendAssumeCapacity(.{ .candidate = candidate, .payload_offset = offset, .width = width });
+        return true;
+    }
+
     /// Creates the format-specific section and applies the confirmed edits.
     pub fn apply(self: Plan, bytes: []const u8) !?[]u8 {
         if (self.payload.items.len == 0) return null;
@@ -92,6 +114,10 @@ pub const Plan = struct {
                     image.bytes[finalization.terminator] = @intCast(replacement.length);
                 }
             }
+        }
+        for (self.inline_copies.items) |copy| {
+            const address = try std.math.add(u64, image.address, copy.payload_offset);
+            try inline_copy.write(image.bytes, copy.candidate, address, copy.width);
         }
         return image.bytes;
     }

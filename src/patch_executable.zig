@@ -8,6 +8,7 @@ const elf = @import("executable/elf.zig");
 const pe = @import("executable/pe.zig");
 const relocation = @import("executable/relocation_patch.zig");
 pub const assessPeReference = relocation.assessPeReference;
+const inline_copy = @import("executable/elf_inline_copy.zig");
 const elf_relocation = @import("executable/elf_relocation_patch.zig");
 const trace_intersections = @import("executable/trace_intersections.zig");
 const format = @import("executable/format.zig");
@@ -25,6 +26,7 @@ pub const Stats = struct {
     patched: usize = 0,
     patched_with_padding: usize = 0,
     relocated: usize = 0,
+    inline_copies: usize = 0,
     shortened_with_spaces: usize = 0,
     shortened_without_spaces: usize = 0,
     too_long: usize = 0,
@@ -121,13 +123,26 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
     if (allow_relocation and !is_elf) plan.pe_layout = try pe.translationLayout(executable);
     const relocation_plan = if (allow_relocation and (is_elf or plan.pe_layout != null)) &plan else null;
     const suffix_count = try planEdits(allocator, executable, section, &entries, &dictionary, relocation_plan, timings);
+    if (is_elf and allow_relocation) try planInlineCopies(allocator, executable, section, &dictionary, &plan);
     const expanded = try plan.apply(executable);
     const destination = expanded orelse executable;
 
     var stats = applyTranslations(destination, destination[section.offset..][0..section.size], &entries);
-    stats.patched += suffix_count;
-    stats.relocated += suffix_count;
+    stats.inline_copies = plan.inline_copies.items.len;
+    stats.patched += suffix_count + stats.inline_copies;
+    stats.relocated += suffix_count + stats.inline_copies;
     return .{ .stats = stats, .expanded_image = expanded };
+}
+
+/// Looks up translations for verified literals assembled in ELF instructions.
+fn planInlineCopies(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
+    const candidates = try inline_copy.find(allocator, executable, section);
+    defer allocator.free(candidates);
+    for (candidates) |candidate| {
+        const original = candidate.original[0..candidate.original_len];
+        const translation = (try dictionary.get(.{ .original_string = original })) orelse continue;
+        _ = try plan.recordInlineCopy(candidate, translation);
+    }
 }
 
 /// Writes planned translations and records each outcome.
