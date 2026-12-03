@@ -141,3 +141,45 @@ pub fn setImageAlignments(bytes: []u8) !void {
     optional.size_of_image = 0x4000;
     format.writeFixture(OptionalHeader, bytes, optional_offset, optional);
 }
+
+/// Builds a dense three-cell string table and a separate relocated pointer.
+pub fn buildPointerTable(bytes: []u8) !void {
+    try buildWithReferences(bytes);
+    const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
+    const directory_offset = optional_offset + @sizeOf(OptionalHeader);
+    const table_offset = directory_offset + 6 * @sizeOf(coff.ImageDataDirectory);
+
+    // Move the code-backed bytes out of the enlarged data section.
+    const text_offset = table_offset + @sizeOf(coff.SectionHeader);
+    var text = try format.read(coff.SectionHeader, bytes, text_offset);
+    @memcpy(bytes[640..][0..text.size_of_raw_data], bytes[544..][0..text.size_of_raw_data]);
+    text.pointer_to_raw_data = 640;
+    format.writeFixture(coff.SectionHeader, bytes, text_offset, text);
+
+    // Place three adjacent pointers, including a suffix, and one isolated pointer.
+    var data = try format.read(coff.SectionHeader, bytes, table_offset);
+    data.virtual_size = 64;
+    data.size_of_raw_data = 64;
+    format.writeFixture(coff.SectionHeader, bytes, table_offset, data);
+    @memset(bytes[512..576], 0);
+    const literals = "One\x00Two\x00Three\x00\x00\x00Four\x00";
+    @memcpy(bytes[512..][0..literals.len], literals);
+    const optional = try format.read(OptionalHeader, bytes, optional_offset);
+    const cells = [_]u12{ 24, 32, 40, 56 };
+    for (cells, [_]u64{ 0, 4, 10, 16 }) |cell, target| {
+        format.writeFixture(u64, bytes, 512 + @as(usize, cell), optional.image_base + data.virtual_address + target);
+    }
+
+    // Replace the original fixup block with one entry per pointer.
+    const relocation_size = 16;
+    const reloc_offset = text_offset + @sizeOf(coff.SectionHeader);
+    var reloc = try format.read(coff.SectionHeader, bytes, reloc_offset);
+    reloc.virtual_size = relocation_size;
+    reloc.size_of_raw_data = relocation_size;
+    format.writeFixture(coff.SectionHeader, bytes, reloc_offset, reloc);
+    format.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + 5 * @sizeOf(coff.ImageDataDirectory), .{ .virtual_address = reloc.virtual_address, .size = relocation_size });
+    format.writeFixture(coff.BaseRelocationDirectoryEntry, bytes, 576, .{ .page_rva = data.virtual_address, .block_size = relocation_size });
+    for (cells, 0..) |cell, index| {
+        format.writeFixture(coff.BaseRelocation, bytes, 584 + index * @sizeOf(coff.BaseRelocation), .{ .type = .DIR64, .offset = cell });
+    }
+}

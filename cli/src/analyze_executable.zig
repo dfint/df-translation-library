@@ -15,6 +15,7 @@ const Status = enum {
     length_analysis_required,
     immediate_patch_not_supported,
     shared_code,
+    pointer_table,
 };
 
 const Dictionary = @typeInfo(@typeInfo(@TypeOf(library.load_csv_dictionary.loadFromBytes)).@"fn".return_type.?).error_union.payload;
@@ -194,6 +195,7 @@ fn reportLiterals(allocator: std.mem.Allocator, writer: *std.Io.Writer, input: I
                 .text = text,
                 .target_text = target_text,
                 .reference_kind = ref.kind,
+                .pointer_table = ref.pointer_table,
                 .string_address = address,
                 .source_address = ref.source,
                 .source_file_offset = ref.file_offset,
@@ -257,7 +259,9 @@ fn reportLiteral(writer: *std.Io.Writer, input: Input, context: LiteralContext, 
     const padding = std.mem.indexOfNone(u8, tail, &.{0}) orelse tail.len;
     const original_status: Status = if (translation == null) .no_translation else if (offset % input.section.literal_alignment != 0) .unaligned else if (context.counts.get(text).? > 1) .ambiguous else if (translation.?.len <= text.len) .patchable else if (translation.?.len - text.len <= padding) .length_analysis_required else .too_long;
     const has_shared_code = context.shared.contains(address);
-    const shorter_c_string = !has_shared_code and original_status == .patchable and
+    const blocked_by_table = original_status != .no_translation and original_status != .unaligned and
+        original_status != .ambiguous and padding_patch.hasPointerTableReference(literal.references);
+    const shorter_c_string = !blocked_by_table and !has_shared_code and original_status == .patchable and
         translation.?.len < text.len and try library.patch_executable.canShortenCString(
         input.executable,
         input.refs,
@@ -267,13 +271,15 @@ fn reportLiteral(writer: *std.Io.Writer, input: Input, context: LiteralContext, 
     );
     if (shorter_c_string) totals.shorter_c_strings += 1;
     if (has_shared_code and original_status == .length_analysis_required) totals.blocked_padding += 1;
-    const proposed_edit = if (!has_shared_code and original_status == .length_analysis_required)
+    const proposed_edit = if (!blocked_by_table and !has_shared_code and original_status == .length_analysis_required)
         try padding_patch.lengthOperand(input.executable, input.is_elf, input.section, input.refs, offset, text.len, translation.?.len)
     else
         null;
     const edit_blocked = if (proposed_edit) |edit| context.trace_index.touchesOtherOwner(edit.address, 4, address) else false;
     if (edit_blocked) totals.blocked_padding += 1;
-    const status: Status = if (edit_blocked or has_shared_code and (original_status == .patchable or original_status == .length_analysis_required))
+    const status: Status = if (blocked_by_table)
+        .pointer_table
+    else if (edit_blocked or has_shared_code and (original_status == .patchable or original_status == .length_analysis_required))
         .shared_code
     else if (proposed_edit != null)
         .patchable_with_padding
@@ -346,6 +352,7 @@ fn reportSummary(writer: *std.Io.Writer, totals: Totals, missing: usize, overlap
         .immediate_patch_not_supported = totals.statuses.get(.immediate_patch_not_supported),
         .dictionary_entries_not_found = missing,
         .shared_code = totals.statuses.get(.shared_code),
+        .pointer_table = totals.statuses.get(.pointer_table),
         .trace_intersections = overlap_count,
         .interior_strings = totals.interior_strings,
         .shorter_c_strings = totals.shorter_c_strings,

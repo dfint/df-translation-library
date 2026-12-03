@@ -28,10 +28,11 @@ pub const Stats = struct {
     shortened_without_spaces: usize = 0,
     too_long: usize = 0,
     ambiguous: usize = 0,
+    pointer_table: usize = 0,
 
     /// Returns the number of matched originals that were skipped.
     pub fn skipped(self: Stats) usize {
-        return self.too_long + self.ambiguous;
+        return self.too_long + self.ambiguous + self.pointer_table;
     }
 
     /// Returns the number of distinct dictionary originals found in the executable.
@@ -44,6 +45,7 @@ const Entry = struct {
     translation: []const u8,
     offset: usize,
     ambiguous: bool = false,
+    pointer_table: bool = false,
     length_operand: ?usize = null,
     relocated: bool = false,
     shorten_at_nul: bool = false,
@@ -137,6 +139,8 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) Stat
         const size = item.key_ptr.len;
         if (entry.ambiguous) {
             stats.ambiguous += 1;
+        } else if (entry.pointer_table) {
+            stats.pointer_table += 1;
         } else if (entry.relocated) {
             stats.patched += 1;
             stats.relocated += 1;
@@ -168,13 +172,15 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) Stat
 /// Plans code and data edits against the original bytes before any writes.
 fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, entries: *Entries, dictionary: *const Dictionary, relocation_plan: ?*relocation.Plan, timings: ?*Timings) !usize {
     const data = executable[section.offset..][0..section.size];
-    if (relocation_plan == null and !hasResizeCandidates(data, entries)) return 0;
-
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
+    const needs_resize = relocation_plan != null or hasResizeCandidates(data, entries);
+    if (relocation_plan == null and (entries.count() == 0 or (is_elf and !needs_resize))) return 0;
     var started = timestamp(timings);
     const refs = try padding_patch.collectReferences(allocator, executable, section, is_elf);
     defer allocator.free(refs);
     if (timings) |profile| profile.references = started.durationTo(timestamp(timings));
+    if (!is_elf) markTableEntries(section, refs, entries);
+    if (!needs_resize) return 0;
     var index: trace_intersections.Index = .{};
     defer index.deinit(allocator);
     started = timestamp(timings);
@@ -194,7 +200,7 @@ fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: form
         const entry = item.value_ptr;
         const address = section.address + entry.offset;
         const old_length = item.key_ptr.len;
-        if (entry.ambiguous or entry.translation.len == old_length or shared.contains(address)) continue;
+        if (entry.ambiguous or entry.pointer_table or entry.translation.len == old_length or shared.contains(address)) continue;
         if (try padding_patch.lengthOperand(executable, is_elf, section, refs, entry.offset, old_length, entry.translation.len)) |edit| {
             if (!index.touchesOtherOwner(edit.address, 4, address)) {
                 entry.length_operand = edit.file_offset;
@@ -215,6 +221,18 @@ fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: form
         if (relocation_plan) |plan| return planLongSuffixes(executable, section, refs, &index, &shared, dictionary, plan);
     }
     return 0;
+}
+
+/// Protects full literals even when a table points at one of their interior bytes.
+fn markTableEntries(section: format.Section, refs: []const padding_patch.Reference, entries: *Entries) void {
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        const address = section.address + entry.offset;
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+        const matching = padding_patch.referencesFor(refs, &cursor, address, item.key_ptr.len);
+        entry.pointer_table = padding_patch.hasPointerTableReference(matching);
+    }
 }
 
 /// Checks that every reference consumes the full literal through a recognized C-string call.
@@ -374,4 +392,13 @@ test "patch_executable: applies both replacement types within their planned byte
     const stats = applyTranslations(&executable, executable[0..14], &entries);
     try std.testing.expectEqualDeep(Stats{ .patched = 2, .patched_with_padding = 1, .shortened_with_spaces = 1 }, stats);
     try std.testing.expectEqualSlices(u8, "OK   \x00Longer\x00\x00!\x06\x00\x00\x00!", &executable);
+}
+
+test "patch_executable: protects every PE table target while translating an isolated pointer target" {
+    var bytes: [768]u8 = undefined;
+    try @import("executable/pe_fixture.zig").buildPointerTable(&bytes);
+
+    const stats = try patch(std.testing.allocator, &bytes, "One,Uno\nTwo,Dos\nThree,Third\nFour,Cinq");
+    try std.testing.expectEqualDeep(Stats{ .patched = 1, .pointer_table = 3 }, stats);
+    try std.testing.expectEqualSlices(u8, "One\x00Two\x00Three\x00\x00\x00Cinq\x00", bytes[512..533]);
 }

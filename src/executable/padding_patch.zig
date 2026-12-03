@@ -13,6 +13,7 @@ pub const Reference = struct {
     target: u64,
     instruction_length: ?u8,
     code_remaining: usize,
+    pointer_table: bool = false,
 
     /// Orders references by target, then by file position for repeatable output.
     fn lessThan(_: void, left: Reference, right: Reference) bool {
@@ -46,9 +47,48 @@ pub fn collectReferences(allocator: std.mem.Allocator, executable: []const u8, s
             .instruction_length = ref.instruction_length,
             .code_remaining = ref.code_bytes_remaining,
         });
+        markPointerTables(refs.items);
     }
     std.mem.sort(Reference, refs.items, {}, Reference.lessThan);
     return refs.toOwnedSlice(allocator);
+}
+
+const PE_POINTER_SIZE = @sizeOf(u64);
+const MIN_POINTER_TABLE_CELLS = 3;
+
+/// Orders PE references by source so adjacent relocation cells can be grouped.
+fn sourceOrder(_: void, left: Reference, right: Reference) bool {
+    return left.source < right.source;
+}
+
+/// Marks dense arrays of at least three aligned DIR64 cells targeting string data.
+fn markPointerTables(refs: []Reference) void {
+    std.mem.sort(Reference, refs, {}, sourceOrder);
+    var start: usize = 0;
+    while (start < refs.len) {
+        const first = refs[start];
+        var end = start + 1;
+        if (first.kind == .dir64 and first.source % PE_POINTER_SIZE == 0) {
+            while (end < refs.len) : (end += 1) {
+                const previous = refs[end - 1];
+                const next = refs[end];
+                if (next.kind != .dir64 or next.source - previous.source != PE_POINTER_SIZE or
+                    next.file_offset != previous.file_offset + PE_POINTER_SIZE) break;
+            }
+            if (end - start >= MIN_POINTER_TABLE_CELLS) {
+                for (refs[start..end]) |*ref| ref.pointer_table = true;
+            }
+        }
+        start = end;
+    }
+}
+
+/// Returns whether any reference in a literal's range belongs to a PE pointer table.
+pub fn hasPointerTableReference(refs: []const Reference) bool {
+    for (refs) |ref| {
+        if (ref.pointer_table) return true;
+    }
+    return false;
 }
 
 /// Advances the cursor over references into a null-delimited literal.
