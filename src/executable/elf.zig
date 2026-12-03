@@ -4,6 +4,8 @@ const std = @import("std");
 const format = @import("format.zig");
 const decoder = @import("x86_decoder.zig");
 const immediate_strings = @import("elf_immediate_strings.zig");
+const assembled_strings = @import("elf_assembled_strings.zig");
+const Dictionary = @import("../Dictionary.zig");
 pub const addTranslationSection = @import("elf_translation_section.zig").add;
 pub const addTranslationSections = @import("elf_translation_section.zig").addWithCode;
 
@@ -105,6 +107,23 @@ pub fn findCrossReferences(allocator: std.mem.Allocator, bytes: []const u8, stri
 }
 
 pub const ImmediateString = immediate_strings.Match;
+pub const AssembledString = assembled_strings.Match;
+
+/// Finds dictionary candidates assembled in code. The caller owns the returned slice.
+pub fn findAssembledStrings(allocator: std.mem.Allocator, bytes: []const u8, dictionary: *const Dictionary) ![]AssembledString {
+    const image = try readImage(bytes);
+    const data = try stringSection(bytes);
+    var matches: std.ArrayList(AssembledString) = .empty;
+    defer matches.deinit(allocator);
+
+    const stride = @sizeOf(SectionHeader);
+    for (0..image.sections.len / stride) |index| {
+        const entry = try format.read(SectionHeader, image.sections, index * stride);
+        if (!isCode(entry)) continue;
+        try assembled_strings.scanCode(allocator, try codeBytes(bytes, entry), entry.addr, bytes[data.offset..][0..data.size], data.address, dictionary, &matches);
+    }
+    return matches.toOwnedSlice(allocator);
+}
 
 /// Finds candidates for strings built with the recognized GCC stack-store sequence.
 /// Fragment offsets are file offsets. The caller owns the returned slice.
@@ -183,6 +202,7 @@ pub fn codeAt(bytes: []const u8, address: u64) format.FormatError!?[]const u8 {
 }
 
 test {
+    _ = assembled_strings;
     _ = @import("elf_translation_section.zig");
 }
 

@@ -52,7 +52,8 @@ def read_scanned_data(path):
     return read
 
 
-def survey(disassembly, minimum, include_unterminated, dictionary, read_data, include_terminator_store):
+def survey(disassembly, minimum, include_unterminated, dictionary, read_data,
+           include_terminator_store, include_single_store=False):
     """Track constant bytes within straight-line instruction runs."""
     registers = {}
     buffers = {}
@@ -65,7 +66,7 @@ def survey(disassembly, minimum, include_unterminated, dictionary, read_data, in
     moves = MOVES if read_data is not None else {"mov", "movabs"}
 
     def collect(base):
-        """Record printable runs assembled by at least two writes."""
+        """Record printable runs assembled by the requested number of writes."""
         cells = buffers.pop(base, {})
         overwritten = overlaps.pop(base, set())
         for start in sorted(cells):
@@ -83,7 +84,7 @@ def survey(disassembly, minimum, include_unterminated, dictionary, read_data, in
             stores = list(dict.fromkeys(cell[1] for cell in payload))
             if include_terminator_store and terminated and cells[end][1] not in stores:
                 stores.append(cells[end][1])
-            if len(stores) < 2:
+            if len(stores) < 2 and not include_single_store:
                 continue
             text = bytes(cell[0] for cell in payload).decode("ascii")
             identity = (base, start, text, tuple(stores))
@@ -206,6 +207,8 @@ def main():
     parser.add_argument("--dictionary", type=Path)
     parser.add_argument("--include-data-loads", action="store_true")
     parser.add_argument("--include-terminator-store", action="store_true")
+    parser.add_argument("--include-single-store", action="store_true",
+                        help="Include runs written by a single instruction")
     args = parser.parse_args()
     if args.min_length < 1:
         parser.error("--min-length must be positive")
@@ -223,7 +226,8 @@ def main():
         text=True,
     ) as objdump:
         forms, matches = survey(objdump.stdout, args.min_length, args.include_unterminated,
-                                dictionary, read_data, args.include_terminator_store)
+                                dictionary, read_data, args.include_terminator_store,
+                                args.include_single_store)
         if objdump.wait():
             parser.error("objdump failed")
     print(json.dumps({

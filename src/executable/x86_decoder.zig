@@ -32,8 +32,37 @@ pub const Instruction = struct {
     branch_target: ?u64 = null,
     rip_relative_address: ?u64 = null,
     effects: Effects = .{},
+    vector: VectorEffects = .{},
     immediates: [2]?Immediate = @splat(null),
 };
+
+pub const VectorEffects = struct {
+    written: u32 = 0,
+    load_register: u8 = 0,
+    store_register: u8 = 0,
+    width: u8 = 0,
+};
+
+/// Identifies fixed-address vector loads and scalar or vector stores from XMM registers.
+fn decodeVectorEffects(decoded: *const c.DfDecodedInstruction) VectorEffects {
+    var result: VectorEffects = .{};
+    for (decoded.operands[0..decoded.operand_count]) |operand| {
+        if (operand.writes and operand.vector_slot != 0)
+            result.written |= @as(u32, 1) << @intCast(operand.vector_slot - 1);
+    }
+    if (decoded.opcode != c.DF_OPCODE_VECTOR_MOV or decoded.visible_operand_count != 2)
+        return result;
+    const dest = decoded.operands[0];
+    const source = decoded.operands[1];
+    if (dest.vector_slot != 0 and source.kind == c.DF_OPERAND_MEMORY and decoded.has_rip_relative_address) {
+        result.load_register = dest.vector_slot;
+        result.width = @intCast(source.bit_size / 8);
+    } else if (dest.kind == c.DF_OPERAND_MEMORY and source.vector_slot != 0) {
+        result.store_register = source.vector_slot;
+        result.width = @intCast(dest.bit_size / 8);
+    }
+    return result;
+}
 
 /// Decodes one 64-bit x86 instruction at the given virtual address.
 pub fn decode(bytes: []const u8, address: u64) error{InvalidInstruction}!Instruction {
@@ -45,6 +74,7 @@ pub fn decode(bytes: []const u8, address: u64) error{InvalidInstruction}!Instruc
     var result: Instruction = .{
         .length = decoded.length,
         .effects = decodeEffects(&decoded),
+        .vector = decodeVectorEffects(&decoded),
         .flow = switch (decoded.flow) {
             c.DF_FLOW_NEXT => .next,
             c.DF_FLOW_CALL => .call,

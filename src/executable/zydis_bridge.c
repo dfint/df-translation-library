@@ -22,6 +22,14 @@ static DfOperand copy_operand(const ZydisDecodedOperand *operand)
         result.kind = DF_OPERAND_REGISTER;
         result.register_id = operand->reg.value;
         result.register_slot = register_slot(operand->reg.value);
+        switch (ZydisRegisterGetClass(operand->reg.value)) {
+        case ZYDIS_REGCLASS_XMM:
+        case ZYDIS_REGCLASS_YMM:
+        case ZYDIS_REGCLASS_ZMM:
+            result.vector_slot = ZydisRegisterGetId(operand->reg.value) + 1;
+            break;
+        default: break;
+        }
         result.high_byte = operand->reg.value >= ZYDIS_REGISTER_AH &&
                            operand->reg.value <= ZYDIS_REGISTER_BH;
         break;
@@ -63,6 +71,13 @@ bool df_decode_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
     };
     switch (instruction.mnemonic) {
     case ZYDIS_MNEMONIC_MOV: result->opcode = DF_OPCODE_MOV; break;
+    case ZYDIS_MNEMONIC_MOVAPS:
+    case ZYDIS_MNEMONIC_MOVUPS:
+    case ZYDIS_MNEMONIC_MOVDQA:
+    case ZYDIS_MNEMONIC_MOVDQU:
+    case ZYDIS_MNEMONIC_MOVD:
+    case ZYDIS_MNEMONIC_MOVQ:
+        result->opcode = DF_OPCODE_VECTOR_MOV; break;
     case ZYDIS_MNEMONIC_XOR: result->opcode = DF_OPCODE_XOR; break;
     default: break;
     }

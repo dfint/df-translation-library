@@ -1,0 +1,282 @@
+//! Finds dictionary candidates in straight-line constant writes to an ELF buffer.
+
+const std = @import("std");
+const decoder = @import("x86_decoder.zig");
+const Dictionary = @import("../Dictionary.zig");
+
+const REGISTER_COUNT = 16;
+const VECTOR_COUNT = 32;
+const BUFFER_SIZE = 256;
+const BACKWARD_ROOM = 32;
+const MIN_TEXT_LENGTH = 2;
+const Scalar = [8]?u8;
+const unknown_scalar: Scalar = @splat(null);
+
+pub const Match = struct {
+    text: []const u8,
+    translation_bytes: usize,
+    first_store: u64,
+    last_store: u64,
+    base_register_slot: u8,
+    displacement: i64,
+    terminated: bool,
+    multiple_text_stores: bool,
+};
+
+const Cell = struct {
+    byte: u8,
+    store: u64,
+};
+
+const Buffer = struct {
+    start: i64 = 0,
+    cells: [BUFFER_SIZE]?Cell = @splat(null),
+
+    /// Returns the start of the populated byte run or the end of the window.
+    fn nextText(self: *const Buffer, start: usize) usize {
+        var index = start;
+        while (index < self.cells.len) : (index += 1) {
+            const cell = self.cells[index] orelse continue;
+            if (printable(cell.byte)) break;
+        }
+        return index;
+    }
+};
+
+const Scan = struct {
+    allocator: std.mem.Allocator,
+    dictionary: *const Dictionary,
+    data: []const u8,
+    data_address: u64,
+    matches: *std.ArrayList(Match),
+    scalar: [REGISTER_COUNT]Scalar = @splat(unknown_scalar),
+    vector: [VECTOR_COUNT]?[]const u8 = @splat(null),
+    buffers: [REGISTER_COUNT]Buffer = @splat(.{}),
+    active: u16 = 0,
+
+    /// Reports pending candidates and resets state across a control-flow boundary.
+    fn reset(self: *Scan) !void {
+        try self.flush(self.active);
+        self.scalar = @splat(unknown_scalar);
+        self.vector = @splat(null);
+    }
+
+    /// Reports buffers that can no longer be tracked.
+    fn flush(self: *Scan, mask: u16) !void {
+        var pending = self.active & mask;
+        while (pending != 0) {
+            const index = @ctz(pending);
+            pending &= pending - 1;
+            try self.report(&self.buffers[index], index + 1);
+        }
+        self.active &= ~mask;
+    }
+
+    /// Compares maximal printable byte runs with exact dictionary keys.
+    fn report(self: *Scan, buffer: *const Buffer, base: u8) !void {
+        var cursor: usize = 0;
+        var text: [BUFFER_SIZE]u8 = undefined;
+        while (true) {
+            const start = buffer.nextText(cursor);
+            if (start == BUFFER_SIZE) break;
+            const initial_store = buffer.cells[start].?.store;
+            var first = initial_store;
+            var last = initial_store;
+            cursor = start;
+            while (cursor < BUFFER_SIZE) : (cursor += 1) {
+                const cell = buffer.cells[cursor] orelse break;
+                if (!printable(cell.byte)) break;
+                text[cursor - start] = cell.byte;
+                first = @min(first, cell.store);
+                last = @max(last, cell.store);
+            }
+            const length = cursor - start;
+            if (length < MIN_TEXT_LENGTH) continue;
+            const entry = self.dictionary.entries.getEntry(.{ .original_string = text[0..length] }) orelse continue;
+            const terminator = if (cursor < BUFFER_SIZE) buffer.cells[cursor] else null;
+            const terminated = if (terminator) |cell| cell.byte == 0 else false;
+            try self.matches.append(self.allocator, .{
+                .text = entry.key_ptr.original_string,
+                .translation_bytes = entry.value_ptr.len,
+                .first_store = first,
+                .last_store = last,
+                .base_register_slot = base,
+                .displacement = buffer.start + @as(i64, @intCast(start)),
+                .terminated = terminated,
+                .multiple_text_stores = first != last,
+            });
+        }
+    }
+
+    /// Records a fixed buffer write, clearing cells whose new contents are unknown.
+    fn write(self: *Scan, effects: decoder.Effects, source: []const ?u8, address: u64) !void {
+        const base = effects.memory_base;
+        if (base == 0) {
+            try self.flush(self.active);
+            return;
+        }
+        const width = effects.memory_width;
+        const offset = effects.displacement;
+        const index = base - 1;
+        const bit = @as(u16, 1) << @intCast(index);
+        const buffer = &self.buffers[index];
+        if (source.len != 0 and (self.active & bit == 0 or
+            offset < buffer.start or offset + width > buffer.start + BUFFER_SIZE))
+        {
+            try self.flush(bit);
+            buffer.* = .{ .start = offset - BACKWARD_ROOM };
+            self.active |= bit;
+        }
+        if (self.active & bit == 0) return;
+        var position = @max(offset, buffer.start);
+        const end = @min(offset + width, buffer.start + BUFFER_SIZE);
+        while (position < end) : (position += 1) {
+            const cell: usize = @intCast(position - buffer.start);
+            const byte: usize = @intCast(position - offset);
+            buffer.cells[cell] = if (byte < source.len and source[byte] != null)
+                .{ .byte = source[byte].?, .store = address }
+            else
+                null;
+        }
+    }
+
+    /// Applies decoded scalar and vector effects in instruction order.
+    fn step(self: *Scan, instruction: decoder.Instruction, address: u64) !void {
+        const effects = instruction.effects;
+        const source = scalarSource(instruction, &self.scalar);
+        const vector = instruction.vector;
+        if (effects.writes_memory) {
+            if (vector.store_register != 0) {
+                var bytes: [16]?u8 = @splat(null);
+                const loaded = self.vector[vector.store_register - 1] orelse &.{};
+                const count = @min(loaded.len, vector.width);
+                for (loaded[0..count], bytes[0..count]) |byte, *cell| cell.* = byte;
+                try self.write(effects, bytes[0..count], address);
+            } else {
+                try self.write(effects, source[0..knownWidth(source, effects.move_width)], address);
+            }
+        }
+        try self.flush(effects.registers_written & self.active);
+        var written = effects.registers_written;
+        while (written != 0) {
+            self.scalar[@ctz(written)] = unknown_scalar;
+            written &= written - 1;
+        }
+        if (effects.destination_register != 0 and knownWidth(source, effects.move_width) != 0) {
+            const register = &self.scalar[effects.destination_register - 1];
+            register.* = source;
+            if (effects.move_width == 4) @memset(register[4..], 0);
+        }
+        var vector_written = vector.written;
+        while (vector_written != 0) {
+            self.vector[@ctz(vector_written)] = null;
+            vector_written &= vector_written - 1;
+        }
+        if (vector.load_register != 0) {
+            const target = instruction.rip_relative_address orelse return;
+            if (target < self.data_address) return;
+            const offset = target - self.data_address;
+            if (offset <= self.data.len and vector.width <= self.data.len - offset)
+                self.vector[vector.load_register - 1] = self.data[@intCast(offset)..][0..vector.width];
+        }
+    }
+};
+
+/// Checks whether a byte can be part of the printable dictionary run.
+fn printable(byte: u8) bool {
+    return byte >= ' ' and byte <= '~';
+}
+
+/// Returns zero when the transfer has no known bytes.
+fn knownWidth(source: Scalar, width: u8) usize {
+    for (source[0..width]) |byte| {
+        if (byte != null) return width;
+    }
+    return 0;
+}
+
+/// Resolves immediate, zeroing, and register operands to scalar bytes.
+fn scalarSource(instruction: decoder.Instruction, registers: *const [REGISTER_COUNT]Scalar) Scalar {
+    const effects = instruction.effects;
+    var source = unknown_scalar;
+    if (effects.immediate_source) {
+        if (instruction.immediates[0]) |immediate| {
+            var value = immediate.value;
+            if (immediate.bit_size == 32 and effects.move_width == 8) {
+                const low: u32 = @truncate(value);
+                const signed: i32 = @bitCast(low);
+                value = @bitCast(@as(i64, signed));
+            }
+            for (source[0..effects.move_width], 0..) |*byte, index|
+                byte.* = @truncate(value >> @intCast(index * 8));
+        }
+    } else if (effects.zero_source) {
+        @memset(source[0..effects.move_width], 0);
+    } else if (effects.source_register != 0) {
+        const width = @min(effects.source_size, effects.move_width);
+        @memcpy(source[0..width], registers[effects.source_register - 1][0..width]);
+    }
+    return source;
+}
+
+/// Appends matches found by a linear sweep, resetting state at control transfers.
+pub fn scanCode(allocator: std.mem.Allocator, code: []const u8, code_address: u64, data: []const u8, data_address: u64, dictionary: *const Dictionary, matches: *std.ArrayList(Match)) !void {
+    var scan: Scan = .{
+        .allocator = allocator,
+        .dictionary = dictionary,
+        .data = data,
+        .data_address = data_address,
+        .matches = matches,
+    };
+    var offset: usize = 0;
+    while (offset < code.len) {
+        const address = code_address + offset;
+        const instruction = decoder.decode(code[offset..], address) catch {
+            try scan.reset();
+            offset += 1;
+            continue;
+        };
+        offset += instruction.length;
+        if (instruction.flow == .next) {
+            try scan.step(instruction, address);
+        } else {
+            try scan.reset();
+        }
+    }
+    try scan.reset();
+}
+
+test "elf_assembled_strings: reconstructs scalar and RIP-relative SIMD buffers" {
+    const allocator = std.testing.allocator;
+    var dictionary = try @import("../load_csv_dictionary.zig").loadFromBytes(
+        allocator,
+        "Other skills,translation\nYou are terrified.,translation\n",
+        .context_free,
+    );
+    defer dictionary.deinit();
+    var matches: std.ArrayList(Match) = .empty;
+    defer matches.deinit(allocator);
+    // Write the scalar tail before the head. The next candidate starts after a call.
+    const scalar = "\x48\xb9Other sk\xc7\x40\x08ills\x48\x89\x08\xe8\x00\x00\x00\x00";
+    const vector = "\x0f\x10\x05\x00\x00\x00\x00\x66\xc7\x40\x10d.\xc6\x40\x12\x00\x0f\x11\x00\xc3";
+    try scanCode(allocator, scalar ++ vector, 0, "You are terrifie", scalar.len + 7, &dictionary, &matches);
+    try std.testing.expectEqual(@as(usize, 2), matches.items.len);
+    try std.testing.expectEqualStrings("Other skills", matches.items[0].text);
+    try std.testing.expect(!matches.items[0].terminated);
+    try std.testing.expectEqualStrings("You are terrified.", matches.items[1].text);
+    try std.testing.expect(matches.items[1].terminated);
+    try std.testing.expect(matches.items[1].multiple_text_stores);
+}
+
+test "elf_assembled_strings: does not join writes across jumps or base changes" {
+    const allocator = std.testing.allocator;
+    var dictionary = try @import("../load_csv_dictionary.zig").loadFromBytes(allocator, "ABC,translation\n", .context_free);
+    defer dictionary.deinit();
+    var matches: std.ArrayList(Match) = .empty;
+    defer matches.deinit(allocator);
+    const prefix = "\x66\xc7\x00AB";
+    const suffix = "\x66\xc7\x40\x02C\x00\xc3";
+    try scanCode(allocator, prefix ++ "\xeb\x00" ++ suffix, 0, "", 0, &dictionary, &matches);
+    try scanCode(allocator, prefix ++ "\x48\x89\xc8" ++ suffix, 0, "", 0, &dictionary, &matches);
+    try std.testing.expectEqual(@as(usize, 0), matches.items.len);
+}

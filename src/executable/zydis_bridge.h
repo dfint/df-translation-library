@@ -30,6 +30,7 @@ typedef enum {
 typedef enum {
     DF_OPCODE_OTHER,
     DF_OPCODE_MOV,
+    DF_OPCODE_VECTOR_MOV,
     DF_OPCODE_XOR,
 } DfOpcode;
 
@@ -40,6 +41,7 @@ typedef struct {
     uint16_t bit_size;
     uint16_t register_id;
     uint8_t register_slot;
+    uint8_t vector_slot;
     uint8_t memory_base;
     uint8_t memory_index;
     bool writes;

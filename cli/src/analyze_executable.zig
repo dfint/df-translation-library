@@ -73,6 +73,8 @@ const Totals = struct {
     blocked_padding: usize = 0,
     interior_strings: usize = 0,
     shorter_c_strings: usize = 0,
+    assembled_string_candidates: usize = 0,
+    dictionary_entries_found_by_assembly: usize = 0,
 };
 
 /// Emits an analysis report as newline-delimited JSON without changing the input.
@@ -128,6 +130,7 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
         .skip_untranslated = skip_untranslated,
     }, &seen, &totals);
     try reportImmediateStrings(allocator, writer, input.executable, &dictionary, immediate_matches, &shared, skip_untranslated, &seen, &totals);
+    if (is_elf) try reportAssembledStrings(allocator, writer, executable, &dictionary, &seen, &totals);
     const missing_count = try reportMissingEntries(writer, &dictionary, &seen);
     try reportSummary(writer, totals, missing_count, overlap_count);
     try writer.flush();
@@ -329,6 +332,29 @@ fn reportImmediateStrings(allocator: std.mem.Allocator, writer: *std.Io.Writer, 
     }
 }
 
+/// Reports assembled ELF candidates and counts dictionary keys newly found by this scan.
+fn reportAssembledStrings(allocator: std.mem.Allocator, writer: *std.Io.Writer, executable: []const u8, dictionary: *const Dictionary, seen: *std.StringHashMap(void), totals: *Totals) !void {
+    const matches = try library.elf.findAssembledStrings(allocator, executable, dictionary);
+    defer allocator.free(matches);
+    for (matches) |match| {
+        const entry = try seen.getOrPut(match.text);
+        if (!entry.found_existing) totals.dictionary_entries_found_by_assembly += 1;
+        totals.assembled_string_candidates += 1;
+        try emit(writer, .{
+            .kind = "assembled_string",
+            .status = Status.immediate_patch_not_supported,
+            .text = match.text,
+            .translation_bytes = match.translation_bytes,
+            .first_store = match.first_store,
+            .last_store = match.last_store,
+            .base_register_slot = match.base_register_slot,
+            .displacement = match.displacement,
+            .terminated = match.terminated,
+            .multiple_text_stores = match.multiple_text_stores,
+        });
+    }
+}
+
 /// Emits dictionary originals absent from the discovered strings.
 fn reportMissingEntries(writer: *std.Io.Writer, dictionary: *const Dictionary, seen: *const std.StringHashMap(void)) !usize {
     var missing: usize = 0;
@@ -355,6 +381,8 @@ fn reportSummary(writer: *std.Io.Writer, totals: Totals, missing: usize, overlap
         .length_analysis_required = totals.statuses.get(.length_analysis_required),
         .immediate_patch_not_supported = totals.statuses.get(.immediate_patch_not_supported),
         .dictionary_entries_not_found = missing,
+        .assembled_string_candidates = totals.assembled_string_candidates,
+        .dictionary_entries_found_by_assembly = totals.dictionary_entries_found_by_assembly,
         .shared_code = totals.statuses.get(.shared_code),
         .pointer_table = totals.statuses.get(.pointer_table),
         .trace_intersections = overlap_count,
