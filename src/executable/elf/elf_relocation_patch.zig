@@ -327,6 +327,62 @@ pub fn usesSettingsAssignment(bytes: []const u8, ref: padding.Reference, imports
     return false;
 }
 
+// Appends measured text to the string used by order hints.
+const orders_append_setup = "\x41\x57\x41\x56\x41\x55\x49\x89\xf5\x41\x54\x55\x53\x48\x89\xfb\x48\x89\xf7\x48\x83\xec" ++
+    "\x18";
+const orders_capacity_setup = "\x48\x8b\x53\x08\x49\x89\xc4\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x29\xd0\x49\x39" ++
+    "\xc4\x0f\x87";
+const orders_inline_storage = "\x48\x8b\x2b\x48\x8d\x43\x10\x4d\x8d\x34\x14\x48\x39\xc5\x0f\x84";
+const orders_heap_capacity = "\x48\x8b\x43\x10\x49\x39\xc6\x0f\x87";
+const orders_copy_check = "\x48\x85\xd2\x0f\x95\xc0\x4d\x85\xe4\x0f\x95\xc1\x21\xc8\x4c\x39\xed";
+const orders_copy_branch = "\x4d\x85\xe4\x0f\x85";
+const orders_copy_setup = "\x49\x83\xfc\x01\x74";
+const orders_copy_arguments = "\x48\x89\xef\x4c\x89\xe2\x4c\x89\xee";
+const orders_finish = "\x4c\x89\x73\x08\x42\xc6\x44\x35\x00\x00";
+const orders_grow_setup = "\x4d\x89\xe0\x4c\x89\xe9\x31\xd2\x31\xf6\x48\x89\xdf";
+const orders_grow_finish = "\x48\x8b\x2b";
+
+/// Verifies the measured append, including its byte copy and growth paths.
+fn isOrdersAppend(bytes: []const u8, address: u64, code: []const u8, imports: CStringImports) !bool {
+    const strlen_slot = imports.strlen orelse return false;
+    const memcpy_slot = imports.memcpy orelse return false;
+    const strlen = orders_append_setup.len;
+    const capacity = strlen + 5;
+    const inline_storage = capacity + orders_capacity_setup.len + @sizeOf(i32);
+    const heap_capacity = inline_storage + orders_inline_storage.len + @sizeOf(i32);
+    const grow_edge = heap_capacity + orders_heap_capacity.len - 2;
+    const copy_check = heap_capacity + orders_heap_capacity.len + @sizeOf(i32);
+    const copy_branch = copy_check + orders_copy_check.len + 2 + 2 + 6;
+    const finish = copy_branch + orders_copy_branch.len + @sizeOf(i32);
+    if (code.len < finish + orders_finish.len or
+        !std.mem.startsWith(u8, code, orders_append_setup) or
+        !std.mem.startsWith(u8, code[capacity..], orders_capacity_setup) or
+        !std.mem.startsWith(u8, code[inline_storage..], orders_inline_storage) or
+        !std.mem.startsWith(u8, code[heap_capacity..], orders_heap_capacity) or
+        !std.mem.startsWith(u8, code[copy_check..], orders_copy_check) or
+        !std.mem.startsWith(u8, code[copy_branch..], orders_copy_branch) or
+        !std.mem.startsWith(u8, code[finish..], orders_finish)) return false;
+    if (!try elf.isImportThunk(bytes, directTarget(code, address, strlen, .call) orelse return false, strlen_slot)) return false;
+
+    const grow = directTarget(code, address, grow_edge, .conditional) orelse return false;
+    const grow_body = (try elf.codeAt(bytes, grow)) orelse return false;
+    const grow_finish = orders_grow_setup.len + 5;
+    if (grow_body.len < grow_finish + orders_grow_finish.len or
+        !std.mem.startsWith(u8, grow_body, orders_grow_setup) or
+        !std.mem.startsWith(u8, grow_body[grow_finish..], orders_grow_finish) or
+        directTarget(grow_body, grow, grow_finish + orders_grow_finish.len, .jump) != address + finish) return false;
+    const mutate = directTarget(grow_body, grow, orders_grow_setup.len, .call) orelse return false;
+    if (!std.mem.startsWith(u8, (try elf.codeAt(bytes, mutate)) orelse return false, padding.ELF_CONSUMER)) return false;
+
+    const copy = directTarget(code, address, copy_branch + orders_copy_branch.len - 2, .conditional) orelse return false;
+    const copy_body = (try elf.codeAt(bytes, copy)) orelse return false;
+    const arguments = orders_copy_setup.len + 1;
+    if (copy_body.len < arguments + orders_copy_arguments.len or
+        !std.mem.startsWith(u8, copy_body, orders_copy_setup) or
+        !std.mem.startsWith(u8, copy_body[arguments..], orders_copy_arguments)) return false;
+    return elf.isImportThunk(bytes, directTarget(copy_body, copy, arguments + orders_copy_arguments.len, .call) orelse return false, memcpy_slot);
+}
+
 /// Checks for C-string consumers recognized directly by their implementation.
 pub fn usesNullTerminator(executable: []const u8, ref: padding.Reference) !bool {
     return usesNullTerminatorWithImports(executable, ref, .{});
@@ -347,7 +403,8 @@ pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Refere
             const target = step.branch_target orelse return false;
             const body = (try elf.codeAt(executable, target)) orelse return false;
             if (!from_rdx) {
-                if (try isHealthDescriptionConsumer(executable, target, body, imports)) return true;
+                if (try isHealthDescriptionConsumer(executable, target, body, imports) or
+                    try isOrdersAppend(executable, target, body, imports)) return true;
                 if (std.mem.startsWith(u8, body, assign_prefix) or isCStringAppend(body) or
                     (step.flow == .call and std.mem.startsWith(u8, body, constructor_prefix))) return true;
                 if (imports.checked_append) |slot| {
@@ -671,4 +728,36 @@ test "elf_relocation_patch: settings assignment preserves RSI across the extende
     try std.testing.expect(!try usesSettingsAssignment(&bytes, ref, imports, &.{.{ .source = 0x1100, .target = 0x1007 }}));
     @memcpy(bytes[551..554], "\x48\x89\xf0");
     try std.testing.expect(!try usesSettingsAssignment(&bytes, ref, imports, &.{}));
+}
+
+test "elf_relocation_patch: orders append follows the measured capacity and copy branches" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const rel32 = "\x00\x00\x00\x00";
+    const call = "\xe8" ++ rel32;
+    const jump = "\xe9" ++ rel32;
+    const thunk = "\xff\x25" ++ rel32;
+    const main = orders_append_setup ++ call ++ orders_capacity_setup ++ rel32 ++
+        orders_inline_storage ++ rel32 ++ orders_heap_capacity ++ rel32 ++ orders_copy_check ++
+        "\x76\x00\x84\xc0\x0f\x85" ++ rel32 ++ orders_copy_branch ++ rel32 ++ orders_finish;
+    const grow = orders_grow_setup ++ call ++ orders_grow_finish ++ jump;
+    const copy = orders_copy_setup ++ "\x00" ++ orders_copy_arguments ++ call;
+    const thunks = main.len + grow.len + copy.len;
+    var body = (main ++ grow ++ copy ++ thunk ++ thunk ++ padding.ELF_CONSUMER).*;
+    const growth_edge = orders_append_setup.len + call.len + orders_capacity_setup.len + rel32.len +
+        orders_inline_storage.len + rel32.len + orders_heap_capacity.len;
+    const finish = main.len - orders_finish.len;
+    const edits = [_]usize{ orders_append_setup.len + 1, growth_edge, finish - 4, main.len + orders_grow_setup.len + 1, main.len + grow.len - 4, thunks - 4 };
+    const targets = [_]usize{ thunks, main.len, main.len + grow.len, thunks + 2 * thunk.len, finish, thunks + thunk.len };
+    for (edits, targets) |edit, target| {
+        std.mem.writeInt(i32, body[edit..][0..4], @as(i32, @intCast(target)) - @as(i32, @intCast(edit + 4)), .little);
+    }
+
+    var bytes: [1024]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, &body, false, false);
+    const ref = padding.Reference{ .kind = .rip_relative, .source = 0x1000, .file_offset = 544, .target = 0x2000, .instruction_length = 7, .code_remaining = 20 };
+    const slot = ref.source + (564 - 544) + thunks + thunk.len;
+    const imports: CStringImports = .{ .strlen = slot, .memcpy = slot + thunk.len };
+    try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, imports));
+    bytes[564 + edits[5]] ^= 1;
+    try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, imports));
 }
