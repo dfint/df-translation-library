@@ -70,7 +70,7 @@ fn findLiterals(data: []const u8, alignment: usize, dictionary: *const Dictionar
 
 /// Patches unique, complete literals that fit, preserving the file length and using padding at verified sites.
 pub fn patch(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !Stats {
-    return (try patchImage(allocator, executable, csv, false)).stats;
+    return (try patchImage(allocator, executable, csv, false, null)).stats;
 }
 
 pub const PatchResult = struct {
@@ -80,11 +80,30 @@ pub const PatchResult = struct {
 
 /// Applies translations and returns an owned expanded executable image when strings are moved.
 pub fn patchWithRelocation(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !PatchResult {
-    return patchImage(allocator, executable, csv, true);
+    return patchImage(allocator, executable, csv, true, null);
+}
+
+pub const Timings = struct {
+    io: std.Io,
+    references: std.Io.Duration = .zero,
+    traces: std.Io.Duration = .zero,
+    intersections: std.Io.Duration = .zero,
+    planning: std.Io.Duration = .zero,
+};
+
+/// Applies relocations and optionally measures the reference and trace passes.
+pub fn patchWithRelocationTimed(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, timings: *Timings) !PatchResult {
+    timings.* = .{ .io = timings.io };
+    return patchImage(allocator, executable, csv, true, timings);
+}
+
+/// Reads a monotonic timestamp when timing has been requested.
+fn timestamp(timings: ?*const Timings) std.Io.Timestamp {
+    return if (timings) |profile| .now(profile.io, .awake) else .zero;
 }
 
 /// Plans all edits against the original image before applying them.
-fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, allow_relocation: bool) !PatchResult {
+fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, allow_relocation: bool, timings: ?*Timings) !PatchResult {
     const section = try stringSection(executable);
     const data = executable[section.offset..][0..section.size];
     var dictionary = try load_csv_dictionary.loadFromBytes(allocator, csv, .context_free);
@@ -98,7 +117,7 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
     defer plan.deinit();
     if (allow_relocation and !is_elf) plan.pe_layout = try pe.translationLayout(executable);
     const relocation_plan = if (allow_relocation and (is_elf or plan.pe_layout != null)) &plan else null;
-    const suffix_count = try planEdits(allocator, executable, section, &entries, &dictionary, relocation_plan);
+    const suffix_count = try planEdits(allocator, executable, section, &entries, &dictionary, relocation_plan, timings);
     const expanded = try plan.apply(executable);
     const destination = expanded orelse executable;
 
@@ -147,18 +166,28 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) Stat
 }
 
 /// Plans code and data edits against the original bytes before any writes.
-fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, entries: *Entries, dictionary: *const Dictionary, relocation_plan: ?*relocation.Plan) !usize {
+fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, entries: *Entries, dictionary: *const Dictionary, relocation_plan: ?*relocation.Plan, timings: ?*Timings) !usize {
     const data = executable[section.offset..][0..section.size];
     if (relocation_plan == null and !hasResizeCandidates(data, entries)) return 0;
 
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
+    var started = timestamp(timings);
     const refs = try padding_patch.collectReferences(allocator, executable, section, is_elf);
     defer allocator.free(refs);
+    if (timings) |profile| profile.references = started.durationTo(timestamp(timings));
     var index: trace_intersections.Index = .{};
     defer index.deinit(allocator);
+    started = timestamp(timings);
     try collectPaddingTraces(allocator, executable, section, is_elf, refs, &index);
+    if (timings) |profile| profile.traces = started.durationTo(timestamp(timings));
+    started = timestamp(timings);
     var shared = try collectSharedAddresses(allocator, &index);
     defer shared.deinit();
+    if (timings) |profile| profile.intersections = started.durationTo(timestamp(timings));
+    started = timestamp(timings);
+    defer if (timings) |profile| {
+        profile.planning = started.durationTo(timestamp(timings));
+    };
 
     var iterator = entries.iterator();
     while (iterator.next()) |item| {

@@ -44,6 +44,8 @@ zig build run -- patch_executable --source "path/to/Dwarf Fortress.exe" \
 
 Pass `--output path/to/copy` to write a separate copy. The copy mode requires a new output path and leaves the source untouched.
 
+Pass `--timings` to report the time spent finding references, collecting traces, identifying shared code and planning edits, in milliseconds.
+
 ## analyze_executable
 
 Inspect a PE32+ or ELF64 executable and write a JSON Lines report to standard output. Pass the exact file to inspect with `--source`. Use the original or its `.bak` to compare against the original strings in the dictionary.

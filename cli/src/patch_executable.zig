@@ -9,6 +9,7 @@ pub fn patchExecutable(
     source_path: []const u8,
     dictionary_path: []const u8,
     output_path: ?[]const u8,
+    show_timings: bool,
 ) !void {
     const cwd = std.Io.Dir.cwd();
     const in_place = output_path == null;
@@ -25,7 +26,11 @@ pub fn patchExecutable(
     } else try cwd.readFileAlloc(io, source_path, allocator, .unlimited);
     defer allocator.free(executable);
 
-    const result = try library.patch_executable.patchWithRelocation(allocator, executable, csv);
+    var timings: library.patch_executable.Timings = .{ .io = io };
+    const result = if (show_timings)
+        try library.patch_executable.patchWithRelocationTimed(allocator, executable, csv, &timings)
+    else
+        try library.patch_executable.patchWithRelocation(allocator, executable, csv);
     defer if (result.expanded_image) |image| allocator.free(image);
     const stats = result.stats;
     var output = try cwd.createFileAtomic(io, output_path orelse source_path, .{
@@ -44,5 +49,9 @@ pub fn patchExecutable(
     try stdout.interface.print(
         "Shorter translations: padded with spaces {d}, without added spaces {d}\n",
         .{ stats.shortened_with_spaces, stats.shortened_without_spaces },
+    );
+    if (show_timings) try stdout.interface.print(
+        "Patch timings (ms): references {d}, traces {d}, intersections {d}, planning {d}\n",
+        .{ timings.references.toMilliseconds(), timings.traces.toMilliseconds(), timings.intersections.toMilliseconds(), timings.planning.toMilliseconds() },
     );
 }

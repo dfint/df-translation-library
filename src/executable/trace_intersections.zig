@@ -21,6 +21,11 @@ const Span = struct {
     }
 };
 
+/// Orders an address against the beginning of an instruction range.
+fn compareSpanStart(address: u64, span: Span) std.math.Order {
+    return std.math.order(address, span.start);
+}
+
 const Event = struct {
     address: u64,
     owner: Owner,
@@ -40,6 +45,7 @@ pub const Intersection = struct {
 
 pub const Index = struct {
     spans: std.ArrayList(Span) = .empty,
+    max_span_length: u64 = 0,
 
     /// Releases the collected instruction ranges.
     pub fn deinit(self: *Index, allocator: std.mem.Allocator) void {
@@ -67,7 +73,10 @@ pub const Index = struct {
     /// After sorting with intersections, checks whether a proposed edit touches instructions traced for another string.
     pub fn touchesOtherOwner(self: *const Index, start: u64, size: u8, address: u64) bool {
         const end = start + size;
-        for (self.spans.items) |span| {
+        // Earlier instructions cannot reach the proposed edit, even at maximum length.
+        const earliest = start -| (self.max_span_length -| 1);
+        const first = std.sort.lowerBound(Span, self.spans.items, earliest, compareSpanStart);
+        for (self.spans.items[first..]) |span| {
             if (span.start >= end) break;
             if (span.end > start and span.owner.address != address) return true;
         }
@@ -78,8 +87,10 @@ pub const Index = struct {
     pub fn intersections(self: *Index, allocator: std.mem.Allocator) !Iterator {
         std.mem.sort(Span, self.spans.items, {}, Span.lessThan);
         var count: usize = 0;
+        self.max_span_length = 0;
         for (self.spans.items) |span| {
             if (count != 0 and !Span.lessThan({}, self.spans.items[count - 1], span)) continue;
+            self.max_span_length = @max(self.max_span_length, span.end - span.start);
             self.spans.items[count] = span;
             count += 1;
         }
@@ -172,4 +183,21 @@ test "trace_intersections: groups partial overlaps and deduplicates repeated pat
     try std.testing.expectEqual(@as(u64, 15), trio.end_exclusive);
     try std.testing.expectEqualSlices(Owner, &.{ first, second, third }, trio.owners);
     try std.testing.expectEqual(@as(?Intersection, null), try results.next());
+}
+
+test "trace_intersections: queries instruction ranges beginning before an edit" {
+    const allocator = std.testing.allocator;
+    var index: Index = .{};
+    defer index.deinit(allocator);
+    try index.spans.appendSlice(allocator, &.{
+        .{ .start = 100, .end = 115, .owner = .{ .address = 1, .text = "First" } },
+        .{ .start = 105, .end = 106, .owner = .{ .address = 2, .text = "Second" } },
+        .{ .start = 120, .end = 124, .owner = .{ .address = 3, .text = "Third" } },
+    });
+    var overlaps = try index.intersections(allocator);
+    defer overlaps.deinit();
+    try std.testing.expect(index.touchesOtherOwner(114, 1, 2));
+    try std.testing.expect(!index.touchesOtherOwner(114, 1, 1));
+    try std.testing.expect(!index.touchesOtherOwner(115, 5, 2));
+    try std.testing.expect(index.touchesOtherOwner(115, 6, 2));
 }

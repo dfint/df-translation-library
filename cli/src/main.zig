@@ -17,6 +17,7 @@ const Verbs = union(enum) {
         source: ?[]const u8 = null,
         dictionary: ?[]const u8 = null,
         output: ?[]const u8 = null,
+        timings: bool = false,
     },
     restore_external_files: struct {
         game: ?[]const u8 = null,
@@ -61,6 +62,7 @@ pub fn main(init: std.process.Init) !void {
                 opts.source orelse return error.MissingExecutablePath,
                 opts.dictionary orelse "dfint_dictionary.csv",
                 opts.output,
+                opts.timings,
             ),
             .restore_external_files => |opts| {
                 try library.restoreExternalFiles(io, init.gpa, opts.game orelse return error.MissingGamePath);
