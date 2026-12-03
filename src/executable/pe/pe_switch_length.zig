@@ -17,6 +17,15 @@ const NEAR_JUMP_SIZE = 5;
 const NEAR_JUMP_OPCODE = 0xe9;
 const SHORT_JUMP_OPCODE = 0xeb;
 const SHORT_JUMP_SIZE = 2;
+const MOV_R15D_IMM32_PREFIX = "\x41\xbf";
+const R15D_LOAD_SIZE = MOV_R15D_IMM32_PREFIX.len + @sizeOf(u32);
+const MOV_R8_R15 = "\x4d\x8b\xc7";
+const OBJECT_MOVE_SIZE = 3;
+const REGISTER_RCX = 2;
+const REGISTER_RDX = 3;
+const REGISTER_R8 = 9;
+const PreservedLength = struct { original: u32, object_move: [OBJECT_MOVE_SIZE]u8 };
+
 pub const SHARED_LENGTH_STUB_SIZE = decoder.RIP_LEA_SIZE + pe.R8D_LOAD_SIZE + NEAR_JUMP_SIZE;
 
 pub const Candidate = struct {
@@ -26,6 +35,7 @@ pub const Candidate = struct {
     relay: i8,
     continuation: ?u64 = null,
     shared_arm_size: u8 = 0,
+    preserved_length: ?PreservedLength = null,
     blocked: bool = false,
 
     /// Rejects bypasses of the length initialization or entries inside the rewritten arm.
@@ -37,10 +47,15 @@ pub const Candidate = struct {
         return target >= arm and target < arm + arm_size;
     }
 
+    /// Returns the executable space for this arm's independent setup.
+    pub fn sharedStubSize(self: Candidate) usize {
+        return SHARED_LENGTH_STUB_SIZE + if (self.preserved_length != null) R15D_LOAD_SIZE + OBJECT_MOVE_SIZE else 0;
+    }
+
     /// Replaces one pointer-and-jump arm with a jump to its own argument setup.
     pub fn writeSharedLengthStub(self: Candidate, bytes: []u8, target: u64, length: u32, stub: executable_layout.Section) !void {
         const continuation = self.continuation orelse return error.InvalidStringReference;
-        const code = bytes[stub.offset..][0..SHARED_LENGTH_STUB_SIZE];
+        const code = bytes[stub.offset..][0..self.sharedStubSize()];
         const lea = code[0..decoder.RIP_LEA_SIZE];
         @memcpy(lea[0..x86_constants.LEA_RDX_RIP_PREFIX.len], x86_constants.LEA_RDX_RIP_PREFIX);
         const displacement = decoder.ripLeaDisplacement(stub.address, target) orelse return error.InvalidStringReference;
@@ -48,7 +63,13 @@ pub const Candidate = struct {
         const load = code[decoder.RIP_LEA_SIZE..][0..pe.R8D_LOAD_SIZE];
         @memcpy(load[0..pe.R8D_LOAD_PREFIX.len], pe.R8D_LOAD_PREFIX);
         std.mem.writeInt(u32, load[pe.R8D_LOAD_PREFIX.len..][0..4], length, .little);
-        const jump_offset = SHARED_LENGTH_STUB_SIZE - NEAR_JUMP_SIZE;
+        if (self.preserved_length) |preserved| {
+            const cursor = decoder.RIP_LEA_SIZE + pe.R8D_LOAD_SIZE;
+            @memcpy(code[cursor..][0..MOV_R15D_IMM32_PREFIX.len], MOV_R15D_IMM32_PREFIX);
+            std.mem.writeInt(u32, code[cursor + MOV_R15D_IMM32_PREFIX.len ..][0..4], preserved.original, .little);
+            @memcpy(code[cursor + R15D_LOAD_SIZE ..][0..OBJECT_MOVE_SIZE], &preserved.object_move);
+        }
+        const jump_offset = code.len - NEAR_JUMP_SIZE;
         try writeNearJump(code[jump_offset..][0..NEAR_JUMP_SIZE], stub.address + jump_offset, continuation);
 
         const arm = bytes[self.ref.file_offset..][0..self.shared_arm_size];
@@ -104,25 +125,65 @@ pub fn recognizeFallthroughSharedLength(bytes: []const u8, ref: padding.Referenc
     return .{ .ref = ref, .init = 0, .dispatch_end = 0, .relay = 0, .continuation = continuation, .shared_arm_size = span };
 }
 
+/// Recognizes branches that preserve their original R15 value while overriding the outgoing R8 length.
+pub fn recognizeR15Length(bytes: []const u8, ref: padding.Reference, length: usize) !?Candidate {
+    const setup = decoder.RIP_LEA_SIZE + R15D_LOAD_SIZE;
+    const code = bytes[ref.file_offset..][0..ref.code_remaining];
+    if (code.len <= setup or !std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX) or
+        !std.mem.startsWith(u8, code[decoder.RIP_LEA_SIZE..], MOV_R15D_IMM32_PREFIX)) return null;
+    const original = std.mem.readInt(u32, code[decoder.RIP_LEA_SIZE + MOV_R15D_IMM32_PREFIX.len ..][0..4], .little);
+    if (original != length) return null;
+
+    var span = setup;
+    var join = ref.source + setup;
+    const next = decoder.decode(code[setup..], join) catch return null;
+    if (next.flow == .jump) {
+        join = next.branch_target orelse return null;
+        span += next.length;
+        if (join < ref.source + span) return null;
+    }
+    const tail = (try pe.codeAt(bytes, join)) orelse return null;
+    const transfer = OBJECT_MOVE_SIZE + MOV_R8_R15.len;
+    if (tail.len < transfer or !std.mem.startsWith(u8, tail[OBJECT_MOVE_SIZE..], MOV_R8_R15)) return null;
+    const object = decoder.decode(tail, join) catch return null;
+    const source_register = object.effects.source_register;
+    if (object.length != OBJECT_MOVE_SIZE or object.effects.destination_register != REGISTER_RCX or
+        object.effects.move_width != 8 or object.effects.source_size != 8 or
+        source_register == 0 or source_register == REGISTER_RDX or source_register == REGISTER_R8) return null;
+    if (!try reachesStringConsumer(bytes, tail, join, transfer)) return null;
+    return .{
+        .ref = ref,
+        .init = 0,
+        .dispatch_end = 0,
+        .relay = 0,
+        .continuation = join + transfer,
+        .shared_arm_size = @intCast(span),
+        .preserved_length = .{ .original = original, .object_move = tail[0..OBJECT_MOVE_SIZE].* },
+    };
+}
+
 /// Validates the common length load and its straight-line path to a string consumer.
 fn sharedLengthContinuation(bytes: []const u8, target: u64, length: usize) !?u64 {
     const tail = (try pe.codeAt(bytes, target)) orelse return null;
     if (tail.len < pe.R8D_LOAD_SIZE or !std.mem.startsWith(u8, tail, pe.R8D_LOAD_PREFIX) or
         std.mem.readInt(u32, tail[pe.R8D_LOAD_PREFIX.len..][0..4], .little) != length) return null;
-    const continuation = target + pe.R8D_LOAD_SIZE;
-    var cursor: usize = pe.R8D_LOAD_SIZE;
+    return if (try reachesStringConsumer(bytes, tail, target, pe.R8D_LOAD_SIZE)) target + pe.R8D_LOAD_SIZE else null;
+}
+
+/// Checks that the selected pointer and length are untouched up to the consumer.
+fn reachesStringConsumer(bytes: []const u8, tail: []const u8, target: u64, arguments_end: usize) !bool {
+    var cursor = arguments_end;
     for (0..4) |_| {
-        if (cursor >= tail.len) return null;
-        const step = decoder.decode(tail[cursor..], target + cursor) catch return null;
+        if (cursor >= tail.len) return false;
+        const step = decoder.decode(tail[cursor..], target + cursor) catch return false;
         if (step.flow == .call) {
-            const consumer = (try pe.codeAt(bytes, step.branch_target orelse return null)) orelse return null;
-            if (!padding.isPeLengthConsumer(consumer)) return null;
-            return continuation;
+            const consumer = (try pe.codeAt(bytes, step.branch_target orelse return false)) orelse return false;
+            return padding.isPeLengthConsumer(consumer);
         }
-        if (step.flow != .next or step.effects.registers_accessed & pe.LENGTH_REGISTERS != 0) return null;
+        if (step.flow != .next or step.effects.registers_accessed & pe.LENGTH_REGISTERS != 0) return false;
         cursor += step.length;
     }
-    return null;
+    return false;
 }
 
 /// Checks a bounded prelude for RBX writes, unknown calls and jumps into instruction interiors.
@@ -246,5 +307,27 @@ test "pe_switch_length: shared length arm sets its own pointer and length" {
         const jump_offset = SHARED_LENGTH_STUB_SIZE - NEAR_JUMP_SIZE;
         const exit = try decoder.decode(stub[jump_offset..], 0x3000 + jump_offset);
         try std.testing.expectEqual(candidate.continuation, exit.branch_target);
+    }
+}
+
+test "pe_switch_length: shared R15 arms keep the original temporary and set the translated length" {
+    const fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
+    const allocator = std.testing.allocator;
+    var original: [768]u8 = undefined;
+    try fixture.buildSharedR15LengthArms(&original, pe.STRING_APPEND_PREFIX);
+    const result = try patch_executable.patchWithRelocation(allocator, &original, "Hello,Hello long\nOther,Other much longer");
+    try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
+    const output = result.expanded_image.?;
+    defer allocator.free(output);
+    try std.testing.expectEqualSlices(u8, original[672..678], output[672..678]);
+    for ([_]usize{ 644, 659 }, [_]u32{ 10, 17 }) |offset, length| {
+        const entry = try decoder.decode(output[offset..], 0x1000 + offset - 640);
+        const address = entry.branch_target.?;
+        const stub = (try pe.codeAt(output, address)).?;
+        try std.testing.expectEqual(length, std.mem.readInt(u32, stub[9..13], .little));
+        try std.testing.expectEqualSlices(u8, "\x41\xbf\x05\x00\x00\x00\x48\x8b\xce", stub[13..22]);
+        const continuation = try decoder.decode(stub[22..], address + 22);
+        try std.testing.expectEqual(@as(?u64, 0x1026), continuation.branch_target);
     }
 }

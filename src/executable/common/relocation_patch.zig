@@ -262,7 +262,7 @@ pub const Plan = struct {
         if (candidate.blocked or translation.len > std.math.maxInt(u32) or std.mem.indexOfScalar(u8, translation, 0) != null or
             (needs_stub and !layout.has_code_header) or
             (!needs_stub and decoder.ripLeaDisplacement(candidate.ref.source + 3, layout.address + self.payload.items.len) == null)) return false;
-        const code_size = if (needs_stub) try std.math.add(usize, self.inline_code_size, switch_length.SHARED_LENGTH_STUB_SIZE) else self.inline_code_size;
+        const code_size = if (needs_stub) try std.math.add(usize, self.inline_code_size, candidate.sharedStubSize()) else self.inline_code_size;
         const offset = self.payload.items.len;
         try self.switch_arms.ensureUnusedCapacity(self.allocator, 1);
         const address = candidate.ref.target;
@@ -584,7 +584,7 @@ pub const Plan = struct {
                 try arm.candidate.writeSharedLengthStub(image.bytes, target, arm.length, .{
                     .address = code.address + offset,
                     .offset = code.offset + offset,
-                    .size = switch_length.SHARED_LENGTH_STUB_SIZE,
+                    .size = arm.candidate.sharedStubSize(),
                 });
             } else {
                 try arm.candidate.write(image.bytes, target, arm.length);

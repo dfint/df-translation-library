@@ -397,7 +397,8 @@ fn planSwitchArms(allocator: std.mem.Allocator, branches: *BranchIndex, executab
                 if (try switch_length.recognize(executable, ref, length)) |candidate| try candidates.append(allocator, candidate);
             }
             const shared_candidate = try switch_length.recognizeSharedLength(executable, ref, length) orelse
-                try switch_length.recognizeFallthroughSharedLength(executable, ref, length);
+                try switch_length.recognizeFallthroughSharedLength(executable, ref, length) orelse
+                try switch_length.recognizeR15Length(executable, ref, length);
             if (shared_candidate) |candidate| {
                 if (!index.touchesOtherOwner(ref.source, candidate.shared_arm_size, address)) try candidates.append(allocator, candidate);
             }
