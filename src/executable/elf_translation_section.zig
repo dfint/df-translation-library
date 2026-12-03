@@ -6,8 +6,6 @@ const Header = std.elf.Elf64.Ehdr;
 const Program = std.elf.Elf64.Phdr;
 const Section = std.elf.Elf64.Shdr;
 const page_size = 4096;
-const section_name = ".df_translations";
-const code_section_name = ".df_copy";
 
 pub const Result = struct {
     bytes: []u8,
@@ -54,7 +52,7 @@ pub fn addWithCode(allocator: std.mem.Allocator, bytes: []const u8, payload: []c
     };
     if (code) |entry| _ = try std.math.add(u64, entry.address, entry.size);
     const names_offset = if (code) |entry| try std.math.add(usize, entry.offset, entry.size) else data_end;
-    const extra_names = section_name.len + 1 + if (code != null) @as(usize, code_section_name.len + 1) else 0;
+    const extra_names = format.TRANSLATION_SECTION_NAME.len + 1 + if (code != null) @as(usize, format.COPY_CODE_SECTION_NAME.len + 1) else 0;
     const names_size = try std.math.add(usize, tables.names.len, extra_names);
     const section_offset = try alignUp(try std.math.add(usize, names_offset, names_size), @alignOf(Section));
     const total_size = try std.math.add(usize, section_offset, tables.sections.len + added_sections * @sizeOf(Section));
@@ -78,7 +76,7 @@ pub fn addWithCode(allocator: std.mem.Allocator, bytes: []const u8, payload: []c
     @memcpy(output[payload_offset..][0..payload.len], payload);
 
     @memcpy(output[names_offset..][0..tables.names.len], tables.names);
-    @memcpy(output[names_offset + tables.names.len ..][0..section_name.len], section_name);
+    @memcpy(output[names_offset + tables.names.len ..][0..format.TRANSLATION_SECTION_NAME.len], format.TRANSLATION_SECTION_NAME);
     @memcpy(output[section_offset..][0..tables.sections.len], tables.sections);
     var names_header = tables.names_header;
     names_header.offset = names_offset;
@@ -98,8 +96,8 @@ pub fn addWithCode(allocator: std.mem.Allocator, bytes: []const u8, payload: []c
     });
 
     if (code) |entry| {
-        const name_offset = tables.names.len + section_name.len + 1;
-        @memcpy(output[names_offset + name_offset ..][0..code_section_name.len], code_section_name);
+        const name_offset = tables.names.len + format.TRANSLATION_SECTION_NAME.len + 1;
+        @memcpy(output[names_offset + name_offset ..][0..format.COPY_CODE_SECTION_NAME.len], format.COPY_CODE_SECTION_NAME);
         var program = programSegment(.LOAD, entry.offset, entry.address, entry.size, page_size);
         program.flags.X = true;
         format.write(Program, output, segment_offset + tables.programs.len + @sizeOf(Program), program);
@@ -139,7 +137,8 @@ fn readTables(bytes: []const u8) !Tables {
         const entry = try format.read(Section, sections, i * @sizeOf(Section));
         if (entry.name >= names.len) return error.InvalidExecutable;
         const name = std.mem.sliceTo(names[entry.name..], 0);
-        if (std.mem.eql(u8, name, section_name) or std.mem.eql(u8, name, code_section_name)) return error.TranslationSectionExists;
+        if (std.mem.eql(u8, name, format.TRANSLATION_SECTION_NAME) or
+            std.mem.eql(u8, name, format.COPY_CODE_SECTION_NAME)) return error.TranslationSectionExists;
     }
 
     var phdr_index: ?usize = null;
@@ -226,7 +225,7 @@ test "elf_translation_section: maps the new section and relocated program header
     const section = try format.read(Section, result.bytes, updated.shoff + @as(u64, updated.shnum - 1) * @sizeOf(Section));
     try std.testing.expect(section.flags.shf.ALLOC and !section.flags.shf.WRITE and !section.flags.shf.EXECINSTR);
     try std.testing.expectEqual(result.section.address, section.addr);
-    try std.testing.expectEqualStrings(section_name, std.mem.sliceTo(result.bytes[@intCast(names.offset + section.name)..], 0));
+    try std.testing.expectEqualStrings(format.TRANSLATION_SECTION_NAME, std.mem.sliceTo(result.bytes[@intCast(names.offset + section.name)..], 0));
     try std.testing.expectEqualSlices(u8, original[@sizeOf(Header)..], result.bytes[@sizeOf(Header)..original.len]);
     try std.testing.expectError(error.TranslationSectionExists, add(allocator, result.bytes, payload));
 
@@ -245,4 +244,6 @@ test "elf_translation_section: maps the new section and relocated program header
     try std.testing.expectEqual(@as(u64, 0), code.address % page_size);
     const code_header = try format.read(Section, with_code.bytes, with_code_header.shoff + @as(u64, with_code_header.shnum - 1) * @sizeOf(Section));
     try std.testing.expect(code_header.flags.shf.ALLOC and code_header.flags.shf.EXECINSTR and !code_header.flags.shf.WRITE);
+    const code_names = try format.read(Section, with_code.bytes, with_code_header.shoff + @as(u64, with_code_header.shstrndx) * @sizeOf(Section));
+    try std.testing.expectEqualStrings(format.COPY_CODE_SECTION_NAME, std.mem.sliceTo(with_code.bytes[@intCast(code_names.offset + code_header.name)..], 0));
 }

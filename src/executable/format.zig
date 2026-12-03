@@ -3,6 +3,9 @@
 const builtin = @import("builtin");
 const std = @import("std");
 
+pub const TRANSLATION_SECTION_NAME = ".dftr";
+pub const COPY_CODE_SECTION_NAME = ".dfcp";
+
 pub const Section = struct {
     offset: usize,
     size: usize,

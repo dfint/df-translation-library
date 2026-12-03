@@ -601,7 +601,8 @@ pub fn translationLayout(bytes: []const u8) !?TranslationLayout {
     var virtual_end: u64 = optional.size_of_image;
     for (0..image.sections.len / stride) |index| {
         const entry = try format.read(coff.SectionHeader, image.sections, index * stride);
-        if (std.mem.eql(u8, &entry.name, spec.TRANSLATION_SECTION_NAME)) return null;
+        if (std.mem.eql(u8, &entry.name, spec.TRANSLATION_SECTION_NAME) or
+            std.mem.eql(u8, &entry.name, spec.COPY_CODE_SECTION_NAME)) return null;
         if (entry.size_of_raw_data != 0) {
             if (entry.pointer_to_raw_data < optional.size_of_headers) return null;
             _ = try format.region(bytes, entry.pointer_to_raw_data, entry.size_of_raw_data);

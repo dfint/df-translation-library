@@ -198,16 +198,17 @@ def main():
     """Prints a JSON survey from an original ELF, an installed copy and a report."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("original", type=Path, help="Original ELF used to generate the report")
-    parser.add_argument("patched", type=Path, help="Patched ELF with a .df_translations section")
+    parser.add_argument("patched", type=Path, help="Patched ELF with a .dftr section")
     parser.add_argument("report", type=Path, help="JSON Lines report from analyze_executable")
     args = parser.parse_args()
     original_layout = sections(args.original)
     patched_layout = sections(args.patched)
-    if ".df_translations" not in patched_layout or original_layout.get(".text") != patched_layout.get(".text"):
-        parser.error("expected matching ELF code layouts and a .df_translations section in the patched file")
+    translation = patched_layout.get(".dftr")
+    if translation is None or original_layout.get(".text") != patched_layout.get(".text"):
+        parser.error("expected matching ELF code layouts and a translation section in the patched file")
     original = args.original.read_bytes()
     installed = args.patched.read_bytes()
-    result = summarize(original, installed, original_layout, patched_layout[".df_translations"],
+    result = summarize(original, installed, original_layout, translation,
                        symbol_names(args.original, original_layout), args.report)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

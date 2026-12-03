@@ -72,7 +72,9 @@ def check_incoming_edges(original, address):
 def append_translation(image, layout, payload):
     """Extend the existing read-only translation segment and shift ELF metadata."""
     header, programs, sections, named = layout
-    translation = named[b".df_translations"]
+    translation = named.get(b".dftr")
+    if translation is None:
+        raise ValueError("missing translation section")
     address, offset, length = translation[3:6]
     insertion = offset + length
     if translation[2] != 2 or header[6] < insertion or header[5] >= insertion:
@@ -110,7 +112,7 @@ def main():
     """Write a new executable with an inline eight-byte copy in the Quit branch."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("original", type=Path)
-    parser.add_argument("patched", type=Path, help="Matching ELF already patched with .df_translations")
+    parser.add_argument("patched", type=Path, help="Matching ELF already patched with a translation section")
     parser.add_argument("dictionary", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()

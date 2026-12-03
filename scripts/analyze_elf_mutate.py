@@ -378,8 +378,9 @@ def main():
     args = parser.parse_args()
     layout = sections(args.original)
     patched_layout = sections(args.patched)
-    if ".df_translations" not in patched_layout or layout.get(".text") != patched_layout.get(".text"):
-        parser.error("expected matching .text layouts and a patched .df_translations section")
+    translation = patched_layout.get(".dftr")
+    if translation is None or layout.get(".text") != patched_layout.get(".text"):
+        parser.error("expected matching .text layouts and a translation section in the patched file")
     targets = {address for address, name in symbol_names(args.original, layout).items()
                if "basic_string<char," in name and "::_M_mutate(" in name}
     if not targets:
@@ -387,7 +388,7 @@ def main():
     original = args.original.read_bytes()
     candidates = list(collect_sites(
         original, args.patched.read_bytes(), layout[".text"],
-        patched_layout[".df_translations"], targets, args.report,
+        translation, targets, args.report,
     ))
     print(json.dumps(summarize(args.original, candidates, original, layout[".text"]), ensure_ascii=False, indent=2))
 
