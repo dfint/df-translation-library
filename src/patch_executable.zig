@@ -11,6 +11,7 @@ const relocation = @import("executable/relocation_patch.zig");
 pub const assessPeReference = relocation.assessPeReference;
 const checked_append = @import("executable/elf_checked_append.zig");
 const inline_copy = @import("executable/elf_inline_copy.zig");
+const allocated_copy = @import("executable/elf_allocated_copy.zig");
 const elf_relocation = @import("executable/elf_relocation_patch.zig");
 const trace_intersections = @import("executable/trace_intersections.zig");
 const format = @import("executable/format.zig");
@@ -127,14 +128,17 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
     const relocation_plan = if (allow_relocation and (is_elf or plan.pe_layout != null)) &plan else null;
     if (is_elf and allow_relocation) try checked_append.plan(allocator, executable, section, &dictionary, &plan);
     const suffix_count = try planEdits(allocator, executable, section, &entries, &dictionary, relocation_plan, timings);
-    if (is_elf and allow_relocation) try planInlineCopies(allocator, executable, section, &dictionary, &plan);
+    if (is_elf and allow_relocation) {
+        try planInlineCopies(allocator, executable, section, &dictionary, &plan);
+        try planAllocatedCopies(allocator, executable, section, &dictionary, &plan);
+    }
     if (plan.pe_layout != null) try planPeInlineCopies(allocator, executable, &dictionary, &plan);
     const expanded = try plan.apply(executable);
     const destination = expanded orelse executable;
 
     var stats = applyTranslations(destination, destination[section.offset..][0..section.size], &entries);
     stats.out_of_line_copies = plan.stub_count;
-    const copied = plan.inline_copies.items.len + plan.pe_inline_copies.items.len;
+    const copied = plan.inline_copies.items.len + plan.allocated_copies.items.len + plan.pe_inline_copies.items.len;
     stats.inline_copies = copied - plan.stub_count;
     stats.patched += suffix_count + copied;
     stats.relocated += suffix_count + copied;
@@ -149,6 +153,16 @@ fn planInlineCopies(allocator: std.mem.Allocator, executable: []const u8, sectio
         const original = candidate.original[0..candidate.original_len];
         const translation = (try dictionary.get(.{ .original_string = original })) orelse continue;
         _ = try plan.recordInlineCopy(candidate, translation);
+    }
+}
+
+/// Looks up short translations for verified heap-backed ELF string objects.
+fn planAllocatedCopies(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
+    const candidates = try allocated_copy.find(allocator, executable, section, dictionary);
+    defer allocator.free(candidates);
+    for (candidates) |candidate| {
+        const translation = (try dictionary.get(.{ .original_string = candidate.original })) orelse continue;
+        _ = try plan.recordAllocatedCopy(candidate, translation);
     }
 }
 
@@ -419,6 +433,7 @@ test {
     _ = relocation;
     _ = elf_relocation;
     _ = checked_append;
+    _ = allocated_copy;
 }
 
 test "patch_executable: applies both replacement types within their planned byte ranges" {

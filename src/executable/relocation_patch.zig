@@ -4,6 +4,7 @@ const std = @import("std");
 const decoder = @import("x86_decoder.zig");
 const elf = @import("elf.zig");
 const inline_copy = @import("elf_inline_copy.zig");
+const allocated_copy = @import("elf_allocated_copy.zig");
 const elf_consumer = @import("elf_relocation_patch.zig");
 const pe = @import("pe.zig");
 const pe_inline = @import("pe_inline_copy.zig");
@@ -34,12 +35,19 @@ const PeInlineCopy = struct {
     length: u32,
 };
 
+const AllocatedCopy = struct {
+    candidate: allocated_copy.Candidate,
+    payload_offset: usize,
+    length: u32,
+};
+
 pub const Plan = struct {
     allocator: std.mem.Allocator,
     payload: std.ArrayList(u8) = .empty,
     pe_layout: ?pe.TranslationLayout = null,
     replacements: std.ArrayList(Replacement) = .empty,
     inline_copies: std.ArrayList(InlineCopy) = .empty,
+    allocated_copies: std.ArrayList(AllocatedCopy) = .empty,
     pe_inline_copies: std.ArrayList(PeInlineCopy) = .empty,
     inline_code_size: usize = 0,
     stub_count: usize = 0,
@@ -51,6 +59,7 @@ pub const Plan = struct {
         self.replacements.deinit(self.allocator);
         self.payload.deinit(self.allocator);
         self.inline_copies.deinit(self.allocator);
+        self.allocated_copies.deinit(self.allocator);
         self.pe_inline_copies.deinit(self.allocator);
         self.checked_appends.deinit(self.allocator);
     }
@@ -117,6 +126,23 @@ pub const Plan = struct {
         return true;
     }
 
+    /// Records an ELF translation whose text and NUL fit in the original vector store.
+    pub fn recordAllocatedCopy(self: *Plan, candidate: allocated_copy.Candidate, translation: []const u8) !bool {
+        if (candidate.blocked or translation.len == 0 or translation.len >= allocated_copy.PAYLOAD_SIZE or
+            std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        const offset = self.payload.items.len;
+        try self.payload.ensureUnusedCapacity(self.allocator, allocated_copy.PAYLOAD_SIZE);
+        try self.allocated_copies.ensureUnusedCapacity(self.allocator, 1);
+        self.payload.appendSliceAssumeCapacity(translation);
+        self.payload.appendNTimesAssumeCapacity(0, allocated_copy.PAYLOAD_SIZE - translation.len);
+        self.allocated_copies.appendAssumeCapacity(.{
+            .candidate = candidate,
+            .payload_offset = offset,
+            .length = @intCast(translation.len),
+        });
+        return true;
+    }
+
     /// Records a PE copy whose translation fits in the original inline object.
     pub fn recordPeInlineCopy(self: *Plan, candidate: pe_inline.Candidate, translation: []const u8) !bool {
         const layout = self.pe_layout orelse return false;
@@ -179,6 +205,10 @@ pub const Plan = struct {
         for (self.pe_inline_copies.items) |copy| {
             const address = try std.math.add(u64, image.address, copy.payload_offset);
             try pe_inline.write(image.bytes, copy.candidate, address, copy.length);
+        }
+        for (self.allocated_copies.items) |copy| {
+            const address = try std.math.add(u64, image.address, copy.payload_offset);
+            try allocated_copy.write(image.bytes, copy.candidate, address, copy.length);
         }
         return image.bytes;
     }
