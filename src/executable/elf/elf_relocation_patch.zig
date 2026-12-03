@@ -169,16 +169,16 @@ test "elf_relocation_patch: recognizes C-string append independently of call dis
 }
 
 test "elf_relocation_patch: shortens C strings only when all references use the full literal" {
-    const patcher = @import("../../patch_executable.zig");
+    const patch_executable = @import("../../patch_executable.zig");
+    const elf_fixture = @import("elf_fixture.zig");
     for ([_]bool{ false, true }) |tail_jump| {
         for ([_]bool{ false, true }) |interior| {
             var bytes: [768]u8 = undefined;
-            const fixture = @import("elf_fixture.zig");
             const body = append_prefix ++ "\x12\x34\x56\x78" ++ append_after_strlen;
-            try fixture.buildCStringCandidate(&bytes, body, interior, tail_jump);
+            try elf_fixture.buildCStringCandidate(&bytes, body, interior, tail_jump);
 
             const original_code = bytes;
-            const stats = try patcher.patch(std.testing.allocator, &bytes, "Hello,Hi");
+            const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
             try std.testing.expectEqual(@as(usize, if (interior) 0 else 1), stats.shortened_without_spaces);
             try std.testing.expectEqualSlices(u8, if (interior) "Hi   \x00" else "Hi\x00\x00\x00\x00", bytes[512..518]);
             try std.testing.expectEqualSlices(u8, original_code[544..557], bytes[544..557]);
@@ -187,8 +187,9 @@ test "elf_relocation_patch: shortens C strings only when all references use the 
 }
 
 test "elf_relocation_patch: stack mutation requires matching size and terminator operands" {
+    const elf_fixture = @import("elf_fixture.zig");
     var bytes: [768]u8 = undefined;
-    try @import("elf_fixture.zig").buildStackMutation(&bytes, padding.ELF_CONSUMER);
+    try elf_fixture.buildStackMutation(&bytes, padding.ELF_CONSUMER);
     const ref: padding.Reference = .{
         .kind = .rip_relative,
         .source = 0x1012,
@@ -207,10 +208,11 @@ test "elf_relocation_patch: stack mutation requires matching size and terminator
 }
 
 test "elf_relocation_patch: shortens the literal and finalizes its stack mutation" {
-    const patcher = @import("../../patch_executable.zig");
+    const patch_executable = @import("../../patch_executable.zig");
+    const elf_fixture = @import("elf_fixture.zig");
     var bytes: [768]u8 = undefined;
-    try @import("elf_fixture.zig").buildStackMutation(&bytes, padding.ELF_CONSUMER);
-    const stats = try patcher.patch(std.testing.allocator, &bytes, "Hello,Hi");
+    try elf_fixture.buildStackMutation(&bytes, padding.ELF_CONSUMER);
+    const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
     try std.testing.expectEqual(@as(usize, 1), stats.shortened_without_spaces);
     try std.testing.expectEqualSlices(u8, "Hi\x00\x00\x00\x00", bytes[512..518]);
     try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, bytes[554..558], .little));
@@ -219,10 +221,10 @@ test "elf_relocation_patch: shortens the literal and finalizes its stack mutatio
 }
 
 test "elf_relocation_patch: compact append must call the strlen import" {
-    const fixture = @import("elf_fixture.zig");
+    const elf_fixture = @import("elf_fixture.zig");
     const body = compact_append_prefix ++ "\xe8\x00\x00\x00\x00" ++ compact_append_suffix;
     var bytes: [768]u8 = undefined;
-    try fixture.buildCStringCandidate(&bytes, body, false, false);
+    try elf_fixture.buildCStringCandidate(&bytes, body, false, false);
 
     // The wrapper's call lands after the suffix, at a synthetic PLT thunk.
     const body_offset = 564;
@@ -250,15 +252,16 @@ test "elf_relocation_patch: compact append must call the strlen import" {
 }
 
 test "elf_relocation_patch: only a confirmed C-string reference redirects a suffix" {
-    const relocation = @import("../common/relocation_patch.zig");
+    const elf_fixture = @import("elf_fixture.zig");
+    const relocation_patch = @import("../common/relocation_patch.zig");
     const allocator = std.testing.allocator;
     const body = append_prefix ++ "\x12\x34\x56\x78" ++ append_after_strlen;
     var bytes: [768]u8 = undefined;
-    try @import("elf_fixture.zig").buildCStringCandidate(&bytes, body, true, false);
+    try elf_fixture.buildCStringCandidate(&bytes, body, true, false);
 
     // Both LEAs address the same suffix, but only the first calls the C-string append.
     bytes[547] += 2;
-    var plan: relocation.Plan = .{ .allocator = allocator };
+    var plan: relocation_patch.Plan = .{ .allocator = allocator };
     defer plan.deinit();
     const index: intersections.Index = .{};
     const confirmed: padding.Reference = .{
@@ -279,8 +282,9 @@ test "elf_relocation_patch: only a confirmed C-string reference redirects a suff
 }
 
 test "elf_relocation_patch: growth through stream insertion requires the matching PLT slot" {
+    const elf_fixture = @import("elf_fixture.zig");
     var bytes: [768]u8 = undefined;
-    try @import("elf_fixture.zig").buildCStringCandidate(&bytes, "\xff\x25\x00\x00\x00\x00", false, false);
+    try elf_fixture.buildCStringCandidate(&bytes, "\xff\x25\x00\x00\x00\x00", false, false);
     const ref = padding.Reference{ .kind = .rip_relative, .source = 0x1000, .file_offset = 544, .target = 0, .instruction_length = 7, .code_remaining = 20 };
     const index = intersections.Index{};
     const slot = ref.source + (564 - 544) + 6;

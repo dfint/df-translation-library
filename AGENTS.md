@@ -50,6 +50,7 @@ This repository is a Zig library and CLI for processing Dwarf Fortress translati
 - Specific addresses and offsets may appear in analysis notes and tests for particular binaries.
 
 ## Style guide
+- Declare Zig imports at module scope. A `test` block may import modules used only by that test. Put each test import in its own local `const` declaration on a separate line.
 - Prefer Zig for implementation code whenever practical. Keep C adapters as thin as possible and limit them to interoperability. Implement in Zig any logic that can reasonably be expressed there.
 - Follow DRY (Don't Repeat Yourself): when you find duplicated functionality, such as similar functions or structures, or substantial similar code blocks, suggest consolidating it or extracting it into a suitable shared module (for example, `utils.zig`) when feasible.
 - Add documentation for every new function.

@@ -626,11 +626,12 @@ fn collectSharedAddresses(allocator: std.mem.Allocator, index: *trace_intersecti
 }
 
 test "patch_executable: patches unique literals in a moved section without changing terminators" {
+    const pe_fixture = @import("executable/pe/pe_fixture.zig");
     const originals = "Hello\x00\x00\x00Game\x00\x00\x00\x00No\x00\x00Dup\x00Dup\x00empty\x00\x00\x00prefixSuffix\x00Game\x00";
     const csv = "Hello,\x91\x92\r\nGame,Play\r\nNo,Long\r\nDup,OK\r\nempty,\r\nSuffix,Text";
     for ([_]usize{ 256, 289 }) |offset| {
         var bytes: [384]u8 = undefined;
-        @import("executable/pe/pe_fixture.zig").build(&bytes, @intCast(offset), originals);
+        pe_fixture.build(&bytes, @intCast(offset), originals);
         const before = bytes;
         const stats = try patch(std.testing.allocator, &bytes, csv);
         try std.testing.expectEqualDeep(Stats{ .patched = 2, .shortened_with_spaces = 1, .too_long = 1, .ambiguous = 1 }, stats);
@@ -643,19 +644,20 @@ test "patch_executable: patches unique literals in a moved section without chang
 }
 
 test "patch_executable: rejects a truncated string section before altering the image" {
+    const pe_fixture = @import("executable/pe/pe_fixture.zig");
     var bytes: [264]u8 = undefined;
-    @import("executable/pe/pe_fixture.zig").build(&bytes, 256, "Hello\x00");
+    pe_fixture.build(&bytes, 256, "Hello\x00");
     const before = bytes;
     try std.testing.expectError(error.InvalidExecutable, patch(std.testing.allocator, bytes[0..260], "Hello,Hi"));
     try std.testing.expectEqualSlices(u8, &before, &bytes);
 }
 
 test "patch_executable: finds an unaligned ELF literal using the section name table" {
-    const fixture = @import("executable/elf/elf_fixture.zig");
+    const elf_fixture = @import("executable/elf/elf_fixture.zig");
     const offset = 288;
     const strings = "\x00Hello\x00Game\x00";
     var bytes: [336]u8 = undefined;
-    fixture.build(&bytes, offset, strings);
+    elf_fixture.build(&bytes, offset, strings);
 
     const stats = try patch(std.testing.allocator, &bytes, "Hello,Hi");
     try std.testing.expectEqualDeep(Stats{ .patched = 1, .shortened_with_spaces = 1 }, stats);
@@ -675,8 +677,9 @@ test "patch_executable: applies both replacement types within their planned byte
 }
 
 test "patch_executable: protects every PE table target while translating an isolated pointer target" {
+    const pe_fixture = @import("executable/pe/pe_fixture.zig");
     var bytes: [768]u8 = undefined;
-    try @import("executable/pe/pe_fixture.zig").buildPointerTable(&bytes);
+    try pe_fixture.buildPointerTable(&bytes);
 
     const stats = try patch(std.testing.allocator, &bytes, "One,Uno\nTwo,Dos\nThree,Third\nFour,Cinq");
     try std.testing.expectEqualDeep(Stats{ .patched = 1, .pointer_table = 3 }, stats);

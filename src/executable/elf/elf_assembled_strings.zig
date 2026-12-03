@@ -247,8 +247,9 @@ pub fn scanCode(allocator: std.mem.Allocator, code: []const u8, code_address: u6
 }
 
 test "elf_assembled_strings: reconstructs scalar and RIP-relative SIMD buffers" {
+    const load_csv_dictionary = @import("../../load_csv_dictionary.zig");
     const allocator = std.testing.allocator;
-    var dictionary = try @import("../../load_csv_dictionary.zig").loadFromBytes(
+    var dictionary = try load_csv_dictionary.loadFromBytes(
         allocator,
         "Other skills,translation\nYou are terrified.,translation\n",
         .context_free,
@@ -269,8 +270,9 @@ test "elf_assembled_strings: reconstructs scalar and RIP-relative SIMD buffers" 
 }
 
 test "elf_assembled_strings: does not join writes across jumps or base changes" {
+    const load_csv_dictionary = @import("../../load_csv_dictionary.zig");
     const allocator = std.testing.allocator;
-    var dictionary = try @import("../../load_csv_dictionary.zig").loadFromBytes(allocator, "ABC,translation\n", .context_free);
+    var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "ABC,translation\n", .context_free);
     defer dictionary.deinit();
     var matches: std.ArrayList(Match) = .empty;
     defer matches.deinit(allocator);

@@ -254,9 +254,10 @@ fn scanRelocations(search: *ReferenceSearch, image: Image, bytes: []const u8) !v
 }
 
 test "pe: finds direct and relocated references to the start and interior of a string" {
+    const pe_fixture = @import("pe_fixture.zig");
     const allocator = std.testing.allocator;
     var bytes: [640]u8 = undefined;
-    try @import("pe_fixture.zig").buildWithReferences(&bytes);
+    try pe_fixture.buildWithReferences(&bytes);
     const refs = try findCrossReferences(allocator, &bytes, 0x2000, 5);
     defer allocator.free(refs);
     const expected = [_]CrossReference{
@@ -268,8 +269,9 @@ test "pe: finds direct and relocated references to the start and interior of a s
 }
 
 test "pe: rejects a malformed base relocation block" {
+    const pe_fixture = @import("pe_fixture.zig");
     var bytes: [640]u8 = undefined;
-    try @import("pe_fixture.zig").buildWithReferences(&bytes);
+    try pe_fixture.buildWithReferences(&bytes);
     executable_layout.writeFixture(u32, &bytes, 580, 4);
     try std.testing.expectError(error.InvalidExecutable, findCrossReferences(std.testing.allocator, &bytes, 0x2000, 5));
 }
@@ -501,25 +503,26 @@ pub fn usesNullTerminator(bytes: []const u8, source: u64, code: []const u8) !boo
 }
 
 test "pe: shortens a recognized C string only if RDX is untouched" {
-    const patcher = @import("../../patch_executable.zig");
+    const pe_fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
     const body = C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00";
     for ([_]bool{ false, true }) |uses_rdx| {
         var bytes: [768]u8 = undefined;
-        const consumer = try @import("pe_fixture.zig").buildPaddingCandidate(&bytes, body, false);
+        const consumer = try pe_fixture.buildPaddingCandidate(&bytes, body, false);
         if (uses_rdx) {
             // Replace the length move with a read through RDX and three NOPs.
             @memcpy(bytes[consumer - 11 ..][0..6], "\x8a\x02\x90\x90\x90\x90");
         }
-        const stats = try patcher.patch(std.testing.allocator, &bytes, "Hello,Hi");
+        const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
         try std.testing.expectEqual(@as(usize, if (uses_rdx) 0 else 1), stats.shortened_without_spaces);
         try std.testing.expectEqualSlices(u8, if (uses_rdx) "Hi   \x00" else "Hi\x00\x00\x00\x00", bytes[512..518]);
     }
 }
 
 test "pe: relocates strings passed to a heap wrapper only with the verified NUL scan and assignment" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
     const allocator = std.testing.allocator;
-    const patcher = @import("../../patch_executable.zig");
-    const fixture = @import("pe_fixture.zig");
     const call = "\xe8\x00\x00\x00\x00";
     const wrapper =
         HEAP_C_STRING_NULL_TEST ++ HEAP_C_STRING_NULL_JUMP ++ "\x00\x00\x00\x00" ++
@@ -537,18 +540,18 @@ test "pe: relocates strings passed to a heap wrapper only with the verified NUL 
         if (shape == .wrong_scan) body[HEAP_ASSIGN_OFFSET - 7] ^= 1;
 
         var original: [1024]u8 = undefined;
-        _ = try fixture.buildPaddingCandidate(&original, &body, false);
-        try fixture.setImageAlignments(&original);
-        const result = try patcher.patchWithRelocation(allocator, &original, "Hello,Longer text for the heap object");
+        _ = try pe_fixture.buildPaddingCandidate(&original, &body, false);
+        try pe_fixture.setImageAlignments(&original);
+        const result = try patch_executable.patchWithRelocation(allocator, &original, "Hello,Longer text for the heap object");
         defer if (result.expanded_image) |output| allocator.free(output);
         try std.testing.expectEqual(@as(usize, if (shape == .verified) 1 else 0), result.stats.relocated);
     }
 }
 
 test "pe: relocates a concatenation prefix only when the measured length reaches memcpy" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
     const allocator = std.testing.allocator;
-    const patcher = @import("../../patch_executable.zig");
-    const fixture = @import("pe_fixture.zig");
     const call = "\xe8\x00\x00\x00\x00";
     const body = C_STRING_CONCAT_SCAN ++ "\x00\x00\x00\x00" ++ C_STRING_CONCAT_ALLOCATE ++ call ++
         C_STRING_CONCAT_PREFIX_COPY ++ call ++ C_STRING_CONCAT_SUFFIX_COPY ++ call ++ C_STRING_CONCAT_RETURN;
@@ -562,15 +565,15 @@ test "pe: relocates a concatenation prefix only when the measured length reaches
         if (shape == .wrong_copy_length) consumer[CONCAT_PREFIX_OFFSET + 7] ^= 1;
 
         var original: [1152]u8 = undefined;
-        const consumer_offset = try fixture.buildPaddingCandidate(&original, &consumer, false);
-        try fixture.setImageAlignments(&original);
-        const slot = try fixture.addRuntimeImport(&original, if (shape == .wrong_import) "memmove" else "memcpy");
+        const consumer_offset = try pe_fixture.buildPaddingCandidate(&original, &consumer, false);
+        try pe_fixture.setImageAlignments(&original);
+        const slot = try pe_fixture.addRuntimeImport(&original, if (shape == .wrong_import) "memmove" else "memcpy");
         const code = (try codeAt(&original, 0x1000)).?;
         const text_file_offset = @intFromPtr(code.ptr) - @intFromPtr(&original);
         const thunk_address = 0x1000 + consumer_offset - text_file_offset + body.len;
         std.mem.writeInt(i32, original[consumer_offset + body.len + 2 ..][0..4], @intCast(slot - thunk_address - thunk.len), .little);
 
-        const result = try patcher.patchWithRelocation(allocator, &original, "Hello,A much longer prefix");
+        const result = try patch_executable.patchWithRelocation(allocator, &original, "Hello,A much longer prefix");
         defer if (result.expanded_image) |output| allocator.free(output);
         try std.testing.expectEqual(@as(usize, if (shape == .verified) 1 else 0), result.stats.relocated);
     }
@@ -692,16 +695,16 @@ pub fn addTranslationSections(allocator: std.mem.Allocator, bytes: []const u8, l
 }
 
 test "pe: relocates a long C-string translation into an aligned read-only section" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
     const allocator = std.testing.allocator;
-    const fixture = @import("pe_fixture.zig");
-    const patcher = @import("../../patch_executable.zig");
     var original: [768]u8 = undefined;
-    _ = try fixture.buildPaddingCandidate(&original, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00", false);
-    try fixture.setImageAlignments(&original);
+    _ = try pe_fixture.buildPaddingCandidate(&original, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00", false);
+    try pe_fixture.setImageAlignments(&original);
     const layout = (try translationLayout(&original)).?;
     const before = original;
     const translation = "A much longer translation";
-    const result = try patcher.patchWithRelocation(allocator, &original, "Hello," ++ translation);
+    const result = try patch_executable.patchWithRelocation(allocator, &original, "Hello," ++ translation);
     const output = result.expanded_image.?;
     defer allocator.free(output);
     try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
@@ -718,11 +721,12 @@ test "pe: relocates a long C-string translation into an aligned read-only sectio
 }
 
 test "pe: relocates C strings on independent paths to a single consumer" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
     const allocator = std.testing.allocator;
-    const patcher = @import("../../patch_executable.zig");
     var bytes: [768]u8 = undefined;
-    try @import("pe_fixture.zig").buildJoinedStringCalls(&bytes, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00");
-    const result = try patcher.patchWithRelocation(allocator, &bytes, "Hello,Hello there friend\nOther,Other longer text");
+    try pe_fixture.buildJoinedStringCalls(&bytes, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00");
+    const result = try patch_executable.patchWithRelocation(allocator, &bytes, "Hello,Hello there friend\nOther,Other longer text");
     const output = result.expanded_image.?;
     defer allocator.free(output);
     try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
@@ -731,14 +735,15 @@ test "pe: relocates C strings on independent paths to a single consumer" {
 }
 
 test "pe: stream consumer must pass the measured length to its write" {
-    const patcher = @import("../../patch_executable.zig");
+    const pe_fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
     var body: [C_STRING_STREAM_WRITE_OFFSET + C_STRING_STREAM_WRITE.len + @sizeOf(i32)]u8 = @splat(0x90);
     @memcpy(body[0..C_STRING_STREAM_PREFIX.len], C_STRING_STREAM_PREFIX);
     @memcpy(body[C_STRING_STREAM_WRITE_OFFSET..][0..C_STRING_STREAM_WRITE.len], C_STRING_STREAM_WRITE);
     for ([_]bool{ true, false }) |matches| {
         var bytes: [1024]u8 = undefined;
-        _ = try @import("pe_fixture.zig").buildPaddingCandidate(&bytes, &body, false);
-        const stats = try patcher.patch(std.testing.allocator, &bytes, "Hello,Hi");
+        _ = try pe_fixture.buildPaddingCandidate(&bytes, &body, false);
+        const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
         try std.testing.expectEqual(@as(usize, if (matches) 1 else 0), stats.shortened_without_spaces);
         body[C_STRING_STREAM_WRITE_OFFSET + 8] ^= 1;
     }

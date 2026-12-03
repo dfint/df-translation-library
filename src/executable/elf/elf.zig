@@ -168,9 +168,10 @@ fn codeBytes(bytes: []const u8, section: SectionHeader) executable_layout.Format
 }
 
 test "elf: finds references to the start and interior of a string" {
+    const elf_fixture = @import("elf_fixture.zig");
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
-    try @import("elf_fixture.zig").buildWithReferences(&bytes);
+    try elf_fixture.buildWithReferences(&bytes);
     const refs = try findCrossReferences(allocator, &bytes, 0x2000, 5);
     defer allocator.free(refs);
     try std.testing.expectEqualSlices(CrossReference, &.{
@@ -180,9 +181,10 @@ test "elf: finds references to the start and interior of a string" {
 }
 
 test "elf: reconstructs a stack string and reports its immediate fragments" {
+    const elf_fixture = @import("elf_fixture.zig");
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
-    try @import("elf_fixture.zig").buildWithReferences(&bytes);
+    try elf_fixture.buildWithReferences(&bytes);
     const matches = try findImmediateStrings(allocator, &bytes);
     defer allocator.free(matches);
     try std.testing.expectEqual(@as(usize, 1), matches.len);
@@ -218,8 +220,9 @@ pub fn redirectStringReference(bytes: []u8, reference: CrossReference, target_ad
 }
 
 test "elf: redirects one confirmed LEA and rejects an out-of-range target before writing" {
+    const elf_fixture = @import("elf_fixture.zig");
     var bytes: [768]u8 = undefined;
-    try @import("elf_fixture.zig").buildWithReferences(&bytes);
+    try elf_fixture.buildWithReferences(&bytes);
     const ref: CrossReference = .{
         .source_address = 0x1000,
         .source_file_offset = 544,

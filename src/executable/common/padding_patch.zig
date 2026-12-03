@@ -347,9 +347,10 @@ test "padding_patch: accepts only the verified length operand shape and value" {
 }
 
 test "padding_patch: discovers an operand for an arbitrary PE literal" {
+    const pe_fixture = @import("../pe/pe_fixture.zig");
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
-    const consumer_offset = try @import("../pe/pe_fixture.zig").buildPaddingCandidate(&bytes, PE_CONSUMER, false);
+    const consumer_offset = try pe_fixture.buildPaddingCandidate(&bytes, PE_CONSUMER, false);
 
     const section = try pe.stringSection(&bytes);
     const refs = try collectReferences(allocator, &bytes, section, false);
@@ -363,33 +364,33 @@ test "padding_patch: discovers an operand for an arbitrary PE literal" {
 }
 
 test "padding_patch: patch skips growth when another literal shares its length instruction" {
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
     const allocator = std.testing.allocator;
-    const patcher = @import("../../patch_executable.zig");
-    const fixture = @import("../pe/pe_fixture.zig");
     var isolated: [768]u8 = undefined;
     var shared: [768]u8 = undefined;
-    _ = try fixture.buildPaddingCandidate(&isolated, PE_CONSUMER, false);
-    _ = try fixture.buildPaddingCandidate(&shared, PE_CONSUMER, true);
+    _ = try pe_fixture.buildPaddingCandidate(&isolated, PE_CONSUMER, false);
+    _ = try pe_fixture.buildPaddingCandidate(&shared, PE_CONSUMER, true);
     const before = shared;
 
     const csv = "Hello,Hello!!";
-    const isolated_stats = try patcher.patch(allocator, &isolated, csv);
+    const isolated_stats = try patch_executable.patch(allocator, &isolated, csv);
     try std.testing.expectEqual(@as(usize, 1), isolated_stats.patched_with_padding);
-    const shared_stats = try patcher.patch(allocator, &shared, csv);
-    try std.testing.expectEqualDeep(patcher.Stats{ .too_long = 1 }, shared_stats);
+    const shared_stats = try patch_executable.patch(allocator, &shared, csv);
+    try std.testing.expectEqualDeep(patch_executable.Stats{ .too_long = 1 }, shared_stats);
     try std.testing.expectEqualSlices(u8, &before, &shared);
 }
 
 test "padding_patch: shortens a verified PE literal and preserves the fallback for shared code" {
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
     const allocator = std.testing.allocator;
-    const patcher = @import("../../patch_executable.zig");
-    const fixture = @import("../pe/pe_fixture.zig");
     for ([_]bool{ false, true }) |shared| {
         var bytes: [768]u8 = undefined;
-        _ = try fixture.buildPaddingCandidate(&bytes, PE_CONSUMER, shared);
+        _ = try pe_fixture.buildPaddingCandidate(&bytes, PE_CONSUMER, shared);
         const section = try pe.stringSection(&bytes);
-        const stats = try patcher.patch(allocator, &bytes, "Hello,Hi");
-        try std.testing.expectEqualDeep(patcher.Stats{
+        const stats = try patch_executable.patch(allocator, &bytes, "Hello,Hi");
+        try std.testing.expectEqualDeep(patch_executable.Stats{
             .patched = 1,
             .shortened_with_spaces = if (shared) 1 else 0,
             .shortened_without_spaces = if (shared) 0 else 1,
@@ -400,16 +401,16 @@ test "padding_patch: shortens a verified PE literal and preserves the fallback f
 }
 
 test "padding_patch: recognizes direct PE append before and after the pointer load" {
-    const patcher = @import("../../patch_executable.zig");
-    const fixture = @import("../pe/pe_fixture.zig");
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
     for ([_]struct { before: bool, bypass: bool }{
         .{ .before = false, .bypass = false },
         .{ .before = true, .bypass = false },
         .{ .before = true, .bypass = true },
     }) |shape| {
         var bytes: [768]u8 = undefined;
-        try fixture.buildDirectStringCall(&bytes, PE_APPEND_CONSUMER, shape.before, shape.bypass);
-        const stats = try patcher.patch(std.testing.allocator, &bytes, "Hello,Hi");
+        try pe_fixture.buildDirectStringCall(&bytes, PE_APPEND_CONSUMER, shape.before, shape.bypass);
+        const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
         try std.testing.expectEqual(@as(usize, if (shape.bypass) 0 else 1), stats.shortened_without_spaces);
         const operand: usize = if (shape.before) 648 else 661;
         try std.testing.expectEqual(@as(u32, if (shape.bypass) 5 else 2), std.mem.readInt(u32, bytes[operand..][0..4], .little));
@@ -417,11 +418,12 @@ test "padding_patch: recognizes direct PE append before and after the pointer lo
 }
 
 test "padding_patch: relocates independent PE operands before a shared call" {
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
     const allocator = std.testing.allocator;
-    const patcher = @import("../../patch_executable.zig");
     var bytes: [768]u8 = undefined;
-    try @import("../pe/pe_fixture.zig").buildJoinedStringCalls(&bytes, PE_APPEND_CONSUMER);
-    const result = try patcher.patchWithRelocation(allocator, &bytes, "Hello,Hello there friend\nOther,Other longer text");
+    try pe_fixture.buildJoinedStringCalls(&bytes, PE_APPEND_CONSUMER);
+    const result = try patch_executable.patchWithRelocation(allocator, &bytes, "Hello,Hello there friend\nOther,Other longer text");
     const output = result.expanded_image.?;
     defer allocator.free(output);
     try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
@@ -431,13 +433,13 @@ test "padding_patch: relocates independent PE operands before a shared call" {
 }
 
 test "padding_patch: tracks separated PE arguments without permitting entry between them" {
-    const patcher = @import("../../patch_executable.zig");
-    const fixture = @import("../pe/pe_fixture.zig");
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
     for ([_]bool{ false, true }) |before| {
         for ([_]bool{ false, true }) |bypass| {
             var bytes: [768]u8 = undefined;
-            const operand = try fixture.buildSeparatedLengthCall(&bytes, PE_APPEND_CONSUMER, before, bypass);
-            const stats = try patcher.patch(std.testing.allocator, &bytes, "Hello,Hi");
+            const operand = try pe_fixture.buildSeparatedLengthCall(&bytes, PE_APPEND_CONSUMER, before, bypass);
+            const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
             try std.testing.expectEqual(@as(usize, if (bypass) 0 else 1), stats.shortened_without_spaces);
             try std.testing.expectEqual(@as(u32, if (bypass) 5 else 2), std.mem.readInt(u32, bytes[operand..][0..4], .little));
         }
@@ -445,26 +447,26 @@ test "padding_patch: tracks separated PE arguments without permitting entry betw
 }
 
 test "padding_patch: follows a Win64 length temporary only when it is restored before use" {
-    const patcher = @import("../../patch_executable.zig");
-    const fixture = @import("../pe/pe_fixture.zig");
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
     for ([_]bool{ false, true }) |reads_temporary| {
         var bytes: [768]u8 = undefined;
-        const operand = try fixture.buildForwardedLengthCall(&bytes, PE_APPEND_CONSUMER, reads_temporary);
-        const stats = try patcher.patch(std.testing.allocator, &bytes, "Hello,Hi");
+        const operand = try pe_fixture.buildForwardedLengthCall(&bytes, PE_APPEND_CONSUMER, reads_temporary);
+        const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
         try std.testing.expectEqual(@as(usize, if (reads_temporary) 0 else 1), stats.shortened_without_spaces);
         try std.testing.expectEqual(@as(u32, if (reads_temporary) 5 else 2), std.mem.readInt(u32, bytes[operand..][0..4], .little));
     }
 }
 
 test "padding_patch: PE pointer choices relocate together with equal or different lengths" {
-    const patcher = @import("../../patch_executable.zig");
-    const fixture = @import("../pe/pe_fixture.zig");
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
     const allocator = std.testing.allocator;
     for ([_]bool{ false, true }) |different| {
         var bytes: [768]u8 = undefined;
-        try fixture.buildPairedLengthCall(&bytes, PE_APPEND_CONSUMER);
+        try pe_fixture.buildPairedLengthCall(&bytes, PE_APPEND_CONSUMER);
         const csv = if (different) "Hello,Hello long\nOther,Other much longer" else "Hello,Hello long\nOther,Other long";
-        const result = try patcher.patchWithRelocation(allocator, &bytes, csv);
+        const result = try patch_executable.patchWithRelocation(allocator, &bytes, csv);
         const output = result.expanded_image.?;
         defer allocator.free(output);
         try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
@@ -484,11 +486,12 @@ test "padding_patch: PE pointer choices relocate together with equal or differen
 }
 
 test "padding_patch: PE relocates a verified suffix independently of its parent" {
-    const patcher = @import("../../patch_executable.zig");
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
-    try @import("../pe/pe_fixture.zig").buildSuffixLengthCall(&bytes, PE_APPEND_CONSUMER);
-    const result = try patcher.patchWithRelocation(allocator, &bytes, "Hello,A longer suffix");
+    try pe_fixture.buildSuffixLengthCall(&bytes, PE_APPEND_CONSUMER);
+    const result = try patch_executable.patchWithRelocation(allocator, &bytes, "Hello,A longer suffix");
     const output = result.expanded_image.?;
     defer allocator.free(output);
     try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
@@ -496,18 +499,18 @@ test "padding_patch: PE relocates a verified suffix independently of its parent"
 }
 
 test "padding_patch: shortens all PE references or leaves every length unchanged" {
-    const fixture = @import("../pe/pe_fixture.zig");
-    const patcher = @import("../../patch_executable.zig");
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
     for ([_]bool{ true, false }) |verified| {
         var bytes: [768]u8 = undefined;
-        try fixture.buildJoinedStringCalls(&bytes, PE_APPEND_CONSUMER);
+        try pe_fixture.buildJoinedStringCalls(&bytes, PE_APPEND_CONSUMER);
 
         // Point both independently initialized call paths at Hello. In the fallback
         // case the second path contains a different length that cannot be verified.
         std.mem.writeInt(i32, bytes[643..647], 0xff9, .little);
         if (!verified) bytes[664] = 4;
         const section = try pe.stringSection(&bytes);
-        const stats = try patcher.patch(std.testing.allocator, &bytes, "Hello,Hi");
+        const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
 
         try std.testing.expectEqual(@as(usize, if (verified) 1 else 0), stats.shortened_without_spaces);
         try std.testing.expectEqual(@as(usize, if (verified) 0 else 1), stats.shortened_with_spaces);
@@ -518,14 +521,15 @@ test "padding_patch: shortens all PE references or leaves every length unchanged
 }
 
 test "padding_patch: independent PE entries jump to arms with their own lengths" {
-    const patcher = @import("../../patch_executable.zig");
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
     for ([_]bool{ false, true }) |bypass| {
         var bytes: [768]u8 = undefined;
-        try @import("../pe/pe_fixture.zig").buildPairedLengthCall(&bytes, PE_APPEND_CONSUMER);
+        try pe_fixture.buildPairedLengthCall(&bytes, PE_APPEND_CONSUMER);
         @memcpy(bytes[640..651], "\x90\x90\x48\x8d\x15\xf7\x0f\x00\x00\xeb\x07");
         if (bypass) @memcpy(bytes[640..642], "\xeb\x10");
         const allocator = std.testing.allocator;
-        const result = try patcher.patchWithRelocation(allocator, &bytes, "Hello,Hello long\nOther,Other much longer");
+        const result = try patch_executable.patchWithRelocation(allocator, &bytes, "Hello,Hello long\nOther,Other much longer");
         defer if (result.expanded_image) |image| allocator.free(image);
         try std.testing.expectEqual(@as(usize, if (bypass) 0 else 2), result.stats.relocated);
         if (bypass) continue;

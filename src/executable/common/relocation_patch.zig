@@ -16,6 +16,7 @@ const pe_menu = @import("../pe/pe_menu_copy.zig");
 const pe_append = @import("../pe/pe_append_copy.zig");
 const padding = @import("padding_patch.zig");
 const intersections = @import("trace_intersections.zig");
+const executable_layout = @import("executable_layout.zig");
 
 const ReferenceEdit = struct {
     reference: padding.Reference,
@@ -337,7 +338,7 @@ pub const Plan = struct {
     /// Creates the format-specific section and applies the confirmed edits.
     pub fn apply(self: Plan, bytes: []const u8) !?[]u8 {
         if (self.payload.items.len == 0) return null;
-        const image: struct { bytes: []u8, address: u64, code: ?@import("executable_layout.zig").Section = null } = if (self.pe_layout) |layout| image: {
+        const image: struct { bytes: []u8, address: u64, code: ?executable_layout.Section = null } = if (self.pe_layout) |layout| image: {
             const result = try pe.addTranslationSections(self.allocator, bytes, layout, self.payload.items, self.inline_code_size);
             break :image .{ .bytes = result.bytes, .address = layout.address, .code = result.code };
         } else image: {
@@ -463,12 +464,12 @@ fn assessPeTarget(executable: []const u8, ref: padding.Reference, index: *const 
 }
 
 test "relocation_patch: maps a translation and rewrites a validated reference" {
+    const elf_fixture = @import("../elf/elf_fixture.zig");
     const allocator = std.testing.allocator;
-    const executable_layout = @import("executable_layout.zig");
     const Header = std.elf.Elf64.Ehdr;
     const Program = std.elf.Elf64.Phdr;
     var original: [768]u8 = undefined;
-    try @import("../elf/elf_fixture.zig").buildWithReferences(&original);
+    try elf_fixture.buildWithReferences(&original);
     var header = try executable_layout.read(Header, &original, 0);
     header.ehsize = @sizeOf(Header);
     header.phoff = 320;

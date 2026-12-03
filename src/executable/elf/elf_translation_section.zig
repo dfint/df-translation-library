@@ -189,9 +189,10 @@ fn alignUp(value: anytype, alignment: @TypeOf(value)) !@TypeOf(value) {
 }
 
 test "elf_translation_section: maps the new section and relocated program headers read-only" {
+    const elf_fixture = @import("elf_fixture.zig");
     const allocator = std.testing.allocator;
     var original: [640]u8 = undefined;
-    @import("elf_fixture.zig").build(&original, 288, "Original\x00");
+    elf_fixture.build(&original, 288, "Original\x00");
     var header = try executable_layout.read(Header, &original, 0);
     header.ehsize = @sizeOf(Header);
     header.phoff = 384;
