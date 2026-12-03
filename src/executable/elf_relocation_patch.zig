@@ -11,7 +11,7 @@ const MUTATION_PREFIX_SIZE = 18;
 const MUTATION_SUFFIX_SIZE = 39;
 
 /// Finds the length fields for a recognized ELF consumer and checks shared code.
-pub fn relocationLengths(executable: []const u8, ref: padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, new_length: usize, allow_mutation: bool) !?padding.RelocationLengths {
+pub fn relocationLengths(executable: []const u8, ref: padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, new_length: usize, allow_mutation: bool, ostream_slot: ?u64) !?padding.RelocationLengths {
     const length = try padding.elfLengthOperand(executable, ref, old_length) orelse
         try padding.elfReplaceLengthOperand(executable, ref, old_length);
     if (length) |operand| {
@@ -21,7 +21,7 @@ pub fn relocationLengths(executable: []const u8, ref: padding.Reference, index: 
     if (allow_mutation) {
         if (try mutationLengths(executable, ref, index, owner, old_length, new_length)) |lengths| return lengths;
     }
-    return if (try usesNullTerminator(executable, ref)) .{} else null;
+    return if (try usesNullTerminatorWithImports(executable, ref, .{ .ostream_insert = ostream_slot })) .{} else null;
 }
 
 /// Finds the allocation, size and terminator edits for one verified stack mutation.
@@ -267,4 +267,14 @@ test "elf_relocation_patch: only a confirmed C-string reference redirects a suff
     try std.testing.expect(try plan.recordShortElfReferences(&bytes, &refs, &index, 0, 3, "lo", .{}));
     try std.testing.expectEqual(@as(usize, 1), plan.replacements.items[0].edits.len);
     try std.testing.expectEqualSlices(u8, "lo\x00", plan.payload.items);
+}
+
+test "elf_relocation_patch: growth through stream insertion requires the matching PLT slot" {
+    var bytes: [768]u8 = undefined;
+    try @import("elf_fixture.zig").buildCStringCandidate(&bytes, "\xff\x25\x00\x00\x00\x00", false, false);
+    const ref = padding.Reference{ .kind = .rip_relative, .source = 0x1000, .file_offset = 544, .target = 0, .instruction_length = 7, .code_remaining = 20 };
+    const index = intersections.Index{};
+    const slot = ref.source + (564 - 544) + 6;
+    try std.testing.expect(try relocationLengths(&bytes, ref, &index, 0, 5, 10, false, slot) != null);
+    try std.testing.expect(try relocationLengths(&bytes, ref, &index, 0, 5, 10, false, slot + 8) == null);
 }

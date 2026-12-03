@@ -71,6 +71,7 @@ const PePairStub = struct {
 pub const Plan = struct {
     allocator: std.mem.Allocator,
     payload: std.ArrayList(u8) = .empty,
+    elf_ostream_slot: ?u64 = null,
     pe_layout: ?pe.TranslationLayout = null,
     replacements: std.ArrayList(Replacement) = .empty,
     inline_copies: std.ArrayList(InlineCopy) = .empty,
@@ -157,7 +158,7 @@ pub const Plan = struct {
             return if (new_length <= limit and std.mem.startsWith(u8, code, "\x48\x8d\x35")) .{} else null;
         if (short_imports) |imports|
             return if (try elf_consumer.usesNullTerminatorWithImports(executable, ref, imports)) .{} else null;
-        return elf_consumer.relocationLengths(executable, ref, index, owner, old_length, new_length, unique and owner == address);
+        return elf_consumer.relocationLengths(executable, ref, index, owner, old_length, new_length, unique and owner == address, self.elf_ostream_slot);
     }
 
     /// Stages the two selected literals and their common length as one operation.
