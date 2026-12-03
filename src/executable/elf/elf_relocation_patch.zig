@@ -486,7 +486,8 @@ pub fn usesWideCStringAssign(bytes: []const u8, ref: padding.Reference, imports:
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) return false;
     var offset: usize = decoder.RIP_LEA_SIZE;
-    for (0..12) |_| {
+    // Some callers initialize a group of widget fields before assigning the title.
+    for (0..40) |_| {
         if (offset >= code.len) return false;
         const address = ref.source + offset;
         const step = decoder.decode(code[offset..], address) catch return false;
@@ -931,12 +932,18 @@ test "elf_relocation_patch: wide C-string assignment checks its imports and grow
     }
 
     var bytes: [1024]u8 = undefined;
-    try elf_fixture.buildCStringCandidate(&bytes, &body, false, false);
-    const ref = padding.Reference{ .kind = .rip_relative, .source = 0x1000, .file_offset = 544, .target = 0x2000, .instruction_length = 7, .code_remaining = 20 };
-    const slot = 0x1014 + thunks + thunk.len;
+    const padding_bytes = "\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90" ++ "\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90";
+    const setup = padding_bytes ++ call;
+    try elf_fixture.buildCStringCandidate(&bytes, setup ++ body, false, false);
+    const stub_offset = 564;
+    const original_call = 551;
+    const setup_call = stub_offset + setup.len - call.len;
+    @memset(bytes[original_call..stub_offset], 0x90);
+    const ref = padding.Reference{ .kind = .rip_relative, .source = 0x1000, .file_offset = 544, .target = 0x2000, .instruction_length = 7, .code_remaining = setup_call + call.len - 544 };
+    const slot = 0x1014 + setup.len + thunks + thunk.len;
     const imports: CStringImports = .{ .strlen = slot, .memcpy = slot + thunk.len };
     try std.testing.expect(try usesWideCStringAssign(&bytes, ref, imports, &.{}));
     try std.testing.expect(!try usesWideCStringAssign(&bytes, ref, imports, &.{.{ .source = 0x1100, .target = 0x1007 }}));
-    bytes[564 + edits[3]] ^= 1;
+    bytes[stub_offset + setup.len + edits[3]] ^= 1;
     try std.testing.expect(!try usesWideCStringAssign(&bytes, ref, imports, &.{}));
 }
