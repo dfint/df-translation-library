@@ -90,13 +90,14 @@ pub fn find(allocator: std.mem.Allocator, executable: []const u8, strings: execu
         const candidate = (try matchGuard(executable, window[position..ENCODING_WINDOW], guard, slow, original.len)) orelse continue;
         // RIP-relative fragment loads own traces from the fast copy into finalization.
         // Check the guard and slow call here, and use direct entries to protect the shared tail.
-        if (index.touchesOtherOwner(guard, @intCast(candidate.copy_offset), ref.target) or
+        if (index.touchesOtherOwner(guard, @intCast(candidate.assembly_offset), ref.target) or
             index.touchesOtherOwner(slow, @intCast(exit_offset + exit.length), ref.target)) continue;
         const fast = window[position + candidate.copy_offset .. ENCODING_WINDOW];
+        const assembly = window[position + candidate.assembly_offset .. ENCODING_WINDOW];
         if (!validFastInstructions(fast, guard + candidate.copy_offset, original.len)) continue;
         var matches: std.ArrayList(assembled.Match) = .empty;
         defer matches.deinit(allocator);
-        try assembled.scanCode(allocator, fast, guard + candidate.copy_offset, executable[strings.offset..][0..strings.size], strings.address, dictionary, &matches);
+        try assembled.scanCode(allocator, assembly, guard + candidate.assembly_offset, executable[strings.offset..][0..strings.size], strings.address, dictionary, &matches);
         for (matches.items) |match| {
             if (match.base_register_slot != 1 or match.displacement != 0 or !std.mem.eql(u8, match.text, original)) continue;
             return .{
@@ -116,7 +117,7 @@ pub fn find(allocator: std.mem.Allocator, executable: []const u8, strings: execu
     return null;
 }
 
-const Guard = struct { copy_offset: usize, sso_exit: u64 };
+const Guard = struct { assembly_offset: usize, copy_offset: usize, sso_exit: u64 };
 const LOAD_SSO_CAPACITY = "\xba\x0f\x00\x00\x00";
 
 /// Verifies the heap/SSO capacity join and the branch to the matching slow block.
@@ -137,10 +138,55 @@ fn matchGuard(executable: []const u8, code: []const u8, address: u64, slow: u64,
     if (branch[0] != 0x77 and !std.mem.startsWith(u8, branch, x86_constants.JA_REL32_PREFIX)) return null;
     const instruction = decoder.decode(branch, address + BRANCH_OFFSET) catch return null;
     if (instruction.branch_target != slow) return null;
-    const fallthrough = branch[instruction.length..];
-    if (!std.mem.startsWith(u8, fallthrough, FAST_DESTINATION) or fallthrough.len < FAST_DESTINATION.len + JUMP_SIZE)
-        return null;
-    return .{ .copy_offset = BRANCH_OFFSET + instruction.length + FAST_DESTINATION.len, .sso_exit = sso_exit };
+    const fallthrough_offset = BRANCH_OFFSET + instruction.length;
+    const fallthrough = code[fallthrough_offset..];
+    const destination_offset = fastDestinationOffset(fallthrough) orelse return null;
+    return .{
+        .assembly_offset = fallthrough_offset + (if (destination_offset == 0) FAST_DESTINATION.len else 0),
+        .copy_offset = fallthrough_offset + destination_offset + FAST_DESTINATION.len,
+        .sso_exit = sso_exit,
+    };
+}
+
+const MOV_RCX_IMM64_PREFIX = "\x48\xb9";
+const MOVDQA_XMM0_RIP_PREFIX = "\x66\x0f\x6f\x05";
+
+/// Allows the compiler to load a literal fragment before computing the destination.
+fn fastDestinationOffset(code: []const u8) ?usize {
+    const offset: usize = if (std.mem.startsWith(u8, code, MOV_RCX_IMM64_PREFIX))
+        MOV_RCX_IMM64_PREFIX.len + @sizeOf(u64)
+    else if (std.mem.startsWith(u8, code, MOVDQA_XMM0_RIP_PREFIX))
+        MOVDQA_XMM0_RIP_PREFIX.len + @sizeOf(i32)
+    else
+        0;
+    if (code.len < offset + FAST_DESTINATION.len + JUMP_SIZE or
+        !std.mem.startsWith(u8, code[offset..], FAST_DESTINATION)) return null;
+    return offset;
+}
+
+test "elf_branch_mutation: accepts a fragment load before the destination add" {
+    const tail = FAST_DESTINATION ++ "\x48\x89\x08\x90\x90";
+    try std.testing.expectEqual(@as(?usize, 0), fastDestinationOffset(tail));
+    try std.testing.expectEqual(@as(?usize, 10), fastDestinationOffset(MOV_RCX_IMM64_PREFIX ++ "fragment" ++ tail));
+    try std.testing.expectEqual(@as(?usize, 8), fastDestinationOffset(MOVDQA_XMM0_RIP_PREFIX ++ "\x00\x00\x00\x00" ++ tail));
+    try std.testing.expect(fastDestinationOffset(MOV_RCX_IMM64_PREFIX ++ "fragment") == null);
+}
+
+const FAST_COPY_PADDING = [_][]const u8{
+    "\x90",
+    "\x66\x90",
+    "\x0f\x1f\x00",
+    "\x0f\x1f\x40\x00",
+    "\x0f\x1f\x44\x00\x00",
+    "\x66\x0f\x1f\x44\x00\x00",
+};
+
+/// Checks a complete alignment NOP at a decoded instruction boundary.
+fn isFastCopyPadding(code: []const u8) bool {
+    for (FAST_COPY_PADDING) |nop| {
+        if (std.mem.eql(u8, code, nop)) return true;
+    }
+    return false;
 }
 
 /// Limits discarded instructions to data movement into the copy buffer or volatile registers.
@@ -148,6 +194,10 @@ fn validFastInstructions(code: []const u8, address: u64, length: usize) bool {
     var cursor: usize = 0;
     while (cursor < code.len) {
         const instruction = decoder.decode(code[cursor..], address + cursor) catch return false;
+        if (isFastCopyPadding(code[cursor..][0..instruction.length])) {
+            cursor += instruction.length;
+            continue;
+        }
         const effects = instruction.effects;
         if (instruction.flow != .next or effects.registers_written & ~VOLATILE_GPR_MASK != 0) return false;
         if (effects.writes_memory) {
@@ -202,6 +252,8 @@ test "elf_branch_mutation: checks incoming edges to both copy paths" {
 test "elf_branch_mutation: fast copy rejects modifications outside the destination" {
     const store = "\xc7\x40\x10tail";
     try std.testing.expect(validFastInstructions(store, 0, 20));
+    try std.testing.expect(validFastInstructions(store ++ "\x0f\x1f\x44\x00\x00", 0, 20));
+    try std.testing.expect(!validFastInstructions(store ++ "\x48\x87\xc8", 0, 20));
     try std.testing.expect(!validFastInstructions(store, 0, 19));
     try std.testing.expect(!validFastInstructions("\x48\x89\xd0" ++ store, 0, 20));
     try std.testing.expect(!validFastInstructions("\xb8\x00\x00\x00\x00" ++ store, 0, 20));
