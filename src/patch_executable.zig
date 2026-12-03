@@ -291,10 +291,14 @@ fn planEdits(allocator: std.mem.Allocator, branches: *BranchIndex, executable: [
     };
 
     const imports = try findCStringImports(executable);
-    if (relocation_plan) |plan| plan.elf_relocation_imports = .{
-        .strlen = imports.strlen,
-        .ostream_insert = imports.ostream_insert,
-    };
+    if (relocation_plan) |plan| {
+        if (is_elf) plan.elf_branches = branches.branches.?;
+        plan.elf_relocation_imports = .{
+            .strlen = imports.strlen,
+            .ostream_insert = imports.ostream_insert,
+            .counted_ostream_insert = imports.counted_ostream_insert,
+        };
+    }
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
         const entry = item.value_ptr;

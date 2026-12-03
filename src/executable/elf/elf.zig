@@ -69,6 +69,7 @@ pub const CrossReference = struct {
     instruction_length: u8,
     target_address: u64,
     offset_in_string: u64,
+    previous_instruction_length: u8 = 0,
 };
 
 /// Finds RIP-relative candidates into a file-backed ELF string range.
@@ -90,13 +91,18 @@ pub fn findCrossReferencesAndBranches(allocator: std.mem.Allocator, bytes: []con
         if (!isCode(entry)) continue;
         const code = try codeBytes(bytes, entry);
         var offset: usize = 0;
+        var previous_length: u8 = 0;
         while (offset < code.len) {
             const address = entry.addr + offset;
             const instruction = decoder.scanAddresses(code[offset..], address) catch {
+                previous_length = 0;
                 offset += 1;
                 continue;
             };
-            defer offset += instruction.length;
+            defer {
+                previous_length = instruction.length;
+                offset += instruction.length;
+            }
             if (branches) |edges| {
                 if (instruction.branch_target) |target| try edges.append(allocator, .{ .source = address, .target = target });
             }
@@ -107,6 +113,7 @@ pub fn findCrossReferencesAndBranches(allocator: std.mem.Allocator, bytes: []con
                 .source_file_offset = @as(usize, @intCast(entry.offset)) + offset,
                 .code_bytes_remaining = code.len - offset,
                 .instruction_length = instruction.length,
+                .previous_instruction_length = previous_length,
                 .target_address = target,
                 .offset_in_string = target - string_address,
             });
@@ -176,7 +183,7 @@ test "elf: finds references to the start and interior of a string" {
     defer allocator.free(refs);
     try std.testing.expectEqualSlices(CrossReference, &.{
         .{ .source_address = 0x1000, .source_file_offset = 544, .code_bytes_remaining = 154, .instruction_length = 7, .target_address = 0x2000, .offset_in_string = 0 },
-        .{ .source_address = 0x1007, .source_file_offset = 551, .code_bytes_remaining = 147, .instruction_length = 7, .target_address = 0x2003, .offset_in_string = 3 },
+        .{ .source_address = 0x1007, .source_file_offset = 551, .code_bytes_remaining = 147, .instruction_length = 7, .target_address = 0x2003, .offset_in_string = 3, .previous_instruction_length = 7 },
     }, refs);
 }
 

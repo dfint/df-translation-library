@@ -15,6 +15,7 @@ const pe_pair = @import("../pe/pe_paired_length.zig");
 const pe_menu = @import("../pe/pe_menu_copy.zig");
 const pe_append = @import("../pe/pe_append_copy.zig");
 const padding = @import("padding_patch.zig");
+const branch_index = @import("branch_index.zig");
 const intersections = @import("trace_intersections.zig");
 const executable_layout = @import("executable_layout.zig");
 
@@ -74,6 +75,7 @@ const PePairStub = struct {
 pub const Plan = struct {
     allocator: std.mem.Allocator,
     payload: std.ArrayList(u8) = .empty,
+    elf_branches: []const branch_index.DirectBranch = &.{},
     elf_relocation_imports: elf_consumer.CStringImports = .{},
     pe_layout: ?pe.TranslationLayout = null,
     replacements: std.ArrayList(Replacement) = .empty,
@@ -177,6 +179,12 @@ pub const Plan = struct {
         }
         if (self.checked_appends.get(ref.source)) |limit|
             return if (new_length <= limit and std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) .{} else null;
+        if (self.elf_relocation_imports.counted_ostream_insert) |slot| {
+            if (try elf_consumer.ostreamLengthOperand(executable, ref, old_length, slot, self.elf_branches)) |operand| {
+                if (index.touchesOtherOwner(operand.address, 4, owner)) return null;
+                return .{ .argument = operand.file_offset };
+            }
+        }
         if (cstring_imports) |imports|
             return if (try elf_consumer.usesNullTerminatorWithImports(executable, ref, imports)) .{} else null;
         return elf_consumer.relocationLengths(executable, ref, index, owner, old_length, new_length, unique and owner == address, self.elf_relocation_imports);

@@ -19,6 +19,7 @@ pub const Reference = struct {
     code_remaining: usize,
     pointer_table: bool = false,
     preceding_r8d_distance: u8 = 0,
+    previous_instruction_length: u8 = 0,
     next_entry_distance: u8 = std.math.maxInt(u8),
 
     /// Orders references by target, then by file position for repeatable output.
@@ -42,6 +43,7 @@ pub fn collectReferencesAndBranches(allocator: std.mem.Allocator, executable: []
         for (found) |ref| try refs.append(allocator, .{
             .kind = .rip_relative,
             .source = ref.source_address,
+            .previous_instruction_length = ref.previous_instruction_length,
             .file_offset = ref.source_file_offset,
             .target = ref.target_address,
             .instruction_length = ref.instruction_length,

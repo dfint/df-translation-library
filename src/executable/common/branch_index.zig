@@ -32,6 +32,12 @@ pub const DirectBranch = struct {
     }
 };
 
+/// Checks for a direct entry after the first byte and before the end of a straight-line region.
+pub fn hasInteriorEntry(branches: []const DirectBranch, start: u64, end: u64) bool {
+    const first = std.sort.upperBound(DirectBranch, branches, start, DirectBranch.targetOrder);
+    return first < branches.len and branches[first].target < end;
+}
+
 pub const BranchIndex = struct {
     branches: ?[]DirectBranch = null,
     collect: *const fn (std.mem.Allocator, []const u8, *std.ArrayList(DirectBranch)) anyerror!void,

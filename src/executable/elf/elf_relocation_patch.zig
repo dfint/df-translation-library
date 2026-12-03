@@ -5,6 +5,7 @@ const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
 const elf = @import("elf.zig");
 const padding = @import("../common/padding_patch.zig");
+const branch_index = @import("../common/branch_index.zig");
 const intersections = @import("../common/trace_intersections.zig");
 
 const LEA_RDI_RSP_DISP32_PREFIX = "\x48\x8d\xbc\x24";
@@ -82,15 +83,65 @@ fn isCStringAppend(body: []const u8) bool {
         std.mem.startsWith(u8, body[after_call..], append_after_strlen);
 }
 
-pub const CStringImports = struct { strlen: ?u64 = null, ostream_insert: ?u64 = null, checked_append: ?u64 = null };
+pub const CStringImports = struct {
+    strlen: ?u64 = null,
+    ostream_insert: ?u64 = null,
+    checked_append: ?u64 = null,
+    counted_ostream_insert: ?u64 = null,
+};
 
 /// Resolves the C-string consumers used by the executable's PLT.
 pub fn findCStringImports(executable: []const u8) !CStringImports {
     return .{
         .strlen = try elf.findImportSlot(executable, "strlen"),
         .checked_append = try elf.findImportSlot(executable, "__strcat_chk"),
+        .counted_ostream_insert = try elf.findImportSlot(executable, "_ZSt16__ostream_insertIcSt11char_traitsIcEERSt13basic_ostreamIT_T0_ES6_PKS3_l"),
         .ostream_insert = try elf.findImportSlot(executable, "_ZStlsISt11char_traitsIcEERSt13basic_ostreamIcT_ES5_PKc"),
     };
+}
+
+const MOV_EDX_IMM32_SIZE = 1 + @sizeOf(u32);
+const STREAM_TEXT_AND_LENGTH_REGISTERS: u16 = (1 << 6) | (1 << 2);
+
+/// Finds a byte count that reaches the imported stream writer with the literal in RSI.
+pub fn ostreamLengthOperand(bytes: []const u8, ref: padding.Reference, old_length: usize, slot: u64, branches: []const branch_index.DirectBranch) !?padding.Edit {
+    const code = bytes[ref.file_offset..][0..ref.code_remaining];
+    if (!std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) return null;
+
+    var start = ref.source;
+    var length: ?padding.Edit = null;
+    if (ref.previous_instruction_length == MOV_EDX_IMM32_SIZE and ref.file_offset >= MOV_EDX_IMM32_SIZE and ref.source >= MOV_EDX_IMM32_SIZE) {
+        const previous = ref.file_offset - MOV_EDX_IMM32_SIZE;
+        if (matchesStreamLength(bytes[previous..ref.file_offset], old_length)) {
+            start -= MOV_EDX_IMM32_SIZE;
+            length = .{ .file_offset = previous + 1, .address = start + 1 };
+        }
+    }
+
+    var offset: usize = decoder.RIP_LEA_SIZE;
+    for (0..12) |_| {
+        if (offset >= code.len) return null;
+        const address = ref.source + offset;
+        const step = decoder.decode(code[offset..], address) catch return null;
+        if (step.flow == .call or step.flow == .jump) {
+            const operand = length orelse return null;
+            const target = step.branch_target orelse return null;
+            if (branch_index.hasInteriorEntry(branches, start, address + step.length) or
+                !try elf.isImportThunk(bytes, target, slot)) return null;
+            return operand;
+        }
+        if (step.flow != .next) return null;
+        if (length == null and step.length == MOV_EDX_IMM32_SIZE and matchesStreamLength(code[offset..][0..step.length], old_length)) {
+            length = .{ .file_offset = ref.file_offset + offset + 1, .address = address + 1 };
+        } else if (step.effects.registers_accessed & STREAM_TEXT_AND_LENGTH_REGISTERS != 0) return null;
+        offset += step.length;
+    }
+    return null;
+}
+
+/// Matches a zero-extending load of the original byte count into RDX.
+fn matchesStreamLength(code: []const u8, old_length: usize) bool {
+    return code[0] == x86_constants.MOV_EDX_IMM32_OPCODE and std.mem.readInt(u32, code[1..5], .little) == old_length;
 }
 
 const compact_append_prefix = "\x41\x54\x49\x89\xf4\x55\x53\x48\x89\xfb\x48\x89\xf7";
@@ -351,4 +402,45 @@ test "elf_relocation_patch: separates a longer full translation from an interior
     const translated = try decoder.decode(output[544..], 0x1000);
     try std.testing.expect(translated.rip_relative_address.? >= 0x4000);
     try std.testing.expect(std.mem.indexOf(u8, output, "Longer greeting\x00") != null);
+}
+
+test "elf_relocation_patch: counted stream output requires both arguments to reach the import" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const original_length = 5;
+    const length_load = "\xba\x05\x00\x00\x00";
+    const stream_setup = "\x48\x89\xc7";
+    const thunk = "\xff\x25\x00\x00\x00\x00";
+    var bytes: [768]u8 = undefined;
+
+    for ([_]bool{ false, true }) |length_first| {
+        try elf_fixture.buildCStringCandidate(&bytes, thunk, false, false);
+        const lea = bytes[544..551].*;
+        const call = bytes[551..556].*;
+        const pointer_offset: usize = if (length_first) 549 else 544;
+        const length_offset: usize = if (length_first) 544 else 551;
+        @memcpy(bytes[pointer_offset..][0..lea.len], &lea);
+        @memcpy(bytes[length_offset..][0..length_load.len], length_load);
+        @memcpy(bytes[556..][0..stream_setup.len], stream_setup);
+        @memcpy(bytes[559..564], &call);
+        std.mem.writeInt(i32, bytes[560..564], 0, .little);
+
+        const address = 0x1000 + pointer_offset - 544;
+        const ref = padding.Reference{
+            .kind = .rip_relative,
+            .source = address,
+            .file_offset = pointer_offset,
+            .target = 0,
+            .instruction_length = lea.len,
+            .code_remaining = 570 - pointer_offset,
+            .previous_instruction_length = if (length_first) length_load.len else 0,
+        };
+        const slot = 0x1000 + 570 - 544;
+        const operand = (try ostreamLengthOperand(&bytes, ref, original_length, slot, &.{})).?;
+        try std.testing.expectEqual(length_offset + 1, operand.file_offset);
+        try std.testing.expectEqual(0x1000 + length_offset - 544 + 1, operand.address);
+        try std.testing.expect(try ostreamLengthOperand(&bytes, ref, original_length + 1, slot, &.{}) == null);
+        try std.testing.expect(try ostreamLengthOperand(&bytes, ref, original_length, slot + 8, &.{}) == null);
+        const bypass = 0x1000 + @max(pointer_offset, length_offset) - 544;
+        try std.testing.expect(try ostreamLengthOperand(&bytes, ref, original_length, slot, &.{.{ .source = 0x1100, .target = bypass }}) == null);
+    }
 }
