@@ -288,6 +288,22 @@ const C_STRING_STREAM_WRITE_OFFSET = 0x10d;
 // R8 and RDX receive that length and pointer before the stream-buffer write.
 const C_STRING_STREAM_WRITE = "\x48\x8b\x06\x48\x63\x48\x04\x4d\x8b\xc6\x49\x8b\xd7\x48\x8b\x4c\x31\x48\xff\x15";
 
+// A nullable string is copied into a heap-allocated, initially empty MSVC string object.
+const HEAP_C_STRING_NULL_TEST = "\x48\x85\xd2";
+const HEAP_C_STRING_NULL_JUMP = "\x0f\x84";
+const HEAP_C_STRING_SETUP = "\x48\x89\x5c\x24\x18\x56\x48\x83\xec\x20\x48\x8b\xf1\x48\x89\x7c\x24\x30\xb9\x20\x00\x00\x00\x48\x8b\xda";
+const HEAP_C_STRING_SCAN = "\x0f\x57\xc0\x48\x89\x44\x24\x38\x48\x8b\xf8\x49\xc7\xc0\xff\xff\xff\xff\x0f\x11\x00\x48\xc7\x40\x10\x00\x00\x00\x00\x48\xc7\x40\x18\x0f\x00\x00\x00\xc6\x00\x00\x49\xff\xc0\x42\x80\x3c\x03\x00\x75\xf6\x48\x8b\xd3\x48\x8b\xcf";
+const HEAP_C_STRING_ALLOCATOR = "\x40\x53\x48\x83\xec\x20\x48\x8b\xd9\xeb\x0f\x48\x8b\xcb\xe8";
+const DIRECT_CALL_SIZE = 5;
+const HEAP_NULL_JUMP_OFFSET = HEAP_C_STRING_NULL_TEST.len;
+const HEAP_SETUP_OFFSET = HEAP_NULL_JUMP_OFFSET + HEAP_C_STRING_NULL_JUMP.len + @sizeOf(i32);
+const HEAP_ALLOCATE_OFFSET = HEAP_SETUP_OFFSET + HEAP_C_STRING_SETUP.len;
+const HEAP_SCAN_OFFSET = HEAP_ALLOCATE_OFFSET + DIRECT_CALL_SIZE;
+const HEAP_ASSIGN_OFFSET = HEAP_SCAN_OFFSET + HEAP_C_STRING_SCAN.len;
+
+// MSVC assignment compares R8 with capacity and stores it as the new byte count.
+pub const STRING_ASSIGN_PREFIX = "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x56\x57\x41\x57\x48\x83\xec\x20\x48\x8b\x69\x18\x49\x8b\xf0\x4c\x8b\xfa\x48\x8b\xd9\x4c\x3b\xc5\x77\x21\x48\x8b\xf9\x48\x83\xfd\x0f\x76\x03\x48\x8b\x39\x48\x89\x71\x10";
+
 const RDX_MASK: u16 = 1 << 2;
 
 pub const CStringPath = enum {
@@ -313,7 +329,7 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
             const recognized = std.mem.startsWith(u8, body, C_STRING_LENGTH_LOOP) or isCStringStream(body) or
                 (std.mem.startsWith(u8, body, C_STRING_CONSTRUCTOR) and body.len >= after_call and
                     std.mem.startsWith(u8, body[after_call..], C_STRING_CONSTRUCTOR_RETURN));
-            if (recognized) return .recognized;
+            if (recognized or try isHeapCStringWrapper(bytes, target, body)) return .recognized;
             if (step.flow != .jump) return .unsupported_consumer;
             offset = forwardCodeOffset(source, code, offset, target, body) orelse return .unsupported_consumer;
             continue;
@@ -323,6 +339,28 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
         offset += step.length;
     }
     return .control_flow;
+}
+
+/// Verifies the null guard, byte scan, and direct handoff to MSVC string assignment.
+fn isHeapCStringWrapper(image: []const u8, address: u64, body: []const u8) !bool {
+    if (body.len < HEAP_ASSIGN_OFFSET + DIRECT_CALL_SIZE or
+        !std.mem.startsWith(u8, body, HEAP_C_STRING_NULL_TEST ++ HEAP_C_STRING_NULL_JUMP) or
+        !std.mem.startsWith(u8, body[HEAP_SETUP_OFFSET..], HEAP_C_STRING_SETUP) or
+        !std.mem.startsWith(u8, body[HEAP_SCAN_OFFSET..], HEAP_C_STRING_SCAN)) return false;
+
+    const guard = decoder.decode(body[HEAP_NULL_JUMP_OFFSET..], address + HEAP_NULL_JUMP_OFFSET) catch return false;
+    const on_null = (try codeAt(image, guard.branch_target orelse return false)) orelse return false;
+    if (on_null[0] != 0xc3) return false;
+    return (try callsWithPrefix(image, address, body, HEAP_ALLOCATE_OFFSET, HEAP_C_STRING_ALLOCATOR)) and
+        try callsWithPrefix(image, address, body, HEAP_ASSIGN_OFFSET, STRING_ASSIGN_PREFIX);
+}
+
+/// Checks that a relative call resolves to a file-backed function with the expected instructions.
+fn callsWithPrefix(image: []const u8, address: u64, body: []const u8, offset: usize, prefix: []const u8) !bool {
+    if (body[offset] != 0xe8) return false;
+    const call = decoder.decode(body[offset..], address + offset) catch return false;
+    const target = (try codeAt(image, call.branch_target orelse return false)) orelse return false;
+    return std.mem.startsWith(u8, target, prefix);
 }
 
 /// Recognizes both the NUL scan and the handoff to the stream-buffer write.
@@ -357,6 +395,35 @@ test "pe: shortens a recognized C string only if RDX is untouched" {
         const stats = try patcher.patch(std.testing.allocator, &bytes, "Hello,Hi");
         try std.testing.expectEqual(@as(usize, if (uses_rdx) 0 else 1), stats.shortened_without_spaces);
         try std.testing.expectEqualSlices(u8, if (uses_rdx) "Hi   \x00" else "Hi\x00\x00\x00\x00", bytes[512..518]);
+    }
+}
+
+test "pe: relocates strings passed to a heap wrapper only with the verified NUL scan and assignment" {
+    const allocator = std.testing.allocator;
+    const patcher = @import("../patch_executable.zig");
+    const fixture = @import("pe_fixture.zig");
+    const call = "\xe8\x00\x00\x00\x00";
+    const wrapper =
+        HEAP_C_STRING_NULL_TEST ++ HEAP_C_STRING_NULL_JUMP ++ "\x00\x00\x00\x00" ++
+        HEAP_C_STRING_SETUP ++ call ++ HEAP_C_STRING_SCAN ++ call;
+    const null_return = wrapper.len;
+    const allocator_target = null_return + 1;
+    const assignment_target = allocator_target + HEAP_C_STRING_ALLOCATOR.len;
+
+    for ([_]enum { verified, wrong_scan, wrong_assignment }{ .verified, .wrong_scan, .wrong_assignment }) |shape| {
+        var body = (wrapper ++ "\xc3" ++ HEAP_C_STRING_ALLOCATOR ++ STRING_ASSIGN_PREFIX).*;
+        std.mem.writeInt(i32, body[HEAP_SETUP_OFFSET - 4 ..][0..4], null_return - HEAP_SETUP_OFFSET, .little);
+        std.mem.writeInt(i32, body[HEAP_ALLOCATE_OFFSET + 1 ..][0..4], allocator_target - HEAP_SCAN_OFFSET, .little);
+        const target = if (shape == .wrong_assignment) allocator_target else assignment_target;
+        std.mem.writeInt(i32, body[HEAP_ASSIGN_OFFSET + 1 ..][0..4], @intCast(target - wrapper.len), .little);
+        if (shape == .wrong_scan) body[HEAP_ASSIGN_OFFSET - 7] ^= 1;
+
+        var original: [1024]u8 = undefined;
+        _ = try fixture.buildPaddingCandidate(&original, &body, false);
+        try fixture.setImageAlignments(&original);
+        const result = try patcher.patchWithRelocation(allocator, &original, "Hello,Longer text for the heap object");
+        defer if (result.expanded_image) |output| allocator.free(output);
+        try std.testing.expectEqual(@as(usize, if (shape == .verified) 1 else 0), result.stats.relocated);
     }
 }
 
