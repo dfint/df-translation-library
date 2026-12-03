@@ -43,6 +43,12 @@ This repository is a Zig library and CLI for processing Dwarf Fortress translati
     - Build the CLI with `cd cli && zig build`.
 - After changing files under `test_data/`, run `zig build test`, even if no Zig files changed.
 
+## Executable patching
+
+- Recognize instruction patterns and executable structures. Derive addresses, offsets, and branch targets from the input binary. Do not hard-code addresses or layout offsets specific to a Dwarf Fortress build.
+- Aim to support current Dwarf Fortress releases across the supported executable formats. Use the local test build to verify the implementation. Record the versions actually tested.
+- Specific addresses and offsets may appear in analysis notes and tests for particular binaries.
+
 ## Style guide
 - Prefer Zig for implementation code whenever practical. Keep C adapters as thin as possible and limit them to interoperability. Implement in Zig any logic that can reasonably be expressed there.
 - Follow DRY (Don't Repeat Yourself): when you find duplicated functionality, such as similar functions or structures, or substantial similar code blocks, suggest consolidating it or extracting it into a suitable shared module (for example, `utils.zig`) when feasible.
