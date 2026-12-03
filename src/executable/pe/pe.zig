@@ -774,3 +774,23 @@ pub fn collectBranches(allocator: std.mem.Allocator, bytes: []const u8, branches
         try branch_index.scan(allocator, branches, code, entry.virtual_address);
     }
 }
+
+test "pe: relocates a full C string without changing an interior reference" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
+    const allocator = std.testing.allocator;
+    var original: [768]u8 = undefined;
+    _ = try pe_fixture.buildPaddingCandidate(&original, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00", false);
+    try pe_fixture.setImageAlignments(&original);
+    const interior_lea = "\x48\x8d\x05\xfb\x0f\x00\x00";
+    @memcpy(original[640..][0..interior_lea.len], interior_lea);
+    const layout = (try translationLayout(&original)).?;
+    const result = try patch_executable.patchWithRelocation(allocator, &original, "Hello,A much longer translation");
+    const output = result.expanded_image.?;
+    defer allocator.free(output);
+    try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
+    try std.testing.expectEqualSlices(u8, "Hello\x00", output[512..518]);
+    try std.testing.expectEqualSlices(u8, interior_lea, output[640..][0..interior_lea.len]);
+    const full = try decoder.decode(output[652..], 0x100c);
+    try std.testing.expectEqual(@as(?u64, layout.address), full.rip_relative_address);
+}

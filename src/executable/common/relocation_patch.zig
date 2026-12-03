@@ -117,14 +117,14 @@ pub const Plan = struct {
     }
 
     /// Moves only verified C-string uses while leaving the source literal in place.
-    pub fn recordLongElfCStringReferences(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, translation: []const u8) !bool {
-        if (self.pe_layout != null or refs.len == 0 or refs[0].target < owner or translation.len <= old_length or
+    pub fn recordLongCStringReferences(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, translation: []const u8) !bool {
+        if (refs.len == 0 or refs[0].target < owner or translation.len <= old_length or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         return self.recordReferences(executable, refs, index, owner, refs[0].target, old_length, translation, self.elf_relocation_imports, null);
     }
 
     /// Validates pointer and length edits before staging a replacement.
-    fn recordReferences(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, address: u64, old_length: usize, translation: []const u8, short_imports: ?elf_consumer.CStringImports, switch_source: ?u64) !bool {
+    fn recordReferences(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, address: u64, old_length: usize, translation: []const u8, cstring_imports: ?elf_consumer.CStringImports, switch_source: ?u64) !bool {
         if (refs.len == 0 or translation.len > std.math.maxInt(u32)) return false;
         const offset = self.payload.items.len;
         var edits = try self.allocator.alloc(ReferenceEdit, refs.len);
@@ -134,11 +134,11 @@ pub const Plan = struct {
         var count: usize = 0;
         for (refs) |ref| {
             if (switch_source == ref.source) continue;
-            const lengths = try self.referenceLengths(executable, ref, index, owner, address, old_length, translation.len, offset, refs.len == 1, short_imports);
+            const lengths = try self.referenceLengths(executable, ref, index, owner, address, old_length, translation.len, offset, refs.len == 1, cstring_imports);
             if (lengths) |fields| {
                 edits[count] = .{ .reference = ref, .lengths = fields };
                 count += 1;
-            } else if (short_imports == null) return false;
+            } else if (cstring_imports == null) return false;
         }
         if (count == 0 and switch_source == null) return false;
         if (count < edits.len) edits = try self.allocator.realloc(edits, count);
@@ -153,7 +153,7 @@ pub const Plan = struct {
     }
 
     /// Validates an individual LEA and resolves its consumer's length requirements.
-    fn referenceLengths(self: *Plan, executable: []const u8, ref: padding.Reference, index: *const intersections.Index, owner: u64, address: u64, old_length: usize, new_length: usize, offset: usize, unique: bool, short_imports: ?elf_consumer.CStringImports) !?padding.RelocationLengths {
+    fn referenceLengths(self: *Plan, executable: []const u8, ref: padding.Reference, index: *const intersections.Index, owner: u64, address: u64, old_length: usize, new_length: usize, offset: usize, unique: bool, cstring_imports: ?elf_consumer.CStringImports) !?padding.RelocationLengths {
         if (ref.target != address or ref.kind != .rip_relative or
             ref.instruction_length != decoder.RIP_LEA_SIZE or ref.code_remaining < decoder.RIP_LEA_SIZE)
             return null;
@@ -165,11 +165,13 @@ pub const Plan = struct {
             const target = try std.math.add(u64, layout.address, offset);
             if (decoder.ripLeaDisplacement(ref.source, target) == null) return null;
             const assessment = try assessPeTarget(executable, ref, index, owner, address, old_length);
-            return if (assessment == .supported) assessment.supported else null;
+            if (assessment != .supported) return null;
+            if (cstring_imports != null and assessment.supported.argument != null) return null;
+            return assessment.supported;
         }
         if (self.checked_appends.get(ref.source)) |limit|
             return if (new_length <= limit and std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) .{} else null;
-        if (short_imports) |imports|
+        if (cstring_imports) |imports|
             return if (try elf_consumer.usesNullTerminatorWithImports(executable, ref, imports)) .{} else null;
         return elf_consumer.relocationLengths(executable, ref, index, owner, old_length, new_length, unique and owner == address, self.elf_relocation_imports);
     }
