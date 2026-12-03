@@ -221,3 +221,38 @@ pub fn buildJoinedStringCalls(bytes: []u8, consumer: []const u8) !void {
     text.size_of_raw_data = text.virtual_size;
     format.writeFixture(coff.SectionHeader, bytes, text_offset, text);
 }
+
+/// Inserts Win64 RCX setup between the source pointer and byte count.
+pub fn buildSeparatedLengthCall(bytes: []u8, consumer: []const u8, before: bool, bypass: bool) !usize {
+    const rcx_setup = "\x48\x8b\xcb";
+    const target = try buildPaddingCandidate(bytes, consumer, false);
+    const lea_size = @import("x86_decoder.zig").RIP_LEA_SIZE;
+    const length_size = @import("pe.zig").R8D_LOAD_SIZE;
+    const length = target - 5 - length_size;
+    const source = length - lea_size;
+    const movement = bytes[length..][0..length_size].*;
+    if (before) {
+        const setup = source - length_size - rcx_setup.len;
+        @memcpy(bytes[setup..][0..length_size], &movement);
+        @memcpy(bytes[source - rcx_setup.len ..][0..rcx_setup.len], rcx_setup);
+        @memset(bytes[length..][0..length_size], 0x90);
+        if (bypass) @memcpy(bytes[setup - 2 ..][0..2], "\xeb\x06");
+        return setup + 2;
+    }
+
+    const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
+    const text_offset = optional_offset + @sizeOf(OptionalHeader) + 6 * @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
+    var text = try format.read(coff.SectionHeader, bytes, text_offset);
+    const end = text.pointer_to_raw_data + text.size_of_raw_data;
+    std.mem.copyBackwards(u8, bytes[length + rcx_setup.len .. end + rcx_setup.len], bytes[length..end]);
+    @memcpy(bytes[length..][0..rcx_setup.len], rcx_setup);
+    text.virtual_size += rcx_setup.len;
+    text.size_of_raw_data += rcx_setup.len;
+    format.writeFixture(coff.SectionHeader, bytes, text_offset, text);
+    if (bypass) {
+        const jump = source - 2;
+        bytes[jump] = 0xeb;
+        bytes[jump + 1] = @intCast(lea_size + rcx_setup.len);
+    }
+    return length + rcx_setup.len + 2;
+}

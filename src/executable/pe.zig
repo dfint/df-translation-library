@@ -61,6 +61,8 @@ pub fn stringSection(bytes: []const u8) format.FormatError!format.Section {
 
 pub const R8D_LOAD_PREFIX = "\x41\xb8";
 pub const R8D_LOAD_SIZE = 6;
+pub const LENGTH_SETUP_WINDOW = 32;
+pub const LENGTH_REGISTERS: u16 = (1 << 2) | (1 << 8);
 
 pub const CrossReference = struct {
     kind: enum { rip_relative, dir64 },
@@ -70,7 +72,8 @@ pub const CrossReference = struct {
     target_rva: u32,
     offset_in_string: u32,
     instruction_length: ?u8 = null,
-    preceding_r8d_load: bool = false,
+    preceding_r8d_distance: u8 = 0,
+    next_entry_distance: u8 = std.math.maxInt(u8),
 };
 
 const ReferenceSearch = struct {
@@ -89,6 +92,24 @@ const ReferenceSearch = struct {
         var matched = reference;
         matched.offset_in_string = offset;
         try search.references.append(search.allocator, matched);
+    }
+
+    /// Rejects a setup if a direct entry can bypass one of the argument loads.
+    fn guardLengthSetup(search: *const ReferenceSearch, ref: *CrossReference) void {
+        if (ref.preceding_r8d_distance != 0) {
+            const load = ref.source_rva - ref.preceding_r8d_distance;
+            for (1..@as(usize, ref.preceding_r8d_distance) + 1) |distance| {
+                if (!search.branch_targets.contains(load + @as(u32, @intCast(distance)))) continue;
+                ref.preceding_r8d_distance = 0;
+                break;
+            }
+        }
+        for (1..LENGTH_SETUP_WINDOW + 1) |distance| {
+            const address = std.math.add(u32, ref.source_rva, @intCast(distance)) catch break;
+            if (!search.branch_targets.contains(address)) continue;
+            ref.next_entry_distance = @intCast(distance);
+            break;
+        }
     }
 };
 
@@ -112,7 +133,9 @@ pub fn findCrossReferences(allocator: std.mem.Allocator, bytes: []const u8, stri
             try scanInstructions(&search, entry, bytes);
     }
     for (search.references.items) |*ref| {
-        if (ref.preceding_r8d_load and search.branch_targets.contains(ref.source_rva)) ref.preceding_r8d_load = false;
+        if (ref.instruction_length != decoder.RIP_LEA_SIZE or
+            !std.mem.startsWith(u8, bytes[ref.source_file_offset..], "\x48\x8d\x15")) continue;
+        search.guardLengthSetup(ref);
     }
     try scanRelocations(&search, image, bytes);
     return search.references.toOwnedSlice(allocator);
@@ -136,17 +159,21 @@ fn rvaToOffset(image: Image, rva: u32, size: u32) format.FormatError!u64 {
 fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: []const u8) !void {
     const code = try format.region(bytes, entry.pointer_to_raw_data, @min(entry.virtual_size, entry.size_of_raw_data));
     var offset: usize = 0;
-    var preceding_r8d_load = false;
+    var preceding_r8d_load: ?usize = null;
     while (offset < code.len) {
         const source = std.math.cast(u32, @as(u64, entry.virtual_address) + offset) orelse return error.InvalidExecutable;
         const address = std.math.add(u64, search.image_base, source) catch return error.InvalidExecutable;
         const instruction = decoder.decode(code[offset..], address) catch {
             offset += 1;
-            preceding_r8d_load = false;
+            preceding_r8d_load = null;
             continue;
         };
         defer {
-            preceding_r8d_load = instruction.length == R8D_LOAD_SIZE and std.mem.startsWith(u8, code[offset..], R8D_LOAD_PREFIX);
+            if (instruction.length == R8D_LOAD_SIZE and std.mem.startsWith(u8, code[offset..], R8D_LOAD_PREFIX)) {
+                preceding_r8d_load = offset;
+            } else if (instruction.flow != .next or instruction.effects.registers_accessed & LENGTH_REGISTERS != 0) {
+                preceding_r8d_load = null;
+            }
             offset += instruction.length;
         }
         if (instruction.branch_target) |target| {
@@ -165,7 +192,10 @@ fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: 
             .offset_in_string = 0,
             .code_bytes_remaining = code.len - offset,
             .instruction_length = instruction.length,
-            .preceding_r8d_load = preceding_r8d_load and std.mem.startsWith(u8, code[offset..], "\x48\x8d\x15"),
+            .preceding_r8d_distance = if (preceding_r8d_load) |load|
+                if (offset - load <= LENGTH_SETUP_WINDOW) @intCast(offset - load) else 0
+            else
+                0,
         });
     }
 }
