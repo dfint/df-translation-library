@@ -76,12 +76,13 @@ fn isCStringAppend(body: []const u8) bool {
         std.mem.startsWith(u8, body[after_call..], append_after_strlen);
 }
 
-pub const CStringImports = struct { strlen: ?u64 = null, ostream_insert: ?u64 = null };
+pub const CStringImports = struct { strlen: ?u64 = null, ostream_insert: ?u64 = null, checked_append: ?u64 = null };
 
 /// Resolves the C-string consumers used by the executable's PLT.
 pub fn findCStringImports(executable: []const u8) !CStringImports {
     return .{
         .strlen = try elf.findImportSlot(executable, "strlen"),
+        .checked_append = try elf.findImportSlot(executable, "__strcat_chk"),
         .ostream_insert = try elf.findImportSlot(executable, "_ZStlsISt11char_traitsIcEERSt13basic_ostreamIcT_ES5_PKc"),
     };
 }
@@ -134,6 +135,9 @@ pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Refere
             const body = (try elf.codeAt(executable, target)) orelse return false;
             if (std.mem.startsWith(u8, body, assign_prefix) or isCStringAppend(body) or
                 (step.flow == .call and std.mem.startsWith(u8, body, constructor_prefix))) return true;
+            if (imports.checked_append) |slot| {
+                if (try elf.isImportThunk(executable, target, slot)) return true;
+            }
             if (imports.ostream_insert) |slot| {
                 if (try elf.isImportThunk(executable, target, slot)) return true;
             }
@@ -234,4 +238,33 @@ test "elf_relocation_patch: compact append must call the strlen import" {
     };
     try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot }));
     try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot + 8 }));
+}
+
+test "elf_relocation_patch: only a confirmed C-string reference redirects a suffix" {
+    const relocation = @import("relocation_patch.zig");
+    const allocator = std.testing.allocator;
+    const body = append_prefix ++ "\x12\x34\x56\x78" ++ append_after_strlen;
+    var bytes: [768]u8 = undefined;
+    try @import("elf_fixture.zig").buildCStringCandidate(&bytes, body, true, false);
+
+    // Both LEAs address the same suffix, but only the first calls the C-string append.
+    bytes[547] += 2;
+    var plan: relocation.Plan = .{ .allocator = allocator };
+    defer plan.deinit();
+    const index: intersections.Index = .{};
+    const confirmed: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 544,
+        .target = 2,
+        .instruction_length = 7,
+        .code_remaining = 80,
+    };
+    var unconfirmed = confirmed;
+    unconfirmed.source += 13;
+    unconfirmed.file_offset += 13;
+    const refs = [_]padding.Reference{ confirmed, unconfirmed };
+    try std.testing.expect(try plan.recordShortElfReferences(&bytes, &refs, &index, 0, 3, "lo", .{}));
+    try std.testing.expectEqual(@as(usize, 1), plan.replacements.items[0].edits.len);
+    try std.testing.expectEqualSlices(u8, "lo\x00", plan.payload.items);
 }

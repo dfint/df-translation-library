@@ -317,11 +317,11 @@ fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: form
     if (is_elf) {
         if (relocation_plan) |plan| {
             try planBranchMutations(allocator, executable, section, refs, &index, entries, dictionary, plan);
-            return planSuffixes(executable, section, refs, &index, &shared, dictionary, plan);
+            return planSuffixes(executable, section, refs, &index, &shared, dictionary, plan, imports, entries);
         }
     } else if (relocation_plan) |plan| {
         try planPePairs(allocator, executable, section, refs, entries, plan);
-        return planSuffixes(executable, section, refs, &index, &shared, dictionary, plan);
+        return planSuffixes(executable, section, refs, &index, &shared, dictionary, plan, imports, entries);
     }
     return 0;
 }
@@ -475,8 +475,8 @@ fn compareTarget(address: u64, ref: padding_patch.Reference) std.math.Order {
     return std.math.order(address, ref.target);
 }
 
-/// Plans verified suffix references independently from their parent literals.
-fn planSuffixes(executable: []const u8, section: format.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, shared: *const std.AutoHashMap(u64, void), dictionary: *const Dictionary, plan: *relocation.Plan) !usize {
+/// Plans verified references to shared literals and their suffixes.
+fn planSuffixes(executable: []const u8, section: format.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, shared: *const std.AutoHashMap(u64, void), dictionary: *const Dictionary, plan: *relocation.Plan, imports: CStringImports, entries: *const Entries) !usize {
     const data = executable[section.offset..][0..section.size];
     var literals = std.mem.splitScalar(u8, data, 0);
     var offset: usize = 0;
@@ -487,8 +487,14 @@ fn planSuffixes(executable: []const u8, section: format.Section, refs: []const p
         defer offset += text.len + 1;
         const owner = section.address + offset;
         const references = padding_patch.referencesFor(refs, &cursor, owner, text.len);
-        if (plan.pe_layout == null)
-            count += try planShortCheckedSuffixes(executable, text, references, index, owner, dictionary, plan);
+        if (plan.pe_layout == null and references.len != 0 and references[references.len - 1].target != owner) {
+            const entry = entries.get(text);
+            const translate_parent = if (entry) |parent|
+                !parent.ambiguous and !parent.relocated and !parent.shorten_at_nul and parent.offset == offset
+            else
+                false;
+            count += try planShortSharedReferences(executable, text, references, index, owner, dictionary, plan, imports, translate_parent);
+        }
         if (shared.contains(owner)) continue;
         if (plan.pe_layout != null and padding_patch.hasPointerTableReference(references)) continue;
         // A suffix with further interior references does not establish one string span.
@@ -504,15 +510,17 @@ fn planSuffixes(executable: []const u8, section: format.Section, refs: []const p
     return count;
 }
 
-/// Redirects checked appends to exact-length suffix translations, leaving other references intact.
-fn planShortCheckedSuffixes(executable: []const u8, text: []const u8, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, owner: u64, dictionary: *const Dictionary, plan: *relocation.Plan) !usize {
+/// Redirects confirmed C-string uses of the parent and its suffixes.
+fn planShortSharedReferences(executable: []const u8, text: []const u8, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, owner: u64, dictionary: *const Dictionary, plan: *relocation.Plan, imports: CStringImports, translate_parent: bool) !usize {
     var count: usize = 0;
-    for (refs) |ref| {
-        if (ref.target == owner or !plan.checked_appends.contains(ref.source)) continue;
-        const suffix = text[@intCast(ref.target - owner)..];
+    var cursor: usize = 0;
+    while (cursor < refs.len) {
+        const address = refs[cursor].target;
+        const matching = padding_patch.referencesFor(refs, &cursor, address, 1);
+        if (address == owner and !translate_parent) continue;
+        const suffix = text[@intCast(address - owner)..];
         const translation = (try dictionary.get(.{ .original_string = suffix })) orelse continue;
-        if (translation.len >= suffix.len or std.mem.indexOfScalar(u8, translation, 0) != null) continue;
-        if (try plan.record(executable, (&ref)[0..1], index, owner, ref.target, suffix.len, translation)) count += 1;
+        if (try plan.recordShortElfReferences(executable, matching, index, owner, suffix.len, translation, imports)) count += 1;
     }
     return count;
 }
@@ -646,9 +654,9 @@ test "patch_executable: splits a checked append from other references to a short
     const index: trace_intersections.Index = .{};
 
     try plan.checked_appends.put(allocator, refs[0].source, 2);
-    try std.testing.expectEqual(@as(usize, 0), try planShortCheckedSuffixes(executable, "% and ", &refs, &index, owner, &dictionary, &plan));
+    try std.testing.expectEqual(@as(usize, 0), try planShortSharedReferences(executable, "% and ", &refs, &index, owner, &dictionary, &plan, .{}, true));
     try plan.checked_appends.put(allocator, refs[0].source, 3);
-    try std.testing.expectEqual(@as(usize, 1), try planShortCheckedSuffixes(executable, "% and ", &refs, &index, owner, &dictionary, &plan));
+    try std.testing.expectEqual(@as(usize, 1), try planShortSharedReferences(executable, "% and ", &refs, &index, owner, &dictionary, &plan, .{}, true));
     try std.testing.expectEqualSlices(u8, " X \x00", plan.payload.items);
     try std.testing.expectEqual(refs[0].source, plan.replacements.items[0].edits[0].reference.source);
 }

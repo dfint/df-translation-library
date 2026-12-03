@@ -101,31 +101,33 @@ pub const Plan = struct {
 
     /// Records a move only when every reference uses a recognized consumer.
     pub fn record(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, address: u64, old_length: usize, translation: []const u8) !bool {
+        return self.recordReferences(executable, refs, index, owner, address, old_length, translation, null);
+    }
+
+    /// Redirects confirmed references to one shorter shared ELF literal or suffix.
+    pub fn recordShortElfReferences(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, translation: []const u8, imports: elf_consumer.CStringImports) !bool {
+        if (refs.len == 0 or translation.len >= old_length or std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        return self.recordReferences(executable, refs, index, owner, refs[0].target, old_length, translation, imports);
+    }
+
+    /// Validates pointer and length edits before staging a replacement.
+    fn recordReferences(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, address: u64, old_length: usize, translation: []const u8, short_imports: ?elf_consumer.CStringImports) !bool {
         if (refs.len == 0 or translation.len > std.math.maxInt(u32)) return false;
         const offset = self.payload.items.len;
-        const edits = try self.allocator.alloc(ReferenceEdit, refs.len);
+        var edits = try self.allocator.alloc(ReferenceEdit, refs.len);
         var keep = false;
         defer if (!keep) self.allocator.free(edits);
 
-        for (refs, edits) |ref, *edit| {
-            if (ref.target != address or ref.kind != .rip_relative or
-                ref.instruction_length != decoder.RIP_LEA_SIZE or ref.code_remaining < decoder.RIP_LEA_SIZE)
-                return false;
-            if (index.touchesOtherOwner(ref.source, decoder.RIP_LEA_SIZE, owner)) return false;
-            const code = executable[ref.file_offset..][0..ref.code_remaining];
-            if (!decoder.isRipLea(code)) return false;
-
-            const lengths = if (self.pe_layout) |layout| lengths: {
-                const target = try std.math.add(u64, layout.address, offset);
-                if (decoder.ripLeaDisplacement(ref.source, target) == null) return false;
-                const assessment = try assessPeTarget(executable, ref, index, owner, address, old_length);
-                break :lengths if (assessment == .supported) assessment.supported else null;
-            } else if (self.checked_appends.get(ref.source)) |limit|
-                if (translation.len <= limit and std.mem.startsWith(u8, code, "\x48\x8d\x35")) padding.RelocationLengths{} else null
-            else
-                try elf_consumer.relocationLengths(executable, ref, index, owner, old_length, translation.len, refs.len == 1 and owner == address);
-            edit.* = .{ .reference = ref, .lengths = lengths orelse return false };
+        var count: usize = 0;
+        for (refs) |ref| {
+            const lengths = try self.referenceLengths(executable, ref, index, owner, address, old_length, translation.len, offset, refs.len == 1, short_imports);
+            if (lengths) |fields| {
+                edits[count] = .{ .reference = ref, .lengths = fields };
+                count += 1;
+            } else if (short_imports == null) return false;
         }
+        if (count == 0) return false;
+        if (count < edits.len) edits = try self.allocator.realloc(edits, count);
 
         try self.payload.ensureUnusedCapacity(self.allocator, translation.len + 1);
         try self.replacements.ensureUnusedCapacity(self.allocator, 1);
@@ -134,6 +136,28 @@ pub const Plan = struct {
         self.replacements.appendAssumeCapacity(.{ .payload_offset = offset, .length = @intCast(translation.len), .edits = edits });
         keep = true;
         return true;
+    }
+
+    /// Validates an individual LEA and resolves its consumer's length requirements.
+    fn referenceLengths(self: *Plan, executable: []const u8, ref: padding.Reference, index: *const intersections.Index, owner: u64, address: u64, old_length: usize, new_length: usize, offset: usize, unique: bool, short_imports: ?elf_consumer.CStringImports) !?padding.RelocationLengths {
+        if (ref.target != address or ref.kind != .rip_relative or
+            ref.instruction_length != decoder.RIP_LEA_SIZE or ref.code_remaining < decoder.RIP_LEA_SIZE)
+            return null;
+        if (index.touchesOtherOwner(ref.source, decoder.RIP_LEA_SIZE, owner)) return null;
+        const code = executable[ref.file_offset..][0..ref.code_remaining];
+        if (!decoder.isRipLea(code)) return null;
+
+        if (self.pe_layout) |layout| {
+            const target = try std.math.add(u64, layout.address, offset);
+            if (decoder.ripLeaDisplacement(ref.source, target) == null) return null;
+            const assessment = try assessPeTarget(executable, ref, index, owner, address, old_length);
+            return if (assessment == .supported) assessment.supported else null;
+        }
+        if (self.checked_appends.get(ref.source)) |limit|
+            return if (new_length <= limit and std.mem.startsWith(u8, code, "\x48\x8d\x35")) .{} else null;
+        if (short_imports) |imports|
+            return if (try elf_consumer.usesNullTerminatorWithImports(executable, ref, imports)) .{} else null;
+        return elf_consumer.relocationLengths(executable, ref, index, owner, old_length, new_length, unique and owner == address);
     }
 
     /// Stages the two selected literals and their common length as one operation.
