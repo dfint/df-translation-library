@@ -44,9 +44,13 @@ pub const Candidate = struct {
 
 /// Returns the size of a stub that copies the translation including its NUL.
 pub fn stubSize(length: usize) usize {
+    return copyStubSize(length) + OBJECT_CAPACITY.len + FIELD_SIZE;
+}
+
+/// Returns the size of a bounded copy and its return jump.
+pub fn copyStubSize(length: usize) usize {
     const chunks = length / PAYLOAD_SIZE + 1;
-    return chunks * CHUNK_CODE_SIZE +
-        OBJECT_CAPACITY.len + FIELD_SIZE + JUMP_SIZE;
+    return chunks * CHUNK_CODE_SIZE + JUMP_SIZE;
 }
 
 const Assembly = struct {
@@ -203,15 +207,23 @@ pub fn writeStub(executable: []u8, candidate: Candidate, target: u64, length: u3
     const code = executable[stub.offset..][0..stub.size];
     @memcpy(code[0..capacity_size], capacity);
     // The following known consumer takes no vector arguments, so XMM0 is dead here.
+    try writePayloadCopy(code[capacity_size..], stub.address + capacity_size, target, length, address + capacity_size);
+    try writeJump(capacity[0..JUMP_SIZE], address, stub.address);
+    @memset(capacity[JUMP_SIZE..], 0x90);
+    std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..FIELD_SIZE], length, .little);
+}
+
+/// Emits a bounded copy into RAX using XMM0 and jumps to the continuation.
+pub fn writePayloadCopy(code: []u8, address: u64, target: u64, length: u32, continuation: u64) !void {
     const count: usize = @as(usize, length) + 1;
-    var cursor: usize = capacity_size;
+    var cursor: usize = 0;
     var copied: usize = 0;
     while (copied < count) : (copied += PAYLOAD_SIZE) {
         // Overlap the last chunk so every store stays within the original buffer.
         const start = @min(copied, count - PAYLOAD_SIZE);
         const load = code[cursor..][0 .. STUB_LOAD.len + FIELD_SIZE];
         @memcpy(load[0..STUB_LOAD.len], STUB_LOAD);
-        const relative = std.math.cast(i32, @as(i128, target) + start - stub.address - cursor - load.len) orelse
+        const relative = std.math.cast(i32, @as(i128, target) + start - address - cursor - load.len) orelse
             return error.InvalidStringReference;
         std.mem.writeInt(i32, load[STUB_LOAD.len..][0..FIELD_SIZE], relative, .little);
         cursor += load.len;
@@ -219,14 +231,11 @@ pub fn writeStub(executable: []u8, candidate: Candidate, target: u64, length: u3
         std.mem.writeInt(u32, code[cursor + STUB_STORE.len ..][0..FIELD_SIZE], @intCast(start), .little);
         cursor += STUB_STORE.len + FIELD_SIZE;
     }
-    try writeJump(code[cursor..][0..JUMP_SIZE], stub.address + cursor, address + capacity_size);
-    try writeJump(capacity[0..JUMP_SIZE], address, stub.address);
-    @memset(capacity[JUMP_SIZE..], 0x90);
-    std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..FIELD_SIZE], length, .little);
+    try writeJump(code[cursor..][0..JUMP_SIZE], address + cursor, continuation);
 }
 
 /// Writes a direct near jump without changing registers or flags.
-fn writeJump(code: []u8, address: u64, target: u64) !void {
+pub fn writeJump(code: []u8, address: u64, target: u64) !void {
     const displacement = std.math.cast(i32, @as(i128, target) - address - JUMP_SIZE) orelse
         return error.InvalidStringReference;
     code[0] = 0xe9;

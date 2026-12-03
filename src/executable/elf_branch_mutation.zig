@@ -1,0 +1,209 @@
+//! Recognizes one GCC append shape with inline and _M_mutate paths.
+
+const std = @import("std");
+const elf = @import("elf.zig");
+const decoder = @import("x86_decoder.zig");
+const copied = @import("elf_allocated_copy.zig");
+const assembled = @import("elf_assembled_strings.zig");
+const padding = @import("padding_patch.zig");
+const Dictionary = @import("../Dictionary.zig");
+const format = @import("format.zig");
+const intersections = @import("trace_intersections.zig");
+
+const SLOW_PREFIX = "\x41\xb8";
+const SLOW_ARGS = "\x31\xd2\x48\x89\xde\x48\x89\xef";
+const LEA = "\x48\x8d\x0d";
+const SLOW_SIZE = SLOW_PREFIX.len + 4 + SLOW_ARGS.len;
+const CALL_SIZE = 5;
+const JUMP_SIZE = 5;
+const CHECK_HEAD = "\x48\x8b\x45\x00\x48\x8d\x55\x10\x4c\x8d\x63";
+const CHECK_SSO = "\x48\x39\xd0\x0f\x84";
+const CHECK_CAPACITY = "\x48\x8b\x55\x10\x49\x39\xd4";
+const CMP_OFFSET = CHECK_HEAD.len + 1 + CHECK_SSO.len + 4 + 4;
+const BRANCH_OFFSET = CMP_OFFSET + 3;
+const FAST_DESTINATION = "\x48\x01\xd8";
+const FINALIZE = "\x48\x8b\x45\x00\x4c\x89\x65\x08\xc6\x44\x18";
+const ENCODING_WINDOW = 128;
+const VOLATILE_GPR_MASK: u16 = 0x0fc6;
+
+pub const Candidate = struct {
+    ref: padding.Reference,
+    slow: u64,
+    slow_end: u64,
+    guard: u64,
+    guard_file_offset: usize,
+    branch: u64,
+    sso_exit: u64,
+    slow_exit: u64,
+    fast_copy: u64,
+    rejoin: u64,
+    blocked: bool = false,
+
+    /// Rejects entries that would skip the length calculation or enter a replaced path.
+    pub fn blocksBranch(self: Candidate, source: u64, target: u64) bool {
+        const sso_entry = self.sso_exit - SSO_CAPACITY.len;
+        if (target >= sso_entry and target <= self.sso_exit)
+            return target != sso_entry or source != self.guard + CHECK_HEAD.len + 1 + 3;
+        if (target > self.guard and target < self.rejoin + FINALIZE.len + 2)
+            return !(target == self.guard + CMP_OFFSET and source == self.sso_exit) and
+                !(target == self.rejoin and source == self.slow_exit);
+        if (target >= self.slow and target < self.slow_end)
+            return target != self.slow or source != self.branch;
+        return false;
+    }
+};
+
+/// Matches a unique literal's append procedure and verifies both copy paths.
+pub fn find(allocator: std.mem.Allocator, executable: []const u8, strings: format.Section, ref: padding.Reference, original: []const u8, translation: []const u8, dictionary: *const Dictionary, index: *const intersections.Index) !?Candidate {
+    if (original.len > 127 or translation.len < copied.PAYLOAD_SIZE or translation.len > 127 or
+        std.mem.indexOfScalar(u8, translation, 0) != null or ref.kind != .rip_relative or
+        ref.instruction_length != decoder.RIP_LEA_SIZE or ref.source < SLOW_SIZE or ref.file_offset < SLOW_SIZE)
+        return null;
+
+    const slow = ref.source - SLOW_SIZE;
+    const code = (try elf.codeAt(executable, slow)) orelse return null;
+    if (code.ptr != executable[ref.file_offset - SLOW_SIZE ..].ptr or code.len < SLOW_SIZE + decoder.RIP_LEA_SIZE + CALL_SIZE + 2 or
+        !std.mem.startsWith(u8, code, SLOW_PREFIX) or
+        std.mem.readInt(u32, code[SLOW_PREFIX.len..][0..4], .little) != original.len or
+        !std.mem.startsWith(u8, code[SLOW_PREFIX.len + 4 ..], SLOW_ARGS ++ LEA)) return null;
+
+    const call_offset = SLOW_SIZE + decoder.RIP_LEA_SIZE;
+    const call = decoder.decode(code[call_offset..], slow + call_offset) catch return null;
+    if (call.flow != .call or call.length != CALL_SIZE) return null;
+    const body = (try elf.codeAt(executable, call.branch_target orelse return null)) orelse return null;
+    if (!std.mem.startsWith(u8, body, padding.ELF_CONSUMER)) return null;
+    const exit_offset = call_offset + CALL_SIZE;
+    const exit = decoder.decode(code[exit_offset..], slow + exit_offset) catch return null;
+    if (exit.flow != .jump) return null;
+    const rejoin = exit.branch_target orelse return null;
+    if (rejoin >= slow or rejoin < ENCODING_WINDOW) return null;
+    const final = (try elf.codeAt(executable, rejoin)) orelse return null;
+    if (final.len < FINALIZE.len + 2 or !std.mem.startsWith(u8, final, FINALIZE) or
+        final[FINALIZE.len] != original.len or final[FINALIZE.len + 1] != 0) return null;
+
+    const start_address = rejoin - ENCODING_WINDOW;
+    const window = (try elf.codeAt(executable, start_address)) orelse return null;
+    if (window.len < ENCODING_WINDOW) return null;
+    var next: usize = 0;
+    while (std.mem.indexOfPos(u8, window[0..ENCODING_WINDOW], next, CHECK_HEAD)) |position| {
+        next = position + 1;
+        const guard = start_address + position;
+        const candidate = (try matchGuard(executable, window[position..ENCODING_WINDOW], guard, slow, original.len)) orelse continue;
+        // RIP-relative fragment loads own traces from the fast copy into finalization.
+        // Check the guard and slow call here, and use direct entries to protect the shared tail.
+        if (index.touchesOtherOwner(guard, @intCast(candidate.copy_offset), ref.target) or
+            index.touchesOtherOwner(slow, @intCast(exit_offset + exit.length), ref.target)) continue;
+        const fast = window[position + candidate.copy_offset .. ENCODING_WINDOW];
+        if (!validFastInstructions(fast, guard + candidate.copy_offset, original.len)) continue;
+        var matches: std.ArrayList(assembled.Match) = .empty;
+        defer matches.deinit(allocator);
+        try assembled.scanCode(allocator, fast, guard + candidate.copy_offset, executable[strings.offset..][0..strings.size], strings.address, dictionary, &matches);
+        for (matches.items) |match| {
+            if (match.base_register_slot != 1 or match.displacement != 0 or !std.mem.eql(u8, match.text, original)) continue;
+            return .{
+                .ref = ref,
+                .slow = slow,
+                .slow_end = slow + exit_offset + exit.length,
+                .guard = guard,
+                .guard_file_offset = @intFromPtr(window.ptr) - @intFromPtr(executable.ptr) + position,
+                .branch = guard + BRANCH_OFFSET,
+                .sso_exit = candidate.sso_exit,
+                .slow_exit = slow + exit_offset,
+                .fast_copy = guard + candidate.copy_offset,
+                .rejoin = rejoin,
+            };
+        }
+    }
+    return null;
+}
+
+const Guard = struct { copy_offset: usize, sso_exit: u64 };
+const SSO_CAPACITY = "\xba\x0f\x00\x00\x00";
+
+/// Verifies the heap/SSO capacity join and the branch to the matching slow block.
+fn matchGuard(executable: []const u8, code: []const u8, address: u64, slow: u64, length: usize) !?Guard {
+    const sso_check = CHECK_HEAD.len + 1;
+    if (code.len < BRANCH_OFFSET + 2 + FAST_DESTINATION.len + JUMP_SIZE or
+        code[CHECK_HEAD.len] != length or !std.mem.startsWith(u8, code[sso_check..], CHECK_SSO) or
+        !std.mem.startsWith(u8, code[CMP_OFFSET - 4 ..], CHECK_CAPACITY)) return null;
+    const sso_jump = decoder.decode(code[sso_check + 3 ..], address + sso_check + 3) catch return null;
+    const sso = sso_jump.branch_target orelse return null;
+    const sso_code = (try elf.codeAt(executable, sso)) orelse return null;
+    if (!std.mem.startsWith(u8, sso_code, SSO_CAPACITY)) return null;
+    const sso_exit = sso + SSO_CAPACITY.len;
+    const sso_back = decoder.decode(sso_code[SSO_CAPACITY.len..], sso_exit) catch return null;
+    if (sso_back.flow != .jump or sso_back.branch_target != address + CMP_OFFSET) return null;
+
+    const branch = code[BRANCH_OFFSET..];
+    if (branch[0] != 0x77 and !std.mem.startsWith(u8, branch, "\x0f\x87")) return null;
+    const instruction = decoder.decode(branch, address + BRANCH_OFFSET) catch return null;
+    if (instruction.branch_target != slow) return null;
+    const fallthrough = branch[instruction.length..];
+    if (!std.mem.startsWith(u8, fallthrough, FAST_DESTINATION) or fallthrough.len < FAST_DESTINATION.len + JUMP_SIZE)
+        return null;
+    return .{ .copy_offset = BRANCH_OFFSET + instruction.length + FAST_DESTINATION.len, .sso_exit = sso_exit };
+}
+
+/// Limits discarded instructions to data movement into the copy buffer or volatile registers.
+fn validFastInstructions(code: []const u8, address: u64, length: usize) bool {
+    var cursor: usize = 0;
+    while (cursor < code.len) {
+        const instruction = decoder.decode(code[cursor..], address + cursor) catch return false;
+        const effects = instruction.effects;
+        if (instruction.flow != .next or effects.registers_written & ~VOLATILE_GPR_MASK != 0) return false;
+        if (effects.writes_memory) {
+            if (effects.memory_base != 1 or effects.displacement < 0 or
+                effects.displacement + effects.memory_width > length or
+                !(effects.immediate_source or effects.source_register != 0 or instruction.vector.store_register != 0)) return false;
+        } else if (instruction.vector.load_register == 0 and !(effects.destination_register != 0 and effects.immediate_source)) return false;
+        cursor += instruction.length;
+    }
+    return true;
+}
+
+/// Updates both paths and installs a bounded copy at the fast-path entry.
+pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32, stub: format.Section) !void {
+    const offset = candidate.guard_file_offset;
+    const copy_offset = offset + @as(usize, @intCast(candidate.fast_copy - candidate.guard));
+    const rejoin_offset = offset + @as(usize, @intCast(candidate.rejoin - candidate.guard));
+    const copy = executable[copy_offset..rejoin_offset];
+    try copied.writePayloadCopy(executable[stub.offset..][0..stub.size], stub.address, target, length, candidate.rejoin);
+    try copied.writeJump(copy[0..JUMP_SIZE], candidate.fast_copy, stub.address);
+    @memset(copy[JUMP_SIZE..], 0x90);
+    executable[offset + CHECK_HEAD.len] = @intCast(length);
+    executable[rejoin_offset + FINALIZE.len] = @intCast(length);
+    const operand = candidate.ref.file_offset - SLOW_SIZE + SLOW_PREFIX.len;
+    std.mem.writeInt(u32, executable[operand..][0..4], length, .little);
+    const ref = candidate.ref;
+    try decoder.redirectRipLea(executable, executable[ref.file_offset..][0..ref.code_remaining], ref.source, ref.file_offset, ref.target, target);
+}
+
+test "elf_branch_mutation: checks incoming edges to both copy paths" {
+    const candidate: Candidate = .{
+        .ref = undefined,
+        .slow = 0x2000,
+        .slow_end = 0x2020,
+        .guard = 0x1000,
+        .guard_file_offset = 0,
+        .branch = 0x1000 + BRANCH_OFFSET,
+        .sso_exit = 0x2050,
+        .slow_exit = 0x201a,
+        .fast_copy = 0x1020,
+        .rejoin = 0x1040,
+    };
+    try std.testing.expect(!candidate.blocksBranch(candidate.branch, candidate.slow));
+    try std.testing.expect(!candidate.blocksBranch(candidate.slow_exit, candidate.rejoin));
+    try std.testing.expect(!candidate.blocksBranch(candidate.sso_exit, candidate.guard + CMP_OFFSET));
+    try std.testing.expect(candidate.blocksBranch(0x3000, candidate.slow));
+    try std.testing.expect(candidate.blocksBranch(0x3000, candidate.rejoin));
+    try std.testing.expect(candidate.blocksBranch(0x3000, candidate.fast_copy));
+    try std.testing.expect(candidate.blocksBranch(0x3000, candidate.sso_exit - SSO_CAPACITY.len));
+}
+
+test "elf_branch_mutation: fast copy rejects modifications outside the destination" {
+    const store = "\xc7\x40\x10tail";
+    try std.testing.expect(validFastInstructions(store, 0, 20));
+    try std.testing.expect(!validFastInstructions(store, 0, 19));
+    try std.testing.expect(!validFastInstructions("\x48\x89\xd0" ++ store, 0, 20));
+    try std.testing.expect(!validFastInstructions("\xb8\x00\x00\x00\x00" ++ store, 0, 20));
+}

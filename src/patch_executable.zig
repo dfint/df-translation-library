@@ -12,6 +12,7 @@ pub const assessPeReference = relocation.assessPeReference;
 const checked_append = @import("executable/elf_checked_append.zig");
 const inline_copy = @import("executable/elf_inline_copy.zig");
 const allocated_copy = @import("executable/elf_allocated_copy.zig");
+const mutation_copy = @import("executable/elf_branch_mutation.zig");
 const elf_relocation = @import("executable/elf_relocation_patch.zig");
 const trace_intersections = @import("executable/trace_intersections.zig");
 const format = @import("executable/format.zig");
@@ -139,7 +140,7 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
     var stats = applyTranslations(destination, destination[section.offset..][0..section.size], &entries);
     stats.out_of_line_copies = plan.stub_count;
     const copied = plan.inline_copies.items.len + plan.allocated_copies.items.len + plan.pe_inline_copies.items.len;
-    stats.inline_copies = copied - plan.stub_count;
+    stats.inline_copies = copied + plan.mutation_copies.items.len - plan.stub_count;
     stats.patched += suffix_count + copied;
     stats.relocated += suffix_count + copied;
     return .{ .stats = stats, .expanded_image = expanded };
@@ -270,9 +271,41 @@ fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: form
         }
     }
     if (is_elf) {
-        if (relocation_plan) |plan| return planLongSuffixes(executable, section, refs, &index, &shared, dictionary, plan);
+        if (relocation_plan) |plan| {
+            try planBranchMutations(allocator, executable, section, refs, &index, entries, dictionary, plan);
+            return planLongSuffixes(executable, section, refs, &index, &shared, dictionary, plan);
+        }
     }
     return 0;
+}
+
+/// Plans verified appends where both the inline copy and _M_mutate use the same literal.
+fn planBranchMutations(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, entries: *Entries, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
+    var candidates: std.ArrayList(mutation_copy.Candidate) = .empty;
+    defer candidates.deinit(allocator);
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        const original = item.key_ptr.*;
+        if (entry.relocated or entry.ambiguous or entry.length_operand != null or entry.translation.len <= original.len)
+            continue;
+        const address = section.address + entry.offset;
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+        const matching = padding_patch.referencesFor(refs, &cursor, address, original.len + 1);
+        if (matching.len != 1 or matching[0].target != address) continue;
+        if (try mutation_copy.find(allocator, executable, section, matching[0], original, entry.translation, dictionary, index)) |candidate|
+            try candidates.append(allocator, candidate);
+    }
+    if (candidates.items.len == 0) return;
+    try elf.markInlineBranchEntries(executable, mutation_copy.Candidate, candidates.items);
+    for (candidates.items) |candidate| {
+        if (candidate.blocked) continue;
+        const offset: usize = @intCast(candidate.ref.target - section.address);
+        const original = std.mem.sliceTo(executable[section.offset + offset ..][0 .. section.size - offset], 0);
+        const entry = entries.getPtr(original) orelse continue;
+        try plan.recordMutationCopy(candidate, entry.translation);
+        entry.relocated = true;
+    }
 }
 
 /// Protects full literals even when a table points at one of their interior bytes.
@@ -434,6 +467,7 @@ test {
     _ = elf_relocation;
     _ = checked_append;
     _ = allocated_copy;
+    _ = mutation_copy;
 }
 
 test "patch_executable: applies both replacement types within their planned byte ranges" {

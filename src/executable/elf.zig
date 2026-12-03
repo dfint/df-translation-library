@@ -260,15 +260,19 @@ pub fn markInlineBranchEntries(bytes: []const u8, comptime Candidate: type, cand
         const code = try codeBytes(bytes, entry);
         var offset: usize = 0;
         while (offset < code.len) {
-            const instruction = decoder.decode(code[offset..], entry.addr + offset) catch {
+            const source = entry.addr + offset;
+            const instruction = decoder.decode(code[offset..], source) catch {
                 offset += 1;
                 continue;
             };
             offset += instruction.length;
             const target = instruction.branch_target orelse continue;
             for (candidates) |*candidate| {
-                if (target > candidate.block and target < candidate.address + candidate.span)
+                if (@hasDecl(Candidate, "blocksBranch")) {
+                    if (candidate.blocksBranch(source, target)) candidate.blocked = true;
+                } else if (target > candidate.block and target < candidate.address + candidate.span) {
                     candidate.blocked = true;
+                }
             }
         }
     }

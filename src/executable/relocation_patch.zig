@@ -5,6 +5,7 @@ const decoder = @import("x86_decoder.zig");
 const elf = @import("elf.zig");
 const inline_copy = @import("elf_inline_copy.zig");
 const allocated_copy = @import("elf_allocated_copy.zig");
+const mutation_copy = @import("elf_branch_mutation.zig");
 const elf_consumer = @import("elf_relocation_patch.zig");
 const pe = @import("pe.zig");
 const pe_inline = @import("pe_inline_copy.zig");
@@ -42,6 +43,13 @@ const AllocatedCopy = struct {
     stub_offset: ?usize,
 };
 
+const MutationCopy = struct {
+    candidate: mutation_copy.Candidate,
+    payload_offset: usize,
+    length: u32,
+    stub_offset: usize,
+};
+
 pub const Plan = struct {
     allocator: std.mem.Allocator,
     payload: std.ArrayList(u8) = .empty,
@@ -49,6 +57,7 @@ pub const Plan = struct {
     replacements: std.ArrayList(Replacement) = .empty,
     inline_copies: std.ArrayList(InlineCopy) = .empty,
     allocated_copies: std.ArrayList(AllocatedCopy) = .empty,
+    mutation_copies: std.ArrayList(MutationCopy) = .empty,
     pe_inline_copies: std.ArrayList(PeInlineCopy) = .empty,
     inline_code_size: usize = 0,
     stub_count: usize = 0,
@@ -61,6 +70,7 @@ pub const Plan = struct {
         self.payload.deinit(self.allocator);
         self.inline_copies.deinit(self.allocator);
         self.allocated_copies.deinit(self.allocator);
+        self.mutation_copies.deinit(self.allocator);
         self.pe_inline_copies.deinit(self.allocator);
         self.checked_appends.deinit(self.allocator);
     }
@@ -153,6 +163,24 @@ pub const Plan = struct {
         return true;
     }
 
+    /// Stages a translation used by both paths of a verified append.
+    pub fn recordMutationCopy(self: *Plan, candidate: mutation_copy.Candidate, translation: []const u8) !void {
+        const offset = self.payload.items.len;
+        const code_size = try std.math.add(usize, self.inline_code_size, allocated_copy.copyStubSize(translation.len));
+        try self.payload.ensureUnusedCapacity(self.allocator, translation.len + 1);
+        try self.mutation_copies.ensureUnusedCapacity(self.allocator, 1);
+        self.payload.appendSliceAssumeCapacity(translation);
+        self.payload.appendAssumeCapacity(0);
+        self.mutation_copies.appendAssumeCapacity(.{
+            .candidate = candidate,
+            .payload_offset = offset,
+            .length = @intCast(translation.len),
+            .stub_offset = self.inline_code_size,
+        });
+        self.inline_code_size = code_size;
+        self.stub_count += 1;
+    }
+
     /// Records a PE copy whose translation fits in the original inline object.
     pub fn recordPeInlineCopy(self: *Plan, candidate: pe_inline.Candidate, translation: []const u8) !bool {
         const layout = self.pe_layout orelse return false;
@@ -228,6 +256,15 @@ pub const Plan = struct {
             } else {
                 try allocated_copy.write(image.bytes, copy.candidate, address, copy.length);
             }
+        }
+        for (self.mutation_copies.items) |copy| {
+            const code = image.code.?;
+            const address = try std.math.add(u64, image.address, copy.payload_offset);
+            try mutation_copy.write(image.bytes, copy.candidate, address, copy.length, .{
+                .address = code.address + copy.stub_offset,
+                .offset = code.offset + copy.stub_offset,
+                .size = allocated_copy.copyStubSize(copy.length),
+            });
         }
         return image.bytes;
     }
