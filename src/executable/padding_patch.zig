@@ -197,6 +197,11 @@ pub fn elfReplaceLengthOperand(executable: []const u8, ref: Reference, old_lengt
     return .{ .file_offset = start + immediate.byte_offset, .address = address + immediate.byte_offset };
 }
 
+/// Recognizes MSVC string assignment and append with an explicit byte count.
+pub fn isPeLengthConsumer(body: []const u8) bool {
+    return std.mem.startsWith(u8, body, PE_CONSUMER) or std.mem.startsWith(u8, body, PE_APPEND_CONSUMER);
+}
+
 /// Finds an R8D immediate load whose value reaches a recognized Win64 consumer.
 pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?Edit {
     const lea_size = decoder.RIP_LEA_SIZE;
@@ -214,7 +219,7 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
         if (step.flow == .call or step.flow == .jump) {
             const target = step.branch_target orelse return null;
             const body = (try pe.codeAt(bytes, target)) orelse return null;
-            if (std.mem.startsWith(u8, body, PE_CONSUMER) or std.mem.startsWith(u8, body, PE_APPEND_CONSUMER)) {
+            if (isPeLengthConsumer(body)) {
                 if (temporary != 0 and !(step.flow == .call and
                     try peTemporaryDies(bytes, ref.source + cursor + step.length, temporary))) return null;
                 return operand;

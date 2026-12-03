@@ -9,6 +9,7 @@ const pe = @import("executable/pe.zig");
 const pe_inline = @import("executable/pe_inline_copy.zig");
 const pe_menu = @import("executable/pe_menu_copy.zig");
 const pe_append = @import("executable/pe_append_copy.zig");
+const switch_length = @import("executable/pe_switch_length.zig");
 const pe_pair = @import("executable/pe_paired_length.zig");
 const relocation = @import("executable/relocation_patch.zig");
 pub const assessPeReference = relocation.assessPeReference;
@@ -321,10 +322,41 @@ fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: form
             return planSuffixes(executable, section, refs, &index, &shared, dictionary, plan, imports, entries);
         }
     } else if (relocation_plan) |plan| {
+        try planSwitchArms(allocator, executable, section, refs, &index, entries, plan);
         try planPePairs(allocator, executable, section, refs, entries, plan);
         return planSuffixes(executable, section, refs, &index, &shared, dictionary, plan, imports, entries);
     }
     return 0;
+}
+
+/// Relocates longer literals in verified RBX-length switch arms.
+fn planSwitchArms(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, entries: *Entries, plan: *relocation.Plan) !void {
+    var candidates: std.ArrayList(switch_length.Candidate) = .empty;
+    defer candidates.deinit(allocator);
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        const length = item.key_ptr.len;
+        if (entry.translation.len <= length or entry.ambiguous or entry.pointer_table or entry.relocated or entry.length_operand != null) continue;
+        const address = section.address + entry.offset;
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+        for (padding_patch.referencesFor(refs, &cursor, address, length + 1)) |ref| {
+            if (ref.target != address or ref.kind != .rip_relative or ref.instruction_length != 7 or ref.source < 3 or
+                index.touchesOtherOwner(ref.source - 3, 15, address)) continue;
+            if (try switch_length.recognize(executable, ref, length)) |candidate| try candidates.append(allocator, candidate);
+        }
+    }
+    if (candidates.items.len == 0) return;
+    try pe.markInlineBranchEntries(executable, switch_length.Candidate, candidates.items);
+    for (candidates.items) |candidate| {
+        const offset = section.offset + candidate.ref.target - section.address;
+        const original = std.mem.sliceTo(executable[offset..], 0);
+        const entry = entries.getPtr(original) orelse continue;
+        if (entry.relocated) continue;
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, candidate.ref.target, compareTarget);
+        const matching = padding_patch.referencesFor(refs, &cursor, candidate.ref.target, original.len + 1);
+        entry.relocated = try plan.recordSwitchArm(candidate, executable, matching, index, original.len, entry.translation);
+    }
 }
 
 /// Finds both alternatives and commits their length and pointer changes together.

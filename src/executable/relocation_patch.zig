@@ -9,6 +9,7 @@ const mutation_copy = @import("elf_branch_mutation.zig");
 const elf_consumer = @import("elf_relocation_patch.zig");
 const pe = @import("pe.zig");
 const pe_inline = @import("pe_inline_copy.zig");
+const switch_length = @import("pe_switch_length.zig");
 const pe_pair = @import("pe_paired_length.zig");
 const pe_menu = @import("pe_menu_copy.zig");
 const pe_append = @import("pe_append_copy.zig");
@@ -80,6 +81,7 @@ pub const Plan = struct {
     pe_inline_copies: std.ArrayList(PeInlineCopy) = .empty,
     pe_menu_copies: std.ArrayList(PeMenuCopy) = .empty,
     pe_append_stubs: std.ArrayList(PeAppendStub) = .empty,
+    switch_arms: std.ArrayList(struct { candidate: switch_length.Candidate, offset: usize, length: u32 }) = .empty,
     pe_pair_stubs: std.ArrayList(PePairStub) = .empty,
     inline_code_size: usize = 0,
     stub_count: usize = 0,
@@ -96,23 +98,24 @@ pub const Plan = struct {
         self.pe_inline_copies.deinit(self.allocator);
         self.pe_menu_copies.deinit(self.allocator);
         self.pe_append_stubs.deinit(self.allocator);
+        self.switch_arms.deinit(self.allocator);
         self.pe_pair_stubs.deinit(self.allocator);
         self.checked_appends.deinit(self.allocator);
     }
 
     /// Records a move only when every reference uses a recognized consumer.
     pub fn record(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, address: u64, old_length: usize, translation: []const u8) !bool {
-        return self.recordReferences(executable, refs, index, owner, address, old_length, translation, null);
+        return self.recordReferences(executable, refs, index, owner, address, old_length, translation, null, null);
     }
 
     /// Redirects confirmed references to one shorter shared ELF literal or suffix.
     pub fn recordShortElfReferences(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, translation: []const u8, imports: elf_consumer.CStringImports) !bool {
         if (refs.len == 0 or translation.len >= old_length or std.mem.indexOfScalar(u8, translation, 0) != null) return false;
-        return self.recordReferences(executable, refs, index, owner, refs[0].target, old_length, translation, imports);
+        return self.recordReferences(executable, refs, index, owner, refs[0].target, old_length, translation, imports, null);
     }
 
     /// Validates pointer and length edits before staging a replacement.
-    fn recordReferences(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, address: u64, old_length: usize, translation: []const u8, short_imports: ?elf_consumer.CStringImports) !bool {
+    fn recordReferences(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, address: u64, old_length: usize, translation: []const u8, short_imports: ?elf_consumer.CStringImports, switch_source: ?u64) !bool {
         if (refs.len == 0 or translation.len > std.math.maxInt(u32)) return false;
         const offset = self.payload.items.len;
         var edits = try self.allocator.alloc(ReferenceEdit, refs.len);
@@ -121,13 +124,14 @@ pub const Plan = struct {
 
         var count: usize = 0;
         for (refs) |ref| {
+            if (switch_source == ref.source) continue;
             const lengths = try self.referenceLengths(executable, ref, index, owner, address, old_length, translation.len, offset, refs.len == 1, short_imports);
             if (lengths) |fields| {
                 edits[count] = .{ .reference = ref, .lengths = fields };
                 count += 1;
             } else if (short_imports == null) return false;
         }
-        if (count == 0) return false;
+        if (count == 0 and switch_source == null) return false;
         if (count < edits.len) edits = try self.allocator.realloc(edits, count);
 
         try self.payload.ensureUnusedCapacity(self.allocator, translation.len + 1);
@@ -159,6 +163,19 @@ pub const Plan = struct {
         if (short_imports) |imports|
             return if (try elf_consumer.usesNullTerminatorWithImports(executable, ref, imports)) .{} else null;
         return elf_consumer.relocationLengths(executable, ref, index, owner, old_length, new_length, unique and owner == address, self.elf_ostream_slot);
+    }
+
+    /// Reserves a NUL-terminated translation for a verified switch arm.
+    pub fn recordSwitchArm(self: *Plan, candidate: switch_length.Candidate, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, old_length: usize, translation: []const u8) !bool {
+        const layout = self.pe_layout orelse return false;
+        if (candidate.blocked or translation.len > std.math.maxInt(u32) or std.mem.indexOfScalar(u8, translation, 0) != null or
+            decoder.ripLeaDisplacement(candidate.ref.source + 3, layout.address + self.payload.items.len) == null) return false;
+        const offset = self.payload.items.len;
+        try self.switch_arms.ensureUnusedCapacity(self.allocator, 1);
+        const address = candidate.ref.target;
+        if (!try self.recordReferences(executable, refs, index, address, address, old_length, translation, null, candidate.ref.source)) return false;
+        self.switch_arms.appendAssumeCapacity(.{ .candidate = candidate, .offset = offset, .length = @intCast(translation.len) });
+        return true;
     }
 
     /// Stages the two selected literals and their common length as one operation.
@@ -399,6 +416,7 @@ pub const Plan = struct {
                 .size = pe_pair.STUB_SIZE,
             });
         }
+        for (self.switch_arms.items) |arm| try arm.candidate.write(image.bytes, image.address + arm.offset, arm.length);
         return image.bytes;
     }
 };
