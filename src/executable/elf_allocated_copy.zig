@@ -123,22 +123,53 @@ fn matchObject(code: []const u8, address: u64, start: usize, original_length: u3
     };
 }
 
-/// Matches a heap string fully copied by REP MOVSD before add_paragraph.
+const MOV_ECX_IMM32_OPCODE = 0xb9;
+const MOV_EDX_IMM32_OPCODE = 0xba;
+const LEA_RSI_RIP_PREFIX = "\x48\x8d\x35";
+const REP_MOVSB_OPCODE = 0xa4;
+const REP_MOVSD_OPCODE = 0xa5;
+const SET_COPY_DESTINATION_AND_SAVE_POINTER = "\x48\x89\xc7" ++ STORE_OBJECT_POINTER;
+const REP_PREFIX = "\xf3";
+const STORE_NUL_AT_RAX_DISP8_PREFIX = "\xc6\x40";
+const PARAGRAPH_ARGUMENT_SETUP_PREFIX = "\x48\x89\xee\x48\x8d\x3d";
+
+const REP_COUNT_LOAD_OFFSET = LOAD_OFFSET;
+const PARAGRAPH_FLAGS_LOAD_OFFSET = REP_COUNT_LOAD_OFFSET + 1 + FIELD_SIZE;
+const REP_SOURCE_LEA_OFFSET = PARAGRAPH_FLAGS_LOAD_OFFSET + 1 + FIELD_SIZE;
+const COPY_DESTINATION_SETUP_OFFSET = REP_SOURCE_LEA_OFFSET + decoder.RIP_LEA_SIZE;
+const REP_PREFIX_OFFSET = COPY_DESTINATION_SETUP_OFFSET + SET_COPY_DESTINATION_AND_SAVE_POINTER.len;
+const REP_OPCODE_OFFSET = REP_PREFIX_OFFSET + REP_PREFIX.len;
+const REP_NUL_STORE_OFFSET = REP_OPCODE_OFFSET + 1;
+const REP_NUL_DISPLACEMENT_OFFSET = REP_NUL_STORE_OFFSET + STORE_NUL_AT_RAX_DISP8_PREFIX.len;
+const REP_NUL_VALUE_OFFSET = REP_NUL_DISPLACEMENT_OFFSET + 1;
+const PARAGRAPH_ARGUMENT_SETUP_OFFSET = REP_NUL_VALUE_OFFSET + 1;
+const REP_CAPACITY_STORE_OFFSET = PARAGRAPH_ARGUMENT_SETUP_OFFSET + PARAGRAPH_ARGUMENT_SETUP_PREFIX.len + FIELD_SIZE;
+const REP_CAPACITY_OFFSET = REP_CAPACITY_STORE_OFFSET + STORE_OBJECT_CAPACITY_PREFIX.len;
+const REP_LENGTH_STORE_OFFSET = REP_CAPACITY_OFFSET + FIELD_SIZE;
+const REP_LENGTH_OFFSET = REP_LENGTH_STORE_OFFSET + STORE_OBJECT_LENGTH_PREFIX.len;
+const PARAGRAPH_CALL_OFFSET = REP_LENGTH_OFFSET + FIELD_SIZE;
+
+/// Matches a heap string fully copied by REP MOVSB or REP MOVSD before add_paragraph.
 fn matchRepCopy(body: []const u8, address: u64, file_offset: usize, length: u32, literals: []const u8, strings: format.Section) ?Candidate {
-    const lea_offset = 24;
-    const capacity_offset = 59;
-    const length_offset = 68;
-    if (body.len < 77 or length > 127 or length % 4 != 0 or
-        body[14] != 0xb9 or body[19] != 0xba or
-        std.mem.readInt(u32, body[15..19], .little) != length / 4 or
-        !std.mem.startsWith(u8, body[lea_offset..], "\x48\x8d\x35") or
-        !std.mem.eql(u8, body[31..42], "\x48\x89\xc7\x48\x89\x04\x24\xf3\xa5\xc6\x40") or body[42] != length or
-        body[43] != 0 or !std.mem.eql(u8, body[44..50], "\x48\x89\xee\x48\x8d\x3d") or
-        !std.mem.eql(u8, body[capacity_offset - 5 .. capacity_offset], STORE_OBJECT_CAPACITY_PREFIX) or
-        !std.mem.eql(u8, body[length_offset - 5 .. length_offset], STORE_OBJECT_LENGTH_PREFIX) or
-        std.mem.readInt(u32, body[capacity_offset..][0..4], .little) != length or
-        std.mem.readInt(u32, body[length_offset..][0..4], .little) != length) return null;
-    const lea = decoder.decode(body[lea_offset..], address + lea_offset) catch return null;
+    if (body.len < PARAGRAPH_CALL_OFFSET + CALL_SIZE or length > 127 or
+        body[REP_COUNT_LOAD_OFFSET] != MOV_ECX_IMM32_OPCODE or
+        body[PARAGRAPH_FLAGS_LOAD_OFFSET] != MOV_EDX_IMM32_OPCODE or
+        !std.mem.startsWith(u8, body[REP_SOURCE_LEA_OFFSET..], LEA_RSI_RIP_PREFIX) or
+        !std.mem.startsWith(u8, body[COPY_DESTINATION_SETUP_OFFSET..], SET_COPY_DESTINATION_AND_SAVE_POINTER ++ REP_PREFIX) or
+        !std.mem.startsWith(u8, body[REP_NUL_STORE_OFFSET..], STORE_NUL_AT_RAX_DISP8_PREFIX) or
+        body[REP_NUL_DISPLACEMENT_OFFSET] != length or body[REP_NUL_VALUE_OFFSET] != 0 or
+        !std.mem.startsWith(u8, body[PARAGRAPH_ARGUMENT_SETUP_OFFSET..], PARAGRAPH_ARGUMENT_SETUP_PREFIX) or
+        !std.mem.startsWith(u8, body[REP_CAPACITY_STORE_OFFSET..], STORE_OBJECT_CAPACITY_PREFIX) or
+        !std.mem.startsWith(u8, body[REP_LENGTH_STORE_OFFSET..], STORE_OBJECT_LENGTH_PREFIX) or
+        std.mem.readInt(u32, body[REP_CAPACITY_OFFSET..][0..FIELD_SIZE], .little) != length or
+        std.mem.readInt(u32, body[REP_LENGTH_OFFSET..][0..FIELD_SIZE], .little) != length) return null;
+    const count = switch (body[REP_OPCODE_OFFSET]) {
+        REP_MOVSB_OPCODE => length,
+        REP_MOVSD_OPCODE => if (length % 4 == 0) length / 4 else return null,
+        else => return null,
+    };
+    if (std.mem.readInt(u32, body[REP_COUNT_LOAD_OFFSET + 1 ..][0..FIELD_SIZE], .little) != count) return null;
+    const lea = decoder.decode(body[REP_SOURCE_LEA_OFFSET..], address + REP_SOURCE_LEA_OFFSET) catch return null;
     const source = lea.rip_relative_address orelse return null;
     if (source < strings.address or source - strings.address >= literals.len) return null;
     const text = literals[@intCast(source - strings.address)..];
@@ -146,9 +177,9 @@ fn matchRepCopy(body: []const u8, address: u64, file_offset: usize, length: u32,
     return .{
         .block = address,
         .address = address,
-        .span = length_offset + 4,
-        .load_file_offset = file_offset + lea_offset,
-        .length_file_offset = file_offset + length_offset,
+        .span = PARAGRAPH_CALL_OFFSET,
+        .load_file_offset = file_offset + REP_SOURCE_LEA_OFFSET,
+        .length_file_offset = file_offset + REP_LENGTH_OFFSET,
         .original = text[0..length],
         .rep_copy = true,
     };
@@ -225,14 +256,14 @@ fn isConsumer(executable: []const u8, target: u64, slots: []const ?u64) !bool {
 /// Redirects the first load to a NUL-padded replacement and updates only string length.
 pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32) !void {
     if (candidate.rep_copy) {
-        const start = candidate.load_file_offset - 24;
-        const displacement = decoder.ripLeaDisplacement(candidate.address + 24, target) orelse return error.InvalidStringReference;
+        const start = candidate.load_file_offset - REP_SOURCE_LEA_OFFSET;
+        const displacement = decoder.ripLeaDisplacement(candidate.address + REP_SOURCE_LEA_OFFSET, target) orelse return error.InvalidStringReference;
         std.mem.writeInt(u32, executable[start + 1 ..][0..4], length + 1, .little);
-        std.mem.writeInt(u32, executable[start + 15 ..][0..4], length + 1, .little);
-        std.mem.writeInt(i32, executable[start + 27 ..][0..4], displacement, .little);
-        executable[start + 39] = 0xa4;
-        @memset(executable[start + 40 ..][0..4], 0x90);
-        std.mem.writeInt(u32, executable[candidate.length_file_offset - 9 ..][0..4], length, .little);
+        std.mem.writeInt(u32, executable[start + REP_COUNT_LOAD_OFFSET + 1 ..][0..4], length + 1, .little);
+        std.mem.writeInt(i32, executable[candidate.load_file_offset + LEA_RSI_RIP_PREFIX.len ..][0..4], displacement, .little);
+        executable[start + REP_OPCODE_OFFSET] = REP_MOVSB_OPCODE;
+        @memset(executable[start + REP_NUL_STORE_OFFSET .. start + PARAGRAPH_ARGUMENT_SETUP_OFFSET], 0x90);
+        std.mem.writeInt(u32, executable[start + REP_CAPACITY_OFFSET ..][0..4], length, .little);
         std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..4], length, .little);
         return;
     }
@@ -376,6 +407,11 @@ test "elf_allocated_copy: rep copy grows allocation and copies the terminator" {
     const candidate = matchRepCopy(&body, 0x1000, 0, original.len, original ++ "\x00", strings).?;
     body[15] = 6;
     try std.testing.expect(matchRepCopy(&body, 0x1000, 0, original.len, original ++ "\x00", strings) == null);
+    body[39] = 0xa4;
+    body[15] = original.len / 4;
+    try std.testing.expect(matchRepCopy(&body, 0x1000, 0, original.len, original ++ "\x00", strings) == null);
+    body[15] = original.len;
+    try std.testing.expect(matchRepCopy(&body, 0x1000, 0, original.len, original ++ "\x00", strings) != null);
     try write(&body, candidate, 0x3000, 45);
     try std.testing.expectEqual(@as(u32, 46), std.mem.readInt(u32, body[1..5], .little));
     try std.testing.expectEqual(@as(u32, 46), std.mem.readInt(u32, body[15..19], .little));
