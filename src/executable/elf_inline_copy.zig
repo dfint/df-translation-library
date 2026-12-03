@@ -198,29 +198,68 @@ pub fn find(allocator: std.mem.Allocator, executable: []const u8, strings: forma
     return verified.toOwnedSlice(allocator);
 }
 
-/// Returns the padded payload width when the copy and bookkeeping fit in the site.
-pub fn copyWidth(candidate: Candidate, size: usize) ?usize {
+const JUMP_SIZE = 5;
+
+/// Returns the padded payload width supported by the verified menu buffer.
+pub fn payloadWidth(candidate: Candidate, size: usize) ?usize {
     if (candidate.blocked or size == 0 or size >= MAX_TEXT) return null;
-    const width: usize = if (size < 8) 8 else if (size < 16) 16 else 32;
-    const instruction_bytes: usize = if (width == 32) 21 else 10;
-    return if (candidate.kept_len + instruction_bytes <= candidate.span) width else null;
+    return if (size < 8) 8 else if (size < 16) 16 else 32;
 }
 
-/// Emits a fixed-width copy and restores the original non-string instructions.
+/// Returns the size of the copy and retained instructions.
+pub fn instructionSize(candidate: Candidate, width: usize) usize {
+    return candidate.kept_len + if (width == 32) @as(usize, 21) else 10;
+}
+
+/// Returns the padded payload width when the copy and bookkeeping fit in the site.
+pub fn copyWidth(candidate: Candidate, size: usize) ?usize {
+    const width = payloadWidth(candidate, size) orelse return null;
+    return if (instructionSize(candidate, width) <= candidate.span) width else null;
+}
+
+/// Returns the executable space needed by a copy stub and its return jump.
+pub fn stubSize(candidate: Candidate, width: usize) usize {
+    return instructionSize(candidate, width) + JUMP_SIZE;
+}
+
+/// Emits an inline copy and restores the original non-string instructions.
 pub fn write(executable: []u8, candidate: Candidate, target: u64, width: usize) !void {
     const code = executable[candidate.file_offset..][0..candidate.span];
     @memset(code, 0x90);
+    try writeCopy(code, candidate.address, candidate, target, width);
+}
+
+/// Emits a copy stub and links it to the original instruction range.
+pub fn writeStub(executable: []u8, candidate: Candidate, target: u64, width: usize, stub: format.Section) !void {
+    const instruction_size = instructionSize(candidate, width);
+    const code = executable[stub.offset..][0..stub.size];
+    try writeCopy(code, stub.address, candidate, target, width);
+    try writeJump(code[instruction_size..], stub.address + instruction_size, candidate.address + candidate.span);
+    const original = executable[candidate.file_offset..][0..candidate.span];
+    @memset(original, 0x90);
+    try writeJump(original, candidate.address, stub.address);
+}
+
+/// Emits the fixed-width copy and the non-string instructions at the chosen address.
+fn writeCopy(code: []u8, source: u64, candidate: Candidate, target: u64, width: usize) !void {
     const load = if (width == 8) "\x48\x8b\x15" else "\x0f\x10\x05";
     const store = if (width == 8) "\x48\x89\x16" else "\x0f\x11\x06";
-    try writeLoad(code, load, candidate.address, target);
+    try writeLoad(code, load, source, target);
     @memcpy(code[7..10], store);
     var end: usize = 10;
     if (width == 32) {
-        try writeLoad(code[10..], load, candidate.address + 10, target + 16);
+        try writeLoad(code[10..], load, source + 10, target + 16);
         @memcpy(code[17..21], "\x0f\x11\x46\x10");
         end = 21;
     }
     @memcpy(code[end..][0..candidate.kept_len], candidate.kept[0..candidate.kept_len]);
+}
+
+/// Writes a direct near jump after verifying the signed displacement.
+fn writeJump(code: []u8, source: u64, target: u64) !void {
+    const displacement = std.math.cast(i32, @as(i128, target) - @as(i128, source) - JUMP_SIZE) orelse return error.StringReferenceOutOfRange;
+    code[0] = 0xe9;
+    std.mem.writeInt(i32, code[1..5], displacement, .little);
 }
 
 /// Emits a seven-byte load with a checked RIP-relative displacement.
@@ -242,4 +281,22 @@ test "elf_inline_copy: preserves arithmetic and fits only complete inline copies
     const load = try decoder.decode(patched[candidate.file_offset..], candidate.address);
     try std.testing.expectEqual(@as(?u64, 0x2000), load.rip_relative_address);
     try std.testing.expectEqualSlices(u8, "\x48\x89\x16\x83\xe8\x01", patched[candidate.file_offset + 7 ..]);
+}
+
+test "elf_inline_copy: a copy stub returns past the original instructions" {
+    const original = BUFFER_LOAD ++ "\x8b\x85\xf0\xfc\xff\xff\x4c\x8b\xb5\x00\xfd\xff\xff" ++
+        "\xc7\x06" ++ "Quit" ++ "\x83\xe8\x01\xc6\x46\x04\x00";
+    const candidate = try parseCandidate(original, 0x1000, 0, "", 0, shapes[1]);
+    const width = payloadWidth(candidate, 17).?;
+    const stub_len = stubSize(candidate, width);
+    var output: [128]u8 = @splat(0);
+    @memcpy(output[0..original.len], original);
+    try writeStub(&output, candidate, 0x2000, width, .{ .address = 0x3000, .offset = 64, .size = stub_len });
+    const jump = try decoder.decode(output[candidate.file_offset..], candidate.address);
+    try std.testing.expectEqual(@as(?u64, 0x3000), jump.branch_target);
+    const load = try decoder.decode(output[64..], 0x3000);
+    try std.testing.expectEqual(@as(?u64, 0x2000), load.rip_relative_address);
+    const return_offset = instructionSize(candidate, width);
+    const return_jump = try decoder.decode(output[64 + return_offset ..], 0x3000 + return_offset);
+    try std.testing.expectEqual(@as(?u64, candidate.address + candidate.span), return_jump.branch_target);
 }

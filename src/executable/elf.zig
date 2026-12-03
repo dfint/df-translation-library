@@ -5,6 +5,7 @@ const format = @import("format.zig");
 const decoder = @import("x86_decoder.zig");
 const immediate_strings = @import("elf_immediate_strings.zig");
 pub const addTranslationSection = @import("elf_translation_section.zig").add;
+pub const addTranslationSections = @import("elf_translation_section.zig").addWithCode;
 
 const spec = @import("elf_constants.zig");
 

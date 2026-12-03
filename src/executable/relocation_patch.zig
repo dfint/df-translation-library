@@ -24,6 +24,7 @@ const InlineCopy = struct {
     candidate: inline_copy.Candidate,
     payload_offset: usize,
     width: usize,
+    stub_offset: ?usize,
 };
 
 pub const Plan = struct {
@@ -32,6 +33,8 @@ pub const Plan = struct {
     pe_layout: ?pe.TranslationLayout = null,
     replacements: std.ArrayList(Replacement) = .empty,
     inline_copies: std.ArrayList(InlineCopy) = .empty,
+    inline_code_size: usize = 0,
+    stub_count: usize = 0,
 
     /// Releases the planned translations and their code edits.
     pub fn deinit(self: *Plan) void {
@@ -78,25 +81,37 @@ pub const Plan = struct {
     /// Stages the padded payload and the code patch for a verified inline copy.
     pub fn recordInlineCopy(self: *Plan, candidate: inline_copy.Candidate, translation: []const u8) !bool {
         if (std.mem.indexOfScalar(u8, translation, 0) != null) return false;
-        const width = inline_copy.copyWidth(candidate, translation.len) orelse return false;
+        const width = inline_copy.payloadWidth(candidate, translation.len) orelse return false;
+        const out_of_line = inline_copy.copyWidth(candidate, translation.len) == null;
+        const code_size = if (out_of_line)
+            try std.math.add(usize, self.inline_code_size, inline_copy.stubSize(candidate, width))
+        else
+            self.inline_code_size;
         const offset = self.payload.items.len;
         try self.payload.ensureUnusedCapacity(self.allocator, width);
         try self.inline_copies.ensureUnusedCapacity(self.allocator, 1);
         self.payload.appendSliceAssumeCapacity(translation);
         self.payload.appendNTimesAssumeCapacity(0, width - translation.len);
-        self.inline_copies.appendAssumeCapacity(.{ .candidate = candidate, .payload_offset = offset, .width = width });
+        self.inline_copies.appendAssumeCapacity(.{
+            .candidate = candidate,
+            .payload_offset = offset,
+            .width = width,
+            .stub_offset = if (out_of_line) self.inline_code_size else null,
+        });
+        self.inline_code_size = code_size;
+        self.stub_count += @intFromBool(out_of_line);
         return true;
     }
 
     /// Creates the format-specific section and applies the confirmed edits.
     pub fn apply(self: Plan, bytes: []const u8) !?[]u8 {
         if (self.payload.items.len == 0) return null;
-        const image: struct { bytes: []u8, address: u64 } = if (self.pe_layout) |layout| image: {
+        const image: struct { bytes: []u8, address: u64, code: ?@import("format.zig").Section = null } = if (self.pe_layout) |layout| image: {
             const result = try pe.addTranslationSection(self.allocator, bytes, layout, self.payload.items);
             break :image .{ .bytes = result, .address = layout.address };
         } else image: {
-            const result = try elf.addTranslationSection(self.allocator, bytes, self.payload.items);
-            break :image .{ .bytes = result.bytes, .address = result.section.address };
+            const result = try elf.addTranslationSections(self.allocator, bytes, self.payload.items, self.inline_code_size);
+            break :image .{ .bytes = result.bytes, .address = result.section.address, .code = result.code };
         };
         errdefer self.allocator.free(image.bytes);
         const codeAt = if (self.pe_layout != null) &pe.codeAt else &elf.codeAt;
@@ -117,7 +132,16 @@ pub const Plan = struct {
         }
         for (self.inline_copies.items) |copy| {
             const address = try std.math.add(u64, image.address, copy.payload_offset);
-            try inline_copy.write(image.bytes, copy.candidate, address, copy.width);
+            if (copy.stub_offset) |offset| {
+                const code = image.code.?;
+                try inline_copy.writeStub(image.bytes, copy.candidate, address, copy.width, .{
+                    .address = code.address + offset,
+                    .offset = code.offset + offset,
+                    .size = inline_copy.stubSize(copy.candidate, copy.width),
+                });
+            } else {
+                try inline_copy.write(image.bytes, copy.candidate, address, copy.width);
+            }
         }
         return image.bytes;
     }

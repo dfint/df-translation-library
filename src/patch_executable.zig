@@ -27,6 +27,7 @@ pub const Stats = struct {
     patched_with_padding: usize = 0,
     relocated: usize = 0,
     inline_copies: usize = 0,
+    out_of_line_copies: usize = 0,
     shortened_with_spaces: usize = 0,
     shortened_without_spaces: usize = 0,
     too_long: usize = 0,
@@ -128,9 +129,10 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
     const destination = expanded orelse executable;
 
     var stats = applyTranslations(destination, destination[section.offset..][0..section.size], &entries);
-    stats.inline_copies = plan.inline_copies.items.len;
-    stats.patched += suffix_count + stats.inline_copies;
-    stats.relocated += suffix_count + stats.inline_copies;
+    stats.out_of_line_copies = plan.stub_count;
+    stats.inline_copies = plan.inline_copies.items.len - plan.stub_count;
+    stats.patched += suffix_count + plan.inline_copies.items.len;
+    stats.relocated += suffix_count + plan.inline_copies.items.len;
     return .{ .stats = stats, .expanded_image = expanded };
 }
 
