@@ -116,9 +116,9 @@ pub const Plan = struct {
         return self.recordReferences(executable, refs, index, owner, refs[0].target, old_length, translation, imports, null);
     }
 
-    /// Moves only the independently verified C-string references to a longer suffix.
-    pub fn recordLongElfSuffix(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, translation: []const u8) !bool {
-        if (self.pe_layout != null or refs.len == 0 or refs[0].target <= owner or translation.len <= old_length or
+    /// Moves only verified C-string uses while leaving the source literal in place.
+    pub fn recordLongElfCStringReferences(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, translation: []const u8) !bool {
+        if (self.pe_layout != null or refs.len == 0 or refs[0].target < owner or translation.len <= old_length or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         return self.recordReferences(executable, refs, index, owner, refs[0].target, old_length, translation, self.elf_relocation_imports, null);
     }

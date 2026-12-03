@@ -299,8 +299,8 @@ test "elf_relocation_patch: only a confirmed C-string reference redirects a suff
     try std.testing.expect(try plan.recordShortElfReferences(&bytes, &refs, &index, 0, 3, "lo", .{}));
     try std.testing.expectEqual(@as(usize, 1), plan.replacements.items[0].edits.len);
     try std.testing.expectEqualSlices(u8, "lo\x00", plan.payload.items);
-    try std.testing.expect(!try plan.recordLongElfSuffix(&bytes, refs[1..], &index, 0, 3, "long suffix"));
-    try std.testing.expect(try plan.recordLongElfSuffix(&bytes, &refs, &index, 0, 3, "long suffix"));
+    try std.testing.expect(!try plan.recordLongElfCStringReferences(&bytes, refs[1..], &index, 0, 3, "long suffix"));
+    try std.testing.expect(try plan.recordLongElfCStringReferences(&bytes, &refs, &index, 0, 3, "long suffix"));
     try std.testing.expectEqual(@as(usize, 1), plan.replacements.items[1].edits.len);
     try std.testing.expectEqualSlices(u8, "lo\x00long suffix\x00", plan.payload.items);
 }
@@ -314,4 +314,41 @@ test "elf_relocation_patch: growth through stream insertion requires the matchin
     const slot = ref.source + (564 - 544) + 6;
     try std.testing.expect(try relocationLengths(&bytes, ref, &index, 0, 5, 10, false, .{ .ostream_insert = slot }) != null);
     try std.testing.expect(try relocationLengths(&bytes, ref, &index, 0, 5, 10, false, .{ .ostream_insert = slot + 8 }) == null);
+}
+
+test "elf_relocation_patch: separates a longer full translation from an interior reference" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
+    const executable_layout = @import("../common/executable_layout.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [768]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, append_prefix ++ "\x12\x34\x56\x78" ++ append_after_strlen, true, false);
+    const Header = std.elf.Elf64.Ehdr;
+    const Program = std.elf.Elf64.Phdr;
+    var header = try executable_layout.read(Header, &bytes, 0);
+    header.ehsize = @sizeOf(Header);
+    header.phoff = 320;
+    header.phentsize = @sizeOf(Program);
+    header.phnum = 1;
+    executable_layout.writeFixture(Header, &bytes, 0, header);
+    executable_layout.writeFixture(Program, &bytes, header.phoff, .{
+        .type = .LOAD,
+        .flags = .{ .R = true, .X = true },
+        .offset = 0,
+        .vaddr = 0,
+        .paddr = 0,
+        .filesz = bytes.len,
+        .memsz = 0x4000,
+        .@"align" = 4096,
+    });
+    const interior_instruction = bytes[557..564].*;
+    const result = try patch_executable.patchWithRelocation(allocator, &bytes, "Hello,Longer greeting");
+    const output = result.expanded_image orelse return error.TestUnexpectedResult;
+    defer allocator.free(output);
+    try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
+    try std.testing.expectEqualSlices(u8, "Hello\x00", output[512..518]);
+    try std.testing.expectEqualSlices(u8, &interior_instruction, output[557..564]);
+    const translated = try decoder.decode(output[544..], 0x1000);
+    try std.testing.expect(translated.rip_relative_address.? >= 0x4000);
+    try std.testing.expect(std.mem.indexOf(u8, output, "Longer greeting\x00") != null);
 }
