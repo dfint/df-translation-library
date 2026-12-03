@@ -218,6 +218,7 @@ const MenuShape = struct {
     capacity_slot: usize,
     length_slot: usize,
     terminator: usize,
+    center_operand: usize,
     tails: []const MenuTail,
 };
 
@@ -231,7 +232,8 @@ const prompt_instructions = [_]MenuInstructionBytes{
     .{ .offset = 36, .bytes = "\x01\xd0\x4c\x89\xb4\x24" },
     .{ .offset = 46, .bytes = "\xc7\x05" },
     .{ .offset = 52, .bytes = "\x07\x00\x01\x01\xd1\xf8\x89\x44\x24" },
-    .{ .offset = 62, .bytes = "\x83\xe8\x0e\x89\x05" },
+    .{ .offset = 62, .bytes = "\x83\xe8" },
+    .{ .offset = 65, .bytes = "\x89\x05" },
     .{ .offset = 71, .bytes = "\x8b\x44\x24" },
     .{ .offset = 75, .bytes = "\x83\xe8\x02\x89\x05" },
     .{ .offset = 84, .bytes = "\xe8" },
@@ -257,6 +259,7 @@ const prompt_shape: MenuShape = .{
     .capacity_slot = 147,
     .length_slot = 159,
     .terminator = 116,
+    .center_operand = 64,
     .tails = &.{ .{ .offset = 98, .width = 8 }, .{ .offset = 128, .width = 4 } },
 };
 
@@ -272,7 +275,8 @@ const back_instructions = [_]MenuInstructionBytes{
     .{ .offset = 56, .bytes = "\x66\x44\x89\x40\x10\x0f\x11\x00\x8b\x44\x24" },
     .{ .offset = 68, .bytes = "\x48\xc7\x84\x24" },
     .{ .offset = 80, .bytes = "\x48\xc7\x84\x24" },
-    .{ .offset = 92, .bytes = "\x83\xe8\x09\x89\x05" },
+    .{ .offset = 92, .bytes = "\x83\xe8" },
+    .{ .offset = 95, .bytes = "\x89\x05" },
     .{ .offset = 101, .bytes = "\x41\x8d\x44\x24\xff\x89\x05" },
     .{ .offset = 112, .bytes = "\xe8" },
 };
@@ -289,6 +293,7 @@ const back_shape: MenuShape = .{
     .capacity_slot = 72,
     .length_slot = 84,
     .terminator = 43,
+    .center_operand = 94,
     .tails = &.{.{ .offset = 20, .width = 2 }},
 };
 
@@ -303,6 +308,7 @@ fn matchMenuLabel(executable: []const u8, code: []const u8, address: u64, shape:
     var original_length: usize = PAYLOAD_SIZE;
     for (shape.tails) |tail| original_length += tail.width;
     if (capacity != original_length + 1 or code[shape.terminator] != original_length or
+        code[shape.center_operand] != original_length / 2 or
         std.mem.readInt(u32, code[shape.capacity..][0..4], .little) != original_length or
         std.mem.readInt(u32, code[shape.length..][0..4], .little) != original_length) return false;
     const slot: i64 = std.mem.readInt(i32, code[shape.pointer_slot..][0..4], .little);
@@ -451,10 +457,11 @@ pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32) !
     std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..FIELD_SIZE], length, .little);
 }
 
-/// Rewrites only the immediate payload bytes of the verified tail copies.
-pub fn writeMenuTails(executable: []u8, candidate: Candidate, translation: []const u8) void {
+/// Updates the immediate tail bytes and horizontal centering of a verified menu label.
+pub fn writeMenuOperands(executable: []u8, candidate: Candidate, translation: []const u8) void {
     const shape = candidate.menu orelse return;
     const start = candidate.load_file_offset - shape.load;
+    executable[start + shape.center_operand] = @intCast(translation.len / 2);
     var text_offset: usize = PAYLOAD_SIZE;
     for (shape.tails) |tail| {
         const dest = executable[start + tail.offset ..][0..tail.width];
@@ -627,7 +634,8 @@ test "elf_allocated_copy: menu tails preserve instruction widths and terminate s
         .original = "Select a game type to begin!",
         .menu = prompt_shape,
     };
-    writeMenuTails(&bytes, candidate, "0123456789abcdefTAIL");
+    writeMenuOperands(&bytes, candidate, "0123456789abcdefTAIL");
+    try std.testing.expectEqual(@as(u8, 10), bytes[prompt_shape.center_operand]);
     const first = prompt_shape.tails[0];
     const second = prompt_shape.tails[1];
     try std.testing.expectEqualSlices(u8, "TAIL\x00\x00\x00\x00", bytes[first.offset..][0..first.width]);

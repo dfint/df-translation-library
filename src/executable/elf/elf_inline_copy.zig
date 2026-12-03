@@ -15,6 +15,7 @@ const WINDOW = 64;
 const FAMILY_RADIUS = 1024;
 const ORIGIN_LOOKBACK = 2048;
 const MAX_TEXT = 32;
+const SUB_EAX_IMM8_PREFIX = "\x83\xe8";
 
 const Op = enum {
     eax,
@@ -38,7 +39,7 @@ const Shape = struct { prefix: []const Op, body: []const Op, length: usize };
 const shapes = [_]Shape{
     .{ .prefix = &.{ .eax, .r14, .xmm7 }, .body = &.{ .imm4, .sub, .end4 }, .length = 4 },
     .{ .prefix = &.{ .eax, .r14 }, .body = &.{ .imm4, .sub, .end4 }, .length = 4 },
-    .{ .prefix = &.{.r14}, .body = &.{ .imm8, .eax, .rdi, .end8 }, .length = 8 },
+    .{ .prefix = &.{.r14}, .body = &.{ .imm8, .eax, .rdi, .end8, .sub }, .length = 8 },
     .{ .prefix = &.{.eax}, .body = &.{ .simd, .r14, .tail4, .sub, .end20, .rdi, .simd_store }, .length = 20 },
     .{ .prefix = &.{.eax}, .body = &.{ .simd, .r14, .end16, .sub, .simd_store, .rdi }, .length = 16 },
     .{ .prefix = &.{}, .body = &.{ .simd, .eax, .r14, .simd_store, .simd, .end32, .sub, .rdi, .simd_store_tail }, .length = 32 },
@@ -56,6 +57,12 @@ pub const Candidate = struct {
     kept_len: usize,
     blocked: bool = false,
     destination: enum { rsi, rbp } = .rsi,
+    center_operand: ?usize = null,
+
+    /// Uses the translated width in the original center-minus-half-span formula.
+    pub fn centerOnTranslation(self: *Candidate, length: usize) void {
+        if (self.center_operand) |offset| self.kept[offset] = @intCast((length - 1) / 2);
+    }
 };
 
 const Parse = struct {
@@ -66,6 +73,7 @@ const Parse = struct {
     vector: [16]u8 = @splat(0),
     keep: [WINDOW]u8 = @splat(0),
     keep_len: usize = 0,
+    center_operand: ?usize = null,
 
     /// Advances over a fixed sequence with an optional trailing operand.
     fn take(self: *Parse, prefix: []const u8, extra: usize) error{Mismatch}![]const u8 {
@@ -88,7 +96,11 @@ const Parse = struct {
             .r14 => try self.take("\x4c\x8b\xb5\x00\xfd\xff\xff", 0),
             .xmm7 => try self.take("\x66\x0f\x6e\xbd\x08\xfd\xff\xff", 0),
             .rdi => try self.take("\x4c\x89\xf7", 0),
-            .sub => try self.take("\x83\xe8", 1),
+            .sub => blk: {
+                const instruction = try self.take(SUB_EAX_IMM8_PREFIX, 1);
+                if (keep_instruction) self.center_operand = self.keep_len + SUB_EAX_IMM8_PREFIX.len;
+                break :blk instruction;
+            },
             else => {
                 switch (op) {
                     .imm4 => @memcpy(self.string[0..4], (try self.take("\xc7\x06", 4))[2..]),
@@ -162,6 +174,10 @@ fn parseCandidate(code: []const u8, address: u64, file_offset: usize, data: []co
         .original_len = shape.length,
         .kept = parser.keep,
         .kept_len = parser.keep_len,
+        .center_operand = if (parser.center_operand) |offset|
+            if (parser.keep[offset] == (shape.length - 1) / 2) offset else null
+        else
+            null,
     };
 }
 
@@ -277,34 +293,37 @@ fn writeLoad(code: []u8, opcode: []const u8, source: u64, target: u64) !void {
     std.mem.writeInt(i32, code[3..7], displacement, .little);
 }
 
-test "elf_inline_copy: preserves arithmetic and fits only complete inline copies" {
+test "elf_inline_copy: centers the translated label and fits only complete inline copies" {
     const original = BUFFER_LOAD ++ "\x8b\x85\xf0\xfc\xff\xff\x4c\x8b\xb5\x00\xfd\xff\xff" ++
         "\xc7\x06" ++ "Quit" ++ "\x83\xe8\x01\xc6\x46\x04\x00";
-    const candidate = try parseCandidate(original, 0x1000, 0, "", 0, shapes[1]);
+    var candidate = try parseCandidate(original, 0x1000, 0, "", 0, shapes[1]);
     try std.testing.expectEqualSlices(u8, "Quit", candidate.original[0..candidate.original_len]);
     try std.testing.expectEqual(@as(?usize, 8), copyWidth(candidate, 5));
     try std.testing.expectEqual(@as(?usize, null), copyWidth(candidate, 16));
     var patched = original.*;
+    candidate.centerOnTranslation(7);
     try write(&patched, candidate, 0x2000, 8);
     const load = try decoder.decode(patched[candidate.file_offset..], candidate.address);
     try std.testing.expectEqual(@as(?u64, 0x2000), load.rip_relative_address);
-    try std.testing.expectEqualSlices(u8, "\x48\x89\x16\x83\xe8\x01", patched[candidate.file_offset + 7 ..]);
+    try std.testing.expectEqualSlices(u8, "\x48\x89\x16\x83\xe8\x03", patched[candidate.file_offset + 7 ..]);
 }
 
 test "elf_inline_copy: a copy stub returns past the original instructions" {
     const original = BUFFER_LOAD ++ "\x8b\x85\xf0\xfc\xff\xff\x4c\x8b\xb5\x00\xfd\xff\xff" ++
         "\xc7\x06" ++ "Quit" ++ "\x83\xe8\x01\xc6\x46\x04\x00";
-    const candidate = try parseCandidate(original, 0x1000, 0, "", 0, shapes[1]);
+    var candidate = try parseCandidate(original, 0x1000, 0, "", 0, shapes[1]);
     const width = payloadWidth(candidate, 17).?;
     const stub_len = stubSize(candidate, width);
     var output: [128]u8 = @splat(0);
     @memcpy(output[0..original.len], original);
+    candidate.centerOnTranslation(17);
     try writeStub(&output, candidate, 0x2000, width, .{ .address = 0x3000, .offset = 64, .size = stub_len });
     const jump = try decoder.decode(output[candidate.file_offset..], candidate.address);
     try std.testing.expectEqual(@as(?u64, 0x3000), jump.branch_target);
     const load = try decoder.decode(output[64..], 0x3000);
     try std.testing.expectEqual(@as(?u64, 0x2000), load.rip_relative_address);
     const return_offset = instructionSize(candidate, width);
+    try std.testing.expectEqual(@as(u8, 8), output[64 + return_offset - 1]);
     const return_jump = try decoder.decode(output[64 + return_offset ..], 0x3000 + return_offset);
     try std.testing.expectEqual(@as(?u64, candidate.address + candidate.span), return_jump.branch_target);
 }

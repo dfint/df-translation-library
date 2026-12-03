@@ -313,8 +313,10 @@ pub const Plan = struct {
         try self.inline_copies.ensureUnusedCapacity(self.allocator, 1);
         self.payload.appendSliceAssumeCapacity(translation);
         self.payload.appendNTimesAssumeCapacity(0, width - translation.len);
+        var centered_candidate = candidate;
+        centered_candidate.centerOnTranslation(translation.len);
         self.inline_copies.appendAssumeCapacity(.{
-            .candidate = candidate,
+            .candidate = centered_candidate,
             .payload_offset = offset,
             .width = width,
             .stub_offset = if (out_of_line) self.inline_code_size else null,
@@ -470,7 +472,7 @@ pub const Plan = struct {
                 });
             } else {
                 try allocated_copy.write(image.bytes, copy.candidate, address, copy.length);
-                allocated_copy.writeMenuTails(image.bytes, copy.candidate, self.payload.items[copy.payload_offset..][0..copy.length]);
+                allocated_copy.writeMenuOperands(image.bytes, copy.candidate, self.payload.items[copy.payload_offset..][0..copy.length]);
             }
         }
         for (self.mutation_copies.items) |copy| {
