@@ -51,7 +51,8 @@ pub const Plan = struct {
             const lengths = if (self.pe_layout) |layout| lengths: {
                 const target = try std.math.add(u64, layout.address, offset);
                 if (decoder.ripLeaDisplacement(ref.source, target) == null) return false;
-                break :lengths try peLengths(executable, ref, code, index, owner, old_length);
+                const assessment = try assessPeReference(executable, ref, index, owner, old_length);
+                break :lengths if (assessment == .supported) assessment.supported else null;
             } else try elf_consumer.relocationLengths(executable, ref, index, owner, old_length, translation.len, refs.len == 1 and owner == address);
             edit.* = .{ .reference = ref, .lengths = lengths orelse return false };
         }
@@ -96,13 +97,39 @@ pub const Plan = struct {
     }
 };
 
-/// Finds a verified Win64 length operand or a consumer which measures its input.
-fn peLengths(executable: []const u8, ref: padding.Reference, code: []const u8, index: *const intersections.Index, owner: u64, old_length: usize) !?padding.RelocationLengths {
+pub const PeReferenceAssessment = union(enum) {
+    supported: padding.RelocationLengths,
+    pointer_table,
+    absolute_pointer,
+    interior_reference,
+    unsupported_pointer,
+    shared_pointer_instruction,
+    shared_length_operand,
+    unsupported_consumer,
+    rdx_access,
+    control_flow,
+};
+
+/// Describes whether this PE reference has a usable relocation, or why it was rejected.
+pub fn assessPeReference(executable: []const u8, ref: padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize) !PeReferenceAssessment {
+    if (ref.pointer_table) return .pointer_table;
+    if (ref.kind != .rip_relative) return .absolute_pointer;
+    if (ref.target != owner) return .interior_reference;
+    if (ref.instruction_length != decoder.RIP_LEA_SIZE or ref.code_remaining < decoder.RIP_LEA_SIZE) return .unsupported_pointer;
+    const code = executable[ref.file_offset..][0..ref.code_remaining];
+    if (!decoder.isRipLea(code)) return .unsupported_pointer;
+    if (index.touchesOtherOwner(ref.source, decoder.RIP_LEA_SIZE, owner)) return .shared_pointer_instruction;
     if (try padding.peLengthOperand(executable, ref, old_length)) |operand| {
-        if (index.touchesOtherOwner(operand.address, 4, owner)) return null;
-        return .{ .argument = operand.file_offset };
+        if (index.touchesOtherOwner(operand.address, 4, owner)) return .shared_length_operand;
+        return .{ .supported = .{ .argument = operand.file_offset } };
     }
-    return if (try pe.usesNullTerminator(executable, ref.source, code)) .{} else null;
+    return switch (try pe.classifyCStringPath(executable, ref.source, code)) {
+        .recognized => .{ .supported = .{} },
+        .unsupported_pointer => .unsupported_pointer,
+        .unsupported_consumer => .unsupported_consumer,
+        .rdx_access => .rdx_access,
+        .control_flow => .control_flow,
+    };
 }
 
 test "relocation_patch: maps a translation and rewrites a validated reference" {

@@ -212,11 +212,8 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
                 return .{ .file_offset = operand, .address = address };
             }
             // A forward branch may join a common call site without changing the arguments.
-            if (step.flow != .jump or target <= ref.source + cursor or target - ref.source >= code.len)
-                return null;
-            const next: usize = @intCast(target - ref.source);
-            if (body.ptr != code[next..].ptr) return null;
-            cursor = next;
+            if (step.flow != .jump) return null;
+            cursor = pe.forwardCodeOffset(ref.source, code, cursor, target, body) orelse return null;
             continue;
         }
         if (step.flow != .next or step.effects.registers_accessed & PE_STRING_ARGUMENT_MASK != 0) return null;

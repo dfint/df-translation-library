@@ -254,25 +254,51 @@ const C_STRING_CONSTRUCTOR = "\x40\x53\x48\x83\xec\x20\x33\xc0\x0f\x57\xc0\x0f\x
 const C_STRING_CONSTRUCTOR_RETURN = "\x48\x8b\xc3\x48\x83\xc4\x20\x5b\xc3";
 const RDX_MASK: u16 = 1 << 2;
 
+pub const CStringPath = enum {
+    recognized,
+    unsupported_pointer,
+    unsupported_consumer,
+    rdx_access,
+    control_flow,
+};
+
 /// Checks that the reference reaches a known Win64 C-string consumer with RDX untouched.
-pub fn usesNullTerminator(bytes: []const u8, source: u64, code: []const u8) !bool {
+pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CStringPath {
     const lea_size = 7;
-    if (code.len < lea_size or !std.mem.startsWith(u8, code, "\x48\x8d\x15")) return false;
+    if (code.len < lea_size or !std.mem.startsWith(u8, code, "\x48\x8d\x15")) return .unsupported_pointer;
     var offset: usize = lea_size;
     for (0..12) |_| {
-        if (offset >= code.len) return false;
-        const step = decoder.decode(code[offset..], source + offset) catch return false;
+        if (offset >= code.len) return .control_flow;
+        const step = decoder.decode(code[offset..], source + offset) catch return .control_flow;
         if (step.flow == .call or step.flow == .jump) {
-            const body = (try codeAt(bytes, step.branch_target orelse return false)) orelse return false;
+            const target = step.branch_target orelse return .control_flow;
+            const body = (try codeAt(bytes, target)) orelse return .control_flow;
             const after_call = C_STRING_CONSTRUCTOR.len + @sizeOf(i32);
-            return std.mem.startsWith(u8, body, C_STRING_LENGTH_LOOP) or
+            const recognized = std.mem.startsWith(u8, body, C_STRING_LENGTH_LOOP) or
                 (std.mem.startsWith(u8, body, C_STRING_CONSTRUCTOR) and body.len >= after_call and
                     std.mem.startsWith(u8, body[after_call..], C_STRING_CONSTRUCTOR_RETURN));
+            if (recognized) return .recognized;
+            if (step.flow != .jump) return .unsupported_consumer;
+            offset = forwardCodeOffset(source, code, offset, target, body) orelse return .unsupported_consumer;
+            continue;
         }
-        if (step.flow != .next or step.effects.registers_accessed & RDX_MASK != 0) return false;
+        if (step.flow != .next) return .control_flow;
+        if (step.effects.registers_accessed & RDX_MASK != 0) return .rdx_access;
         offset += step.length;
     }
-    return false;
+    return .control_flow;
+}
+
+/// Maps a forward jump target within the same code window to a file-relative cursor.
+pub fn forwardCodeOffset(source: u64, code: []const u8, cursor: usize, target: u64, mapped: []const u8) ?usize {
+    if (target <= source + cursor or target - source >= code.len) return null;
+    const next: usize = @intCast(target - source);
+    return if (mapped.ptr == code[next..].ptr) next else null;
+}
+
+/// Returns whether the source reaches a recognized C-string consumer.
+pub fn usesNullTerminator(bytes: []const u8, source: u64, code: []const u8) !bool {
+    return try classifyCStringPath(bytes, source, code) == .recognized;
 }
 
 test "pe: shortens a recognized C string only if RDX is untouched" {
@@ -398,4 +424,17 @@ test "pe: relocates a long C-string translation into an aligned read-only sectio
     const lea = try decoder.decode(output[652..], 0x100c);
     try std.testing.expectEqual(@as(?u64, layout.address), lea.rip_relative_address);
     try std.testing.expectEqual(@as(?TranslationLayout, null), try translationLayout(output));
+}
+
+test "pe: relocates C strings on independent paths to a single consumer" {
+    const allocator = std.testing.allocator;
+    const patcher = @import("../patch_executable.zig");
+    var bytes: [768]u8 = undefined;
+    try @import("pe_fixture.zig").buildJoinedStringCalls(&bytes, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00");
+    const result = try patcher.patchWithRelocation(allocator, &bytes, "Hello,Hello there friend\nOther,Other longer text");
+    const output = result.expanded_image.?;
+    defer allocator.free(output);
+    try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
+    try std.testing.expectEqualSlices(u8, bytes[649..655], output[649..655]);
+    try std.testing.expectEqualSlices(u8, bytes[664..673], output[664..673]);
 }

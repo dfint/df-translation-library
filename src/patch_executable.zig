@@ -7,6 +7,7 @@ const load_csv_dictionary = @import("load_csv_dictionary.zig");
 const elf = @import("executable/elf.zig");
 const pe = @import("executable/pe.zig");
 const relocation = @import("executable/relocation_patch.zig");
+pub const assessPeReference = relocation.assessPeReference;
 const elf_relocation = @import("executable/elf_relocation_patch.zig");
 const trace_intersections = @import("executable/trace_intersections.zig");
 const format = @import("executable/format.zig");

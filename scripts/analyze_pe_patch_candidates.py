@@ -143,6 +143,8 @@ def group_growth(image, literals, references, traces, lengths, patched=None):
     counts = Counter()
     groups = defaultdict(set)
     examples = defaultdict(list)
+    blockers = defaultdict(Counter)
+    unsupported_targets = defaultdict(set)
     section = translation_section(patched) if patched is not None else None
     for address, literal in literals.items():
         status = literal["status"]
@@ -152,6 +154,10 @@ def group_growth(image, literals, references, traces, lengths, patched=None):
         if patched is not None and was_patched(image, patched, section, literal, references[address]):
             continue
         counts[status] += 1
+        rejected = {
+            ref["pe_relocation"] for ref in references[address]
+            if ref.get("pe_relocation") not in (None, "supported")
+        }
         for ref in references[address]:
             if ref["reference_kind"] != "rip_relative" or ref["offset_in_string"]:
                 continue
@@ -164,10 +170,14 @@ def group_growth(image, literals, references, traces, lengths, patched=None):
                     offset = ref["source_file_offset"] + instruction - source
                     if 0 <= offset <= len(image) - byte_offset:
                         shapes.add(f"{image[offset:offset + byte_offset].hex()}:{bit_size}")
-                key = initial, status, shape, trace["end"], trace_target(image, ref, trace), tuple(sorted(shapes)), adjacent
+                target = trace_target(image, ref, trace)
+                if ref.get("pe_relocation") == "unsupported_consumer":
+                    unsupported_targets[trace["end"], target].add(address)
+                key = initial, status, shape, trace["end"], target, tuple(sorted(shapes)), adjacent
                 if address in groups[key]:
                     continue
                 groups[key].add(address)
+                blockers[key].update(rejected)
                 if len(examples[key]) < 3:
                     examples[key].append({"text": literal["text"], "source": hex(source)})
     rows = []
@@ -178,8 +188,13 @@ def group_growth(image, literals, references, traces, lengths, patched=None):
             "trace_end": ending, "target_rva": target, "length_candidate_encodings": operands,
             "adjacent_r8d_loads": adjacent,
             "distinct_literals": len(addresses), "examples": examples[key],
+            "blockers_by_distinct_literal": dict(blockers[key].most_common()),
         })
-    return dict(counts), rows
+    targets = [
+        {"trace_end": ending, "target_rva": target, "distinct_literals": len(addresses)}
+        for (ending, target), addresses in sorted(unsupported_targets.items(), key=lambda item: -len(item[1]))
+    ]
+    return dict(counts), rows, targets
 
 
 def main():
@@ -195,7 +210,7 @@ def main():
         parser.error("report has no summary record")
     runs = pointer_runs(literals, references)
     patched = args.patched.read_bytes() if args.patched else None
-    counts, groups = group_growth(args.original.read_bytes(), literals, references, traces, lengths, patched)
+    counts, groups, unsupported_targets = group_growth(args.original.read_bytes(), literals, references, traces, lengths, patched)
     tables = [run for run in runs if len(run["cells"]) >= 2]
     print(json.dumps({
         "analyzer_summary": summary,
@@ -210,6 +225,7 @@ def main():
         "dir64_runs": runs,
         "unhandled_growth_by_status": counts,
         "reference_groups": groups,
+        "unsupported_consumer_trace_targets": unsupported_targets,
     }, ensure_ascii=False, indent=2))
 
 

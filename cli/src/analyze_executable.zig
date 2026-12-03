@@ -195,6 +195,10 @@ fn reportLiterals(allocator: std.mem.Allocator, writer: *std.Io.Writer, input: I
                 .text = text,
                 .target_text = target_text,
                 .reference_kind = ref.kind,
+                .pe_relocation = if (!input.is_elf and translation != null and translation.?.len > text.len)
+                    @tagName(try library.patch_executable.assessPeReference(input.executable, ref, context.trace_index, address, text.len))
+                else
+                    null,
                 .pointer_table = ref.pointer_table,
                 .string_address = address,
                 .source_address = ref.source,
