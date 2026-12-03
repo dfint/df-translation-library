@@ -343,20 +343,42 @@ const CONCAT_END = CONCAT_RETURN_OFFSET + C_STRING_CONCAT_RETURN.len;
 // MSVC assignment compares R8 with capacity and stores it as the new byte count.
 pub const STRING_ASSIGN_PREFIX = "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x56\x57\x41\x57\x48\x83\xec\x20\x48\x8b\x69\x18\x49\x8b\xf0\x4c\x8b\xfa\x48\x8b\xd9\x4c\x3b\xc5\x77\x21\x48\x8b\xf9\x48\x83\xfd\x0f\x76\x03\x48\x8b\x39\x48\x89\x71\x10";
 
+// Saves the R8 pointer, counts bytes through NUL, then passes RDX and R8 to append.
+const R8_C_STRING_APPEND_WRAPPER_PREFIX =
+    "\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x30\x49\x8b\xc0\x4c\x8b\xca" ++
+    "\x49\xc7\xc0\xff\xff\xff\xff\x48\x8b\xd9\x33\xff\x0f\x1f\x40\x00" ++
+    "\x49\xff\xc0\x42\x38\x3c\x00\x75\xf7\x48\x8b\xd0\x49\x8b\xc9\xe8";
+
+pub const STRING_APPEND_PREFIX = "\x48\x89\x5c\x24\x18\x55\x56\x57\x41\x55\x41\x56\x48\x83\xec\x20\x48\x8b\x69\x18\x49\x8b\xf0\x4c\x8b\x71\x10\x48\x8b\xc5\x49\x2b\xc6\x4c\x8b\xea\x48\x8b\xf9\x4c\x3b\xc0\x77\x29\x4b\x8d\x04\x06\x48\x89\x41\x10";
+
+/// Verifies the R8 wrapper's call to the explicit-length MSVC append routine.
+fn isR8CStringAppendWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
+    if (!std.mem.startsWith(u8, body, R8_C_STRING_APPEND_WRAPPER_PREFIX)) return false;
+    const call_offset = R8_C_STRING_APPEND_WRAPPER_PREFIX.len - 1;
+    const target = directCallTarget(body, address, call_offset) orelse return false;
+    const append = (try codeAt(bytes, target)) orelse return false;
+    return std.mem.startsWith(u8, append, STRING_APPEND_PREFIX);
+}
+
 const RDX_MASK: u16 = 1 << 2;
+const R8_MASK: u16 = 1 << 8;
 
 pub const CStringPath = enum {
     recognized,
     unsupported_pointer,
     unsupported_consumer,
     rdx_access,
+    r8_access,
     control_flow,
 };
 
-/// Checks that the reference reaches a known Win64 C-string consumer with RDX untouched.
+/// Checks that the reference reaches a known Win64 C-string consumer with its pointer register untouched.
 pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CStringPath {
     const lea_size = 7;
-    if (code.len < lea_size or !std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX)) return .unsupported_pointer;
+    if (code.len < lea_size) return .unsupported_pointer;
+    const from_r8 = std.mem.startsWith(u8, code, x86_constants.LEA_R8_RIP_PREFIX);
+    if (!from_r8 and !std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX)) return .unsupported_pointer;
+    const pointer_register = if (from_r8) R8_MASK else RDX_MASK;
     var offset: usize = lea_size;
     for (0..12) |_| {
         if (offset >= code.len) return .control_flow;
@@ -364,16 +386,19 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
         if (step.flow == .call or step.flow == .jump) {
             const target = step.branch_target orelse return .control_flow;
             const body = (try codeAt(bytes, target)) orelse return .control_flow;
-            const recognized = std.mem.startsWith(u8, body, C_STRING_LENGTH_LOOP) or isCStringStream(body) or
-                isCStringConstructor(body);
-            if (recognized or try isHeapCStringWrapper(bytes, target, body) or
-                try isCStringConcat(bytes, target, body)) return .recognized;
+            if (from_r8) {
+                if (try isR8CStringAppendWrapper(bytes, target, body)) return .recognized;
+            } else {
+                if (std.mem.startsWith(u8, body, C_STRING_LENGTH_LOOP) or isCStringStream(body) or
+                    isCStringConstructor(body) or try isHeapCStringWrapper(bytes, target, body) or
+                    try isCStringConcat(bytes, target, body)) return .recognized;
+            }
             if (step.flow != .jump) return .unsupported_consumer;
             offset = forwardCodeOffset(source, code, offset, target, body) orelse return .unsupported_consumer;
             continue;
         }
         if (step.flow != .next) return .control_flow;
-        if (step.effects.registers_accessed & RDX_MASK != 0) return .rdx_access;
+        if (step.effects.registers_accessed & pointer_register != 0) return if (from_r8) .r8_access else .rdx_access;
         offset += step.length;
     }
     return .control_flow;
@@ -793,4 +818,24 @@ test "pe: relocates a full C string without changing an interior reference" {
     try std.testing.expectEqualSlices(u8, interior_lea, output[640..][0..interior_lea.len]);
     const full = try decoder.decode(output[652..], 0x100c);
     try std.testing.expectEqual(@as(?u64, layout.address), full.rip_relative_address);
+}
+
+test "pe: R8 C-string wrapper must receive the pointer and call append" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const body = R8_C_STRING_APPEND_WRAPPER_PREFIX ++ "\x00\x00\x00\x00" ++ STRING_APPEND_PREFIX;
+    var bytes: [896]u8 = undefined;
+    const wrapper = try pe_fixture.buildPaddingCandidate(&bytes, body, false);
+    bytes[wrapper - DIRECT_CALL_SIZE] = 0xe8;
+    const lea_offset = 652;
+    const lea_rva = 0x100c;
+    const code = bytes[lea_offset .. wrapper + body.len];
+    @memcpy(code[0..x86_constants.LEA_R8_RIP_PREFIX.len], x86_constants.LEA_R8_RIP_PREFIX);
+    try std.testing.expectEqual(CStringPath.r8_access, try classifyCStringPath(&bytes, lea_rva, code));
+    @memset(code[decoder.RIP_LEA_SIZE..][0..R8D_LOAD_SIZE], 0x90);
+    try std.testing.expectEqual(CStringPath.recognized, try classifyCStringPath(&bytes, lea_rva, code));
+    @memcpy(code[0..x86_constants.LEA_RDX_RIP_PREFIX.len], x86_constants.LEA_RDX_RIP_PREFIX);
+    try std.testing.expectEqual(CStringPath.unsupported_consumer, try classifyCStringPath(&bytes, lea_rva, code));
+    @memcpy(code[0..x86_constants.LEA_R8_RIP_PREFIX.len], x86_constants.LEA_R8_RIP_PREFIX);
+    bytes[wrapper + R8_C_STRING_APPEND_WRAPPER_PREFIX.len + 4] = 0x90;
+    try std.testing.expectEqual(CStringPath.unsupported_consumer, try classifyCStringPath(&bytes, lea_rva, code));
 }

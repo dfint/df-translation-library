@@ -10,3 +10,4 @@ pub const JA_REL32_PREFIX = "\x0f\x87";
 pub const JMP_INDIRECT_RIP_PREFIX = "\xff\x25";
 pub const MOV_RAX_IMM64_PREFIX = "\x48\xb8";
 pub const MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX = "\xc6\x40";
+pub const LEA_R8_RIP_PREFIX = "\x4c\x8d\x05";

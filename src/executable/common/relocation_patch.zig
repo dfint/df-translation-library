@@ -463,6 +463,7 @@ pub const PeReferenceAssessment = union(enum) {
     shared_length_operand,
     unsupported_consumer,
     rdx_access,
+    r8_access,
     control_flow,
 };
 
@@ -489,6 +490,7 @@ fn assessPeTarget(executable: []const u8, ref: padding.Reference, index: *const 
         .unsupported_pointer => .unsupported_pointer,
         .unsupported_consumer => .unsupported_consumer,
         .rdx_access => .rdx_access,
+        .r8_access => .r8_access,
         .control_flow => .control_flow,
     };
 }
