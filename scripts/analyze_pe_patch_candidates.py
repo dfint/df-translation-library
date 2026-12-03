@@ -59,7 +59,9 @@ def pointer_runs(literals, references):
                 "target": hex(ref["target_address"]),
                 "text": ref.get("target_text"),
                 "has_translation": literals.get(ref["string_address"], {}).get("translation_bytes") is not None,
-                "in_place_candidate": literals.get(ref["string_address"], {}).get("status_without_overlap") == "patchable",
+                "in_place_candidate": (
+                    literals.get(ref["string_address"], {}).get("status_without_overlap") == "patchable"
+                ),
             } for ref in run],
         }
         for run in runs
@@ -289,7 +291,9 @@ def main():
         parser.error("report has no summary record")
     runs = pointer_runs(literals, references)
     patched = args.patched.read_bytes() if args.patched else None
-    counts, groups, unsupported_targets = group_growth(args.original.read_bytes(), literals, references, traces, lengths, patched)
+    counts, groups, unsupported_targets = group_growth(
+        args.original.read_bytes(), literals, references, traces, lengths, patched
+    )
     tables = [run for run in runs if len(run["cells"]) >= 2]
     print(json.dumps({
         "analyzer_summary": summary,

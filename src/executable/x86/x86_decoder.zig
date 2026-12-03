@@ -89,7 +89,8 @@ pub fn scanAddresses(bytes: []const u8, address: u64) error{InvalidInstruction}!
 }
 
 test "x86_decoder: address scan agrees with full decoding" {
-    const code = "\x48\x8d\x35\xff\x00\x00\x00\x75\xf7\xe8\x00\x00\x00\x00\x48\x83\xec\x28\x67\x48\x8b\x05\x00\x00\x00\x00";
+    const code = "\x48\x8d\x35\xff\x00\x00\x00\x75\xf7\xe8\x00\x00\x00\x00\x48\x83\xec\x28\x67\x48" ++
+        "\x8b\x05\x00\x00\x00\x00";
     var offset: usize = 0;
     while (offset < code.len) {
         const full = try decode(code[offset..], 0x1000 + offset);
@@ -226,7 +227,8 @@ test "x86_decoder: decodes the ELF engraving length and reference" {
     const reference_offset = length.length + 2 + 3;
     const reference = try decode(code[reference_offset..], address + reference_offset);
     try std.testing.expectEqual(@as(?u64, 0x20f23c8), reference.rip_relative_address);
-    try std.testing.expectError(error.InvalidInstruction, decode(code[reference_offset..][0..3], address + reference_offset));
+    try std.testing.expectError(error.InvalidInstruction, decode(code[reference_offset..][0..3], address +
+        reference_offset));
 }
 
 pub const RIP_LEA_SIZE = 7;
@@ -243,12 +245,20 @@ pub fn ripLeaDisplacement(source: u64, target: u64) ?i32 {
 }
 
 /// Checks the mapping and original target before changing the LEA displacement.
-pub fn redirectRipLea(bytes: []u8, mapped: []const u8, source: u64, offset: usize, original_target: u64, target: u64) !void {
+pub fn redirectRipLea(
+    bytes: []u8,
+    mapped: []const u8,
+    source: u64,
+    offset: usize,
+    original_target: u64,
+    target: u64,
+) !void {
     const instruction = try executable_layout.region(bytes, offset, RIP_LEA_SIZE);
     if (mapped.len < RIP_LEA_SIZE or mapped.ptr != instruction.ptr) return error.InvalidStringReference;
     if (!isRipLea(instruction)) return error.UnsupportedStringReference;
     const decoded = try decode(instruction, source);
-    if (decoded.length != RIP_LEA_SIZE or decoded.rip_relative_address != original_target) return error.InvalidStringReference;
+    if (decoded.length != RIP_LEA_SIZE or decoded.rip_relative_address != original_target)
+        return error.InvalidStringReference;
 
     const displacement = ripLeaDisplacement(source, target) orelse return error.StringReferenceOutOfRange;
     std.mem.writeInt(i32, bytes[offset + 3 ..][0..4], displacement, .little);

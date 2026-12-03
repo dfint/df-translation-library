@@ -15,16 +15,34 @@ const Self = @This();
 
 /// Initialize backup manager
 pub fn init(io: std.Io, allocator: std.mem.Allocator, directory: std.Io.Dir, filename: []const u8) !Self {
-    return initWithStem(io, allocator, directory, filename, getFileNameStem(filename));
+    return initWithStem(
+        io,
+        allocator,
+        directory,
+        filename,
+        getFileNameStem(filename),
+    );
 }
 
 /// Initializes the manager with a backup name that retains the original extension.
 pub fn initKeepingExtension(io: std.Io, allocator: std.mem.Allocator, directory: std.Io.Dir, filename: []const u8) !Self {
-    return initWithStem(io, allocator, directory, filename, filename);
+    return initWithStem(
+        io,
+        allocator,
+        directory,
+        filename,
+        filename,
+    );
 }
 
 /// Initializes the manager with the basename to use before the .bak suffix.
-fn initWithStem(io: std.Io, allocator: std.mem.Allocator, directory: std.Io.Dir, filename: []const u8, stem: []const u8) !Self {
+fn initWithStem(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    directory: std.Io.Dir,
+    filename: []const u8,
+    stem: []const u8,
+) !Self {
     return .{
         .io = io,
         .allocator = allocator,

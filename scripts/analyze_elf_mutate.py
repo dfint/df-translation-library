@@ -270,7 +270,10 @@ def summarize(binary, candidates, original, code):
             status, length = find_length(instructions, addresses, source, call, literal["original_bytes"])
             entries = {
                 (origin, mnemonic, destination)
-                for destination in addresses[bisect_left(addresses, block_start(instructions, addresses, source, length)):bisect_left(addresses, call + 1)]
+                for destination in addresses[
+                    bisect_left(addresses, block_start(instructions, addresses, source, length))
+                    : bisect_left(addresses, call + 1)
+                ]
                 for origin, mnemonic in incoming[destination]
             }
             conditional = {origin for origin, mnemonic, _ in entries if mnemonic != "jmp"}
@@ -335,7 +338,9 @@ def summarize(binary, candidates, original, code):
         "isolated_sites_with_matched_finalization": sum(row["finalization"] is not None for row in isolated),
         "isolated_sites_with_verified_operand_bytes": sum(bool(row.get("length_operands")) for row in isolated),
         "isolated_sites_with_verified_receiver": sum(bool(row.get("receiver_match_instruction")) for row in isolated),
-        "isolated_sites_with_fitting_translation": sum(bool(row.get("translation_fits_signed_disp8")) for row in isolated),
+        "isolated_sites_with_fitting_translation": sum(
+            bool(row.get("translation_fits_signed_disp8")) for row in isolated
+        ),
         "isolated_sites_with_receiver_and_fitting_operands": sum(
             bool(row.get("length_operands") and row.get("receiver_match_instruction") and
                  row.get("translation_fits_signed_disp8")) for row in isolated

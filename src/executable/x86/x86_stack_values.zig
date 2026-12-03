@@ -19,7 +19,8 @@ const unknown: Register = @splat(null);
 /// The caller supplies the output buffer and owns its storage.
 pub fn recover(path: trace.Path, base: StackBase, displacement: i64, output: []?Byte) !void {
     @memset(output, null);
-    const end = std.math.add(i64, displacement, std.math.cast(i64, output.len) orelse return error.InvalidBufferRange) catch return error.InvalidBufferRange;
+    const end = std.math.add(i64, displacement, std.math.cast(i64, output.len) orelse
+        return error.InvalidBufferRange) catch return error.InvalidBufferRange;
     const base_slot = @backingInt(base);
     var registers: [16]Register = @splat(unknown);
     for (path.steps) |step| {
@@ -87,7 +88,13 @@ test "x86_stack_values: recovers different bytes per path and the latest overlap
     const allocator = std.testing.allocator;
     // Write ABC and NUL, then replace B with X or Y before the shared call.
     const code = "\xc7\x04\x24ABC\x00\x74\x07\xc6\x44\x24\x01X\xeb\x05\xc6\x44\x24\x01Y\xe8\x00\x00\x00\x00";
-    const result = try trace.trace(allocator, code, 0x1000, 0x1000, .{});
+    const result = try trace.trace(
+        allocator,
+        code,
+        0x1000,
+        0x1000,
+        .{},
+    );
     defer result.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), result.paths.len);
     for (result.paths, [_]u8{ 'X', 'Y' }, [_]u64{ 0x100d, 0x1014 }) |path, expected, origin| {
@@ -104,7 +111,13 @@ test "x86_stack_values: recovers different bytes per path and the latest overlap
 test "x86_stack_values: invalidates bytes overwritten by an unknown register" {
     const allocator = std.testing.allocator;
     const code = "\xc7\x04\x24ABC\x00\x88\x44\x24\x01\xc3";
-    const result = try trace.trace(allocator, code, 0, 0, .{});
+    const result = try trace.trace(
+        allocator,
+        code,
+        0,
+        0,
+        .{},
+    );
     defer result.deinit(allocator);
     var bytes: [4]?Byte = undefined;
     try recover(result.paths[0], .rsp, 0, &bytes);

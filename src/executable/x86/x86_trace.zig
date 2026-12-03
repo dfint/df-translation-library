@@ -48,7 +48,13 @@ const Pending = struct {
 /// Traces from a known instruction boundary within one contiguous code range.
 /// Keeps separate instruction histories at joins. Call and return instructions
 /// are recorded as the last step, without following the call or evaluating it.
-pub fn trace(allocator: std.mem.Allocator, code: []const u8, base: u64, start: u64, options: Options) !Trace {
+pub fn trace(
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    base: u64,
+    start: u64,
+    options: Options,
+) !Trace {
     const limit = std.math.add(u64, base, code.len) catch return error.InvalidCodeRange;
     if (start < base or start >= limit) return error.InvalidStartAddress;
 
@@ -74,7 +80,10 @@ pub fn trace(allocator: std.mem.Allocator, code: []const u8, base: u64, start: u
                 if (step.address == address) break :walk .loop;
             }
 
-            const instruction = decoder.decode(code[@intCast(address - base)..], address) catch break :walk .invalid_instruction;
+            const instruction = decoder.decode(
+                code[@intCast(address - base)..],
+                address,
+            ) catch break :walk .invalid_instruction;
             try steps.append(allocator, .{ .address = address, .instruction = instruction });
             const next_address = address + instruction.length;
             switch (instruction.flow) {
@@ -105,7 +114,13 @@ test "x86_trace: keeps both immediate stores before the shared call" {
     const allocator = std.testing.allocator;
     // jz second; mov byte [rsp], 'A'; jmp join; second: mov byte [rsp], 'B'; join: call.
     const code = "\x74\x06\xc6\x04\x24A\xeb\x04\xc6\x04\x24B\xe8\x00\x00\x00\x00\xc3";
-    const result = try trace(allocator, code, 0x1000, 0x1000, .{});
+    const result = try trace(
+        allocator,
+        code,
+        0x1000,
+        0x1000,
+        .{},
+    );
     defer result.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), result.paths.len);
     for (result.paths, [_]u8{ 'A', 'B' }, [_]u64{ 0x1002, 0x1008 }) |path, value, address| {
@@ -121,7 +136,13 @@ test "x86_trace: stops at returns, loops and indirect jumps" {
     const allocator = std.testing.allocator;
     const code = "\xc3\xeb\xfe\xff\xe0";
     for ([_]u64{ 0, 1, 3 }, [_]End{ .ret, .loop, .indirect_jump }) |start, expected| {
-        const result = try trace(allocator, code, 0, start, .{});
+        const result = try trace(
+            allocator,
+            code,
+            0,
+            start,
+            .{},
+        );
         defer result.deinit(allocator);
         try std.testing.expectEqual(@as(usize, 1), result.paths.len);
         try std.testing.expectEqual(expected, result.paths[0].end);
@@ -130,5 +151,11 @@ test "x86_trace: stops at returns, loops and indirect jumps" {
 
 test "x86_trace: releases completed paths when a later branch exceeds the limit" {
     const code = "\x74\x01\xc3\x74\x01\xc3\xc3";
-    try std.testing.expectError(error.PathLimitExceeded, trace(std.testing.allocator, code, 0, 0, .{ .max_paths = 2 }));
+    try std.testing.expectError(error.PathLimitExceeded, trace(
+        std.testing.allocator,
+        code,
+        0,
+        0,
+        .{ .max_paths = 2 },
+    ));
 }

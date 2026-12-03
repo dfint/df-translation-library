@@ -33,7 +33,13 @@ pub export fn translate_external_files(
     defer _ = allocator.deinit();
     var io: std.Io.Threaded = .init_single_threaded;
     defer io.deinit();
-    translateExternalFiles(io.io(), allocator.allocator(), game, paths, null) catch |err| {
+    translateExternalFiles(
+        io.io(),
+        allocator.allocator(),
+        game,
+        paths,
+        null,
+    ) catch |err| {
         std.debug.print("translate_external_files: {s}\n", .{@errorName(err)});
         return 1;
     };

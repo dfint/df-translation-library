@@ -61,7 +61,10 @@ def check_incoming_edges(original, address):
     targets = set()
     with subprocess.Popen(args, stdout=subprocess.PIPE) as process:
         for line in process.stdout:
-            if (match := DIRECT_EDGE.match(line)) and address < (target := int(match[1], 16)) < address + len(QUIT_STORE):
+            if (
+                (match := DIRECT_EDGE.match(line))
+                and address < (target := int(match[1], 16)) < address + len(QUIT_STORE)
+            ):
                 targets.add(target)
         if process.wait() != 0:
             raise subprocess.CalledProcessError(process.returncode, args)

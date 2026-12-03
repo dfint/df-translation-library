@@ -29,16 +29,39 @@ pub const Reference = struct {
 };
 
 /// Collects and orders references for the entire string section in one scan.
-pub fn collectReferences(allocator: std.mem.Allocator, executable: []const u8, section: executable_layout.Section, is_elf: bool) ![]Reference {
-    return collectReferencesAndBranches(allocator, executable, section, is_elf, null);
+pub fn collectReferences(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    section: executable_layout.Section,
+    is_elf: bool,
+) ![]Reference {
+    return collectReferencesAndBranches(
+        allocator,
+        executable,
+        section,
+        is_elf,
+        null,
+    );
 }
 
 /// Collects direct branches alongside string references for executable patching.
-pub fn collectReferencesAndBranches(allocator: std.mem.Allocator, executable: []const u8, section: executable_layout.Section, is_elf: bool, branches: ?*std.ArrayList(BranchIndex.DirectBranch)) ![]Reference {
+pub fn collectReferencesAndBranches(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    section: executable_layout.Section,
+    is_elf: bool,
+    branches: ?*std.ArrayList(BranchIndex.DirectBranch),
+) ![]Reference {
     var refs: std.ArrayList(Reference) = .empty;
     errdefer refs.deinit(allocator);
     if (is_elf) {
-        const found = try elf.findCrossReferencesAndBranches(allocator, executable, section.address, section.size, branches);
+        const found = try elf.findCrossReferencesAndBranches(
+            allocator,
+            executable,
+            section.address,
+            section.size,
+            branches,
+        );
         defer allocator.free(found);
         for (found) |ref| try refs.append(allocator, .{
             .kind = .rip_relative,
@@ -50,7 +73,15 @@ pub fn collectReferencesAndBranches(allocator: std.mem.Allocator, executable: []
             .code_remaining = ref.code_bytes_remaining,
         });
     } else {
-        const found = try pe.findCrossReferencesAndBranches(allocator, executable, @intCast(section.address), @intCast(section.size), branches);
+        const found = try pe.findCrossReferencesAndBranches(
+            allocator,
+            executable,
+            @intCast(
+                section.address,
+            ),
+            @intCast(section.size),
+            branches,
+        );
         defer allocator.free(found);
         for (found) |ref| try refs.append(allocator, .{
             .kind = if (ref.kind == .dir64) .dir64 else .rip_relative,
@@ -117,7 +148,8 @@ pub fn referencesFor(refs: []const Reference, cursor: *usize, address: u64, leng
 /// Verifies that the longer string and its terminator fit in zero-filled bytes.
 pub fn fits(bytes: []const u8, start: usize, old_length: usize, new_length: usize) bool {
     return start < bytes.len and old_length < new_length and new_length < bytes.len - start and
-        new_length <= std.math.maxInt(u32) and std.mem.indexOfNone(u8, bytes[start + old_length ..][0 .. new_length - old_length + 1], &.{0}) == null;
+        new_length <= std.math.maxInt(u32) and std.mem.indexOfNone(u8, bytes[start +
+        old_length ..][0 .. new_length - old_length + 1], &.{0}) == null;
 }
 
 pub const Edit = struct {
@@ -186,7 +218,9 @@ pub fn elfLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?
 
 // The caller initializes both replaced range arguments to zero and passes the new length in R8D.
 const replace_arguments = "\x31\xd2\x31\xf6\x48\x89\xef\x48\x8d\x0d";
-const replace_prefix = "\xf3\x0f\x1e\xfa\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x41\x57\x41\x56\x41\x55\x49\x89\xd5\x41\x54\x4c\x01\xe8\x55\x53\x48\x83\xec\x18\x48\x8b\x57\x08\x48\x29\xd0\x49\x39\xc0";
+const replace_prefix = "\xf3\x0f\x1e\xfa\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x41\x57\x41\x56\x41\x55" ++
+    "\x49\x89\xd5\x41\x54\x4c\x01\xe8\x55\x53\x48\x83\xec\x18\x48\x8b\x57\x08\x48\x29" ++
+    "\xd0\x49\x39\xc0";
 
 /// Matches the fixed-length basic_string replacement call with an empty replaced range.
 pub fn elfReplaceLengthOperand(executable: []const u8, ref: Reference, old_length: usize) !?Edit {
@@ -196,7 +230,8 @@ pub fn elfReplaceLengthOperand(executable: []const u8, ref: Reference, old_lengt
     const address = ref.source - prefix_size;
     const code = (try elf.codeAt(executable, address)) orelse return null;
     if (code.len < prefix_size + 12 or code.ptr != executable[start..].ptr or
-        !std.mem.startsWith(u8, code, x86_constants.MOV_R8D_IMM32_PREFIX) or !std.mem.eql(u8, code[6..16], replace_arguments)) return null;
+        !std.mem.startsWith(u8, code, x86_constants.MOV_R8D_IMM32_PREFIX) or
+        !std.mem.eql(u8, code[6..16], replace_arguments)) return null;
     const mov = decoder.decode(code, address) catch return null;
     const immediate = mov.immediates[0] orelse return null;
     if (mov.length != 6 or immediate.bit_size != 32 or immediate.value != old_length) return null;
@@ -241,7 +276,13 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
             }
             // A forward branch may join a common call site without changing the arguments.
             if (step.flow != .jump or operand == null) return null;
-            cursor = pe.forwardCodeOffset(ref.source, code, cursor, target, body) orelse return null;
+            cursor = pe.forwardCodeOffset(
+                ref.source,
+                code,
+                cursor,
+                target,
+                body,
+            ) orelse return null;
             follows_jump = true;
             continue;
         }
@@ -250,7 +291,14 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
             cursor + step.length <= ref.next_entry_distance)
         {
             if (operand == null) {
-                if (try peRaxLengthTransfer(bytes, ref, code, cursor, step, old_length)) |transfer_end| {
+                if (try peRaxLengthTransfer(
+                    bytes,
+                    ref,
+                    code,
+                    cursor,
+                    step,
+                    old_length,
+                )) |transfer_end| {
                     operand = .{ .file_offset = ref.file_offset + cursor + 1, .address = ref.source + cursor + 1 };
                     temporary = RAX_MASK;
                     forwarded_rax = true;
@@ -258,8 +306,12 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
                     cursor = transfer_end;
                     continue;
                 }
-                if (peForwardedLength(code[cursor..], ref.file_offset + cursor, ref.source + cursor, old_length)) |forwarded| {
-                    if (cursor + forwarded.size <= pe.LENGTH_SETUP_WINDOW and cursor + forwarded.size <= ref.next_entry_distance) {
+                if (peForwardedLength(code[cursor..], ref.file_offset + cursor, ref.source +
+                    cursor, old_length)) |forwarded|
+                {
+                    if (cursor + forwarded.size <= pe.LENGTH_SETUP_WINDOW and cursor +
+                        forwarded.size <= ref.next_entry_distance)
+                    {
                         operand = forwarded.operand;
                         temporary = forwarded.register;
                         cursor += forwarded.size;
@@ -285,7 +337,14 @@ const MOV_EAX_IMM32_SIZE = 1 + @sizeOf(u32);
 const MOV_R8_RAX = "\x4c\x8b\xc0";
 
 /// Follows a verified MOV EAX, imm32 to a local, possibly shared MOV R8, RAX.
-fn peRaxLengthTransfer(bytes: []const u8, ref: Reference, code: []const u8, cursor: usize, load: decoder.Instruction, old_length: usize) !?usize {
+fn peRaxLengthTransfer(
+    bytes: []const u8,
+    ref: Reference,
+    code: []const u8,
+    cursor: usize,
+    load: decoder.Instruction,
+    old_length: usize,
+) !?usize {
     if (load.length != MOV_EAX_IMM32_SIZE or code[cursor] != x86_constants.MOV_EAX_IMM32_OPCODE or
         std.mem.readInt(u32, code[cursor + 1 ..][0..4], .little) != old_length) return null;
     var transfer = cursor + load.length;
@@ -294,7 +353,13 @@ fn peRaxLengthTransfer(bytes: []const u8, ref: Reference, code: []const u8, curs
     if (next.flow == .jump) {
         const target = next.branch_target orelse return null;
         const mapped = (try pe.codeAt(bytes, target)) orelse return null;
-        transfer = pe.forwardCodeOffset(ref.source, code, transfer, target, mapped) orelse return null;
+        transfer = pe.forwardCodeOffset(
+            ref.source,
+            code,
+            transfer,
+            target,
+            mapped,
+        ) orelse return null;
     }
     if (!std.mem.startsWith(u8, code[transfer..], MOV_R8_RAX)) return null;
     return transfer + MOV_R8_RAX.len;
@@ -309,7 +374,8 @@ const REGISTER_R8 = 9;
 /// Matches adjacent moves from an immediate through a non-argument register to R8D.
 fn peForwardedLength(code: []const u8, offset: usize, address: u64, original: usize) ?ForwardedLength {
     const load = decoder.decode(code, address) catch return null;
-    if (!load.effects.immediate_source or load.effects.move_width != 4 or load.effects.destination_register == 0) return null;
+    if (!load.effects.immediate_source or load.effects.move_width != 4 or
+        load.effects.destination_register == 0) return null;
     const immediate = load.immediates[0] orelse return null;
     if (immediate.bit_size != 32 or immediate.value != original) return null;
     const register = @as(u16, 1) << @intCast(load.effects.destination_register - 1);
@@ -353,7 +419,9 @@ fn beforePeLength(bytes: []const u8, ref: Reference, old_length: usize) ?Edit {
 }
 
 // SysV basic_string::_M_mutate calculates the new allocation size using r8.
-pub const ELF_CONSUMER = "\xf3\x0f\x1e\xfa\x41\x57\x41\x56\x4d\x89\xc6\x41\x55\x41\x54\x49\x89\xf4\x48\x01\xd6\x55\x4c\x89\xc5\x53\x48\x89\xfb\x48\x29\xd5\x4c\x8d\x6b\x10\x48\x83\xec\x28\x48\x8b\x47\x08\x48\x89\x74\x24\x18\x48\x89\xc7\x48\x01\xc5";
+pub const ELF_CONSUMER = "\xf3\x0f\x1e\xfa\x41\x57\x41\x56\x4d\x89\xc6\x41\x55\x41\x54\x49\x89\xf4\x48\x01" ++
+    "\xd6\x55\x4c\x89\xc5\x53\x48\x89\xfb\x48\x29\xd5\x4c\x8d\x6b\x10\x48\x83\xec\x28" ++
+    "\x48\x8b\x47\x08\x48\x89\x74\x24\x18\x48\x89\xc7\x48\x01\xc5";
 // Win64 string assignment compares r8 with capacity and stores it as the new size.
 const PE_CONSUMER = pe.STRING_ASSIGN_PREFIX;
 
@@ -389,12 +457,28 @@ test "padding_patch: discovers an operand for an arbitrary PE literal" {
     const section = try pe.stringSection(&bytes);
     const refs = try collectReferences(allocator, &bytes, section, false);
     defer allocator.free(refs);
-    const edit = (try lengthOperand(&bytes, false, section, refs, 0, 5, 7)).?;
+    const edit = (try lengthOperand(
+        &bytes,
+        false,
+        section,
+        refs,
+        0,
+        5,
+        7,
+    )).?;
     try std.testing.expectEqual(@as(usize, 661), edit.file_offset);
     try std.testing.expectEqual(@as(u64, 0x1015), edit.address);
 
     bytes[consumer_offset] = 0x90;
-    try std.testing.expectEqual(@as(?Edit, null), try lengthOperand(&bytes, false, section, refs, 0, 5, 7));
+    try std.testing.expectEqual(@as(?Edit, null), try lengthOperand(
+        &bytes,
+        false,
+        section,
+        refs,
+        0,
+        5,
+        7,
+    ));
 }
 
 test "padding_patch: patch skips growth when another literal shares its length instruction" {
@@ -429,7 +513,11 @@ test "padding_patch: shortens a verified PE literal and preserves the fallback f
             .shortened_with_spaces = if (shared) 1 else 0,
             .shortened_without_spaces = if (shared) 0 else 1,
         }, stats);
-        try std.testing.expectEqualSlices(u8, if (shared) "Hi   \x00" else "Hi\x00\x00\x00\x00", bytes[section.offset..][0..6]);
+        try std.testing.expectEqualSlices(
+            u8,
+            if (shared) "Hi   \x00" else "Hi\x00\x00\x00\x00",
+            bytes[section.offset..][0..6],
+        );
         try std.testing.expectEqual(@as(u32, if (shared) 5 else 2), std.mem.readInt(u32, bytes[661..][0..4], .little));
     }
 }
@@ -447,7 +535,10 @@ test "padding_patch: recognizes direct PE append before and after the pointer lo
         const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
         try std.testing.expectEqual(@as(usize, if (shape.bypass) 0 else 1), stats.shortened_without_spaces);
         const operand: usize = if (shape.before) 648 else 661;
-        try std.testing.expectEqual(@as(u32, if (shape.bypass) 5 else 2), std.mem.readInt(u32, bytes[operand..][0..4], .little));
+        try std.testing.expectEqual(
+            @as(u32, if (shape.bypass) 5 else 2),
+            std.mem.readInt(u32, bytes[operand..][0..4], .little),
+        );
     }
 }
 
@@ -457,7 +548,11 @@ test "padding_patch: relocates independent PE operands before a shared call" {
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
     try pe_fixture.buildJoinedStringCalls(&bytes, PE_APPEND_CONSUMER);
-    const result = try patch_executable.patchWithRelocation(allocator, &bytes, "Hello,Hello there friend\nOther,Other longer text");
+    const result = try patch_executable.patchWithRelocation(
+        allocator,
+        &bytes,
+        "Hello,Hello there friend\nOther,Other longer text",
+    );
     const output = result.expanded_image.?;
     defer allocator.free(output);
     try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
@@ -475,7 +570,10 @@ test "padding_patch: tracks separated PE arguments without permitting entry betw
             const operand = try pe_fixture.buildSeparatedLengthCall(&bytes, PE_APPEND_CONSUMER, before, bypass);
             const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
             try std.testing.expectEqual(@as(usize, if (bypass) 0 else 1), stats.shortened_without_spaces);
-            try std.testing.expectEqual(@as(u32, if (bypass) 5 else 2), std.mem.readInt(u32, bytes[operand..][0..4], .little));
+            try std.testing.expectEqual(
+                @as(u32, if (bypass) 5 else 2),
+                std.mem.readInt(u32, bytes[operand..][0..4], .little),
+            );
         }
     }
 }
@@ -488,7 +586,10 @@ test "padding_patch: follows a Win64 length temporary only when it is restored b
         const operand = try pe_fixture.buildForwardedLengthCall(&bytes, PE_APPEND_CONSUMER, reads_temporary);
         const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
         try std.testing.expectEqual(@as(usize, if (reads_temporary) 0 else 1), stats.shortened_without_spaces);
-        try std.testing.expectEqual(@as(u32, if (reads_temporary) 5 else 2), std.mem.readInt(u32, bytes[operand..][0..4], .little));
+        try std.testing.expectEqual(
+            @as(u32, if (reads_temporary) 5 else 2),
+            std.mem.readInt(u32, bytes[operand..][0..4], .little),
+        );
     }
 }
 
@@ -499,7 +600,10 @@ test "padding_patch: PE pointer choices relocate together with equal or differen
     for ([_]bool{ false, true }) |different| {
         var bytes: [768]u8 = undefined;
         try pe_fixture.buildPairedLengthCall(&bytes, PE_APPEND_CONSUMER);
-        const csv = if (different) "Hello,Hello long\nOther,Other much longer" else "Hello,Hello long\nOther,Other long";
+        const csv = if (different)
+            "Hello,Hello long\nOther,Other much longer"
+        else
+            "Hello,Hello long\nOther,Other long";
         const result = try patch_executable.patchWithRelocation(allocator, &bytes, csv);
         const output = result.expanded_image.?;
         defer allocator.free(output);
@@ -548,7 +652,11 @@ test "padding_patch: shortens all PE references or leaves every length unchanged
 
         try std.testing.expectEqual(@as(usize, if (verified) 1 else 0), stats.shortened_without_spaces);
         try std.testing.expectEqual(@as(usize, if (verified) 0 else 1), stats.shortened_with_spaces);
-        try std.testing.expectEqualSlices(u8, if (verified) "Hi\x00\x00\x00\x00" else "Hi   \x00", bytes[section.offset..][0..6]);
+        try std.testing.expectEqualSlices(
+            u8,
+            if (verified) "Hi\x00\x00\x00\x00" else "Hi   \x00",
+            bytes[section.offset..][0..6],
+        );
         try std.testing.expectEqual(@as(u32, if (verified) 2 else 5), std.mem.readInt(u32, bytes[649..653], .little));
         try std.testing.expectEqual(@as(u32, if (verified) 2 else 4), std.mem.readInt(u32, bytes[664..668], .little));
     }
@@ -563,7 +671,11 @@ test "padding_patch: PE arms preserve an extra entry to the shared length" {
         @memcpy(bytes[640..651], "\x90\x90\x48\x8d\x15\xf7\x0f\x00\x00\xeb\x07");
         if (bypass) @memcpy(bytes[640..642], "\xeb\x10");
         const allocator = std.testing.allocator;
-        const result = try patch_executable.patchWithRelocation(allocator, &bytes, "Hello,Hello long\nOther,Other much longer");
+        const result = try patch_executable.patchWithRelocation(
+            allocator,
+            &bytes,
+            "Hello,Hello long\nOther,Other much longer",
+        );
         try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
         const output = result.expanded_image.?;
         defer allocator.free(output);
@@ -590,7 +702,8 @@ test "padding_patch: PE append keeps independent EAX lengths at a shared R8 tran
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
     try pe_fixture.buildJoinedRaxLengthCall(&bytes, PE_APPEND_CONSUMER);
-    const result = try patch_executable.patchWithRelocation(allocator, &bytes, "Hello," ++ translation ++ "\nOther," ++ second);
+    const result = try patch_executable.patchWithRelocation(allocator, &bytes, "Hello," ++
+        translation ++ "\nOther," ++ second);
     const output = result.expanded_image.?;
     defer allocator.free(output);
     try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
@@ -620,21 +733,47 @@ test "padding_patch: ELF replace can redirect an equal-length suffix without red
     const pointer: u64 = 0x100d;
     const owner: u64 = 0x2000;
     const refs = [_]Reference{
-        .{ .kind = .rip_relative, .source = pointer, .file_offset = pointer_offset, .target = owner + 2, .instruction_length = 7, .code_remaining = 12 },
-        .{ .kind = .rip_relative, .source = 0x1050, .file_offset = 624, .target = owner + 2, .instruction_length = 7, .code_remaining = 7 },
+        .{ .kind = .rip_relative, .source = pointer, .file_offset = pointer_offset, .target = owner +
+            2, .instruction_length = 7, .code_remaining = 12 },
+        .{ .kind = .rip_relative, .source = 0x1050, .file_offset = 624, .target = owner +
+            2, .instruction_length = 7, .code_remaining = 7 },
     };
     @memcpy(bytes[624..631], "\x48\x8d\x35\xab\x0f\x00\x00");
 
     const index: intersections.Index = .{};
-    var plan: relocation_patch.Plan = .{ .allocator = allocator, .elf_branches = &.{.{ .source = 0x1090, .target = pointer }} };
+    var plan: relocation_patch.Plan = .{
+        .allocator = allocator,
+        .elf_branches = &.{.{ .source = 0x1090, .target = pointer }},
+    };
     defer plan.deinit();
-    try std.testing.expect(!try plan.recordElfReplaceSuffix(&bytes, &refs, &index, owner, 3, "ABC"));
+    try std.testing.expect(!try plan.recordElfReplaceSuffix(
+        &bytes,
+        &refs,
+        &index,
+        owner,
+        3,
+        "ABC",
+    ));
     plan.elf_branches = &.{};
-    try std.testing.expect(try plan.recordElfReplaceSuffix(&bytes, &refs, &index, owner, 3, "ABC"));
+    try std.testing.expect(try plan.recordElfReplaceSuffix(
+        &bytes,
+        &refs,
+        &index,
+        owner,
+        3,
+        "ABC",
+    ));
     try std.testing.expectEqual(@as(usize, 1), plan.replacements.items[0].edits.len);
     try std.testing.expectEqual(pointer, plan.replacements.items[0].edits[0].reference.source);
     try std.testing.expectEqual(@as(?usize, null), plan.replacements.items[0].edits[0].lengths.argument);
-    try std.testing.expect(try plan.recordElfReplaceSuffix(&bytes, &refs, &index, owner, 3, "ABCD"));
+    try std.testing.expect(try plan.recordElfReplaceSuffix(
+        &bytes,
+        &refs,
+        &index,
+        owner,
+        3,
+        "ABCD",
+    ));
     try std.testing.expectEqual(@as(?usize, 546), plan.replacements.items[1].edits[0].lengths.argument);
 }
 
@@ -644,7 +783,11 @@ test "padding_patch: PE append separates jumping and fallthrough arms from a com
     var bytes: [768]u8 = undefined;
     try pe_fixture.buildSharedImmediateLengthArms(&bytes, PE_APPEND_CONSUMER);
     const allocator = std.testing.allocator;
-    const result = try patch_executable.patchWithRelocation(allocator, &bytes, "Hello,Hello long\nOther,Other much longer");
+    const result = try patch_executable.patchWithRelocation(
+        allocator,
+        &bytes,
+        "Hello,Hello long\nOther,Other much longer",
+    );
     const output = result.expanded_image.?;
     defer allocator.free(output);
     try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);

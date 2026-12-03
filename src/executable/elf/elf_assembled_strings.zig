@@ -220,7 +220,15 @@ fn scalarSource(instruction: decoder.Instruction, registers: *const [REGISTER_CO
 }
 
 /// Appends matches found by a linear sweep, resetting state at control transfers.
-pub fn scanCode(allocator: std.mem.Allocator, code: []const u8, code_address: u64, data: []const u8, data_address: u64, dictionary: *const Dictionary, matches: *std.ArrayList(Match)) !void {
+pub fn scanCode(
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    code_address: u64,
+    data: []const u8,
+    data_address: u64,
+    dictionary: *const Dictionary,
+    matches: *std.ArrayList(Match),
+) !void {
     var scan: Scan = .{
         .allocator = allocator,
         .dictionary = dictionary,
@@ -260,7 +268,15 @@ test "elf_assembled_strings: reconstructs scalar and RIP-relative SIMD buffers" 
     // Write the scalar tail before the head. The next candidate starts after a call.
     const scalar = "\x48\xb9Other sk\xc7\x40\x08ills\x48\x89\x08\xe8\x00\x00\x00\x00";
     const vector = "\x0f\x10\x05\x00\x00\x00\x00\x66\xc7\x40\x10d.\xc6\x40\x12\x00\x0f\x11\x00\xc3";
-    try scanCode(allocator, scalar ++ vector, 0, "You are terrifie", scalar.len + 7, &dictionary, &matches);
+    try scanCode(
+        allocator,
+        scalar ++ vector,
+        0,
+        "You are terrifie",
+        scalar.len + 7,
+        &dictionary,
+        &matches,
+    );
     try std.testing.expectEqual(@as(usize, 2), matches.items.len);
     try std.testing.expectEqualStrings("Other skills", matches.items[0].text);
     try std.testing.expect(!matches.items[0].terminated);
@@ -278,7 +294,23 @@ test "elf_assembled_strings: does not join writes across jumps or base changes" 
     defer matches.deinit(allocator);
     const prefix = "\x66\xc7\x00AB";
     const suffix = "\x66\xc7\x40\x02C\x00\xc3";
-    try scanCode(allocator, prefix ++ "\xeb\x00" ++ suffix, 0, "", 0, &dictionary, &matches);
-    try scanCode(allocator, prefix ++ "\x48\x89\xc8" ++ suffix, 0, "", 0, &dictionary, &matches);
+    try scanCode(
+        allocator,
+        prefix ++ "\xeb\x00" ++ suffix,
+        0,
+        "",
+        0,
+        &dictionary,
+        &matches,
+    );
+    try scanCode(
+        allocator,
+        prefix ++ "\x48\x89\xc8" ++ suffix,
+        0,
+        "",
+        0,
+        &dictionary,
+        &matches,
+    );
     try std.testing.expectEqual(@as(usize, 0), matches.items.len);
 }

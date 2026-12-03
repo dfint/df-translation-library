@@ -92,7 +92,13 @@ pub fn main(init: std.process.Init) !void {
                 const raw_path = opts.raw orelse return error.MissingRawPath;
                 const dictionary_path = opts.dictionary orelse return error.MissingDictionaryPath;
                 const output_path = opts.output orelse return error.MissingOutputPath;
-                try translate_external_file(io, init.gpa, raw_path, dictionary_path, output_path);
+                try translate_external_file(
+                    io,
+                    init.gpa,
+                    raw_path,
+                    dictionary_path,
+                    output_path,
+                );
             },
         }
     }

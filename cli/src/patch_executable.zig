@@ -43,17 +43,35 @@ pub fn patchExecutable(
 
     var stdout = std.Io.File.stdout().writer(io, &.{});
     try stdout.interface.print(
-        "Processed executable strings: total {d}, patched {d} (using padding {d}, relocated {d}), skipped {d} (too long {d}, ambiguous {d}, pointer table {d})\n",
-        .{ stats.total(), stats.patched, stats.patched_with_padding, stats.relocated, stats.skipped(), stats.too_long, stats.ambiguous, stats.pointer_table },
+        "Processed executable strings: total {d}, patched {d} (using padding {d}, relocat" ++
+            "ed {d}), skipped {d} (too long {d}, ambiguous {d}, pointer table {d})\n",
+        .{
+            stats.total(),
+            stats.patched,
+            stats.patched_with_padding,
+            stats.relocated,
+            stats.skipped(),
+            stats.too_long,
+            stats.ambiguous,
+            stats.pointer_table,
+        },
     );
     try stdout.interface.print(
         "Shorter translations: padded with spaces {d}, without added spaces {d}\n",
         .{ stats.shortened_with_spaces, stats.shortened_without_spaces },
     );
     if (stats.inline_copies != 0) try stdout.interface.print("Inline string copies: {d}\n", .{stats.inline_copies});
-    if (stats.out_of_line_copies != 0) try stdout.interface.print("Out-of-line string copies: {d}\n", .{stats.out_of_line_copies});
+    if (stats.out_of_line_copies != 0) try stdout.interface.print(
+        "Out-of-line string copies: {d}\n",
+        .{stats.out_of_line_copies},
+    );
     if (show_timings) try stdout.interface.print(
         "Patch timings (ms): references {d}, traces {d}, intersections {d}, planning {d}\n",
-        .{ timings.references.toMilliseconds(), timings.traces.toMilliseconds(), timings.intersections.toMilliseconds(), timings.planning.toMilliseconds() },
+        .{
+            timings.references.toMilliseconds(),
+            timings.traces.toMilliseconds(),
+            timings.intersections.toMilliseconds(),
+            timings.planning.toMilliseconds(),
+        },
     );
 }

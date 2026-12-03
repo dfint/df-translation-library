@@ -68,7 +68,14 @@ fn matchPrefix(code: []const u8, base_displacement: []const u8) ?[32]u8 {
 }
 
 /// Verifies one path to a checked append without intervening writes to the buffer.
-fn appendOnPath(executable: []const u8, path: trace.Path, code: []const u8, text: executable_layout.Section, strings: executable_layout.Section, slot: u64) !?Append {
+fn appendOnPath(
+    executable: []const u8,
+    path: trace.Path,
+    code: []const u8,
+    text: executable_layout.Section,
+    strings: executable_layout.Section,
+    slot: u64,
+) !?Append {
     if (path.end != .call) return null;
     var capacity: ?u32 = null;
     var pointer: ?struct { source: u64, target: u64 } = null;
@@ -181,10 +188,23 @@ fn switchTable(code: Code, address: u64) !?[]const u8 {
 }
 
 /// Traces one or more local paths without crossing calls.
-fn traceAt(allocator: std.mem.Allocator, code: Code, address: u64, low: usize, high: usize) !?trace.Trace {
+fn traceAt(
+    allocator: std.mem.Allocator,
+    code: Code,
+    address: u64,
+    low: usize,
+    high: usize,
+) !?trace.Trace {
     const offset = code.offset(address) orelse return null;
     if (offset < low or offset >= high) return null;
-    return trace.trace(allocator, code.bytes[code.text.offset + low ..][0 .. high - low], code.text.address + low, address, .{}) catch |err| switch (err) {
+    return trace.trace(
+        allocator,
+        code.bytes[code.text.offset + low ..][0 .. high - low],
+        code.text.address +
+            low,
+        address,
+        .{},
+    ) catch |err| switch (err) {
         error.PathLimitExceeded => null,
         else => return err,
     };
@@ -208,25 +228,53 @@ fn validDispatch(path: trace.Path) bool {
 }
 
 /// Collects all cases of a bounded second append and validates the common continuation.
-fn collectTail(allocator: std.mem.Allocator, code: Code, first: []const Append, appends: *std.ArrayList(Append), members: *std.AutoHashMap(u64, bool), low: usize, high: usize) !bool {
+fn collectTail(
+    allocator: std.mem.Allocator,
+    code: Code,
+    first: []const Append,
+    appends: *std.ArrayList(Append),
+    members: *std.AutoHashMap(u64, bool),
+    low: usize,
+    high: usize,
+) !bool {
     const bytes = code.bytes[code.text.offset..][0..code.text.size];
     const join = (try continuation(code, first[0].next, members)) orelse return false;
     for (first[1..]) |append| {
         if ((try continuation(code, append.next, members)) != join) return false;
     }
-    const separator_paths = (try traceAt(allocator, code, join, low, high)) orelse return false;
+    const separator_paths = (try traceAt(
+        allocator,
+        code,
+        join,
+        low,
+        high,
+    )) orelse return false;
     defer separator_paths.deinit(allocator);
     if (separator_paths.paths.len != 1) return false;
     const separator_path = separator_paths.paths[0];
-    const separator = (try appendOnPath(code.bytes, separator_path, bytes, code.text, code.strings, code.append_slot)) orelse return false;
+    const separator = (try appendOnPath(
+        code.bytes,
+        separator_path,
+        bytes,
+        code.text,
+        code.strings,
+        code.append_slot,
+    )) orelse return false;
     if (!try addPath(members, separator_path)) return false;
     try appends.append(allocator, separator);
     const rng_offset = code.offset(separator.next) orelse return false;
     const rng = decoder.decode(bytes[rng_offset..], separator.next) catch return false;
-    if (rng.flow != .call or !try elf.isImportThunk(code.bytes, rng.branch_target orelse return false, code.random_slot)) return false;
+    if (rng.flow != .call or !try elf.isImportThunk(code.bytes, rng.branch_target orelse
+        return false, code.random_slot)) return false;
     const steps = [_]trace.Step{.{ .address = separator.next, .instruction = rng }};
     if (!try addPath(members, .{ .steps = &steps, .end = .call, .end_address = separator.next })) return false;
-    const dispatch = (try traceAt(allocator, code, separator.next + rng.length, low, high)) orelse return false;
+    const dispatch = (try traceAt(
+        allocator,
+        code,
+        separator.next + rng.length,
+        low,
+        high,
+    )) orelse return false;
     defer dispatch.deinit(allocator);
     if (dispatch.paths.len != 2) return false;
     var exit: ?u64 = null;
@@ -234,7 +282,15 @@ fn collectTail(allocator: std.mem.Allocator, code: Code, first: []const Append, 
     for (dispatch.paths) |path| {
         if (!try addPath(members, path)) return false;
         if (path.end == .call) {
-            const append = (try appendOnPath(code.bytes, path, bytes, code.text, code.strings, code.append_slot)) orelse return false;
+            const append = (try appendOnPath(
+                code.bytes,
+                path,
+                bytes,
+                code.text,
+                code.strings,
+                code.append_slot,
+            )) orelse
+                return false;
             const next = (try continuation(code, append.next, members)) orelse return false;
             if (exit != null and exit.? != next) return false;
             exit = next;
@@ -243,17 +299,32 @@ fn collectTail(allocator: std.mem.Allocator, code: Code, first: []const Append, 
         }
         if (table_seen or path.end != .indirect_jump or !validDispatch(path)) return false;
         const table = (try switchTable(code, path.end_address)) orelse return false;
-        const table_address = code.strings.address + (@intFromPtr(table.ptr) - @intFromPtr(code.bytes.ptr) - code.strings.offset);
+        const table_address = code.strings.address + (@intFromPtr(table.ptr) - @intFromPtr(
+            code.bytes.ptr,
+        ) - code.strings.offset);
         table_seen = true;
         var index: usize = 0;
         while (index < table.len) : (index += @sizeOf(i32)) {
             const target = @as(i128, table_address) + std.mem.readInt(i32, table[index..][0..4], .little);
             const case_address = std.math.cast(u64, target) orelse return false;
-            const cases = (try traceAt(allocator, code, case_address, low, high)) orelse return false;
+            const cases = (try traceAt(
+                allocator,
+                code,
+                case_address,
+                low,
+                high,
+            )) orelse return false;
             defer cases.deinit(allocator);
             if (cases.paths.len != 1) return false;
             const branch = cases.paths[0];
-            const append = (try appendOnPath(code.bytes, branch, bytes, code.text, code.strings, code.append_slot)) orelse return false;
+            const append = (try appendOnPath(
+                code.bytes,
+                branch,
+                bytes,
+                code.text,
+                code.strings,
+                code.append_slot,
+            )) orelse return false;
             if (!try addPath(members, branch)) return false;
             const next = (try continuation(code, append.next, members)) orelse return false;
             if (exit != null and exit.? != next) return false;
@@ -277,7 +348,13 @@ fn stageBound(executable: []const u8, dictionary: *const Dictionary, appends: []
 }
 
 /// Returns whether all combinations fit, including the terminating NUL.
-fn fitsChain(prefix: usize, first: usize, separator: usize, last: usize, capacity: usize) bool {
+fn fitsChain(
+    prefix: usize,
+    first: usize,
+    separator: usize,
+    last: usize,
+    capacity: usize,
+) bool {
     var remaining = capacity;
     for ([_]usize{ prefix, first, separator, last }) |length| {
         if (length >= remaining) return false;
@@ -287,7 +364,14 @@ fn fitsChain(prefix: usize, first: usize, separator: usize, last: usize, capacit
 }
 
 /// Plans matching initializers and checks how much each append may grow.
-pub fn plan(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, strings: executable_layout.Section, dictionary: *const Dictionary, result: *Plan) !void {
+pub fn plan(
+    allocator: std.mem.Allocator,
+    branches: *BranchIndex,
+    executable: []const u8,
+    strings: executable_layout.Section,
+    dictionary: *const Dictionary,
+    result: *Plan,
+) !void {
     const text = (try elf.namedCodeSection(executable, ".text")) orelse return;
     const append_slot = (try elf.findImportSlot(executable, "__strcat_chk")) orelse return;
     const random_slot = (try elf.findImportSlot(executable, "_Z10mt_trandomv")) orelse return;
@@ -304,10 +388,18 @@ pub fn plan(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []
         if (translation.len > PREFIX_SIZE or std.mem.indexOfScalar(u8, translation, 0) != null) continue;
         const stop = offset + INIT_SIZE;
         const random = decoder.decode(code[stop..], text.address + stop) catch continue;
-        if (random.flow != .call or !try elf.isImportThunk(executable, random.branch_target orelse continue, random_slot)) continue;
+        if (random.flow != .call or !try elf.isImportThunk(executable, random.branch_target orelse
+            continue, random_slot)) continue;
         const start = stop + random.length;
         const end = @min(code.len, start + TRACE_WINDOW);
-        const paths = trace.trace(allocator, code[start..end], text.address + start, text.address + start, .{}) catch |err| switch (err) {
+        const paths = trace.trace(
+            allocator,
+            code[start..end],
+            text.address +
+                start,
+            text.address + start,
+            .{},
+        ) catch |err| switch (err) {
             error.PathLimitExceeded => continue,
             else => return err,
         };
@@ -317,20 +409,42 @@ pub fn plan(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []
         var appends: std.ArrayList(Append) = .empty;
         defer appends.deinit(allocator);
         for (paths.paths) |path| {
-            const append = (try appendOnPath(executable, path, code, text, strings, append_slot)) orelse break;
+            const append = (try appendOnPath(
+                executable,
+                path,
+                code,
+                text,
+                strings,
+                append_slot,
+            )) orelse break;
             if (!try addPath(&members, path)) break;
             try appends.append(allocator, append);
         }
-        if (appends.items.len == 0 or appends.items.len != paths.paths.len or try branches.hasExternalBranchEntry(allocator, executable, &members)) continue;
+        if (appends.items.len == 0 or appends.items.len != paths.paths.len or
+            try branches.hasExternalBranchEntry(allocator, executable, &members)) continue;
 
         const first_count = appends.items.len;
         var full_chain = false;
         var chain_members = try members.clone();
         defer chain_members.deinit();
-        const context: Code = .{ .bytes = executable, .text = text, .strings = strings, .append_slot = append_slot, .random_slot = random_slot };
+        const context: Code = .{
+            .bytes = executable,
+            .text = text,
+            .strings = strings,
+            .append_slot = append_slot,
+            .random_slot = random_slot,
+        };
         const first = try allocator.dupe(Append, appends.items);
         defer allocator.free(first);
-        if (try collectTail(allocator, context, first, &appends, &chain_members, start, end)) {
+        if (try collectTail(
+            allocator,
+            context,
+            first,
+            &appends,
+            &chain_members,
+            start,
+            end,
+        )) {
             var capacity: usize = std.math.maxInt(usize);
             for (appends.items) |append| capacity = @min(capacity, append.capacity);
             full_chain = fitsChain(
@@ -378,6 +492,18 @@ test "elf_checked_append: recovers a prefix only when both stores use the same b
 }
 
 test "elf_checked_append: bounds the entire chain including the terminator" {
-    try std.testing.expect(fitsChain(10, 11, 5, 9, 36));
-    try std.testing.expect(!fitsChain(10, 11, 5, 9, 35));
+    try std.testing.expect(fitsChain(
+        10,
+        11,
+        5,
+        9,
+        36,
+    ));
+    try std.testing.expect(!fitsChain(
+        10,
+        11,
+        5,
+        9,
+        35,
+    ));
 }

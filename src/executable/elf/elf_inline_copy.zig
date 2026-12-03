@@ -9,7 +9,8 @@ const executable_layout = @import("../common/executable_layout.zig");
 
 const BUFFER_LOAD = "\x48\x8b\xb5\xe8\xfc\xff\xff";
 const BUFFER_ORIGIN = "\x48\x8b\x85\xf8\xfc\xff\xff\x48\x05\xb8\x04\x00\x00\x48\x89\x85\xe8\xfc\xff\xff";
-const CONSTRUCTOR = "\x41\x55\x4c\x8d\x6f\x10\x41\x54\x55\x53\x48\x83\xec\x08\x4c\x89\x2f\x48\x85\xf6\x74\x72\x48\x89\xfd\x48\x89\xf7\x49\x89\xf4\xe8";
+const CONSTRUCTOR = "\x41\x55\x4c\x8d\x6f\x10\x41\x54\x55\x53\x48\x83\xec\x08\x4c\x89\x2f\x48\x85\xf6" ++
+    "\x74\x72\x48\x89\xfd\x48\x89\xf7\x49\x89\xf4\xe8";
 const DRAW_ARGUMENTS = "\x31\xc9\xba\x01\x00\x00\x00\x4c\x89\xf6\x4c\x89\xff\xe8";
 const WINDOW = 64;
 const FAMILY_RADIUS = 1024;
@@ -42,7 +43,11 @@ const shapes = [_]Shape{
     .{ .prefix = &.{.r14}, .body = &.{ .imm8, .eax, .rdi, .end8, .sub }, .length = 8 },
     .{ .prefix = &.{.eax}, .body = &.{ .simd, .r14, .tail4, .sub, .end20, .rdi, .simd_store }, .length = 20 },
     .{ .prefix = &.{.eax}, .body = &.{ .simd, .r14, .end16, .sub, .simd_store, .rdi }, .length = 16 },
-    .{ .prefix = &.{}, .body = &.{ .simd, .eax, .r14, .simd_store, .simd, .end32, .sub, .rdi, .simd_store_tail }, .length = 32 },
+    .{
+        .prefix = &.{},
+        .body = &.{ .simd, .eax, .r14, .simd_store, .simd, .end32, .sub, .rdi, .simd_store_tail },
+        .length = 32,
+    },
 };
 
 pub const Candidate = struct {
@@ -90,7 +95,13 @@ const Parse = struct {
     }
 
     /// Recovers one known store or collects its register-only bookkeeping.
-    fn step(self: *Parse, op: Op, data: []const u8, data_address: u64, keep_instruction: bool) error{Mismatch}!void {
+    fn step(
+        self: *Parse,
+        op: Op,
+        data: []const u8,
+        data_address: u64,
+        keep_instruction: bool,
+    ) error{Mismatch}!void {
         const kept = switch (op) {
             .eax => try self.take("\x8b\x85\xf0\xfc\xff\xff", 0),
             .r14 => try self.take("\x4c\x8b\xb5\x00\xfd\xff\xff", 0),
@@ -110,8 +121,10 @@ const Parse = struct {
                     },
                     .simd => {
                         const instruction = try self.take("\x66\x0f\x6f\x05", 4);
-                        const target = @as(i128, self.address) + self.cursor + std.mem.readInt(i32, instruction[4..][0..4], .little);
-                        if (target < data_address or target - data_address + self.vector.len > data.len) return error.Mismatch;
+                        const target = @as(i128, self.address) + self.cursor +
+                            std.mem.readInt(i32, instruction[4..][0..4], .little);
+                        if (target < data_address or target - data_address +
+                            self.vector.len > data.len) return error.Mismatch;
                         const offset: usize = @intCast(target - data_address);
                         @memcpy(&self.vector, data[offset..][0..self.vector.len]);
                     },
@@ -158,7 +171,14 @@ fn findConstructor(executable: []const u8, code: []const u8, source: u64) !?u64 
 }
 
 /// Matches one complete buffering sequence and preserves unrelated instructions.
-fn parseCandidate(code: []const u8, address: u64, file_offset: usize, data: []const u8, data_address: u64, shape: Shape) error{Mismatch}!Candidate {
+fn parseCandidate(
+    code: []const u8,
+    address: u64,
+    file_offset: usize,
+    data: []const u8,
+    data_address: u64,
+    shape: Shape,
+) error{Mismatch}!Candidate {
     var parser: Parse = .{ .code = code, .address = address, .cursor = BUFFER_LOAD.len };
     for (shape.prefix) |op| try parser.step(op, data, data_address, false);
     const start = parser.cursor;
@@ -182,7 +202,12 @@ fn parseCandidate(code: []const u8, address: u64, file_offset: usize, data: []co
 }
 
 /// Finds menu labels sharing the verified buffer and blocks direct entries into the edits.
-pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, strings: executable_layout.Section) ![]Candidate {
+pub fn find(
+    allocator: std.mem.Allocator,
+    branches: *BranchIndex,
+    executable: []const u8,
+    strings: executable_layout.Section,
+) ![]Candidate {
     const text = (try elf.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
     const code = executable[text.offset..][0..text.size];
     const data = executable[strings.offset..][0..strings.size];
@@ -193,7 +218,15 @@ pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []
         cursor = offset + BUFFER_LOAD.len;
         const address = text.address + offset;
         for (shapes) |shape| {
-            var candidate = parseCandidate(code[offset..], address, text.offset + offset, data, strings.address, shape) catch continue;
+            var candidate = parseCandidate(
+                code[offset..],
+                address,
+                text.offset +
+                    offset,
+                data,
+                strings.address,
+                shape,
+            ) catch continue;
             const end = candidate.file_offset - text.offset + candidate.span;
             candidate.constructor = (try findConstructor(executable, code[end..], text.address + end)) orelse continue;
             try candidates.append(allocator, candidate);
@@ -206,7 +239,8 @@ pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []
     for (candidates.items) |candidate| {
         for (candidates.items) |anchor| {
             const delta = @max(anchor.block, candidate.block) - @min(anchor.block, candidate.block);
-            if (anchor.original_len != MAX_TEXT or anchor.constructor != candidate.constructor or delta > FAMILY_RADIUS) continue;
+            if (anchor.original_len != MAX_TEXT or anchor.constructor != candidate.constructor or
+                delta > FAMILY_RADIUS) continue;
             const start: usize = @intCast(@min(anchor.block, candidate.block) - text.address);
             if (std.mem.indexOf(u8, code[start -| ORIGIN_LOOKBACK..start], BUFFER_ORIGIN) == null) continue;
             try verified.append(allocator, candidate);
@@ -246,14 +280,32 @@ pub fn stubSize(candidate: Candidate, width: usize) usize {
 pub fn write(executable: []u8, candidate: Candidate, target: u64, width: usize) !void {
     const code = executable[candidate.file_offset..][0..candidate.span];
     @memset(code, 0x90);
-    try writeCopy(code, candidate.address, candidate, target, width);
+    try writeCopy(
+        code,
+        candidate.address,
+        candidate,
+        target,
+        width,
+    );
 }
 
 /// Emits a copy stub and links it to the original instruction range.
-pub fn writeStub(executable: []u8, candidate: Candidate, target: u64, width: usize, stub: executable_layout.Section) !void {
+pub fn writeStub(
+    executable: []u8,
+    candidate: Candidate,
+    target: u64,
+    width: usize,
+    stub: executable_layout.Section,
+) !void {
     const instruction_size = instructionSize(candidate, width);
     const code = executable[stub.offset..][0..stub.size];
-    try writeCopy(code, stub.address, candidate, target, width);
+    try writeCopy(
+        code,
+        stub.address,
+        candidate,
+        target,
+        width,
+    );
     try writeJump(code[instruction_size..], stub.address + instruction_size, candidate.address + candidate.span);
     const original = executable[candidate.file_offset..][0..candidate.span];
     @memset(original, 0x90);
@@ -261,7 +313,13 @@ pub fn writeStub(executable: []u8, candidate: Candidate, target: u64, width: usi
 }
 
 /// Emits the fixed-width copy and the non-string instructions at the chosen address.
-fn writeCopy(code: []u8, source: u64, candidate: Candidate, target: u64, width: usize) !void {
+fn writeCopy(
+    code: []u8,
+    source: u64,
+    candidate: Candidate,
+    target: u64,
+    width: usize,
+) !void {
     const load = if (width == 8) "\x48\x8b\x15" else "\x0f\x10\x05";
     try writeLoad(code, load, source, target);
     const store = switch (candidate.destination) {
@@ -281,7 +339,8 @@ fn writeCopy(code: []u8, source: u64, candidate: Candidate, target: u64, width: 
 
 /// Writes a direct near jump after verifying the signed displacement.
 fn writeJump(code: []u8, source: u64, target: u64) !void {
-    const displacement = std.math.cast(i32, @as(i128, target) - @as(i128, source) - JUMP_SIZE) orelse return error.StringReferenceOutOfRange;
+    const displacement = std.math.cast(i32, @as(i128, target) - @as(i128, source) - JUMP_SIZE) orelse
+        return error.StringReferenceOutOfRange;
     code[0] = 0xe9;
     std.mem.writeInt(i32, code[1..5], displacement, .little);
 }
@@ -296,7 +355,14 @@ fn writeLoad(code: []u8, opcode: []const u8, source: u64, target: u64) !void {
 test "elf_inline_copy: centers the translated label and fits only complete inline copies" {
     const original = BUFFER_LOAD ++ "\x8b\x85\xf0\xfc\xff\xff\x4c\x8b\xb5\x00\xfd\xff\xff" ++
         "\xc7\x06" ++ "Quit" ++ "\x83\xe8\x01\xc6\x46\x04\x00";
-    var candidate = try parseCandidate(original, 0x1000, 0, "", 0, shapes[1]);
+    var candidate = try parseCandidate(
+        original,
+        0x1000,
+        0,
+        "",
+        0,
+        shapes[1],
+    );
     try std.testing.expectEqualSlices(u8, "Quit", candidate.original[0..candidate.original_len]);
     try std.testing.expectEqual(@as(?usize, 8), copyWidth(candidate, 5));
     try std.testing.expectEqual(@as(?usize, null), copyWidth(candidate, 16));
@@ -311,13 +377,26 @@ test "elf_inline_copy: centers the translated label and fits only complete inlin
 test "elf_inline_copy: a copy stub returns past the original instructions" {
     const original = BUFFER_LOAD ++ "\x8b\x85\xf0\xfc\xff\xff\x4c\x8b\xb5\x00\xfd\xff\xff" ++
         "\xc7\x06" ++ "Quit" ++ "\x83\xe8\x01\xc6\x46\x04\x00";
-    var candidate = try parseCandidate(original, 0x1000, 0, "", 0, shapes[1]);
+    var candidate = try parseCandidate(
+        original,
+        0x1000,
+        0,
+        "",
+        0,
+        shapes[1],
+    );
     const width = payloadWidth(candidate, 17).?;
     const stub_len = stubSize(candidate, width);
     var output: [128]u8 = @splat(0);
     @memcpy(output[0..original.len], original);
     candidate.centerOnTranslation(17);
-    try writeStub(&output, candidate, 0x2000, width, .{ .address = 0x3000, .offset = 64, .size = stub_len });
+    try writeStub(
+        &output,
+        candidate,
+        0x2000,
+        width,
+        .{ .address = 0x3000, .offset = 64, .size = stub_len },
+    );
     const jump = try decoder.decode(output[candidate.file_offset..], candidate.address);
     try std.testing.expectEqual(@as(?u64, 0x3000), jump.branch_target);
     const load = try decoder.decode(output[64..], 0x3000);

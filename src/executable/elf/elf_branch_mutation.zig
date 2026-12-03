@@ -53,7 +53,16 @@ pub const Candidate = struct {
 };
 
 /// Matches a unique literal's append procedure and verifies both copy paths.
-pub fn find(allocator: std.mem.Allocator, executable: []const u8, strings: executable_layout.Section, ref: padding.Reference, original: []const u8, translation: []const u8, dictionary: *const Dictionary, index: *const intersections.Index) !?Candidate {
+pub fn find(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    strings: executable_layout.Section,
+    ref: padding.Reference,
+    original: []const u8,
+    translation: []const u8,
+    dictionary: *const Dictionary,
+    index: *const intersections.Index,
+) !?Candidate {
     if (original.len > 127 or translation.len < copied.PAYLOAD_SIZE or translation.len > 127 or
         std.mem.indexOfScalar(u8, translation, 0) != null or ref.kind != .rip_relative or
         ref.instruction_length != decoder.RIP_LEA_SIZE or ref.source < SLOW_SIZE or ref.file_offset < SLOW_SIZE)
@@ -61,10 +70,12 @@ pub fn find(allocator: std.mem.Allocator, executable: []const u8, strings: execu
 
     const slow = ref.source - SLOW_SIZE;
     const code = (try elf.codeAt(executable, slow)) orelse return null;
-    if (code.ptr != executable[ref.file_offset - SLOW_SIZE ..].ptr or code.len < SLOW_SIZE + decoder.RIP_LEA_SIZE + CALL_SIZE + 2 or
+    if (code.ptr != executable[ref.file_offset - SLOW_SIZE ..].ptr or code.len < SLOW_SIZE +
+        decoder.RIP_LEA_SIZE + CALL_SIZE + 2 or
         !std.mem.startsWith(u8, code, x86_constants.MOV_R8D_IMM32_PREFIX) or
         std.mem.readInt(u32, code[x86_constants.MOV_R8D_IMM32_PREFIX.len..][0..4], .little) != original.len or
-        !std.mem.startsWith(u8, code[x86_constants.MOV_R8D_IMM32_PREFIX.len + 4 ..], MUTATE_ARGUMENT_SETUP ++ x86_constants.LEA_RCX_RIP_PREFIX)) return null;
+        !std.mem.startsWith(u8, code[x86_constants.MOV_R8D_IMM32_PREFIX.len +
+            4 ..], MUTATE_ARGUMENT_SETUP ++ x86_constants.LEA_RCX_RIP_PREFIX)) return null;
 
     const call_offset = SLOW_SIZE + decoder.RIP_LEA_SIZE;
     const call = decoder.decode(code[call_offset..], slow + call_offset) catch return null;
@@ -87,7 +98,13 @@ pub fn find(allocator: std.mem.Allocator, executable: []const u8, strings: execu
     while (std.mem.indexOfPos(u8, window[0..ENCODING_WINDOW], next, CHECK_HEAD)) |position| {
         next = position + 1;
         const guard = start_address + position;
-        const candidate = (try matchGuard(executable, window[position..ENCODING_WINDOW], guard, slow, original.len)) orelse continue;
+        const candidate = (try matchGuard(
+            executable,
+            window[position..ENCODING_WINDOW],
+            guard,
+            slow,
+            original.len,
+        )) orelse continue;
         // RIP-relative fragment loads own traces from the fast copy into finalization.
         // Check the guard and slow call here, and use direct entries to protect the shared tail.
         if (index.touchesOtherOwner(guard, @intCast(candidate.assembly_offset), ref.target) or
@@ -97,9 +114,18 @@ pub fn find(allocator: std.mem.Allocator, executable: []const u8, strings: execu
         if (!validFastInstructions(fast, guard + candidate.copy_offset, original.len)) continue;
         var matches: std.ArrayList(assembled.Match) = .empty;
         defer matches.deinit(allocator);
-        try assembled.scanCode(allocator, assembly, guard + candidate.assembly_offset, executable[strings.offset..][0..strings.size], strings.address, dictionary, &matches);
+        try assembled.scanCode(
+            allocator,
+            assembly,
+            guard + candidate.assembly_offset,
+            executable[strings.offset..][0..strings.size],
+            strings.address,
+            dictionary,
+            &matches,
+        );
         for (matches.items) |match| {
-            if (match.base_register_slot != 1 or match.displacement != 0 or !std.mem.eql(u8, match.text, original)) continue;
+            if (match.base_register_slot != 1 or match.displacement != 0 or
+                !std.mem.eql(u8, match.text, original)) continue;
             return .{
                 .ref = ref,
                 .slow = slow,
@@ -121,7 +147,13 @@ const Guard = struct { assembly_offset: usize, copy_offset: usize, sso_exit: u64
 const LOAD_SSO_CAPACITY = "\xba\x0f\x00\x00\x00";
 
 /// Verifies the heap/SSO capacity join and the branch to the matching slow block.
-fn matchGuard(executable: []const u8, code: []const u8, address: u64, slow: u64, length: usize) !?Guard {
+fn matchGuard(
+    executable: []const u8,
+    code: []const u8,
+    address: u64,
+    slow: u64,
+    length: usize,
+) !?Guard {
     const sso_check = CHECK_HEAD.len + 1;
     if (code.len < BRANCH_OFFSET + 2 + FAST_DESTINATION.len + JUMP_SIZE or
         code[CHECK_HEAD.len] != length or !std.mem.startsWith(u8, code[sso_check..], CHECK_SSO) or
@@ -168,7 +200,8 @@ test "elf_branch_mutation: accepts a fragment load before the destination add" {
     const tail = FAST_DESTINATION ++ "\x48\x89\x08\x90\x90";
     try std.testing.expectEqual(@as(?usize, 0), fastDestinationOffset(tail));
     try std.testing.expectEqual(@as(?usize, 10), fastDestinationOffset(MOV_RCX_IMM64_PREFIX ++ "fragment" ++ tail));
-    try std.testing.expectEqual(@as(?usize, 8), fastDestinationOffset(MOVDQA_XMM0_RIP_PREFIX ++ "\x00\x00\x00\x00" ++ tail));
+    try std.testing.expectEqual(@as(?usize, 8), fastDestinationOffset(MOVDQA_XMM0_RIP_PREFIX ++
+        "\x00\x00\x00\x00" ++ tail));
     try std.testing.expect(fastDestinationOffset(MOV_RCX_IMM64_PREFIX ++ "fragment") == null);
 }
 
@@ -203,20 +236,34 @@ fn validFastInstructions(code: []const u8, address: u64, length: usize) bool {
         if (effects.writes_memory) {
             if (effects.memory_base != 1 or effects.displacement < 0 or
                 effects.displacement + effects.memory_width > length or
-                !(effects.immediate_source or effects.source_register != 0 or instruction.vector.store_register != 0)) return false;
-        } else if (instruction.vector.load_register == 0 and !(effects.destination_register != 0 and effects.immediate_source)) return false;
+                !(effects.immediate_source or effects.source_register != 0 or
+                    instruction.vector.store_register != 0)) return false;
+        } else if (instruction.vector.load_register == 0 and !(effects.destination_register != 0 and
+            effects.immediate_source)) return false;
         cursor += instruction.length;
     }
     return true;
 }
 
 /// Updates both paths and installs a bounded copy at the fast-path entry.
-pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32, stub: executable_layout.Section) !void {
+pub fn write(
+    executable: []u8,
+    candidate: Candidate,
+    target: u64,
+    length: u32,
+    stub: executable_layout.Section,
+) !void {
     const offset = candidate.guard_file_offset;
     const copy_offset = offset + @as(usize, @intCast(candidate.fast_copy - candidate.guard));
     const rejoin_offset = offset + @as(usize, @intCast(candidate.rejoin - candidate.guard));
     const copy = executable[copy_offset..rejoin_offset];
-    try copied.writePayloadCopy(executable[stub.offset..][0..stub.size], stub.address, target, length, candidate.rejoin);
+    try copied.writePayloadCopy(
+        executable[stub.offset..][0..stub.size],
+        stub.address,
+        target,
+        length,
+        candidate.rejoin,
+    );
     try copied.writeJump(copy[0..JUMP_SIZE], candidate.fast_copy, stub.address);
     @memset(copy[JUMP_SIZE..], 0x90);
     executable[offset + CHECK_HEAD.len] = @intCast(length);
@@ -224,7 +271,14 @@ pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32, s
     const operand = candidate.ref.file_offset - SLOW_SIZE + x86_constants.MOV_R8D_IMM32_PREFIX.len;
     std.mem.writeInt(u32, executable[operand..][0..4], length, .little);
     const ref = candidate.ref;
-    try decoder.redirectRipLea(executable, executable[ref.file_offset..][0..ref.code_remaining], ref.source, ref.file_offset, ref.target, target);
+    try decoder.redirectRipLea(
+        executable,
+        executable[ref.file_offset..][0..ref.code_remaining],
+        ref.source,
+        ref.file_offset,
+        ref.target,
+        target,
+    );
 }
 
 test "elf_branch_mutation: checks incoming edges to both copy paths" {

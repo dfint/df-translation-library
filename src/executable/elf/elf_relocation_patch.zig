@@ -18,7 +18,16 @@ const MUTATION_PREFIX_SIZE = 18;
 const MUTATION_SUFFIX_SIZE = 39;
 
 /// Finds the length fields for a recognized ELF consumer and checks shared code.
-pub fn relocationLengths(executable: []const u8, ref: padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, new_length: usize, allow_mutation: bool, imports: CStringImports) !?padding.RelocationLengths {
+pub fn relocationLengths(
+    executable: []const u8,
+    ref: padding.Reference,
+    index: *const intersections.Index,
+    owner: u64,
+    old_length: usize,
+    new_length: usize,
+    allow_mutation: bool,
+    imports: CStringImports,
+) !?padding.RelocationLengths {
     const length = try padding.elfLengthOperand(executable, ref, old_length) orelse
         try padding.elfReplaceLengthOperand(executable, ref, old_length);
     if (length) |operand| {
@@ -26,15 +35,30 @@ pub fn relocationLengths(executable: []const u8, ref: padding.Reference, index: 
         return .{ .argument = operand.file_offset };
     }
     if (allow_mutation) {
-        if (try mutationLengths(executable, ref, index, owner, old_length, new_length)) |lengths| return lengths;
+        if (try mutationLengths(
+            executable,
+            ref,
+            index,
+            owner,
+            old_length,
+            new_length,
+        )) |lengths| return lengths;
     }
     return if (try usesNullTerminatorWithImports(executable, ref, imports)) .{} else null;
 }
 
 /// Finds the allocation, size and terminator edits for one verified stack mutation.
-pub fn mutationLengths(executable: []const u8, ref: padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, new_length: usize) !?padding.RelocationLengths {
+pub fn mutationLengths(
+    executable: []const u8,
+    ref: padding.Reference,
+    index: *const intersections.Index,
+    owner: u64,
+    old_length: usize,
+    new_length: usize,
+) !?padding.RelocationLengths {
     const match = (try stackMutation(executable, ref, old_length, new_length)) orelse return null;
-    if (index.touchesOtherOwner(ref.source - MUTATION_PREFIX_SIZE, MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE, owner)) return null;
+    if (index.touchesOtherOwner(ref.source - MUTATION_PREFIX_SIZE, MUTATION_PREFIX_SIZE +
+        MUTATION_SUFFIX_SIZE, owner)) return null;
     return .{ .argument = match.argument, .finalization = match.finalization };
 }
 
@@ -72,9 +96,11 @@ fn stackMutation(bytes: []const u8, ref: padding.Reference, old_length: usize, n
 
 // libstdc++ C-string consumers and the GCC C-string constructor.
 const assign_prefix = "\xf3\x0f\x1e\xfa\x41\x56\x41\x55\x49\x89\xf5\x41\x54\x49\x89\xfc\x48\x89\xf7\x55\x53\xe8";
-const constructor_prefix = "\x41\x55\x4c\x8d\x6f\x10\x41\x54\x55\x53\x48\x83\xec\x08\x4c\x89\x2f\x48\x85\xf6\x74\x72\x48\x89\xfd\x48\x89\xf7\x49\x89\xf4\xe8";
+const constructor_prefix = "\x41\x55\x4c\x8d\x6f\x10\x41\x54\x55\x53\x48\x83\xec\x08\x4c\x89\x2f\x48\x85\xf6" ++
+    "\x74\x72\x48\x89\xfd\x48\x89\xf7\x49\x89\xf4\xe8";
 const append_prefix = "\xf3\x0f\x1e\xfa\x41\x55\x49\x89\xf5\x41\x54\x49\x89\xfc\x48\x89\xf7\x53\xe8";
-const append_after_strlen = "\x49\x8b\x74\x24\x08\x49\x89\xc0\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x29\xf0\x4c\x39\xc0";
+const append_after_strlen = "\x49\x8b\x74\x24\x08\x49\x89\xc0\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x29" ++
+    "\xf0\x4c\x39\xc0";
 
 /// Recognizes the append implementation that measures RSI before checking the resulting length.
 fn isCStringAppend(body: []const u8) bool {
@@ -99,7 +125,10 @@ pub fn findCStringImports(executable: []const u8) !CStringImports {
         .allocate = try elf.findImportSlot(executable, "_Znwm"),
         .strlen = try elf.findImportSlot(executable, "strlen"),
         .checked_append = try elf.findImportSlot(executable, "__strcat_chk"),
-        .counted_ostream_insert = try elf.findImportSlot(executable, "_ZSt16__ostream_insertIcSt11char_traitsIcEERSt13basic_ostreamIT_T0_ES6_PKS3_l"),
+        .counted_ostream_insert = try elf.findImportSlot(
+            executable,
+            "_ZSt16__ostream_insertIcSt11char_traitsIcEERSt13basic_ostreamIT_T0_ES6_PKS3_l",
+        ),
         .ostream_insert = try elf.findImportSlot(executable, "_ZStlsISt11char_traitsIcEERSt13basic_ostreamIcT_ES5_PKc"),
     };
 }
@@ -113,23 +142,59 @@ const CountedConsumer = union(enum) {
 };
 
 /// Finds a byte count that reaches the imported stream writer with the literal in RSI.
-pub fn ostreamLengthOperand(bytes: []const u8, ref: padding.Reference, old_length: usize, slot: u64, branches: []const branch_index.DirectBranch) !?padding.Edit {
-    return countedLengthOperand(bytes, ref, old_length, .{ .ostream = slot }, branches);
+pub fn ostreamLengthOperand(
+    bytes: []const u8,
+    ref: padding.Reference,
+    old_length: usize,
+    slot: u64,
+    branches: []const branch_index.DirectBranch,
+) !?padding.Edit {
+    return countedLengthOperand(
+        bytes,
+        ref,
+        old_length,
+        .{ .ostream = slot },
+        branches,
+    );
 }
 
 /// Finds a byte count that reaches the explicit-length append with the literal in RSI.
-pub fn countedAppendLengthOperand(bytes: []const u8, ref: padding.Reference, old_length: usize, memcpy_slot: u64, allocate_slot: ?u64, branches: []const branch_index.DirectBranch) !?padding.Edit {
-    return countedLengthOperand(bytes, ref, old_length, .{ .append = .{ .memcpy = memcpy_slot, .allocate = allocate_slot } }, branches);
+pub fn countedAppendLengthOperand(
+    bytes: []const u8,
+    ref: padding.Reference,
+    old_length: usize,
+    memcpy_slot: u64,
+    allocate_slot: ?u64,
+    branches: []const branch_index.DirectBranch,
+) !?padding.Edit {
+    return countedLengthOperand(
+        bytes,
+        ref,
+        old_length,
+        .{ .append = .{
+            .memcpy = memcpy_slot,
+            .allocate = allocate_slot,
+        } },
+        branches,
+    );
 }
 
 /// Checks the pointer and byte count along a guarded, straight-line argument setup.
-fn countedLengthOperand(bytes: []const u8, ref: padding.Reference, old_length: usize, consumer: CountedConsumer, branches: []const branch_index.DirectBranch) !?padding.Edit {
+fn countedLengthOperand(
+    bytes: []const u8,
+    ref: padding.Reference,
+    old_length: usize,
+    consumer: CountedConsumer,
+    branches: []const branch_index.DirectBranch,
+) !?padding.Edit {
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) return null;
 
     var start = ref.source;
     var length: ?padding.Edit = null;
-    if (ref.previous_instruction_length == MOV_EDX_IMM32_SIZE and ref.file_offset >= MOV_EDX_IMM32_SIZE and ref.source >= MOV_EDX_IMM32_SIZE) {
+    if (ref.previous_instruction_length == MOV_EDX_IMM32_SIZE and ref.file_offset >= MOV_EDX_IMM32_SIZE and
+        ref.source >= MOV_EDX_IMM32_SIZE)
+    {
         const previous = ref.file_offset - MOV_EDX_IMM32_SIZE;
         if (matchesStreamLength(bytes[previous..ref.file_offset], old_length)) {
             start -= MOV_EDX_IMM32_SIZE;
@@ -154,7 +219,9 @@ fn countedLengthOperand(bytes: []const u8, ref: padding.Reference, old_length: u
             return if (matched) operand else null;
         }
         if (step.flow != .next) return null;
-        if (length == null and step.length == MOV_EDX_IMM32_SIZE and matchesStreamLength(code[offset..][0..step.length], old_length)) {
+        if (length == null and step.length == MOV_EDX_IMM32_SIZE and
+            matchesStreamLength(code[offset..][0..step.length], old_length))
+        {
             length = .{ .file_offset = ref.file_offset + offset + 1, .address = address + 1 };
         } else if (step.effects.registers_accessed & STREAM_TEXT_AND_LENGTH_REGISTERS != 0) return null;
         offset += step.length;
@@ -162,11 +229,13 @@ fn countedLengthOperand(bytes: []const u8, ref: padding.Reference, old_length: u
     return null;
 }
 
-const counted_append_setup = "\xf3\x0f\x1e\xfa\x41\x54\x49\x89\xfc\x53\x49\x8d\x44\x24\x10\x48\x83\xec\x08\x4c\x8b\x4f" ++
+const counted_append_setup = "\xf3\x0f\x1e\xfa\x41\x54\x49\x89\xfc\x53\x49\x8d\x44\x24\x10\x48\x83\xec\x08\x4c" ++
+    "\x8b\x4f" ++
     "\x08\x48\x8b\x3f\x49\x8d\x1c\x11\x48\x39\xc7\x74";
 const counted_append_capacity = "\x49\x8b\x44\x24\x10\x48\x39\xc3\x77";
 const counted_append_copy = "\x48\x85\xd2\x74\x12\x4c\x01\xcf\x48\x83\xfa\x01\x74\x55";
-const counted_append_finish = "\x49\x8b\x3c\x24\x49\x89\x5c\x24\x08\x4c\x89\xe0\xc6\x04\x1f\x00\x48\x83\xc4\x08\x5b\x41" ++
+const counted_append_finish = "\x49\x8b\x3c\x24\x49\x89\x5c\x24\x08\x4c\x89\xe0\xc6\x04\x1f\x00\x48\x83\xc4\x08" ++
+    "\x5b\x41" ++
     "\x5c\xc3";
 const counted_append_growth = "\x49\x89\xd0\x48\x89\xf1\x4c\x89\xe7\x31\xd2\x4c\x89\xce";
 const counted_append_growth_finish = "\x49\x8b\x3c\x24";
@@ -193,12 +262,14 @@ fn isCountedAppend(bytes: []const u8, address: u64, memcpy_slot: u64) !bool {
     if (grow_code.len < grow_finish + counted_append_growth_finish.len or
         !std.mem.startsWith(u8, grow_code, counted_append_growth) or
         !std.mem.startsWith(u8, grow_code[grow_finish..], counted_append_growth_finish) or
-        directTarget(grow_code, growth, grow_finish + counted_append_growth_finish.len, .jump) != address + finish + counted_append_growth_finish.len) return false;
+        directTarget(grow_code, growth, grow_finish + counted_append_growth_finish.len, .jump) != address +
+            finish + counted_append_growth_finish.len) return false;
     const mutate = directTarget(grow_code, growth, counted_append_growth.len, .call) orelse return false;
     return std.mem.startsWith(u8, (try elf.codeAt(bytes, mutate)) orelse return false, padding.ELF_CONSUMER);
 }
 
-const fragment_append_setup = "\x41\x57\x49\x89\xf0\x41\x56\x4c\x8d\x77\x10\x41\x55\x41\x54\x49\x89\xd4\x55\x53\x48\x89" ++
+const fragment_append_setup = "\x41\x57\x49\x89\xf0\x41\x56\x4c\x8d\x77\x10\x41\x55\x41\x54\x49\x89\xd4\x55\x53" ++
+    "\x48\x89" ++
     "\xfb\x48\x83\xec\x18\x4c\x8b\x6f\x08\x48\x8b\x2f\x4d\x8d\x7c\x15\x00\x4c\x39\xf5\x74";
 const fragment_append_capacity = "\x48\x8b\x47\x10\x49\x39\xc7\x77";
 const fragment_append_copy_setup = "\x4d\x85\xe4\x74\x1d\x4a\x8d\x7c\x2d\x00\x49\x83\xfc\x01\x0f\x84";
@@ -208,7 +279,8 @@ const fragment_growth_setup = "\x4d\x85\xff\x0f\x88";
 const fragment_capacity_double = "\x48\x01\xc0\x48\x89\x04\x24\x49\x39\xc7\x0f\x82";
 const fragment_capacity_allocate = "\x4c\x89\x3c\x24\x48\x8b\x3c\x24\x48\x83\xc7\x01\x0f\x88";
 const fragment_save_source = "\x4c\x89\x44\x24\x08";
-const fragment_growth_copy = "\x4d\x85\xc0\x74\x1b\x4d\x85\xe4\x74\x16\x4a\x8d\x7c\x2d\x00\x49\x83\xfc\x01\x74\x67\x4c" ++
+const fragment_growth_copy = "\x4d\x85\xc0\x74\x1b\x4d\x85\xe4\x74\x16\x4a\x8d\x7c\x2d\x00\x49\x83\xfc\x01\x74" ++
+    "\x67\x4c" ++
     "\x89\xe2\x4c\x89\xc6";
 
 /// Verifies the game-specific explicit-length append, including the copy after growth.
@@ -227,7 +299,8 @@ fn isFragmentAppend(bytes: []const u8, address: u64, memcpy_slot: u64, allocate_
         !std.mem.startsWith(u8, code[copy_setup..], fragment_append_copy_setup) or
         !std.mem.startsWith(u8, code[copy_arguments..], fragment_append_copy_arguments) or
         !std.mem.startsWith(u8, code[finish..], fragment_append_finish)) return false;
-    if (!try elf.isImportThunk(bytes, directTarget(code, address, copy, .call) orelse return false, memcpy_slot)) return false;
+    if (!try elf.isImportThunk(bytes, directTarget(code, address, copy, .call) orelse
+        return false, memcpy_slot)) return false;
 
     const grow = directTarget(code, address, growth_edge, .conditional) orelse return false;
     const growth = (try elf.codeAt(bytes, grow)) orelse return false;
@@ -240,7 +313,8 @@ fn isFragmentAppend(bytes: []const u8, address: u64, memcpy_slot: u64, allocate_
         !std.mem.startsWith(u8, growth[double..], fragment_capacity_double) or
         !std.mem.startsWith(u8, growth[allocate..], fragment_capacity_allocate) or
         !std.mem.startsWith(u8, growth[save..], fragment_save_source)) return false;
-    if (!try elf.isImportThunk(bytes, directTarget(growth, grow, allocation_call, .call) orelse return false, allocation)) return false;
+    if (!try elf.isImportThunk(bytes, directTarget(growth, grow, allocation_call, .call) orelse
+        return false, allocation)) return false;
     const search_start = allocation_call + 5;
     const search_end = @min(growth.len, search_start + 96);
     const tail = std.mem.indexOf(u8, growth[search_start..search_end], fragment_growth_copy) orelse return false;
@@ -254,14 +328,18 @@ fn matchesStreamLength(code: []const u8, old_length: usize) bool {
 }
 
 const compact_append_prefix = "\x41\x54\x49\x89\xf4\x55\x53\x48\x89\xfb\x48\x89\xf7";
-const compact_append_suffix = "\x48\x8b\x73\x08\x49\x89\xc0\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x29\xf0\x49\x39\xc0\x0f\x87";
-const wide_append_prefix = "\x41\x57\x41\x56\x49\x89\xf6\x41\x55\x41\x54\x55\x53\x48\x89\xfb\x48\x89\xf7\x48\x83\xec\x18";
-const wide_append_suffix = "\x48\x8b\x53\x08\x49\x89\xc4\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x29\xd0\x49\x39\xc4\x0f\x87";
+const compact_append_suffix = "\x48\x8b\x73\x08\x49\x89\xc0\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x29\xf0" ++
+    "\x49\x39\xc0\x0f\x87";
+const wide_append_prefix = "\x41\x57\x41\x56\x49\x89\xf6\x41\x55\x41\x54\x55\x53\x48\x89\xfb\x48\x89\xf7\x48" ++
+    "\x83\xec\x18";
+const wide_append_suffix = "\x48\x8b\x53\x08\x49\x89\xc4\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x29\xd0" ++
+    "\x49\x39\xc4\x0f\x87";
 const compact_assign_prefix = "\x41\x56\x41\x55\x41\x54\x49\x89\xf4\x55\x53\x48\x89\xfb\x48\x89\xf7";
 const compact_assign_suffix = "\x48\x8b\x3b\x4c\x8b\x6b\x08\x48\x89\xc5\x48\x8d\x43\x10\x48\x39\xc7";
 
 // Preserves the prefix in R14 and combines its measured length with the suffix length.
-const concat_prefix = "\x41\x57\x41\x56\x49\x89\xf6\x41\x55\x41\x54\x49\x89\xfc\x48\x89\xf7\x55\x49\x8d\x6c\x24\x10\x53\x48\x89\xd3\x48\x83\xec\x18";
+const concat_prefix = "\x41\x57\x41\x56\x49\x89\xf6\x41\x55\x41\x54\x49\x89\xfc\x48\x89\xf7\x55\x49\x8d" ++
+    "\x6c\x24\x10\x53\x48\x89\xd3\x48\x83\xec\x18";
 const concat_after_strlen = "\x41\xc6\x44\x24\x10\x00\x49\xc7\x44\x24\x08\x00\x00\x00\x00" ++
     "\x4c\x8b\x7b\x08\x49\x89\xc5\x49\x89\x2c\x24\x49\x01\xc7\x49\x83\xff\x0f" ++ x86_constants.JA_REL32_PREFIX;
 
@@ -269,7 +347,13 @@ const concat_after_strlen = "\x41\xc6\x44\x24\x10\x00\x49\xc7\x44\x24\x08\x00\x0
 const concat_rhs_prefix = "\x41\x56\x41\x55\x49\x89\xd5\x41\x54\x49\x89\xfc\x48\x89\xd7\x55\x53\x48\x89\xf3";
 
 /// Checks that a known string routine measures the literal with imported strlen.
-fn measuresCString(executable: []const u8, address: u64, body: []const u8, slot: u64, from_rdx: bool) !bool {
+fn measuresCString(
+    executable: []const u8,
+    address: u64,
+    body: []const u8,
+    slot: u64,
+    from_rdx: bool,
+) !bool {
     const patterns = .{
         .{ compact_append_prefix, compact_append_suffix, false },
         .{ wide_append_prefix, wide_append_suffix, false },
@@ -281,7 +365,8 @@ fn measuresCString(executable: []const u8, address: u64, body: []const u8, slot:
     const start: usize = if (std.mem.startsWith(u8, body, endbr)) endbr.len else 0;
     inline for (patterns) |pattern| {
         const call_offset = start + pattern[0].len;
-        if (from_rdx == pattern[2] and std.mem.startsWith(u8, body[start..], pattern[0]) and body.len >= call_offset + 5 and
+        if (from_rdx == pattern[2] and std.mem.startsWith(u8, body[start..], pattern[0]) and
+            body.len >= call_offset + 5 and
             std.mem.startsWith(u8, body[call_offset + 5 ..], pattern[1]))
         {
             const call = decoder.decode(body[call_offset..], address + call_offset) catch return false;
@@ -293,9 +378,11 @@ fn measuresCString(executable: []const u8, address: u64, body: []const u8, slot:
 }
 
 // Constructs a heap-owned string for the widget from a NUL-terminated RSI argument.
-const health_allocate_setup = "\x41\x57\x41\x56\x41\x55\x49\x89\xf5\x41\x54\x49\x89\xfc\xbf\x20\x00\x00\x00\x55\x53\x48\x83" ++
+const health_allocate_setup = "\x41\x57\x41\x56\x41\x55\x49\x89\xf5\x41\x54\x49\x89\xfc\xbf\x20\x00\x00\x00\x55" ++
+    "\x53\x48\x83" ++
     "\xec\x18\x64\x48\x8b\x04\x25\x28\x00\x00\x00\x48\x89\x44\x24\x08\x31\xc0";
-const health_strlen_setup = "\x4c\x89\xef\x4c\x8d\x70\x10\x48\xc7\x40\x08\x00\x00\x00\x00\x48\x89\xc3\x4c\x89\x30\xc6\x40" ++
+const health_strlen_setup = "\x4c\x89\xef\x4c\x8d\x70\x10\x48\xc7\x40\x08\x00\x00\x00\x00\x48\x89\xc3\x4c\x89" ++
+    "\x30\xc6\x40" ++
     "\x10\x00\x48\x89\x04\x24";
 const health_length_check = "\x48\x89\xc5\x48\x83\xf8\x0f\x77";
 const health_finish = "\x48\x89\x6b\x08\x41\xc6\x07\x00\x49\x8b\x74\x24\x08\x49\x3b\x74\x24\x10";
@@ -336,8 +423,10 @@ fn isHealthDescriptionConsumer(bytes: []const u8, address: u64, body: []const u8
         !std.mem.startsWith(u8, body[zero_check..], zero_length_test) or
         !std.mem.startsWith(u8, body[finish..], health_finish)) return false;
 
-    if (!try elf.isImportThunk(bytes, directTarget(body, address, allocate, .call) orelse return false, allocate_slot) or
-        !try elf.isImportThunk(bytes, directTarget(body, address, strlen, .call) orelse return false, strlen_slot)) return false;
+    if (!try elf.isImportThunk(bytes, directTarget(body, address, allocate, .call) orelse
+        return false, allocate_slot) or
+        !try elf.isImportThunk(bytes, directTarget(body, address, strlen, .call) orelse
+            return false, strlen_slot)) return false;
     const heap = directTarget(body, address, heap_branch, .conditional) orelse return false;
     const copy = directTarget(body, address, copy_branch, .conditional) orelse return false;
     const grow_code = (try elf.codeAt(bytes, heap)) orelse return false;
@@ -355,7 +444,8 @@ fn isHealthDescriptionConsumer(bytes: []const u8, address: u64, body: []const u8
     const mutate = directTarget(grow_code, heap, grow_call, .call) orelse return false;
     const mutate_code = (try elf.codeAt(bytes, mutate)) orelse return false;
     if (!std.mem.startsWith(u8, mutate_code, padding.ELF_CONSUMER) or
-        !try elf.isImportThunk(bytes, directTarget(copy_code, copy, copy_call, .call) orelse return false, memcpy_slot)) return false;
+        !try elf.isImportThunk(bytes, directTarget(copy_code, copy, copy_call, .call) orelse
+            return false, memcpy_slot)) return false;
     const single = directTarget(copy_code, copy, single_branch, .conditional) orelse return false;
     const single_code = (try elf.codeAt(bytes, single)) orelse return false;
     return std.mem.startsWith(u8, single_code, health_single_byte_copy) and
@@ -395,7 +485,8 @@ fn isSettingsAssignment(bytes: []const u8, target: u64, imports: CStringImports)
         !std.mem.startsWith(u8, code[copy_arguments..], settings_copy_arguments) or
         !std.mem.startsWith(u8, code[finish..], settings_finish)) return false;
     if (!try elf.isImportThunk(bytes, directTarget(code, target, strlen, .call) orelse return false, strlen_slot) or
-        !try elf.isImportThunk(bytes, directTarget(code, target, copy, .call) orelse return false, memcpy_slot)) return false;
+        !try elf.isImportThunk(bytes, directTarget(code, target, copy, .call) orelse
+            return false, memcpy_slot)) return false;
 
     const growth = directTarget(code, target, growth_branch, .conditional) orelse return false;
     const grow_code = (try elf.codeAt(bytes, growth)) orelse return false;
@@ -407,11 +498,17 @@ fn isSettingsAssignment(bytes: []const u8, target: u64, imports: CStringImports)
     const mutate = directTarget(grow_code, growth, mutate_call, .call) orelse return false;
     const mutate_code = (try elf.codeAt(bytes, mutate)) orelse return false;
     return std.mem.startsWith(u8, mutate_code, padding.ELF_CONSUMER) and
-        directTarget(grow_code, growth, grow_finish + settings_grow_finish.len, .jump) == target + finish + settings_grow_finish.len;
+        directTarget(grow_code, growth, grow_finish + settings_grow_finish.len, .jump) == target +
+            finish + settings_grow_finish.len;
 }
 
 /// Follows the longer straight-line setup for settings descriptions while preserving RSI.
-pub fn usesSettingsAssignment(bytes: []const u8, ref: padding.Reference, imports: CStringImports, branches: []const branch_index.DirectBranch) !bool {
+pub fn usesSettingsAssignment(
+    bytes: []const u8,
+    ref: padding.Reference,
+    imports: CStringImports,
+    branches: []const branch_index.DirectBranch,
+) !bool {
     if (imports.strlen == null or imports.memcpy == null) return false;
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) return false;
@@ -433,9 +530,11 @@ pub fn usesSettingsAssignment(bytes: []const u8, ref: padding.Reference, imports
 }
 
 // Appends measured text to the string used by order hints.
-const orders_append_setup = "\x41\x57\x41\x56\x41\x55\x49\x89\xf5\x41\x54\x55\x53\x48\x89\xfb\x48\x89\xf7\x48\x83\xec" ++
+const orders_append_setup = "\x41\x57\x41\x56\x41\x55\x49\x89\xf5\x41\x54\x55\x53\x48\x89\xfb\x48\x89\xf7\x48" ++
+    "\x83\xec" ++
     "\x18";
-const orders_capacity_setup = "\x48\x8b\x53\x08\x49\x89\xc4\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x29\xd0\x49\x39" ++
+const orders_capacity_setup = "\x48\x8b\x53\x08\x49\x89\xc4\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x29\xd0" ++
+    "\x49\x39" ++
     "\xc4\x0f\x87";
 const orders_inline_storage = "\x48\x8b\x2b\x48\x8d\x43\x10\x4d\x8d\x34\x14\x48\x39\xc5\x0f\x84";
 const orders_heap_capacity = "\x48\x8b\x43\x10\x49\x39\xc6\x0f\x87";
@@ -467,7 +566,8 @@ fn isOrdersAppend(bytes: []const u8, address: u64, code: []const u8, imports: CS
         !std.mem.startsWith(u8, code[copy_check..], orders_copy_check) or
         !std.mem.startsWith(u8, code[copy_branch..], orders_copy_branch) or
         !std.mem.startsWith(u8, code[finish..], orders_finish)) return false;
-    if (!try elf.isImportThunk(bytes, directTarget(code, address, strlen, .call) orelse return false, strlen_slot)) return false;
+    if (!try elf.isImportThunk(bytes, directTarget(code, address, strlen, .call) orelse
+        return false, strlen_slot)) return false;
 
     const grow = directTarget(code, address, grow_edge, .conditional) orelse return false;
     const grow_body = (try elf.codeAt(bytes, grow)) orelse return false;
@@ -477,19 +577,23 @@ fn isOrdersAppend(bytes: []const u8, address: u64, code: []const u8, imports: CS
         !std.mem.startsWith(u8, grow_body[grow_finish..], orders_grow_finish) or
         directTarget(grow_body, grow, grow_finish + orders_grow_finish.len, .jump) != address + finish) return false;
     const mutate = directTarget(grow_body, grow, orders_grow_setup.len, .call) orelse return false;
-    if (!std.mem.startsWith(u8, (try elf.codeAt(bytes, mutate)) orelse return false, padding.ELF_CONSUMER)) return false;
+    if (!std.mem.startsWith(u8, (try elf.codeAt(bytes, mutate)) orelse
+        return false, padding.ELF_CONSUMER)) return false;
 
-    const copy = directTarget(code, address, copy_branch + orders_copy_branch.len - 2, .conditional) orelse return false;
+    const copy = directTarget(code, address, copy_branch + orders_copy_branch.len - 2, .conditional) orelse
+        return false;
     const copy_body = (try elf.codeAt(bytes, copy)) orelse return false;
     const arguments = orders_copy_setup.len + 1;
     if (copy_body.len < arguments + orders_copy_arguments.len or
         !std.mem.startsWith(u8, copy_body, orders_copy_setup) or
         !std.mem.startsWith(u8, copy_body[arguments..], orders_copy_arguments)) return false;
-    return elf.isImportThunk(bytes, directTarget(copy_body, copy, arguments + orders_copy_arguments.len, .call) orelse return false, memcpy_slot);
+    return elf.isImportThunk(bytes, directTarget(copy_body, copy, arguments +
+        orders_copy_arguments.len, .call) orelse return false, memcpy_slot);
 }
 
 const wide_assign_setup = "\x41\x56\x41\x55\x49\x89\xf5\x41\x54\x49\x89\xfc\x48\x89\xf7\x55\x53";
-const wide_assign_inline_check = "\x49\x8b\x3c\x24\x4d\x8b\x74\x24\x08\x48\x89\xc3\x49\x8d\x44\x24\x10\x48\x39\xc7\x0f\x84";
+const wide_assign_inline_check = "\x49\x8b\x3c\x24\x4d\x8b\x74\x24\x08\x48\x89\xc3\x49\x8d\x44\x24\x10\x48\x39\xc7" ++
+    "\x0f\x84";
 const wide_assign_capacity = "\x49\x8b\x44\x24\x10\x48\x39\xc3\x0f\x87";
 const wide_assign_copy_check = "\x4c\x39\xef\x76\x39\x48\x85\xdb\x74\x19\x48\x83\xfb\x01\x0f\x84";
 const wide_assign_copy_arguments = "\x48\x89\xda\x4c\x89\xee";
@@ -519,7 +623,8 @@ fn isWideCStringAssign(bytes: []const u8, address: u64, code: []const u8, import
         !std.mem.startsWith(u8, code[copy_arguments..], wide_assign_copy_arguments) or
         !std.mem.startsWith(u8, code[finish..], wide_assign_finish)) return false;
     if (!try elf.isImportThunk(bytes, directTarget(code, address, strlen, .call) orelse return false, strlen_slot) or
-        !try elf.isImportThunk(bytes, directTarget(code, address, copy, .call) orelse return false, memcpy_slot)) return false;
+        !try elf.isImportThunk(bytes, directTarget(code, address, copy, .call) orelse
+            return false, memcpy_slot)) return false;
 
     const growth = directTarget(code, address, growth_edge, .conditional) orelse return false;
     const grow_code = (try elf.codeAt(bytes, growth)) orelse return false;
@@ -527,13 +632,19 @@ fn isWideCStringAssign(bytes: []const u8, address: u64, code: []const u8, import
     if (grow_code.len < grow_finish + wide_assign_growth_finish.len or
         !std.mem.startsWith(u8, grow_code, wide_assign_growth) or
         !std.mem.startsWith(u8, grow_code[grow_finish..], wide_assign_growth_finish) or
-        directTarget(grow_code, growth, grow_finish + wide_assign_growth_finish.len, .jump) != address + finish + wide_assign_growth_finish.len) return false;
+        directTarget(grow_code, growth, grow_finish + wide_assign_growth_finish.len, .jump) != address +
+            finish + wide_assign_growth_finish.len) return false;
     const mutate = directTarget(grow_code, growth, wide_assign_growth.len, .call) orelse return false;
     return std.mem.startsWith(u8, (try elf.codeAt(bytes, mutate)) orelse return false, padding.ELF_CONSUMER);
 }
 
 /// Checks that this LEA reaches the verified assignment without another entry or RSI access.
-pub fn usesWideCStringAssign(bytes: []const u8, ref: padding.Reference, imports: CStringImports, branches: []const branch_index.DirectBranch) !bool {
+pub fn usesWideCStringAssign(
+    bytes: []const u8,
+    ref: padding.Reference,
+    imports: CStringImports,
+    branches: []const branch_index.DirectBranch,
+) !bool {
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) return false;
     var offset: usize = decoder.RIP_LEA_SIZE;
@@ -585,7 +696,13 @@ pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Refere
                 }
             }
             if (imports.strlen) |slot| {
-                if (try measuresCString(executable, target, body, slot, from_rdx)) return true;
+                if (try measuresCString(
+                    executable,
+                    target,
+                    body,
+                    slot,
+                    from_rdx,
+                )) return true;
             }
             if (step.flow != .jump or target <= ref.source + offset or target - ref.source >= code.len) return false;
             offset = @intCast(target - ref.source);
@@ -659,7 +776,11 @@ test "elf_relocation_patch: shortens the literal and finalizes its stack mutatio
 
 test "elf_relocation_patch: compact append and concat must call the strlen import" {
     const elf_fixture = @import("elf_fixture.zig");
-    inline for (.{ .{ compact_append_prefix, compact_append_suffix, false }, .{ concat_prefix, concat_after_strlen, false }, .{ concat_rhs_prefix, compact_append_suffix, true } }) |pattern| {
+    inline for (.{
+        .{ compact_append_prefix, compact_append_suffix, false },
+        .{ concat_prefix, concat_after_strlen, false },
+        .{ concat_rhs_prefix, compact_append_suffix, true },
+    }) |pattern| {
         const body = pattern[0] ++ "\xe8\x00\x00\x00\x00" ++ pattern[1];
         var bytes: [768]u8 = undefined;
         try elf_fixture.buildCStringCandidate(&bytes, body, false, false);
@@ -684,13 +805,38 @@ test "elf_relocation_patch: compact append and concat must call the strlen impor
         };
         if (pattern[2]) {
             try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot }));
-            @memcpy(bytes[ref.file_offset..][0..x86_constants.LEA_RDX_RIP_PREFIX.len], x86_constants.LEA_RDX_RIP_PREFIX);
+            @memcpy(
+                bytes[ref.file_offset..][0..x86_constants.LEA_RDX_RIP_PREFIX.len],
+                x86_constants.LEA_RDX_RIP_PREFIX,
+            );
         }
         try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot }));
         try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot + 8 }));
         const index = intersections.Index{};
-        try std.testing.expect(try relocationLengths(&bytes, ref, &index, ref.target, 5, 10, false, .{ .strlen = strlen_slot }) != null);
-        try std.testing.expect(try relocationLengths(&bytes, ref, &index, ref.target, 5, 10, false, .{ .strlen = strlen_slot + 8 }) == null);
+        try std.testing.expect(
+            try relocationLengths(
+                &bytes,
+                ref,
+                &index,
+                ref.target,
+                5,
+                10,
+                false,
+                .{ .strlen = strlen_slot },
+            ) != null,
+        );
+        try std.testing.expect(try relocationLengths(
+            &bytes,
+            ref,
+            &index,
+            ref.target,
+            5,
+            10,
+            false,
+            .{
+                .strlen = strlen_slot + 8,
+            },
+        ) == null);
     }
 }
 
@@ -719,11 +865,33 @@ test "elf_relocation_patch: only a confirmed C-string reference redirects a suff
     unconfirmed.source += 13;
     unconfirmed.file_offset += 13;
     const refs = [_]padding.Reference{ confirmed, unconfirmed };
-    try std.testing.expect(try plan.recordShortElfReferences(&bytes, &refs, &index, 0, 3, "lo", .{}));
+    try std.testing.expect(try plan.recordShortElfReferences(
+        &bytes,
+        &refs,
+        &index,
+        0,
+        3,
+        "lo",
+        .{},
+    ));
     try std.testing.expectEqual(@as(usize, 1), plan.replacements.items[0].edits.len);
     try std.testing.expectEqualSlices(u8, "lo\x00", plan.payload.items);
-    try std.testing.expect(!try plan.recordLongIndependentReferences(&bytes, refs[1..], &index, 0, 3, "long suffix"));
-    try std.testing.expect(try plan.recordLongIndependentReferences(&bytes, &refs, &index, 0, 3, "long suffix"));
+    try std.testing.expect(!try plan.recordLongIndependentReferences(
+        &bytes,
+        refs[1..],
+        &index,
+        0,
+        3,
+        "long suffix",
+    ));
+    try std.testing.expect(try plan.recordLongIndependentReferences(
+        &bytes,
+        &refs,
+        &index,
+        0,
+        3,
+        "long suffix",
+    ));
     try std.testing.expectEqual(@as(usize, 1), plan.replacements.items[1].edits.len);
     try std.testing.expectEqualSlices(u8, "lo\x00long suffix\x00", plan.payload.items);
 }
@@ -732,11 +900,39 @@ test "elf_relocation_patch: growth through stream insertion requires the matchin
     const elf_fixture = @import("elf_fixture.zig");
     var bytes: [768]u8 = undefined;
     try elf_fixture.buildCStringCandidate(&bytes, "\xff\x25\x00\x00\x00\x00", false, false);
-    const ref = padding.Reference{ .kind = .rip_relative, .source = 0x1000, .file_offset = 544, .target = 0, .instruction_length = 7, .code_remaining = 20 };
+    const ref = padding.Reference{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 544,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = 20,
+    };
     const index = intersections.Index{};
     const slot = ref.source + (564 - 544) + 6;
-    try std.testing.expect(try relocationLengths(&bytes, ref, &index, 0, 5, 10, false, .{ .ostream_insert = slot }) != null);
-    try std.testing.expect(try relocationLengths(&bytes, ref, &index, 0, 5, 10, false, .{ .ostream_insert = slot + 8 }) == null);
+    try std.testing.expect(
+        try relocationLengths(
+            &bytes,
+            ref,
+            &index,
+            0,
+            5,
+            10,
+            false,
+            .{ .ostream_insert = slot },
+        ) != null,
+    );
+    try std.testing.expect(try relocationLengths(
+        &bytes,
+        ref,
+        &index,
+        0,
+        5,
+        10,
+        false,
+        .{ .ostream_insert = slot +
+            8 },
+    ) == null);
 }
 
 test "elf_relocation_patch: separates a longer full translation from an interior reference" {
@@ -745,7 +941,8 @@ test "elf_relocation_patch: separates a longer full translation from an interior
     const executable_layout = @import("../common/executable_layout.zig");
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
-    try elf_fixture.buildCStringCandidate(&bytes, append_prefix ++ "\x12\x34\x56\x78" ++ append_after_strlen, true, false);
+    try elf_fixture.buildCStringCandidate(&bytes, append_prefix ++ "\x12\x34\x56\x78" ++
+        append_after_strlen, true, false);
     const Header = std.elf.Elf64.Ehdr;
     const Program = std.elf.Elf64.Phdr;
     var header = try executable_layout.read(Header, &bytes, 0);
@@ -807,13 +1004,40 @@ test "elf_relocation_patch: counted stream output requires both arguments to rea
             .previous_instruction_length = if (length_first) length_load.len else 0,
         };
         const slot = 0x1000 + 570 - 544;
-        const operand = (try ostreamLengthOperand(&bytes, ref, original_length, slot, &.{})).?;
+        const operand = (try ostreamLengthOperand(
+            &bytes,
+            ref,
+            original_length,
+            slot,
+            &.{},
+        )).?;
         try std.testing.expectEqual(length_offset + 1, operand.file_offset);
         try std.testing.expectEqual(0x1000 + length_offset - 544 + 1, operand.address);
-        try std.testing.expect(try ostreamLengthOperand(&bytes, ref, original_length + 1, slot, &.{}) == null);
-        try std.testing.expect(try ostreamLengthOperand(&bytes, ref, original_length, slot + 8, &.{}) == null);
+        try std.testing.expect(try ostreamLengthOperand(
+            &bytes,
+            ref,
+            original_length + 1,
+            slot,
+            &.{},
+        ) == null);
+        try std.testing.expect(try ostreamLengthOperand(
+            &bytes,
+            ref,
+            original_length,
+            slot + 8,
+            &.{},
+        ) == null);
         const bypass = 0x1000 + @max(pointer_offset, length_offset) - 544;
-        try std.testing.expect(try ostreamLengthOperand(&bytes, ref, original_length, slot, &.{.{ .source = 0x1100, .target = bypass }}) == null);
+        try std.testing.expect(try ostreamLengthOperand(
+            &bytes,
+            ref,
+            original_length,
+            slot,
+            &.{.{
+                .source = 0x1100,
+                .target = bypass,
+            }},
+        ) == null);
     }
 }
 
@@ -822,7 +1046,8 @@ test "elf_relocation_patch: health text requires the expected imports and copy p
     const call = "\xe8\x00\x00\x00\x00";
     const jump = "\xe9\x00\x00\x00\x00";
     const inline_setup = "\x4d\x8d\x3c\x06\x4d\x39\xf5\x0f\x84\x00\x00\x00\x00\x48\x85\xc0\x75\x00";
-    const main = health_allocate_setup ++ call ++ health_strlen_setup ++ call ++ health_length_check ++ "\x00" ++ inline_setup ++ health_finish;
+    const main = health_allocate_setup ++ call ++ health_strlen_setup ++ call ++
+        health_length_check ++ "\x00" ++ inline_setup ++ health_finish;
     const grow = health_grow_setup ++ call ++ health_grow_finish ++ jump;
     const copy = health_copy_check ++ "\x00" ++ health_copy_setup ++ call ++ jump;
     const single = health_single_byte_copy ++ jump;
@@ -841,7 +1066,8 @@ test "elf_relocation_patch: health text requires the expected imports and copy p
         main.len + grow.len - jump.len,   main.len + grow.len + copy.len - jump.len,
         thunks - jump.len,
     };
-    const targets = [_]usize{ thunks, thunks + thunk.len, thunks + 3 * thunk.len, thunks + 2 * thunk.len, finish, finish, finish };
+    const targets = [_]usize{ thunks, thunks + thunk.len, thunks + 3 * thunk.len, thunks +
+        2 * thunk.len, finish, finish, finish };
     for (sites, targets) |site, target| {
         const relative = @as(i32, @intCast(target)) - @as(i32, @intCast(site + call.len));
         std.mem.writeInt(i32, body[site + 1 ..][0..4], relative, .little);
@@ -849,9 +1075,17 @@ test "elf_relocation_patch: health text requires the expected imports and copy p
 
     var bytes: [1024]u8 = undefined;
     try elf_fixture.buildCStringCandidate(&bytes, &body, false, false);
-    const ref = padding.Reference{ .kind = .rip_relative, .source = 0x1000, .file_offset = 544, .target = 0x2000, .instruction_length = 7, .code_remaining = 20 };
+    const ref = padding.Reference{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 544,
+        .target = 0x2000,
+        .instruction_length = 7,
+        .code_remaining = 20,
+    };
     const allocate_slot = ref.source + (564 - 544) + thunks + thunk.len;
-    const imports: CStringImports = .{ .allocate = allocate_slot, .strlen = allocate_slot + thunk.len, .memcpy = allocate_slot + 2 * thunk.len };
+    const imports: CStringImports = .{ .allocate = allocate_slot, .strlen = allocate_slot +
+        thunk.len, .memcpy = allocate_slot + 2 * thunk.len };
     try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, imports));
     bytes[564 + sites[3] + 1] ^= 1;
     try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, imports));
@@ -864,23 +1098,33 @@ test "elf_relocation_patch: settings assignment preserves RSI across the extende
     const relative_jump = "\xe9" ++ rel32;
     const thunk = "\xff\x25" ++ rel32;
     const main = settings_assign_setup ++ relative_call ++ settings_capacity_setup ++ rel32 ++
-        settings_heap_capacity ++ rel32 ++ settings_copy_check ++ rel32 ++ settings_copy_arguments ++ relative_call ++ settings_finish;
+        settings_heap_capacity ++ rel32 ++ settings_copy_check ++ rel32 ++ settings_copy_arguments ++
+        relative_call ++ settings_finish;
     const growth = settings_grow_setup ++ relative_call ++ settings_grow_finish ++ relative_jump;
     const thunks = main.len + growth.len;
     var body = (main ++ growth ++ thunk ++ thunk ++ padding.ELF_CONSUMER).*;
-    const growth_edge = settings_assign_setup.len + relative_call.len + settings_capacity_setup.len + @sizeOf(i32) + settings_heap_capacity.len;
+    const growth_edge = settings_assign_setup.len + relative_call.len + settings_capacity_setup.len +
+        @sizeOf(i32) + settings_heap_capacity.len;
     const sites = [_]usize{
         settings_assign_setup.len + 1,          growth_edge,           main.len - settings_finish.len - @sizeOf(i32),
         main.len + settings_grow_setup.len + 1, thunks - @sizeOf(i32),
     };
-    const targets = [_]usize{ thunks, main.len, thunks + thunk.len, thunks + 2 * thunk.len, main.len - settings_finish.len + settings_grow_finish.len };
+    const targets = [_]usize{ thunks, main.len, thunks + thunk.len, thunks + 2 *
+        thunk.len, main.len - settings_finish.len + settings_grow_finish.len };
     for (sites, targets) |site, target| {
         std.mem.writeInt(i32, body[site..][0..4], @as(i32, @intCast(target)) - @as(i32, @intCast(site + 4)), .little);
     }
 
     var bytes: [1024]u8 = undefined;
     try elf_fixture.buildCStringCandidate(&bytes, &body, false, false);
-    const ref = padding.Reference{ .kind = .rip_relative, .source = 0x1000, .file_offset = 544, .target = 0x2000, .instruction_length = 7, .code_remaining = 44 };
+    const ref = padding.Reference{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 544,
+        .target = 0x2000,
+        .instruction_length = 7,
+        .code_remaining = 44,
+    };
     @memcpy(bytes[720..][0..body.len], &body);
     const Header = std.elf.Elf64.Ehdr;
     const SectionHeader = std.elf.Elf64.Shdr;
@@ -895,7 +1139,10 @@ test "elf_relocation_patch: settings assignment preserves RSI across the extende
     const strlen_slot = ref.source + (720 - 544) + thunks + thunk.len;
     const imports: CStringImports = .{ .strlen = strlen_slot, .memcpy = strlen_slot + thunk.len };
     try std.testing.expect(try usesSettingsAssignment(&bytes, ref, imports, &.{}));
-    try std.testing.expect(!try usesSettingsAssignment(&bytes, ref, imports, &.{.{ .source = 0x1100, .target = 0x1007 }}));
+    try std.testing.expect(!try usesSettingsAssignment(&bytes, ref, imports, &.{.{
+        .source = 0x1100,
+        .target = 0x1007,
+    }}));
     @memcpy(bytes[551..554], "\x48\x89\xf0");
     try std.testing.expect(!try usesSettingsAssignment(&bytes, ref, imports, &.{}));
 }
@@ -916,15 +1163,24 @@ test "elf_relocation_patch: orders append follows the measured capacity and copy
     const growth_edge = orders_append_setup.len + call.len + orders_capacity_setup.len + rel32.len +
         orders_inline_storage.len + rel32.len + orders_heap_capacity.len;
     const finish = main.len - orders_finish.len;
-    const edits = [_]usize{ orders_append_setup.len + 1, growth_edge, finish - 4, main.len + orders_grow_setup.len + 1, main.len + grow.len - 4, thunks - 4 };
-    const targets = [_]usize{ thunks, main.len, main.len + grow.len, thunks + 2 * thunk.len, finish, thunks + thunk.len };
+    const edits = [_]usize{ orders_append_setup.len + 1, growth_edge, finish - 4, main.len +
+        orders_grow_setup.len + 1, main.len + grow.len - 4, thunks - 4 };
+    const targets = [_]usize{ thunks, main.len, main.len + grow.len, thunks + 2 *
+        thunk.len, finish, thunks + thunk.len };
     for (edits, targets) |edit, target| {
         std.mem.writeInt(i32, body[edit..][0..4], @as(i32, @intCast(target)) - @as(i32, @intCast(edit + 4)), .little);
     }
 
     var bytes: [1024]u8 = undefined;
     try elf_fixture.buildCStringCandidate(&bytes, &body, false, false);
-    const ref = padding.Reference{ .kind = .rip_relative, .source = 0x1000, .file_offset = 544, .target = 0x2000, .instruction_length = 7, .code_remaining = 20 };
+    const ref = padding.Reference{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 544,
+        .target = 0x2000,
+        .instruction_length = 7,
+        .code_remaining = 20,
+    };
     const slot = ref.source + (564 - 544) + thunks + thunk.len;
     const imports: CStringImports = .{ .strlen = slot, .memcpy = slot + thunk.len };
     try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, imports));
@@ -938,14 +1194,16 @@ test "elf_relocation_patch: counted append checks the literal length and call pa
     const call = "\xe8" ++ rel32;
     const jump = "\xe9" ++ rel32;
     const thunk = "\xff\x25" ++ rel32;
-    const main = counted_append_setup ++ "\x00" ++ counted_append_capacity ++ "\x00" ++ counted_append_copy ++ call ++ counted_append_finish;
+    const main = counted_append_setup ++ "\x00" ++ counted_append_capacity ++ "\x00" ++
+        counted_append_copy ++ call ++ counted_append_finish;
     const grow = counted_append_growth ++ call ++ counted_append_growth_finish ++ jump;
     var body = (main ++ grow ++ thunk ++ padding.ELF_CONSUMER).*;
     const branch_imm = counted_append_setup.len + 1 + counted_append_capacity.len;
     body[branch_imm] = @intCast(main.len - branch_imm - 1);
     const finish = main.len - counted_append_finish.len;
     const edits = [_]usize{ finish - 4, main.len + counted_append_growth.len + 1, main.len + grow.len - 4 };
-    const targets = [_]usize{ main.len + grow.len, main.len + grow.len + thunk.len, finish + counted_append_growth_finish.len };
+    const targets = [_]usize{ main.len + grow.len, main.len + grow.len + thunk.len, finish +
+        counted_append_growth_finish.len };
     for (edits, targets) |edit, target| {
         std.mem.writeInt(i32, body[edit..][0..4], @as(i32, @intCast(target)) - @as(i32, @intCast(edit + 4)), .little);
     }
@@ -953,13 +1211,52 @@ test "elf_relocation_patch: counted append checks the literal length and call pa
     try elf_fixture.buildCStringCandidate(&bytes, &body, false, false);
     const caller = "\xba\x05\x00\x00\x00\x48\x8d\x35\xf4\x0f\x00\x00\xe8\x03\x00\x00\x00";
     @memcpy(bytes[544..][0..caller.len], caller);
-    const ref = padding.Reference{ .kind = .rip_relative, .source = 0x1005, .file_offset = 549, .target = 0x2000, .instruction_length = 7, .code_remaining = 15, .previous_instruction_length = 5 };
+    const ref = padding.Reference{
+        .kind = .rip_relative,
+        .source = 0x1005,
+        .file_offset = 549,
+        .target = 0x2000,
+        .instruction_length = 7,
+        .code_remaining = 15,
+        .previous_instruction_length = 5,
+    };
     const slot = 0x1014 + main.len + grow.len + thunk.len;
-    const operand = (try countedAppendLengthOperand(&bytes, ref, 5, slot, null, &.{})).?;
+    const operand = (try countedAppendLengthOperand(
+        &bytes,
+        ref,
+        5,
+        slot,
+        null,
+        &.{},
+    )).?;
     try std.testing.expectEqual(@as(usize, 545), operand.file_offset);
-    try std.testing.expect(try countedAppendLengthOperand(&bytes, ref, 4, slot, null, &.{}) == null);
-    try std.testing.expect(try countedAppendLengthOperand(&bytes, ref, 5, slot, null, &.{.{ .source = 0x1200, .target = 0x1005 }}) == null);
-    try std.testing.expect(try countedAppendLengthOperand(&bytes, ref, 5, slot + 8, null, &.{}) == null);
+    try std.testing.expect(try countedAppendLengthOperand(
+        &bytes,
+        ref,
+        4,
+        slot,
+        null,
+        &.{},
+    ) == null);
+    try std.testing.expect(try countedAppendLengthOperand(
+        &bytes,
+        ref,
+        5,
+        slot,
+        null,
+        &.{.{
+            .source = 0x1200,
+            .target = 0x1005,
+        }},
+    ) == null);
+    try std.testing.expect(try countedAppendLengthOperand(
+        &bytes,
+        ref,
+        5,
+        slot + 8,
+        null,
+        &.{},
+    ) == null);
 }
 
 test "elf_relocation_patch: wide C-string assignment checks its imports and growth path" {
@@ -969,7 +1266,8 @@ test "elf_relocation_patch: wide C-string assignment checks its imports and grow
     const jump = "\xe9" ++ rel32;
     const thunk = "\xff\x25" ++ rel32;
     const main = x86_constants.ENDBR64 ++ wide_assign_setup ++ call ++ wide_assign_inline_check ++ rel32 ++
-        wide_assign_capacity ++ rel32 ++ wide_assign_copy_check ++ rel32 ++ wide_assign_copy_arguments ++ call ++ wide_assign_finish;
+        wide_assign_capacity ++ rel32 ++ wide_assign_copy_check ++ rel32 ++
+        wide_assign_copy_arguments ++ call ++ wide_assign_finish;
     const grow = wide_assign_growth ++ call ++ wide_assign_growth_finish ++ jump;
     const thunks = main.len + grow.len;
     var body = (main ++ grow ++ thunk ++ thunk ++ padding.ELF_CONSUMER).*;
@@ -977,24 +1275,36 @@ test "elf_relocation_patch: wide C-string assignment checks its imports and grow
     const growth_edge = strlen + call.len + wide_assign_inline_check.len + rel32.len + wide_assign_capacity.len;
     const finish = main.len - wide_assign_finish.len;
     const edits = [_]usize{ strlen + 1, growth_edge, finish - 4, main.len + wide_assign_growth.len + 1, thunks - 4 };
-    const targets = [_]usize{ thunks, main.len, thunks + thunk.len, thunks + 2 * thunk.len, finish + wide_assign_growth_finish.len };
+    const targets = [_]usize{ thunks, main.len, thunks + thunk.len, thunks + 2 *
+        thunk.len, finish + wide_assign_growth_finish.len };
     for (edits, targets) |edit, target| {
         std.mem.writeInt(i32, body[edit..][0..4], @as(i32, @intCast(target)) - @as(i32, @intCast(edit + 4)), .little);
     }
 
     var bytes: [1024]u8 = undefined;
-    const padding_bytes = "\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90" ++ "\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90";
+    const padding_bytes = "\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90" ++
+        "\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90";
     const setup = padding_bytes ++ call;
     try elf_fixture.buildCStringCandidate(&bytes, setup ++ body, false, false);
     const stub_offset = 564;
     const original_call = 551;
     const setup_call = stub_offset + setup.len - call.len;
     @memset(bytes[original_call..stub_offset], 0x90);
-    const ref = padding.Reference{ .kind = .rip_relative, .source = 0x1000, .file_offset = 544, .target = 0x2000, .instruction_length = 7, .code_remaining = setup_call + call.len - 544 };
+    const ref = padding.Reference{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 544,
+        .target = 0x2000,
+        .instruction_length = 7,
+        .code_remaining = setup_call + call.len - 544,
+    };
     const slot = 0x1014 + setup.len + thunks + thunk.len;
     const imports: CStringImports = .{ .strlen = slot, .memcpy = slot + thunk.len };
     try std.testing.expect(try usesWideCStringAssign(&bytes, ref, imports, &.{}));
-    try std.testing.expect(!try usesWideCStringAssign(&bytes, ref, imports, &.{.{ .source = 0x1100, .target = 0x1007 }}));
+    try std.testing.expect(!try usesWideCStringAssign(&bytes, ref, imports, &.{.{
+        .source = 0x1100,
+        .target = 0x1007,
+    }}));
     bytes[stub_offset + setup.len + edits[3]] ^= 1;
     try std.testing.expect(!try usesWideCStringAssign(&bytes, ref, imports, &.{}));
 }
@@ -1016,7 +1326,8 @@ test "elf_relocation_patch: fragment append verifies allocation and copies on bo
     const offsets = [_]usize{ main.len - fragment_append_finish.len - 4, allocator_call + 1, thunks - 4 };
     const targets = [_]usize{ thunks, thunks + thunk.len, thunks };
     for (offsets, targets) |offset, target| {
-        std.mem.writeInt(i32, body[offset..][0..4], @as(i32, @intCast(target)) - @as(i32, @intCast(offset + 4)), .little);
+        std.mem.writeInt(i32, body[offset..][0..4], @as(i32, @intCast(target)) - @as(i32, @intCast(offset +
+            4)), .little);
     }
     var bytes: [1024]u8 = undefined;
     try fixture.buildCStringCandidate(&bytes, &body, false, false);

@@ -32,8 +32,10 @@ fn readImage(bytes: []const u8) executable_layout.FormatError!Image {
     if (optional.standard.magic != .@"PE32+") return error.UnsupportedExecutable;
 
     const table_offset = optional_offset + @as(u64, header.size_of_optional_header);
-    const table = try executable_layout.region(pe, table_offset, @as(u64, header.number_of_sections) * @sizeOf(coff.SectionHeader));
-    if (optional.size_of_headers < @as(u64, pe_offset) + table_offset + table.len or optional.size_of_headers > bytes.len)
+    const table = try executable_layout.region(pe, table_offset, @as(u64, header.number_of_sections) *
+        @sizeOf(coff.SectionHeader));
+    if (optional.size_of_headers < @as(u64, pe_offset) + table_offset + table.len or
+        optional.size_of_headers > bytes.len)
         return error.InvalidExecutable;
 
     return .{
@@ -49,14 +51,19 @@ pub fn stringSection(bytes: []const u8) executable_layout.FormatError!executable
     const table = image.sections;
     var found: ?executable_layout.Section = null;
     for (0..table.len / @sizeOf(coff.SectionHeader)) |index| {
-        const entry = try executable_layout.read(coff.SectionHeader, table, @as(u64, index) * @sizeOf(coff.SectionHeader));
+        const entry = try executable_layout.read(coff.SectionHeader, table, @as(u64, index) *
+            @sizeOf(coff.SectionHeader));
         if (!std.mem.eql(u8, &entry.name, spec.STRING_SECTION_NAME)) continue;
-        if (found != null or !entry.flags.CNT_INITIALIZED_DATA or !entry.flags.MEM_READ or entry.flags.MEM_EXECUTE or entry.flags.MEM_WRITE)
+        if (found != null or !entry.flags.CNT_INITIALIZED_DATA or !entry.flags.MEM_READ or
+            entry.flags.MEM_EXECUTE or entry.flags.MEM_WRITE)
             return error.InvalidExecutable;
         const offset = entry.pointer_to_raw_data;
         if (offset < image.optional.size_of_headers) return error.InvalidExecutable;
         const raw = try executable_layout.region(bytes, offset, entry.size_of_raw_data);
-        found = .{ .offset = offset, .size = @min(raw.len, entry.virtual_size), .address = entry.virtual_address, .literal_alignment = STRING_ALIGNMENT };
+        found = .{ .offset = offset, .size = @min(
+            raw.len,
+            entry.virtual_size,
+        ), .address = entry.virtual_address, .literal_alignment = STRING_ALIGNMENT };
     }
     return found orelse error.MissingStringSection;
 }
@@ -121,16 +128,39 @@ const ReferenceSearch = struct {
 /// sweep and require control-flow validation before rewriting instructions.
 /// DIR64 hits include table entries and describe pointers without classifying them.
 /// The caller owns the returned slice.
-pub fn findCrossReferences(allocator: std.mem.Allocator, bytes: []const u8, string_rva: u32, string_size: u32) ![]CrossReference {
-    return findCrossReferencesAndBranches(allocator, bytes, string_rva, string_size, null);
+pub fn findCrossReferences(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    string_rva: u32,
+    string_size: u32,
+) ![]CrossReference {
+    return findCrossReferencesAndBranches(
+        allocator,
+        bytes,
+        string_rva,
+        string_size,
+        null,
+    );
 }
 
 /// Collects string references and optionally records direct branches from the same sweep.
-pub fn findCrossReferencesAndBranches(allocator: std.mem.Allocator, bytes: []const u8, string_rva: u32, string_size: u32, branches: ?*std.ArrayList(branch_index.DirectBranch)) ![]CrossReference {
+pub fn findCrossReferencesAndBranches(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    string_rva: u32,
+    string_size: u32,
+    branches: ?*std.ArrayList(branch_index.DirectBranch),
+) ![]CrossReference {
     const image = try readImage(bytes);
     if (string_size == 0) return allocator.alloc(CrossReference, 0);
     _ = try rvaToOffset(image, string_rva, string_size);
-    var search: ReferenceSearch = .{ .allocator = allocator, .image_base = image.optional.image_base, .string_rva = string_rva, .string_size = string_size, .branches = branches };
+    var search: ReferenceSearch = .{
+        .allocator = allocator,
+        .image_base = image.optional.image_base,
+        .string_rva = string_rva,
+        .string_size = string_size,
+        .branches = branches,
+    };
     defer search.references.deinit(allocator);
     defer search.branch_targets.deinit(allocator);
 
@@ -165,11 +195,15 @@ fn rvaToOffset(image: Image, rva: u32, size: u32) executable_layout.FormatError!
 
 /// Decodes an executable section in file order, advancing a byte after decode errors.
 fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: []const u8) !void {
-    const code = try executable_layout.region(bytes, entry.pointer_to_raw_data, @min(entry.virtual_size, entry.size_of_raw_data));
+    const code = try executable_layout.region(bytes, entry.pointer_to_raw_data, @min(
+        entry.virtual_size,
+        entry.size_of_raw_data,
+    ));
     var offset: usize = 0;
     var preceding_r8d_load: ?usize = null;
     while (offset < code.len) {
-        const source = std.math.cast(u32, @as(u64, entry.virtual_address) + offset) orelse return error.InvalidExecutable;
+        const source = std.math.cast(u32, @as(u64, entry.virtual_address) + offset) orelse
+            return error.InvalidExecutable;
         const address = std.math.add(u64, search.image_base, source) catch return error.InvalidExecutable;
         const instruction = decoder.decode(code[offset..], address) catch {
             offset += 1;
@@ -185,9 +219,13 @@ fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: 
             offset += instruction.length;
         }
         if (instruction.branch_target) |target| {
-            if (search.branches) |edges| try edges.append(search.allocator, .{ .source = source, .target = target -% search.image_base });
+            if (search.branches) |edges| try edges.append(
+                search.allocator,
+                .{ .source = source, .target = target -% search.image_base },
+            );
             if (target >= search.image_base) {
-                if (std.math.cast(u32, target - search.image_base)) |rva| try search.branch_targets.put(search.allocator, rva, {});
+                if (std.math.cast(u32, target - search.image_base)) |rva|
+                    try search.branch_targets.put(search.allocator, rva, {});
             }
         }
         const target = instruction.rip_relative_address orelse continue;
@@ -213,7 +251,8 @@ fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: 
 fn scanRelocations(search: *ReferenceSearch, image: Image, bytes: []const u8) !void {
     const base_relocation_index = 5;
     if (image.optional.number_of_rva_and_sizes <= base_relocation_index) return;
-    const directory = try executable_layout.read(coff.ImageDataDirectory, image.directories, base_relocation_index * @sizeOf(coff.ImageDataDirectory));
+    const directory = try executable_layout.read(coff.ImageDataDirectory, image.directories, base_relocation_index *
+        @sizeOf(coff.ImageDataDirectory));
     if (directory.size == 0) return;
     const start = try rvaToOffset(image, directory.virtual_address, directory.size);
     const relocations = try executable_layout.region(bytes, start, directory.size);
@@ -261,9 +300,31 @@ test "pe: finds direct and relocated references to the start and interior of a s
     const refs = try findCrossReferences(allocator, &bytes, 0x2000, 5);
     defer allocator.free(refs);
     const expected = [_]CrossReference{
-        .{ .kind = .rip_relative, .source_rva = 0x1000, .source_file_offset = 544, .code_bytes_remaining = 21, .target_rva = 0x2000, .offset_in_string = 0, .instruction_length = 7 },
-        .{ .kind = .rip_relative, .source_rva = 0x1007, .source_file_offset = 551, .code_bytes_remaining = 14, .target_rva = 0x2003, .offset_in_string = 3, .instruction_length = 7 },
-        .{ .kind = .dir64, .source_rva = 0x2010, .source_file_offset = 528, .target_rva = 0x2002, .offset_in_string = 2 },
+        .{
+            .kind = .rip_relative,
+            .source_rva = 0x1000,
+            .source_file_offset = 544,
+            .code_bytes_remaining = 21,
+            .target_rva = 0x2000,
+            .offset_in_string = 0,
+            .instruction_length = 7,
+        },
+        .{
+            .kind = .rip_relative,
+            .source_rva = 0x1007,
+            .source_file_offset = 551,
+            .code_bytes_remaining = 14,
+            .target_rva = 0x2003,
+            .offset_in_string = 3,
+            .instruction_length = 7,
+        },
+        .{
+            .kind = .dir64,
+            .source_rva = 0x2010,
+            .source_file_offset = 528,
+            .target_rva = 0x2002,
+            .offset_in_string = 2,
+        },
     };
     try std.testing.expectEqualSlices(CrossReference, &expected, refs);
 }
@@ -284,17 +345,26 @@ pub fn codeAt(bytes: []const u8, rva: u64) executable_layout.FormatError!?[]cons
         const entry = try executable_layout.read(coff.SectionHeader, image.sections, index * stride);
         const size = @min(entry.virtual_size, entry.size_of_raw_data);
         if (!entry.flags.MEM_EXECUTE or rva < entry.virtual_address or rva - entry.virtual_address >= size) continue;
-        return (try executable_layout.region(bytes, entry.pointer_to_raw_data, size))[@intCast(rva - entry.virtual_address)..];
+        return (try executable_layout.region(
+            bytes,
+            entry.pointer_to_raw_data,
+            size,
+        ))[@intCast(rva - entry.virtual_address)..];
     }
     return null;
 }
 
 // MSVC wrappers that compute the byte count from RDX before passing it in R8.
-const C_STRING_LENGTH_LOOP = "\x49\xc7\xc0\xff\xff\xff\xff\x66\x0f\x1f\x84\x00\x00\x00\x00\x00\x49\xff\xc0\x42\x80\x3c\x02\x00\x75\xf6\xe9";
-const C_STRING_CONSTRUCTOR = "\x40\x53\x48\x83\xec\x20\x33\xc0\x0f\x57\xc0\x0f\x11\x01\x48\x89\x41\x10\x48\x8b\xd9\x48\x89\x41\x18\x49\xc7\xc0\xff\xff\xff\xff\x49\xff\xc0\x42\x38\x04\x02\x75\xf7\xe8";
+const C_STRING_LENGTH_LOOP = "\x49\xc7\xc0\xff\xff\xff\xff\x66\x0f\x1f\x84\x00\x00\x00\x00\x00\x49\xff\xc0\x42" ++
+    "\x80\x3c\x02\x00\x75\xf6\xe9";
+const C_STRING_CONSTRUCTOR = "\x40\x53\x48\x83\xec\x20\x33\xc0\x0f\x57\xc0\x0f\x11\x01\x48\x89\x41\x10\x48\x8b" ++
+    "\xd9\x48\x89\x41\x18\x49\xc7\xc0\xff\xff\xff\xff\x49\xff\xc0\x42\x38\x04\x02\x75" ++
+    "\xf7\xe8";
 const C_STRING_CONSTRUCTOR_RETURN = "\x48\x8b\xc3\x48\x83\xc4\x20\x5b\xc3";
 // MSVC stream insertion saves the pointer in R15 and measures its length in R14.
-const C_STRING_STREAM_PREFIX = "\x48\x89\x5c\x24\x10\x48\x89\x4c\x24\x08\x56\x57\x41\x54\x41\x56\x41\x57\x48\x83\xec\x30\x4c\x8b\xfa\x48\x8b\xf1\x33\xdb\x89\x5c\x24\x70\x49\xc7\xc6\xff\xff\xff\xff\x0f\x1f\x80\x00\x00\x00\x00\x49\xff\xc6\x42\x38\x1c\x32\x75\xf7";
+const C_STRING_STREAM_PREFIX = "\x48\x89\x5c\x24\x10\x48\x89\x4c\x24\x08\x56\x57\x41\x54\x41\x56\x41\x57\x48\x83" ++
+    "\xec\x30\x4c\x8b\xfa\x48\x8b\xf1\x33\xdb\x89\x5c\x24\x70\x49\xc7\xc6\xff\xff\xff" ++
+    "\xff\x0f\x1f\x80\x00\x00\x00\x00\x49\xff\xc6\x42\x38\x1c\x32\x75\xf7";
 const C_STRING_STREAM_WRITE_OFFSET = 0x10d;
 // R8 and RDX receive that length and pointer before the stream-buffer write.
 const C_STRING_STREAM_WRITE = "\x48\x8b\x06\x48\x63\x48\x04\x4d\x8b\xc6\x49\x8b\xd7\x48\x8b\x4c\x31\x48\xff\x15";
@@ -302,8 +372,11 @@ const C_STRING_STREAM_WRITE = "\x48\x8b\x06\x48\x63\x48\x04\x4d\x8b\xc6\x49\x8b\
 // A nullable string is copied into a heap-allocated, initially empty MSVC string object.
 const HEAP_C_STRING_NULL_TEST = "\x48\x85\xd2";
 const HEAP_C_STRING_NULL_JUMP = "\x0f\x84";
-const HEAP_C_STRING_SETUP = "\x48\x89\x5c\x24\x18\x56\x48\x83\xec\x20\x48\x8b\xf1\x48\x89\x7c\x24\x30\xb9\x20\x00\x00\x00\x48\x8b\xda";
-const HEAP_C_STRING_SCAN = "\x0f\x57\xc0\x48\x89\x44\x24\x38\x48\x8b\xf8\x49\xc7\xc0\xff\xff\xff\xff\x0f\x11\x00\x48\xc7\x40\x10\x00\x00\x00\x00\x48\xc7\x40\x18\x0f\x00\x00\x00\xc6\x00\x00\x49\xff\xc0\x42\x80\x3c\x03\x00\x75\xf6\x48\x8b\xd3\x48\x8b\xcf";
+const HEAP_C_STRING_SETUP = "\x48\x89\x5c\x24\x18\x56\x48\x83\xec\x20\x48\x8b\xf1\x48\x89\x7c\x24\x30\xb9\x20" ++
+    "\x00\x00\x00\x48\x8b\xda";
+const HEAP_C_STRING_SCAN = "\x0f\x57\xc0\x48\x89\x44\x24\x38\x48\x8b\xf8\x49\xc7\xc0\xff\xff\xff\xff\x0f\x11" ++
+    "\x00\x48\xc7\x40\x10\x00\x00\x00\x00\x48\xc7\x40\x18\x0f\x00\x00\x00\xc6\x00\x00" ++
+    "\x49\xff\xc0\x42\x80\x3c\x03\x00\x75\xf6\x48\x8b\xd3\x48\x8b\xcf";
 const HEAP_C_STRING_ALLOCATOR = "\x40\x53\x48\x83\xec\x20\x48\x8b\xd9\xeb\x0f\x48\x8b\xcb\xe8";
 const DIRECT_CALL_SIZE = 5;
 const HEAP_NULL_JUMP_OFFSET = HEAP_C_STRING_NULL_TEST.len;
@@ -341,7 +414,9 @@ const CONCAT_RETURN_OFFSET = CONCAT_SECOND_COPY_OFFSET + DIRECT_CALL_SIZE;
 const CONCAT_END = CONCAT_RETURN_OFFSET + C_STRING_CONCAT_RETURN.len;
 
 // MSVC assignment compares R8 with capacity and stores it as the new byte count.
-pub const STRING_ASSIGN_PREFIX = "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x56\x57\x41\x57\x48\x83\xec\x20\x48\x8b\x69\x18\x49\x8b\xf0\x4c\x8b\xfa\x48\x8b\xd9\x4c\x3b\xc5\x77\x21\x48\x8b\xf9\x48\x83\xfd\x0f\x76\x03\x48\x8b\x39\x48\x89\x71\x10";
+pub const STRING_ASSIGN_PREFIX = "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x56\x57\x41\x57\x48\x83\xec\x20\x48\x8b" ++
+    "\x69\x18\x49\x8b\xf0\x4c\x8b\xfa\x48\x8b\xd9\x4c\x3b\xc5\x77\x21\x48\x8b\xf9\x48" ++
+    "\x83\xfd\x0f\x76\x03\x48\x8b\x39\x48\x89\x71\x10";
 
 // Saves the R8 pointer, counts bytes through NUL, then passes RDX and R8 to append.
 const R8_C_STRING_APPEND_WRAPPER_PREFIX =
@@ -349,7 +424,9 @@ const R8_C_STRING_APPEND_WRAPPER_PREFIX =
     "\x49\xc7\xc0\xff\xff\xff\xff\x48\x8b\xd9\x33\xff\x0f\x1f\x40\x00" ++
     "\x49\xff\xc0\x42\x38\x3c\x00\x75\xf7\x48\x8b\xd0\x49\x8b\xc9\xe8";
 
-pub const STRING_APPEND_PREFIX = "\x48\x89\x5c\x24\x18\x55\x56\x57\x41\x55\x41\x56\x48\x83\xec\x20\x48\x8b\x69\x18\x49\x8b\xf0\x4c\x8b\x71\x10\x48\x8b\xc5\x49\x2b\xc6\x4c\x8b\xea\x48\x8b\xf9\x4c\x3b\xc0\x77\x29\x4b\x8d\x04\x06\x48\x89\x41\x10";
+pub const STRING_APPEND_PREFIX = "\x48\x89\x5c\x24\x18\x55\x56\x57\x41\x55\x41\x56\x48\x83\xec\x20\x48\x8b\x69\x18" ++
+    "\x49\x8b\xf0\x4c\x8b\x71\x10\x48\x8b\xc5\x49\x2b\xc6\x4c\x8b\xea\x48\x8b\xf9\x4c" ++
+    "\x3b\xc0\x77\x29\x4b\x8d\x04\x06\x48\x89\x41\x10";
 
 /// Verifies the R8 wrapper's call to the explicit-length MSVC append routine.
 fn isR8CStringAppendWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
@@ -396,7 +473,8 @@ fn isR8CStringConstructorWrapper(bytes: []const u8, address: u64, body: []const 
 
 /// Checks the allocator used for heap-backed MSVC strings.
 pub fn isHeapStringAllocator(bytes: []const u8, address: u64) !bool {
-    return std.mem.startsWith(u8, (try codeAt(bytes, address)) orelse return false, LENGTH_CONSTRUCTOR_ALLOCATOR_PREFIX);
+    return std.mem.startsWith(u8, (try codeAt(bytes, address)) orelse
+        return false, LENGTH_CONSTRUCTOR_ALLOCATOR_PREFIX);
 }
 
 /// Checks both storage paths of the explicit-length MSVC string constructor.
@@ -413,7 +491,14 @@ fn isLengthConstructor(bytes: []const u8, target: u64) !bool {
         !std.mem.startsWith(u8, constructor[heap_setup..], LENGTH_CONSTRUCTOR_HEAP_SETUP) or
         !std.mem.startsWith(u8, constructor[copy_setup..], LENGTH_CONSTRUCTOR_HEAP_COPY_SETUP) or
         !std.mem.startsWith(u8, constructor[return_offset..], LENGTH_CONSTRUCTOR_RETURN)) return false;
-    if (!try callsWithPrefix(bytes, target, constructor, allocation_call, LENGTH_CONSTRUCTOR_ALLOCATOR_PREFIX)) return false;
+    if (!try callsWithPrefix(
+        bytes,
+        target,
+        constructor,
+        allocation_call,
+        LENGTH_CONSTRUCTOR_ALLOCATOR_PREFIX,
+    ))
+        return false;
     const first = directCallTarget(constructor, target, inline_call) orelse return false;
     const second = directCallTarget(constructor, target, heap_call) orelse return false;
     return first == second and try isMemcpyThunk(bytes, first);
@@ -475,9 +560,21 @@ fn isR8UiLabelWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
     const base_target = directCallTarget(builder, target, base_call) orelse return false;
     if ((try codeAt(bytes, base_target)) == null) return false;
     const constructor_target = directCallTarget(builder, target, constructor) orelse return false;
-    return (try callsWithPrefix(bytes, target, builder, allocation, HEAP_C_STRING_ALLOCATOR)) and
+    return (try callsWithPrefix(
+        bytes,
+        target,
+        builder,
+        allocation,
+        HEAP_C_STRING_ALLOCATOR,
+    )) and
         (try isLengthConstructor(bytes, constructor_target)) and
-        (try callsWithPrefix(bytes, target, builder, assign, STRING_ASSIGN_PREFIX));
+        (try callsWithPrefix(
+            bytes,
+            target,
+            builder,
+            assign,
+            STRING_ASSIGN_PREFIX,
+        ));
 }
 
 const RDX_MASK: u16 = 1 << 2;
@@ -516,7 +613,13 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
                     try isCStringConcat(bytes, target, body)) return .recognized;
             }
             if (step.flow != .jump) return .unsupported_consumer;
-            offset = forwardCodeOffset(source, code, offset, target, body) orelse return .unsupported_consumer;
+            offset = forwardCodeOffset(
+                source,
+                code,
+                offset,
+                target,
+                body,
+            ) orelse return .unsupported_consumer;
             continue;
         }
         if (step.flow != .next) return .control_flow;
@@ -542,7 +645,13 @@ fn isCStringConcat(bytes: []const u8, address: u64, body: []const u8) !bool {
         !std.mem.startsWith(u8, body[CONCAT_SUFFIX_OFFSET..], C_STRING_CONCAT_SUFFIX_COPY) or
         !std.mem.startsWith(u8, body[CONCAT_RETURN_OFFSET..], C_STRING_CONCAT_RETURN)) return false;
 
-    if (!try callsWithPrefix(bytes, address, body, CONCAT_ALLOCATE_OFFSET, C_STRING_CONCAT_ALLOCATOR)) return false;
+    if (!try callsWithPrefix(
+        bytes,
+        address,
+        body,
+        CONCAT_ALLOCATE_OFFSET,
+        C_STRING_CONCAT_ALLOCATOR,
+    )) return false;
     const first = directCallTarget(body, address, CONCAT_FIRST_COPY_OFFSET) orelse return false;
     const second = directCallTarget(body, address, CONCAT_SECOND_COPY_OFFSET) orelse return false;
     return first == second and try isMemcpyThunk(bytes, first);
@@ -568,24 +677,38 @@ fn directCallTarget(body: []const u8, address: u64, offset: usize) ?u64 {
 fn isNamedImport(bytes: []const u8, slot: u32, dll: []const u8, symbol: []const u8) bool {
     const image = readImage(bytes) catch return false;
     if (image.optional.number_of_rva_and_sizes <= spec.IMPORT_DIRECTORY_INDEX) return false;
-    const directory = executable_layout.read(coff.ImageDataDirectory, image.directories, spec.IMPORT_DIRECTORY_INDEX * @sizeOf(coff.ImageDataDirectory)) catch return false;
+    const directory = executable_layout.read(coff.ImageDataDirectory, image.directories, spec.IMPORT_DIRECTORY_INDEX *
+        @sizeOf(coff.ImageDataDirectory)) catch return false;
     if (directory.size < @sizeOf(coff.ImportDirectoryEntry)) return false;
     const start = rvaToOffset(image, directory.virtual_address, directory.size) catch return false;
     const descriptors = executable_layout.region(bytes, start, directory.size) catch return false;
     const entry_size = @sizeOf(coff.ImportDirectoryEntry);
     for (0..descriptors.len / entry_size) |index| {
-        const descriptor = executable_layout.read(coff.ImportDirectoryEntry, descriptors, index * entry_size) catch return false;
+        const descriptor = executable_layout.read(coff.ImportDirectoryEntry, descriptors, index *
+            entry_size) catch return false;
         if (descriptor.name_rva == 0) break;
         if (descriptor.import_address_table_rva == 0 or slot < descriptor.import_address_table_rva) continue;
         const name = importName(bytes, image, descriptor.name_rva, dll.len + 1) orelse continue;
         if (name[dll.len] != 0 or !std.ascii.eqlIgnoreCase(name[0..dll.len], dll)) continue;
-        if (matchesImportSlot(bytes, image, descriptor, slot, symbol)) return true;
+        if (matchesImportSlot(
+            bytes,
+            image,
+            descriptor,
+            slot,
+            symbol,
+        )) return true;
     }
     return false;
 }
 
 /// Checks a slot within an uninterrupted, file-backed PE32+ import lookup table.
-fn matchesImportSlot(bytes: []const u8, image: Image, descriptor: coff.ImportDirectoryEntry, slot: u32, symbol: []const u8) bool {
+fn matchesImportSlot(
+    bytes: []const u8,
+    image: Image,
+    descriptor: coff.ImportDirectoryEntry,
+    slot: u32,
+    symbol: []const u8,
+) bool {
     const Lookup = coff.ImportLookupTableEntry(.@"PE32+");
     const stride = @sizeOf(Lookup);
     const relative = slot - descriptor.import_address_table_rva;
@@ -623,12 +746,30 @@ fn isHeapCStringWrapper(image: []const u8, address: u64, body: []const u8) !bool
     const guard = decoder.decode(body[HEAP_NULL_JUMP_OFFSET..], address + HEAP_NULL_JUMP_OFFSET) catch return false;
     const on_null = (try codeAt(image, guard.branch_target orelse return false)) orelse return false;
     if (on_null[0] != 0xc3) return false;
-    return (try callsWithPrefix(image, address, body, HEAP_ALLOCATE_OFFSET, HEAP_C_STRING_ALLOCATOR)) and
-        try callsWithPrefix(image, address, body, HEAP_ASSIGN_OFFSET, STRING_ASSIGN_PREFIX);
+    return (try callsWithPrefix(
+        image,
+        address,
+        body,
+        HEAP_ALLOCATE_OFFSET,
+        HEAP_C_STRING_ALLOCATOR,
+    )) and
+        try callsWithPrefix(
+            image,
+            address,
+            body,
+            HEAP_ASSIGN_OFFSET,
+            STRING_ASSIGN_PREFIX,
+        );
 }
 
 /// Checks that a relative call resolves to a file-backed function with the expected instructions.
-fn callsWithPrefix(image: []const u8, address: u64, body: []const u8, offset: usize, prefix: []const u8) !bool {
+fn callsWithPrefix(
+    image: []const u8,
+    address: u64,
+    body: []const u8,
+    offset: usize,
+    prefix: []const u8,
+) !bool {
     const rva = directCallTarget(body, address, offset) orelse return false;
     const target = (try codeAt(image, rva)) orelse return false;
     return std.mem.startsWith(u8, target, prefix);
@@ -642,7 +783,13 @@ fn isCStringStream(body: []const u8) bool {
 }
 
 /// Maps a forward jump target within the same code window to a file-relative cursor.
-pub fn forwardCodeOffset(source: u64, code: []const u8, cursor: usize, target: u64, mapped: []const u8) ?usize {
+pub fn forwardCodeOffset(
+    source: u64,
+    code: []const u8,
+    cursor: usize,
+    target: u64,
+    mapped: []const u8,
+) ?usize {
     if (target <= source + cursor or target - source >= code.len) return null;
     const next: usize = @intCast(target - source);
     return if (mapped.ptr == code[next..].ptr) next else null;
@@ -693,7 +840,11 @@ test "pe: relocates strings passed to a heap wrapper only with the verified NUL 
         var original: [1024]u8 = undefined;
         _ = try pe_fixture.buildPaddingCandidate(&original, &body, false);
         try pe_fixture.setImageAlignments(&original);
-        const result = try patch_executable.patchWithRelocation(allocator, &original, "Hello,Longer text for the heap object");
+        const result = try patch_executable.patchWithRelocation(
+            allocator,
+            &original,
+            "Hello,Longer text for the heap object",
+        );
         defer if (result.expanded_image) |output| allocator.free(output);
         try std.testing.expectEqual(@as(usize, if (shape == .verified) 1 else 0), result.stats.relocated);
     }
@@ -707,12 +858,17 @@ test "pe: relocates a concatenation prefix only when the measured length reaches
     const body = C_STRING_CONCAT_SCAN ++ "\x00\x00\x00\x00" ++ C_STRING_CONCAT_ALLOCATE ++ call ++
         C_STRING_CONCAT_PREFIX_COPY ++ call ++ C_STRING_CONCAT_SUFFIX_COPY ++ call ++ C_STRING_CONCAT_RETURN;
     const thunk = "\xff\x25\x00\x00\x00\x00";
-    for ([_]enum { verified, wrong_copy_length, wrong_import }{ .verified, .wrong_copy_length, .wrong_import }) |shape| {
+    for ([_]enum { verified, wrong_copy_length, wrong_import }{
+        .verified, .wrong_copy_length, .wrong_import,
+    }) |shape| {
         var consumer = (body ++ thunk ++ C_STRING_CONCAT_ALLOCATOR).*;
         std.mem.writeInt(i32, consumer[C_STRING_CONCAT_SCAN.len..][0..4], CONCAT_END - CONCAT_CAPACITY_OFFSET, .little);
-        std.mem.writeInt(i32, consumer[CONCAT_ALLOCATE_OFFSET + 1 ..][0..4], body.len + thunk.len - CONCAT_PREFIX_OFFSET, .little);
-        std.mem.writeInt(i32, consumer[CONCAT_FIRST_COPY_OFFSET + 1 ..][0..4], body.len - CONCAT_SUFFIX_OFFSET, .little);
-        std.mem.writeInt(i32, consumer[CONCAT_SECOND_COPY_OFFSET + 1 ..][0..4], body.len - CONCAT_RETURN_OFFSET, .little);
+        std.mem.writeInt(i32, consumer[CONCAT_ALLOCATE_OFFSET + 1 ..][0..4], body.len +
+            thunk.len - CONCAT_PREFIX_OFFSET, .little);
+        std.mem.writeInt(i32, consumer[CONCAT_FIRST_COPY_OFFSET +
+            1 ..][0..4], body.len - CONCAT_SUFFIX_OFFSET, .little);
+        std.mem.writeInt(i32, consumer[CONCAT_SECOND_COPY_OFFSET +
+            1 ..][0..4], body.len - CONCAT_RETURN_OFFSET, .little);
         if (shape == .wrong_copy_length) consumer[CONCAT_PREFIX_OFFSET + 7] ^= 1;
 
         var original: [1152]u8 = undefined;
@@ -722,7 +878,8 @@ test "pe: relocates a concatenation prefix only when the measured length reaches
         const code = (try codeAt(&original, 0x1000)).?;
         const text_file_offset = @intFromPtr(code.ptr) - @intFromPtr(&original);
         const thunk_address = 0x1000 + consumer_offset - text_file_offset + body.len;
-        std.mem.writeInt(i32, original[consumer_offset + body.len + 2 ..][0..4], @intCast(slot - thunk_address - thunk.len), .little);
+        std.mem.writeInt(i32, original[consumer_offset + body.len +
+            2 ..][0..4], @intCast(slot - thunk_address - thunk.len), .little);
 
         const result = try patch_executable.patchWithRelocation(allocator, &original, "Hello,A much longer prefix");
         defer if (result.expanded_image) |output| allocator.free(output);
@@ -749,12 +906,17 @@ pub fn translationLayout(bytes: []const u8) !?TranslationLayout {
 
     const directory_size = @sizeOf(coff.ImageDataDirectory);
     if (optional.number_of_rva_and_sizes > spec.SECURITY_DIRECTORY_INDEX) {
-        const security = try executable_layout.read(coff.ImageDataDirectory, image.directories, spec.SECURITY_DIRECTORY_INDEX * directory_size);
+        const security = try executable_layout.read(
+            coff.ImageDataDirectory,
+            image.directories,
+            spec.SECURITY_DIRECTORY_INDEX * directory_size,
+        );
         if (security.virtual_address != 0 or security.size != 0) return null;
     }
 
     const stride = @sizeOf(coff.SectionHeader);
-    const header_offset = @as(usize, try executable_layout.read(u32, bytes, coff.pe_pointer_offset)) + coff.pe_signature.len;
+    const header_offset = @as(usize, try executable_layout.read(u32, bytes, coff.pe_pointer_offset)) +
+        coff.pe_signature.len;
     const section_offset = @intFromPtr(image.sections.ptr) - @intFromPtr(bytes.ptr) + image.sections.len;
     const header = try executable_layout.read(coff.Header, bytes, header_offset);
     if (header.number_of_sections >= spec.MAX_IMAGE_SECTIONS or
@@ -770,7 +932,8 @@ pub fn translationLayout(bytes: []const u8) !?TranslationLayout {
             if (entry.pointer_to_raw_data < optional.size_of_headers) return null;
             _ = try executable_layout.region(bytes, entry.pointer_to_raw_data, entry.size_of_raw_data);
         }
-        virtual_end = @max(virtual_end, @as(u64, entry.virtual_address) + @max(entry.virtual_size, entry.size_of_raw_data));
+        virtual_end = @max(virtual_end, @as(u64, entry.virtual_address) +
+            @max(entry.virtual_size, entry.size_of_raw_data));
     }
     return .{
         .header_offset = header_offset,
@@ -790,27 +953,54 @@ fn alignField(value: u64, alignment: u32) ?u32 {
 }
 
 /// Appends the payload and updates the COFF and optional headers.
-pub fn addTranslationSection(allocator: std.mem.Allocator, bytes: []const u8, layout: TranslationLayout, payload: []const u8) ![]u8 {
-    return (try addTranslationSections(allocator, bytes, layout, payload, 0)).bytes;
+pub fn addTranslationSection(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    layout: TranslationLayout,
+    payload: []const u8,
+) ![]u8 {
+    return (try addTranslationSections(
+        allocator,
+        bytes,
+        layout,
+        payload,
+        0,
+    )).bytes;
 }
 
 /// Appends read-only text data and an optional separately executable code section.
-pub fn addTranslationSections(allocator: std.mem.Allocator, bytes: []const u8, layout: TranslationLayout, payload: []const u8, code_size: usize) !struct { bytes: []u8, code: ?executable_layout.Section } {
+pub fn addTranslationSections(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    layout: TranslationLayout,
+    payload: []const u8,
+    code_size: usize,
+) !struct { bytes: []u8, code: ?executable_layout.Section } {
     const optional_offset = layout.header_offset + @sizeOf(coff.Header);
     var header = try executable_layout.read(coff.Header, bytes, layout.header_offset);
     var optional = try executable_layout.read(OptionalHeader, bytes, optional_offset);
     const raw_size = alignField(payload.len, optional.file_alignment) orelse return error.InvalidExecutable;
-    optional.size_of_image = alignField(@as(u64, layout.address) + raw_size, optional.section_alignment) orelse return error.InvalidExecutable;
-    optional.standard.size_of_initialized_data = try std.math.add(u32, optional.standard.size_of_initialized_data, raw_size);
+    optional.size_of_image = alignField(@as(u64, layout.address) +
+        raw_size, optional.section_alignment) orelse return error.InvalidExecutable;
+    optional.standard.size_of_initialized_data = try std.math.add(
+        u32,
+        optional.standard.size_of_initialized_data,
+        raw_size,
+    );
     optional.checksum = 0;
     header.number_of_sections += 1;
     var output_size = try std.math.add(u32, layout.raw_offset, raw_size);
     const code: ?executable_layout.Section = if (code_size == 0) null else code: {
         if (!layout.has_code_header) return error.InvalidExecutable;
-        const section: executable_layout.Section = .{ .offset = output_size, .size = code_size, .address = optional.size_of_image };
+        const section: executable_layout.Section = .{
+            .offset = output_size,
+            .size = code_size,
+            .address = optional.size_of_image,
+        };
         const code_raw_size = alignField(code_size, optional.file_alignment) orelse return error.InvalidExecutable;
         output_size = try std.math.add(u32, output_size, code_raw_size);
-        optional.size_of_image = alignField(section.address + code_raw_size, optional.section_alignment) orelse return error.InvalidExecutable;
+        optional.size_of_image = alignField(section.address + code_raw_size, optional.section_alignment) orelse
+            return error.InvalidExecutable;
         optional.standard.size_of_code = try std.math.add(u32, optional.standard.size_of_code, code_raw_size);
         header.number_of_sections += 1;
         break :code section;
@@ -840,7 +1030,8 @@ pub fn addTranslationSections(allocator: std.mem.Allocator, bytes: []const u8, l
         code_entry.flags.CNT_CODE = true;
         code_entry.flags.MEM_READ = true;
         code_entry.flags.MEM_EXECUTE = true;
-        executable_layout.write(coff.SectionHeader, result, layout.section_offset + @sizeOf(coff.SectionHeader), code_entry);
+        executable_layout.write(coff.SectionHeader, result, layout.section_offset +
+            @sizeOf(coff.SectionHeader), code_entry);
     }
     return .{ .bytes = result, .code = code };
 }
@@ -877,7 +1068,11 @@ test "pe: relocates C strings on independent paths to a single consumer" {
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
     try pe_fixture.buildJoinedStringCalls(&bytes, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00");
-    const result = try patch_executable.patchWithRelocation(allocator, &bytes, "Hello,Hello there friend\nOther,Other longer text");
+    const result = try patch_executable.patchWithRelocation(
+        allocator,
+        &bytes,
+        "Hello,Hello there friend\nOther,Other longer text",
+    );
     const output = result.expanded_image.?;
     defer allocator.free(output);
     try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
@@ -915,13 +1110,20 @@ pub fn namedCodeSection(bytes: []const u8, name: []const u8) !?executable_layout
 }
 
 /// Collects direct branches from PE executable sections using RVAs.
-pub fn collectBranches(allocator: std.mem.Allocator, bytes: []const u8, branches: *std.ArrayList(branch_index.DirectBranch)) !void {
+pub fn collectBranches(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    branches: *std.ArrayList(branch_index.DirectBranch),
+) !void {
     const image = try readImage(bytes);
     const stride = @sizeOf(coff.SectionHeader);
     for (0..image.sections.len / stride) |index| {
         const entry = try executable_layout.read(coff.SectionHeader, image.sections, index * stride);
         if (!entry.flags.MEM_EXECUTE) continue;
-        const code = try executable_layout.region(bytes, entry.pointer_to_raw_data, @min(entry.virtual_size, entry.size_of_raw_data));
+        const code = try executable_layout.region(bytes, entry.pointer_to_raw_data, @min(
+            entry.virtual_size,
+            entry.size_of_raw_data,
+        ));
         try branch_index.scan(allocator, branches, code, entry.virtual_address);
     }
 }
@@ -979,7 +1181,12 @@ test "pe: R8 constructor requires memcpy on both buffer paths" {
     const allocator_call = inline_call + call.len + LENGTH_CONSTRUCTOR_HEAP_SETUP.len;
     const heap_call = allocator_call + call.len + LENGTH_CONSTRUCTOR_HEAP_COPY_SETUP.len;
     const thunk_offset = wrapper.len + constructor.len;
-    for ([_]usize{ wrapper_call, inline_call, allocator_call, heap_call }, [_]usize{ wrapper.len, thunk_offset, thunk_offset + thunk.len, thunk_offset }) |site, target| {
+    for ([_]usize{ wrapper_call, inline_call, allocator_call, heap_call }, [_]usize{
+        wrapper.len,
+        thunk_offset,
+        thunk_offset + thunk.len,
+        thunk_offset,
+    }) |site, target| {
         std.mem.writeInt(i32, body[site + 1 ..][0..4], @intCast(target - site - call.len), .little);
     }
 
@@ -987,7 +1194,10 @@ test "pe: R8 constructor requires memcpy on both buffer paths" {
     const file_offset = try pe_fixture.buildPaddingCandidate(&bytes, &body, false);
     const slot = try pe_fixture.addRuntimeImport(&bytes, "memcpy");
     const address = 0x1000 + file_offset - 640;
-    std.mem.writeInt(i32, bytes[file_offset + thunk_offset + x86_constants.JMP_INDIRECT_RIP_PREFIX.len ..][0..4], @intCast(slot - address - thunk_offset - thunk.len), .little);
+    std.mem.writeInt(i32, bytes[file_offset + thunk_offset +
+        x86_constants.JMP_INDIRECT_RIP_PREFIX.len ..][0..4], @intCast(
+        slot - address - thunk_offset - thunk.len,
+    ), .little);
 
     const mapped = (try codeAt(&bytes, address)).?;
     try std.testing.expect(try isR8CStringConstructorWrapper(&bytes, address, mapped));
@@ -1022,8 +1232,12 @@ test "pe: separates an explicit-length full literal from its interior reference"
         try std.testing.expectEqualSlices(u8, interior, output[640..][0..interior.len]);
         const full = try decoder.decode(output[652..], 0x100c);
         try std.testing.expectEqual(@as(?u64, layout.address), full.rip_relative_address);
-        try std.testing.expectEqual(@as(u32, translation.len), std.mem.readInt(u32, output[consumer - DIRECT_CALL_SIZE - 4 ..][0..4], .little));
-        try std.testing.expectEqualSlices(u8, translation ++ "\x00", output[layout.raw_offset..][0 .. translation.len + 1]);
+        try std.testing.expectEqual(
+            @as(u32, translation.len),
+            std.mem.readInt(u32, output[consumer - DIRECT_CALL_SIZE - 4 ..][0..4], .little),
+        );
+        try std.testing.expectEqualSlices(u8, translation ++
+            "\x00", output[layout.raw_offset..][0 .. translation.len + 1]);
     }
 }
 
@@ -1036,7 +1250,8 @@ test "pe: relocates the UI label passed through a saved R8 argument" {
     const wrapper = R8_UI_LABEL_WRAPPER_SETUP ++ call;
     const allocate_setup = UI_LABEL_COOKIE_SETUP ++ rip_displacement ++ UI_LABEL_ALLOCATE_SETUP;
     const scan = UI_LABEL_OBJECT_SETUP ++ rip_displacement ++ UI_LABEL_LENGTH_SCAN;
-    const assign_setup = UI_LABEL_BASE_SETUP ++ call ++ UI_LABEL_TYPE_SETUP ++ rip_displacement ++ UI_LABEL_ASSIGN_SETUP;
+    const assign_setup = UI_LABEL_BASE_SETUP ++ call ++ UI_LABEL_TYPE_SETUP ++
+        rip_displacement ++ UI_LABEL_ASSIGN_SETUP;
     const builder = allocate_setup ++ call ++ scan ++ call ++ assign_setup ++ call;
     const constructor = LENGTH_CONSTRUCTOR_INLINE_SETUP ++ call ++ LENGTH_CONSTRUCTOR_HEAP_SETUP ++ call ++
         LENGTH_CONSTRUCTOR_HEAP_COPY_SETUP ++ call ++ LENGTH_CONSTRUCTOR_RETURN;
@@ -1056,10 +1271,29 @@ test "pe: relocates the UI label passed through a saved R8 argument" {
     const construct_label = object_allocate + call.len + scan.len;
     const build_base = construct_label + call.len + UI_LABEL_BASE_SETUP.len;
     const assign_label = wrapper.len + builder.len - call.len;
-    const calls = [_]usize{ R8_UI_LABEL_WRAPPER_SETUP.len, object_allocate, construct_label, build_base, assign_label, inline_copy, heap_allocate, heap_copy };
-    const targets = [_]usize{ wrapper.len, object_allocator_offset, constructor_offset, base_offset, assign_offset, thunk_offset, heap_allocator_offset, thunk_offset };
+    const calls = [_]usize{
+        R8_UI_LABEL_WRAPPER_SETUP.len,
+        object_allocate,
+        construct_label,
+        build_base,
+        assign_label,
+        inline_copy,
+        heap_allocate,
+        heap_copy,
+    };
+    const targets = [_]usize{
+        wrapper.len,
+        object_allocator_offset,
+        constructor_offset,
+        base_offset,
+        assign_offset,
+        thunk_offset,
+        heap_allocator_offset,
+        thunk_offset,
+    };
     for (calls, targets) |site, target| {
-        std.mem.writeInt(i32, body[site + 1 ..][0..4], @intCast(@as(i64, @intCast(target)) - @as(i64, @intCast(site + call.len))), .little);
+        std.mem.writeInt(i32, body[site + 1 ..][0..4], @intCast(@as(i64, @intCast(target)) - @as(i64, @intCast(site +
+            call.len))), .little);
     }
 
     var bytes: [1664]u8 = undefined;
@@ -1067,7 +1301,10 @@ test "pe: relocates the UI label passed through a saved R8 argument" {
     try pe_fixture.setImageAlignments(&bytes);
     const slot = try pe_fixture.addRuntimeImport(&bytes, "memcpy");
     const address = 0x1000 + wrapper_offset - 640;
-    std.mem.writeInt(i32, bytes[wrapper_offset + thunk_offset + x86_constants.JMP_INDIRECT_RIP_PREFIX.len ..][0..4], @intCast(slot - address - thunk_offset - thunk.len), .little);
+    std.mem.writeInt(i32, bytes[wrapper_offset + thunk_offset +
+        x86_constants.JMP_INDIRECT_RIP_PREFIX.len ..][0..4], @intCast(
+        slot - address - thunk_offset - thunk.len,
+    ), .little);
     const lea_offset = 652;
     @memcpy(bytes[lea_offset..][0..x86_constants.LEA_R8_RIP_PREFIX.len], x86_constants.LEA_R8_RIP_PREFIX);
     @memset(bytes[lea_offset + decoder.RIP_LEA_SIZE ..][0..R8D_LOAD_SIZE], 0x90);

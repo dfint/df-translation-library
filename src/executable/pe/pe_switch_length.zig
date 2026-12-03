@@ -42,7 +42,8 @@ pub const Candidate = struct {
     pub fn blocksBranch(self: Candidate, source: u64, target: u64) bool {
         if (self.continuation != null)
             return target > self.ref.source and target - self.ref.source < self.shared_arm_size;
-        if (target > self.init and target < self.dispatch_end and (source < self.init or source >= self.dispatch_end)) return true;
+        if (target > self.init and target < self.dispatch_end and (source < self.init or
+            source >= self.dispatch_end)) return true;
         const arm = self.ref.source - 3;
         return target >= arm and target < arm + arm_size;
     }
@@ -53,12 +54,19 @@ pub const Candidate = struct {
     }
 
     /// Replaces one pointer-and-jump arm with a jump to its own argument setup.
-    pub fn writeSharedLengthStub(self: Candidate, bytes: []u8, target: u64, length: u32, stub: executable_layout.Section) !void {
+    pub fn writeSharedLengthStub(
+        self: Candidate,
+        bytes: []u8,
+        target: u64,
+        length: u32,
+        stub: executable_layout.Section,
+    ) !void {
         const continuation = self.continuation orelse return error.InvalidStringReference;
         const code = bytes[stub.offset..][0..self.sharedStubSize()];
         const lea = code[0..decoder.RIP_LEA_SIZE];
         @memcpy(lea[0..x86_constants.LEA_RDX_RIP_PREFIX.len], x86_constants.LEA_RDX_RIP_PREFIX);
-        const displacement = decoder.ripLeaDisplacement(stub.address, target) orelse return error.InvalidStringReference;
+        const displacement = decoder.ripLeaDisplacement(stub.address, target) orelse
+            return error.InvalidStringReference;
         std.mem.writeInt(i32, lea[x86_constants.LEA_RDX_RIP_PREFIX.len..][0..4], displacement, .little);
         const load = code[decoder.RIP_LEA_SIZE..][0..pe.R8D_LOAD_SIZE];
         @memcpy(load[0..pe.R8D_LOAD_PREFIX.len], pe.R8D_LOAD_PREFIX);
@@ -80,7 +88,8 @@ pub const Candidate = struct {
     /// Emits an independent immediate length, relocated address and short jump to the shared exit.
     pub fn write(self: Candidate, bytes: []u8, target: u64, length: u32) !void {
         const code = bytes[self.ref.file_offset - 3 ..][0..arm_size];
-        const displacement = decoder.ripLeaDisplacement(self.ref.source + 3, target) orelse return error.InvalidStringReference;
+        const displacement = decoder.ripLeaDisplacement(self.ref.source + 3, target) orelse
+            return error.InvalidStringReference;
         @memcpy(code[0..2], pe.R8D_LOAD_PREFIX);
         std.mem.writeInt(u32, code[2..6], length, .little);
         @memcpy(code[6..9], arm_prefix[3..]);
@@ -92,7 +101,8 @@ pub const Candidate = struct {
 
 /// Emits a rel32 jump while preserving argument registers and flags.
 fn writeNearJump(code: *[NEAR_JUMP_SIZE]u8, address: u64, target: u64) !void {
-    const rel = std.math.cast(i32, @as(i128, target) - address - NEAR_JUMP_SIZE) orelse return error.InvalidStringReference;
+    const rel = std.math.cast(i32, @as(i128, target) - address - NEAR_JUMP_SIZE) orelse
+        return error.InvalidStringReference;
     code[0] = NEAR_JUMP_OPCODE;
     std.mem.writeInt(i32, code[1..5], rel, .little);
 }
@@ -113,7 +123,14 @@ pub fn recognizeSharedLength(bytes: []const u8, ref: padding.Reference, length: 
     const target = jump.branch_target orelse return null;
     if (target < ref.source + span) return null;
     const continuation = (try sharedLengthContinuation(bytes, target, length)) orelse return null;
-    return .{ .ref = ref, .init = 0, .dispatch_end = 0, .relay = 0, .continuation = continuation, .shared_arm_size = span };
+    return .{
+        .ref = ref,
+        .init = 0,
+        .dispatch_end = 0,
+        .relay = 0,
+        .continuation = continuation,
+        .shared_arm_size = span,
+    };
 }
 
 /// Recognizes the fallthrough arm whose immediate length is also a direct branch target.
@@ -122,7 +139,14 @@ pub fn recognizeFallthroughSharedLength(bytes: []const u8, ref: padding.Referenc
     if (ref.code_remaining < span or ref.next_entry_distance != span or
         !std.mem.startsWith(u8, bytes[ref.file_offset..][0..span], x86_constants.LEA_RDX_RIP_PREFIX)) return null;
     const continuation = (try sharedLengthContinuation(bytes, ref.source + span, length)) orelse return null;
-    return .{ .ref = ref, .init = 0, .dispatch_end = 0, .relay = 0, .continuation = continuation, .shared_arm_size = span };
+    return .{
+        .ref = ref,
+        .init = 0,
+        .dispatch_end = 0,
+        .relay = 0,
+        .continuation = continuation,
+        .shared_arm_size = span,
+    };
 }
 
 /// Recognizes branches that preserve their original R15 value while overriding the outgoing R8 length.
@@ -264,7 +288,8 @@ pub fn recognize(bytes: []const u8, ref: padding.Reference, length: usize) !?Can
     const init = std.mem.lastIndexOf(u8, prelude, &load) orelse return null;
     const init_address = arm - window + init;
     const mapped = (try pe.codeAt(bytes, init_address)) orelse return null;
-    if (mapped.ptr != prelude[init..].ptr or !preservesLength(prelude[init + 5 ..], init_address + 5, consumer)) return null;
+    if (mapped.ptr != prelude[init..].ptr or !preservesLength(prelude[init + 5 ..], init_address +
+        5, consumer)) return null;
     for (0..count) |i| {
         const entry = std.mem.readInt(u32, table[i * 4 ..][0..4], .little);
         if (entry > init_address and entry < start + 32) return null;
@@ -282,7 +307,14 @@ test "pe_switch_length: shared length arm sets its own pointer and length" {
     for ([_]u8{ SHORT_JUMP_SIZE, NEAR_JUMP_SIZE }) |jump_size| {
         const span = decoder.RIP_LEA_SIZE + jump_size;
         const candidate: Candidate = .{
-            .ref = .{ .kind = .rip_relative, .source = 0x1000, .file_offset = 0, .target = 0, .instruction_length = 7, .code_remaining = span },
+            .ref = .{
+                .kind = .rip_relative,
+                .source = 0x1000,
+                .file_offset = 0,
+                .target = 0,
+                .instruction_length = 7,
+                .code_remaining = span,
+            },
             .init = 0,
             .dispatch_end = 0,
             .relay = 0,
@@ -316,7 +348,11 @@ test "pe_switch_length: shared R15 arms keep the original temporary and set the 
     const allocator = std.testing.allocator;
     var original: [768]u8 = undefined;
     try fixture.buildSharedR15LengthArms(&original, pe.STRING_APPEND_PREFIX);
-    const result = try patch_executable.patchWithRelocation(allocator, &original, "Hello,Hello long\nOther,Other much longer");
+    const result = try patch_executable.patchWithRelocation(
+        allocator,
+        &original,
+        "Hello,Hello long\nOther,Other much longer",
+    );
     try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
     const output = result.expanded_image.?;
     defer allocator.free(output);

@@ -53,8 +53,20 @@ pub const Index = struct {
     }
 
     /// Collects instructions reached on each bounded path from one string reference.
-    pub fn collect(self: *Index, allocator: std.mem.Allocator, code: []const u8, source: u64, owner: Owner) !void {
-        const result = tracer.trace(allocator, code, source, source, options) catch |err| switch (err) {
+    pub fn collect(
+        self: *Index,
+        allocator: std.mem.Allocator,
+        code: []const u8,
+        source: u64,
+        owner: Owner,
+    ) !void {
+        const result = tracer.trace(
+            allocator,
+            code,
+            source,
+            source,
+            options,
+        ) catch |err| switch (err) {
             error.PathLimitExceeded => return,
             else => return err,
         };

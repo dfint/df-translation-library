@@ -76,7 +76,14 @@ pub const Edit = struct {
 };
 
 /// Discovers bounded append chains and stages only replacements that fit each original path.
-pub fn plan(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: executable_layout.Section, dictionary: *const Dictionary, can_write_stub: bool) ![]Edit {
+pub fn plan(
+    allocator: std.mem.Allocator,
+    branches: *BranchIndex,
+    executable: []const u8,
+    section: executable_layout.Section,
+    dictionary: *const Dictionary,
+    can_write_stub: bool,
+) ![]Edit {
     const text = (try pe.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Edit, 0);
     const code = executable[text.offset..][0..text.size];
     const data = executable[section.offset..][0..section.size];
@@ -86,7 +93,15 @@ pub fn plan(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []
     while (std.mem.indexOfPos(u8, code, cursor, BUFFER_BASE_LEA_PREFIX)) |start| {
         cursor = start + BUFFER_BASE_LEA_PREFIX.len;
         const body = code[start..][0..@min(MAX_SPAN, code.len - start)];
-        const family = try matchFamily(executable, body, text.address + start, text.offset + start, data, section.address) orelse continue;
+        const family = try matchFamily(
+            executable,
+            body,
+            text.address + start,
+            text.offset +
+                start,
+            data,
+            section.address,
+        ) orelse continue;
         try families.append(allocator, family);
         cursor = @intCast(family.end - text.address);
     }
@@ -116,7 +131,14 @@ pub fn plan(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []
         }
         for (family.arms) |arm| {
             const value = (try dictionary.get(.{ .original_string = arm.text[0..arm.len] })) orelse continue;
-            if (!fitsPath(prefix.len, arm.len, separator.len, translation.len, value.len, separator_length)) continue;
+            if (!fitsPath(
+                prefix.len,
+                arm.len,
+                separator.len,
+                translation.len,
+                value.len,
+                separator_length,
+            )) continue;
             if (encode(family.file_offset, family.address, arm, value)) |edit| {
                 if (edit.needsStub() and (!can_write_stub or edit.span < JUMP_SIZE)) continue;
                 try edits.append(allocator, edit);
@@ -127,15 +149,38 @@ pub fn plan(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []
 }
 
 /// Bounds the intermediate and completed strings by the original write including the separator.
-fn fitsPath(old_prefix: usize, old_arm: usize, old_separator: usize, new_prefix: usize, new_arm: usize, new_separator: usize) bool {
+fn fitsPath(
+    old_prefix: usize,
+    old_arm: usize,
+    old_separator: usize,
+    new_prefix: usize,
+    new_arm: usize,
+    new_separator: usize,
+) bool {
     return new_prefix <= old_prefix and new_separator <= old_separator and
         new_prefix + new_arm + new_separator <= old_prefix + old_arm + old_separator;
 }
 
 /// Verifies the prefix, selection edges and all paths through the common separator.
-fn matchFamily(executable: []const u8, code: []const u8, address: u64, file_offset: usize, data: []const u8, data_address: u64) !?Family {
+fn matchFamily(
+    executable: []const u8,
+    code: []const u8,
+    address: u64,
+    file_offset: usize,
+    data: []const u8,
+    data_address: u64,
+) !?Family {
     if (code.len < BUFFER_BASE_LEA_SIZE) return null;
-    const prefix = recover(code, address, BUFFER_BASE_LEA_SIZE, .rbx, &.{ 8, 4, 2 }, data, data_address) orelse return null;
+    const prefix = recover(
+        code,
+        address,
+        BUFFER_BASE_LEA_SIZE,
+        .rbx,
+        &.{ 8, 4, 2 },
+        data,
+        data_address,
+    ) orelse
+        return null;
     var cursor = prefix.offset + prefix.span;
     const random = callTarget(code, address, cursor) orelse return null;
     const implementation = (try pe.codeAt(executable, random)) orelse return null;
@@ -143,7 +188,9 @@ fn matchFamily(executable: []const u8, code: []const u8, address: u64, file_offs
     cursor += CALL_SIZE;
     if (!std.mem.startsWith(u8, code[cursor..], CHOICE)) return null;
     cursor += CHOICE.len;
-    var family: Family = .{ .address = address, .file_offset = file_offset, .end = 0, .prefix = prefix, .arms = @splat(prefix) };
+    var family: Family = .{ .address = address, .file_offset = file_offset, .end = 0, .prefix = prefix, .arms = @splat(
+        prefix,
+    ) };
     var targets: [ARMS]usize = undefined;
     for (0..ARMS - 1) |i| {
         if (i != 0) {
@@ -151,12 +198,24 @@ fn matchFamily(executable: []const u8, code: []const u8, address: u64, file_offs
             if (!std.mem.startsWith(u8, code[cursor..], decrement)) return null;
             cursor += decrement.len;
         }
-        targets[i] = conditional(code, &cursor, address, 0x74, &family) orelse return null;
+        targets[i] = conditional(
+            code,
+            &cursor,
+            address,
+            0x74,
+            &family,
+        ) orelse return null;
     }
     const last_check = "\x83\xfa\x01";
     if (!std.mem.startsWith(u8, code[cursor..], last_check)) return null;
     cursor += last_check.len;
-    const join = conditional(code, &cursor, address, 0x75, &family) orelse return null;
+    const join = conditional(
+        code,
+        &cursor,
+        address,
+        0x75,
+        &family,
+    ) orelse return null;
     targets[ARMS - 1] = cursor;
     if (join <= cursor or join >= code.len) return null;
     std.mem.sort(usize, &targets, {}, std.sort.asc(usize));
@@ -165,14 +224,36 @@ fn matchFamily(executable: []const u8, code: []const u8, address: u64, file_offs
         if (start < cursor or start >= join) return null;
         const limit = if (i + 1 < targets.len) targets[i + 1] else join;
         const scan = scanEnd(code[0..limit], address, start, &family) orelse return null;
-        const fragment = recoverArm(code[0..limit], address, scan.end, scan.register, data, data_address) orelse return null;
-        if (!merges(code[0..limit], address, fragment.offset + fragment.span, join, &family)) return null;
+        const fragment = recoverArm(
+            code[0..limit],
+            address,
+            scan.end,
+            scan.register,
+            data,
+            data_address,
+        ) orelse
+            return null;
+        if (!merges(
+            code[0..limit],
+            address,
+            fragment.offset + fragment.span,
+            join,
+            &family,
+        )) return null;
         family.arms[i] = fragment;
     }
 
     const scan = scanEnd(code, address, join, &family) orelse return null;
     if (scan.register != .rcx) return null;
-    const separator = recover(code, address, scan.end, .rcx, &.{ 4, 2 }, data, data_address) orelse return null;
+    const separator = recover(
+        code,
+        address,
+        scan.end,
+        .rcx,
+        &.{ 4, 2 },
+        data,
+        data_address,
+    ) orelse return null;
     const end = separator.offset + separator.span;
     if (callTarget(code, address, end) != random) return null;
     family.separator = separator;
@@ -188,7 +269,13 @@ fn callTarget(code: []const u8, address: u64, offset: usize) ?u64 {
 }
 
 /// Records a verified JE/JNE edge and returns its target within the code window.
-fn conditional(code: []const u8, cursor: *usize, address: u64, short: u8, family: *Family) ?usize {
+fn conditional(
+    code: []const u8,
+    cursor: *usize,
+    address: u64,
+    short: u8,
+    family: *Family,
+) ?usize {
     const tail = code[cursor.*..];
     if (tail.len < 2 or (tail[0] != short and !(tail[0] == 0x0f and tail[1] == short + 0x10))) return null;
     const source = address + cursor.*;
@@ -205,22 +292,40 @@ const Scan = struct { end: usize, register: Register };
 /// Checks the loop that finds NUL from the unchanged shared buffer base.
 fn scanEnd(code: []const u8, address: u64, start: usize, family: *Family) ?Scan {
     const tail = code[start..];
-    const register: Register = if (std.mem.startsWith(u8, tail, LEA_RCX_AT_RBX_MINUS_ONE)) .rcx else if (std.mem.startsWith(u8, tail, LEA_RAX_AT_RBX_MINUS_ONE)) .rax else return null;
+    const register: Register = if (std.mem.startsWith(
+        u8,
+        tail,
+        LEA_RCX_AT_RBX_MINUS_ONE,
+    )) .rcx else if (std.mem.startsWith(u8, tail, LEA_RAX_AT_RBX_MINUS_ONE)) .rax else return null;
     var cursor = start + 4;
-    for ([_][]const u8{ "\x66\x90", "\x0f\x1f\x44\x00\x00", "\x66\x0f\x1f\x44\x00\x00", "\x0f\x1f\x84\x00\x00\x00\x00\x00" }) |nop| {
+    for ([_][]const u8{
+        "\x66\x90",
+        "\x0f\x1f\x44\x00\x00",
+        "\x66\x0f\x1f\x44\x00\x00",
+        "\x0f\x1f\x84\x00\x00\x00\x00\x00",
+    }) |nop| {
         if (std.mem.startsWith(u8, code[cursor..], nop)) {
             cursor += nop.len;
             break;
         }
     }
-    const loop = if (register == .rcx) "\x48\x8d\x49\x01\x80\x39\x00\x75\xf7" else "\x48\x8d\x40\x01\x80\x38\x00\x75\xf7";
+    const loop = if (register == .rcx)
+        "\x48\x8d\x49\x01\x80\x39\x00\x75\xf7"
+    else
+        "\x48\x8d\x40\x01\x80\x38\x00\x75\xf7";
     if (!std.mem.startsWith(u8, code[cursor..], loop)) return null;
     addEdge(family, address + cursor + loop.len - 2, address + cursor);
     return .{ .end = cursor + loop.len, .register = register };
 }
 
 /// Verifies that a branch jumps or falls through to the same separator.
-fn merges(code: []const u8, address: u64, offset: usize, join: usize, family: *Family) bool {
+fn merges(
+    code: []const u8,
+    address: u64,
+    offset: usize,
+    join: usize,
+    family: *Family,
+) bool {
     if (offset == join) return true;
     if (offset >= code.len) return false;
     const instruction = decoder.decode(code[offset..], address + offset) catch return false;
@@ -236,14 +341,53 @@ fn addEdge(family: *Family, source: u64, target: u64) void {
 }
 
 /// Matches the supported fragment widths in one selection arm.
-fn recoverArm(code: []const u8, address: u64, offset: usize, register: Register, data: []const u8, data_address: u64) ?Fragment {
-    if (register == .rax) return recover(code, address, offset, register, &.{8}, data, data_address);
-    return recover(code, address, offset, register, &.{ 8, 1 }, data, data_address) orelse
-        recover(code, address, offset, register, &.{ 4, 2 }, data, data_address);
+fn recoverArm(
+    code: []const u8,
+    address: u64,
+    offset: usize,
+    register: Register,
+    data: []const u8,
+    data_address: u64,
+) ?Fragment {
+    if (register == .rax) return recover(
+        code,
+        address,
+        offset,
+        register,
+        &.{8},
+        data,
+        data_address,
+    );
+    return recover(
+        code,
+        address,
+        offset,
+        register,
+        &.{ 8, 1 },
+        data,
+        data_address,
+    ) orelse
+        recover(
+            code,
+            address,
+            offset,
+            register,
+            &.{ 4, 2 },
+            data,
+            data_address,
+        );
 }
 
 /// Reconstructs a NUL-terminated fragment copied from verified read-only section addresses.
-fn recover(code: []const u8, address: u64, start: usize, register: Register, widths: []const usize, data: []const u8, data_address: u64) ?Fragment {
+fn recover(
+    code: []const u8,
+    address: u64,
+    start: usize,
+    register: Register,
+    widths: []const usize,
+    data: []const u8,
+    data_address: u64,
+) ?Fragment {
     var fragment: Fragment = .{ .offset = start, .span = 0, .register = register, .text = @splat(0), .len = 0 };
     var offset = start;
     for (widths) |width| {
@@ -346,16 +490,45 @@ pub fn writeStub(bytes: []u8, edit: Edit, stub: executable_layout.Section) !void
 
 /// Emits a direct jump without changing any general-purpose registers or flags.
 fn writeJump(code: *[JUMP_SIZE]u8, address: u64, target: u64) !void {
-    const displacement = std.math.cast(i32, @as(i128, target) - address - JUMP_SIZE) orelse return error.InvalidStringReference;
+    const displacement = std.math.cast(i32, @as(i128, target) - address - JUMP_SIZE) orelse
+        return error.InvalidStringReference;
     code[0] = 0xe9;
     std.mem.writeInt(i32, code[1..][0..4], displacement, .little);
 }
 
 test "pe_append_copy: a shorter prefix can pay for growth on that same path" {
-    try std.testing.expect(fitsPath(13, 8, 5, 10, 11, 5));
-    try std.testing.expect(!fitsPath(13, 7, 5, 10, 11, 5));
-    try std.testing.expect(fitsPath(13, 7, 5, 10, 11, 3));
-    try std.testing.expect(!fitsPath(13, 8, 5, 14, 7, 3));
+    try std.testing.expect(fitsPath(
+        13,
+        8,
+        5,
+        10,
+        11,
+        5,
+    ));
+    try std.testing.expect(!fitsPath(
+        13,
+        7,
+        5,
+        10,
+        11,
+        5,
+    ));
+    try std.testing.expect(fitsPath(
+        13,
+        7,
+        5,
+        10,
+        11,
+        3,
+    ));
+    try std.testing.expect(!fitsPath(
+        13,
+        8,
+        5,
+        14,
+        7,
+        3,
+    ));
 }
 
 test "pe_append_copy: emits three bounded stores for eleven translated bytes and NUL" {

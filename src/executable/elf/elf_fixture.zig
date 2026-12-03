@@ -37,7 +37,8 @@ pub fn build(bytes: []u8, offset: usize, strings: []const u8) void {
     names_header.type = .STRTAB;
     names_header.offset = names_offset;
     names_header.size = names.len;
-    executable_layout.writeFixture(SectionHeader, bytes, table_offset + names_index * @sizeOf(SectionHeader), names_header);
+    executable_layout.writeFixture(SectionHeader, bytes, table_offset + names_index *
+        @sizeOf(SectionHeader), names_header);
     @memcpy(bytes[names_offset..][0..names.len], names);
 
     // Describe the read-only string section and copy its payload.
@@ -47,7 +48,8 @@ pub fn build(bytes: []u8, offset: usize, strings: []const u8) void {
     strings_header.flags.shf.ALLOC = true;
     strings_header.offset = offset;
     strings_header.size = strings.len;
-    executable_layout.writeFixture(SectionHeader, bytes, table_offset + strings_index * @sizeOf(SectionHeader), strings_header);
+    executable_layout.writeFixture(SectionHeader, bytes, table_offset + strings_index *
+        @sizeOf(SectionHeader), strings_header);
     @memcpy(bytes[offset..][0..strings.len], strings);
 }
 

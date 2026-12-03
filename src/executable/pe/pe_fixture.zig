@@ -99,8 +99,12 @@ pub fn buildWithReferences(bytes: []u8) !void {
     reloc.virtual_size = relocation_size;
     reloc.size_of_raw_data = relocation_size;
     executable_layout.writeFixture(coff.SectionHeader, bytes, table_offset + 2 * @sizeOf(coff.SectionHeader), reloc);
-    executable_layout.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + 5 * @sizeOf(coff.ImageDataDirectory), .{ .virtual_address = reloc.virtual_address, .size = relocation_size });
-    executable_layout.writeFixture(coff.BaseRelocationDirectoryEntry, bytes, 576, .{ .page_rva = 0x2000, .block_size = relocation_size });
+    executable_layout.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + 5 *
+        @sizeOf(coff.ImageDataDirectory), .{ .virtual_address = reloc.virtual_address, .size = relocation_size });
+    executable_layout.writeFixture(coff.BaseRelocationDirectoryEntry, bytes, 576, .{
+        .page_rva = 0x2000,
+        .block_size = relocation_size,
+    });
     executable_layout.writeFixture(coff.BaseRelocation, bytes, 584, .{ .type = .DIR64, .offset = 16 });
 }
 
@@ -111,7 +115,8 @@ pub fn buildPaddingCandidate(bytes: []u8, consumer: []const u8, shared: bool) !u
     // Disable the relocation directory and place a second literal past the candidate's padding.
     const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
     const directory_offset = optional_offset + @sizeOf(OptionalHeader);
-    executable_layout.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + 5 * @sizeOf(coff.ImageDataDirectory), .{
+    executable_layout.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + 5 *
+        @sizeOf(coff.ImageDataDirectory), .{
         .virtual_address = 0,
         .size = 0,
     });
@@ -169,7 +174,8 @@ pub fn buildPointerTable(bytes: []u8) !void {
     const optional = try executable_layout.read(OptionalHeader, bytes, optional_offset);
     const cells = [_]u12{ 24, 32, 40, 56 };
     for (cells, [_]u64{ 0, 4, 10, 16 }) |cell, target| {
-        executable_layout.writeFixture(u64, bytes, 512 + @as(usize, cell), optional.image_base + data.virtual_address + target);
+        executable_layout.writeFixture(u64, bytes, 512 + @as(usize, cell), optional.image_base +
+            data.virtual_address + target);
     }
 
     // Replace the original fixup block with one entry per pointer.
@@ -179,10 +185,15 @@ pub fn buildPointerTable(bytes: []u8) !void {
     reloc.virtual_size = relocation_size;
     reloc.size_of_raw_data = relocation_size;
     executable_layout.writeFixture(coff.SectionHeader, bytes, reloc_offset, reloc);
-    executable_layout.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + 5 * @sizeOf(coff.ImageDataDirectory), .{ .virtual_address = reloc.virtual_address, .size = relocation_size });
-    executable_layout.writeFixture(coff.BaseRelocationDirectoryEntry, bytes, 576, .{ .page_rva = data.virtual_address, .block_size = relocation_size });
+    executable_layout.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + 5 *
+        @sizeOf(coff.ImageDataDirectory), .{ .virtual_address = reloc.virtual_address, .size = relocation_size });
+    executable_layout.writeFixture(coff.BaseRelocationDirectoryEntry, bytes, 576, .{
+        .page_rva = data.virtual_address,
+        .block_size = relocation_size,
+    });
     for (cells, 0..) |cell, index| {
-        executable_layout.writeFixture(coff.BaseRelocation, bytes, 584 + index * @sizeOf(coff.BaseRelocation), .{ .type = .DIR64, .offset = cell });
+        executable_layout.writeFixture(coff.BaseRelocation, bytes, 584 + index *
+            @sizeOf(coff.BaseRelocation), .{ .type = .DIR64, .offset = cell });
     }
 }
 
@@ -217,7 +228,8 @@ pub fn buildJoinedStringCalls(bytes: []u8, consumer: []const u8) !void {
 
     // Update the executable extent to include the longer caller sequence.
     const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
-    const text_offset = optional_offset + @sizeOf(OptionalHeader) + 6 * @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
+    const text_offset = optional_offset + @sizeOf(OptionalHeader) + 6 *
+        @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
     var text = try executable_layout.read(coff.SectionHeader, bytes, text_offset);
     text.virtual_size = @intCast(callers.len + consumer.len);
     text.size_of_raw_data = text.virtual_size;
@@ -243,7 +255,8 @@ pub fn buildSeparatedLengthCall(bytes: []u8, consumer: []const u8, before: bool,
     }
 
     const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
-    const text_offset = optional_offset + @sizeOf(OptionalHeader) + 6 * @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
+    const text_offset = optional_offset + @sizeOf(OptionalHeader) + 6 *
+        @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
     var text = try executable_layout.read(coff.SectionHeader, bytes, text_offset);
     const end = text.pointer_to_raw_data + text.size_of_raw_data;
     std.mem.copyBackwards(u8, bytes[length + rcx_setup.len .. end + rcx_setup.len], bytes[length..end]);
@@ -339,7 +352,8 @@ pub fn buildSuffixLengthCall(bytes: []u8, consumer: []const u8) !void {
 /// Writes a caller and its consumer into the fixture's code section.
 fn writeTestText(bytes: []u8, caller: []const u8, consumer: []const u8) !void {
     const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
-    const text_offset = optional_offset + @sizeOf(OptionalHeader) + 6 * @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
+    const text_offset = optional_offset + @sizeOf(OptionalHeader) + 6 *
+        @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
     var text = try executable_layout.read(coff.SectionHeader, bytes, text_offset);
     text.virtual_size = @intCast(caller.len + consumer.len);
     text.size_of_raw_data = text.virtual_size;
@@ -370,7 +384,8 @@ pub fn addRuntimeImport(bytes: []u8, name: []const u8) !u32 {
     const data = bytes[section.pointer_to_raw_data..][0..section.size_of_raw_data];
     @memset(data, 0);
     const rva = section.virtual_address;
-    executable_layout.writeFixture(coff.ImageDataDirectory, bytes, directory_offset + spec.IMPORT_DIRECTORY_INDEX * @sizeOf(coff.ImageDataDirectory), .{
+    executable_layout.writeFixture(coff.ImageDataDirectory, bytes, directory_offset +
+        spec.IMPORT_DIRECTORY_INDEX * @sizeOf(coff.ImageDataDirectory), .{
         .virtual_address = rva,
         .size = descriptor_size,
     });

@@ -37,8 +37,12 @@ fn memory(code: []const u8, prefix: []const u8, register: u8) ?Memory {
     if (modrm & 0x3f != (register << 3) | 5) return null;
     const displacement = code[prefix.len + 1 ..];
     return switch (modrm >> 6) {
-        1 => if (displacement.len >= 1) .{ .displacement = @as(i8, @bitCast(displacement[0])), .end = prefix.len + 2 } else null,
-        2 => if (displacement.len >= 4) .{ .displacement = std.mem.readInt(i32, displacement[0..4], .little), .end = prefix.len + 5 } else null,
+        1 => if (displacement.len >= 1) .{ .displacement = @as(i8, @bitCast(displacement[0])), .end = prefix.len +
+            2 } else null,
+        2 => if (displacement.len >= 4) .{
+            .displacement = std.mem.readInt(i32, displacement[0..4], .little),
+            .end = prefix.len + 5,
+        } else null,
         else => null,
     };
 }
@@ -68,11 +72,15 @@ fn match(code: []const u8, address: u64, file_offset: usize) ?Candidate {
         const end = field.end + @sizeOf(u32);
         if (code.len - cursor < end) return null;
         const value = std.mem.readInt(u32, code[cursor + field.end ..][0..4], .little);
-        if (field.displacement == storage.displacement + PAYLOAD_SIZE and (value == 4 or value == 8) and candidate.size_field_len == 0) {
+        if (field.displacement == storage.displacement + PAYLOAD_SIZE and (value == 4 or
+            value == 8) and candidate.size_field_len == 0)
+        {
             candidate.original_len = @intCast(value);
             candidate.size_field_len = end;
             @memcpy(candidate.size_field[0..end], code[cursor..][0..end]);
-        } else if (field.displacement == storage.displacement + PAYLOAD_SIZE + @sizeOf(u64) and value == PAYLOAD_SIZE - 1 and candidate.capacity_field_len == 0) {
+        } else if (field.displacement == storage.displacement + PAYLOAD_SIZE + @sizeOf(u64) and
+            value == PAYLOAD_SIZE - 1 and candidate.capacity_field_len == 0)
+        {
             candidate.capacity_field_len = end;
             @memcpy(candidate.capacity_field[0..end], code[cursor..][0..end]);
         } else return null;
@@ -84,7 +92,8 @@ fn match(code: []const u8, address: u64, file_offset: usize) ?Candidate {
         @memcpy(candidate.original[0..4], code[cursor + store.end ..][0..4]);
         cursor += store.end + 4;
     } else {
-        if (code.len - cursor < 10 or !std.mem.startsWith(u8, code[cursor..], x86_constants.MOV_RAX_IMM64_PREFIX)) return null;
+        if (code.len - cursor < 10 or !std.mem.startsWith(u8, code[cursor..], x86_constants.MOV_RAX_IMM64_PREFIX))
+            return null;
         @memcpy(&candidate.original, code[cursor + x86_constants.MOV_RAX_IMM64_PREFIX.len ..][0..8]);
         cursor += 10;
         const store = memory(code[cursor..], "\x48\x89", 0) orelse return null;
@@ -95,7 +104,8 @@ fn match(code: []const u8, address: u64, file_offset: usize) ?Candidate {
     if (nul.displacement != storage.displacement + candidate.original_len or
         code.len - cursor <= nul.end or code[cursor + nul.end] != 0) return null;
     candidate.span = cursor + nul.end + 1;
-    if (7 + candidate.store_len + candidate.size_field_len + candidate.capacity_field_len + ZERO_XMM0.len > candidate.span) return null;
+    if (7 + candidate.store_len + candidate.size_field_len + candidate.capacity_field_len +
+        ZERO_XMM0.len > candidate.span) return null;
     if (std.mem.indexOfScalar(u8, candidate.original[0..candidate.original_len], 0) != null) return null;
     return candidate;
 }
@@ -109,7 +119,8 @@ fn verifyConsumer(executable: []const u8, candidate: Candidate, tail: []const u8
     const storage = memory(candidate.store[0..candidate.store_len], INIT_STORE_PREFIX, 0).?;
     if (object.displacement != storage.displacement) return false;
     cursor += object.end;
-    if (tail.len - cursor < 12 or !std.mem.startsWith(u8, tail[cursor..], x86_constants.LEA_RCX_RIP_PREFIX)) return false;
+    if (tail.len - cursor < 12 or !std.mem.startsWith(u8, tail[cursor..], x86_constants.LEA_RCX_RIP_PREFIX))
+        return false;
     cursor += 7;
     const call = decoder.decode(tail[cursor..], candidate.address + candidate.span + cursor) catch return false;
     if (call.flow != .call) return false;
@@ -138,13 +149,15 @@ pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []
         try candidates.append(allocator, candidate);
         cursor = offset + candidate.span;
     }
-    if (candidates.items.len != 0) try branches.markInlineBranchEntries(allocator, executable, Candidate, candidates.items);
+    if (candidates.items.len != 0)
+        try branches.markInlineBranchEntries(allocator, executable, Candidate, candidates.items);
     return candidates.toOwnedSlice(allocator);
 }
 
 /// Replaces the original stores with a full-width load and an updated SSO length field.
 pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32) !void {
-    const displacement = decoder.ripLeaDisplacement(candidate.address, target) orelse return error.StringReferenceOutOfRange;
+    const displacement = decoder.ripLeaDisplacement(candidate.address, target) orelse
+        return error.StringReferenceOutOfRange;
     const code = executable[candidate.file_offset..][0..candidate.span];
     @memset(code, 0x90);
     @memcpy(code[0..3], "\x0f\x10\x05");

@@ -32,7 +32,8 @@ fn readImage(bytes: []const u8) executable_layout.FormatError!Image {
         return error.UnsupportedExecutable;
     if (header.shoff < @sizeOf(Header)) return error.InvalidExecutable;
     const table = try executable_layout.region(bytes, header.shoff, @as(u64, header.shnum) * @sizeOf(SectionHeader));
-    const names_header = try executable_layout.read(SectionHeader, table, @as(u64, header.shstrndx) * @sizeOf(SectionHeader));
+    const names_header = try executable_layout.read(SectionHeader, table, @as(u64, header.shstrndx) *
+        @sizeOf(SectionHeader));
     if (names_header.type != .STRTAB) return error.InvalidExecutable;
     const names = try executable_layout.region(bytes, names_header.offset, names_header.size);
 
@@ -75,12 +76,29 @@ pub const CrossReference = struct {
 /// Finds RIP-relative candidates into a file-backed ELF string range.
 /// The range excludes the terminator. A linear sweep does not establish control flow.
 /// The caller owns the returned slice.
-pub fn findCrossReferences(allocator: std.mem.Allocator, bytes: []const u8, string_address: u64, string_size: u64) ![]CrossReference {
-    return findCrossReferencesAndBranches(allocator, bytes, string_address, string_size, null);
+pub fn findCrossReferences(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    string_address: u64,
+    string_size: u64,
+) ![]CrossReference {
+    return findCrossReferencesAndBranches(
+        allocator,
+        bytes,
+        string_address,
+        string_size,
+        null,
+    );
 }
 
 /// Collects string references and optionally records direct branches from the same sweep.
-pub fn findCrossReferencesAndBranches(allocator: std.mem.Allocator, bytes: []const u8, string_address: u64, string_size: u64, branches: ?*std.ArrayList(branch_index.DirectBranch)) ![]CrossReference {
+pub fn findCrossReferencesAndBranches(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    string_address: u64,
+    string_size: u64,
+    branches: ?*std.ArrayList(branch_index.DirectBranch),
+) ![]CrossReference {
     const image = try readImage(bytes);
     var refs: std.ArrayList(CrossReference) = .empty;
     defer refs.deinit(allocator);
@@ -104,7 +122,8 @@ pub fn findCrossReferencesAndBranches(allocator: std.mem.Allocator, bytes: []con
                 offset += instruction.length;
             }
             if (branches) |edges| {
-                if (instruction.branch_target) |target| try edges.append(allocator, .{ .source = address, .target = target });
+                if (instruction.branch_target) |target|
+                    try edges.append(allocator, .{ .source = address, .target = target });
             }
             const target = instruction.rip_relative_address orelse continue;
             if (target < string_address or target - string_address >= string_size) continue;
@@ -126,7 +145,11 @@ pub const ImmediateString = immediate_strings.Match;
 pub const AssembledString = assembled_strings.Match;
 
 /// Finds dictionary candidates assembled in code. The caller owns the returned slice.
-pub fn findAssembledStrings(allocator: std.mem.Allocator, bytes: []const u8, dictionary: *const Dictionary) ![]AssembledString {
+pub fn findAssembledStrings(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    dictionary: *const Dictionary,
+) ![]AssembledString {
     const image = try readImage(bytes);
     const data = try stringSection(bytes);
     var matches: std.ArrayList(AssembledString) = .empty;
@@ -136,7 +159,18 @@ pub fn findAssembledStrings(allocator: std.mem.Allocator, bytes: []const u8, dic
     for (0..image.sections.len / stride) |index| {
         const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
         if (!isCode(entry)) continue;
-        try assembled_strings.scanCode(allocator, try codeBytes(bytes, entry), entry.addr, bytes[data.offset..][0..data.size], data.address, dictionary, &matches);
+        try assembled_strings.scanCode(
+            allocator,
+            try codeBytes(
+                bytes,
+                entry,
+            ),
+            entry.addr,
+            bytes[data.offset..][0..data.size],
+            data.address,
+            dictionary,
+            &matches,
+        );
     }
     return matches.toOwnedSlice(allocator);
 }
@@ -156,7 +190,8 @@ pub fn findImmediateStrings(allocator: std.mem.Allocator, bytes: []const u8) ![]
         var start: usize = 0;
         while (std.mem.indexOfPos(u8, code, start, immediate_strings.prefix)) |offset| {
             start = offset + 1;
-            const match = immediate_strings.matchAt(code[offset..], entry.addr + offset, @as(usize, @intCast(entry.offset)) + offset) orelse continue;
+            const match = immediate_strings.matchAt(code[offset..], entry.addr +
+                offset, @as(usize, @intCast(entry.offset)) + offset) orelse continue;
             try matches.append(allocator, match);
         }
     }
@@ -182,8 +217,23 @@ test "elf: finds references to the start and interior of a string" {
     const refs = try findCrossReferences(allocator, &bytes, 0x2000, 5);
     defer allocator.free(refs);
     try std.testing.expectEqualSlices(CrossReference, &.{
-        .{ .source_address = 0x1000, .source_file_offset = 544, .code_bytes_remaining = 154, .instruction_length = 7, .target_address = 0x2000, .offset_in_string = 0 },
-        .{ .source_address = 0x1007, .source_file_offset = 551, .code_bytes_remaining = 147, .instruction_length = 7, .target_address = 0x2003, .offset_in_string = 3, .previous_instruction_length = 7 },
+        .{
+            .source_address = 0x1000,
+            .source_file_offset = 544,
+            .code_bytes_remaining = 154,
+            .instruction_length = 7,
+            .target_address = 0x2000,
+            .offset_in_string = 0,
+        },
+        .{
+            .source_address = 0x1007,
+            .source_file_offset = 551,
+            .code_bytes_remaining = 147,
+            .instruction_length = 7,
+            .target_address = 0x2003,
+            .offset_in_string = 3,
+            .previous_instruction_length = 7,
+        },
     }, refs);
 }
 
@@ -199,7 +249,11 @@ test "elf: reconstructs a stack string and reports its immediate fragments" {
     try std.testing.expectEqualStrings("flying-loop", &match.text);
     try std.testing.expectEqual(@as(u64, 0x1015), match.code_address);
     for (match.fragments) |fragment| {
-        try std.testing.expectEqualSlices(u8, match.text[fragment.string_offset..][0..fragment.size], bytes[fragment.file_offset..][0..fragment.size]);
+        try std.testing.expectEqualSlices(
+            u8,
+            match.text[fragment.string_offset..][0..fragment.size],
+            bytes[fragment.file_offset..][0..fragment.size],
+        );
     }
     bytes[match.code_file_offset + match.code_size - 1] = 1;
     const damaged = try findImmediateStrings(allocator, &bytes);
@@ -223,7 +277,14 @@ pub fn codeAt(bytes: []const u8, address: u64) executable_layout.FormatError!?[]
 pub fn redirectStringReference(bytes: []u8, reference: CrossReference, target_address: u64) !void {
     if (reference.instruction_length != decoder.RIP_LEA_SIZE) return error.UnsupportedStringReference;
     const mapped = (try codeAt(bytes, reference.source_address)) orelse return error.InvalidStringReference;
-    try decoder.redirectRipLea(bytes, mapped, reference.source_address, reference.source_file_offset, reference.target_address, target_address);
+    try decoder.redirectRipLea(
+        bytes,
+        mapped,
+        reference.source_address,
+        reference.source_file_offset,
+        reference.target_address,
+        target_address,
+    );
 }
 
 test "elf: redirects one confirmed LEA and rejects an out-of-range target before writing" {
@@ -283,7 +344,8 @@ pub fn findImportSlot(bytes: []const u8, name: []const u8) !?u64 {
         for (0..relocations.len / @sizeOf(Rela)) |i| {
             const relocation = try executable_layout.read(Rela, relocations, i * @sizeOf(Rela));
             if (relocation.info.type != @backingInt(std.elf.R_X86_64.JUMP_SLOT)) continue;
-            const symbol = try executable_layout.read(Symbol, symbol_data, @as(u64, relocation.info.sym) * @sizeOf(Symbol));
+            const symbol = try executable_layout.read(Symbol, symbol_data, @as(u64, relocation.info.sym) *
+                @sizeOf(Symbol));
             if (symbol.name >= name_data.len) return error.InvalidExecutable;
             if (std.mem.eql(u8, std.mem.sliceTo(name_data[symbol.name..], 0), name)) return relocation.offset;
         }
@@ -299,13 +361,18 @@ pub fn isImportThunk(bytes: []const u8, address: u64, slot: u64) !bool {
     const endbr = x86_constants.ENDBR64;
     const skip = if (std.mem.startsWith(u8, code, endbr)) endbr.len else 0;
     code = code[skip..];
-    if (!std.mem.startsWith(u8, code, x86_constants.JMP_INDIRECT_RIP_PREFIX) and !std.mem.startsWith(u8, code, BND_PREFIX ++ x86_constants.JMP_INDIRECT_RIP_PREFIX)) return false;
+    if (!std.mem.startsWith(u8, code, x86_constants.JMP_INDIRECT_RIP_PREFIX) and
+        !std.mem.startsWith(u8, code, BND_PREFIX ++ x86_constants.JMP_INDIRECT_RIP_PREFIX)) return false;
     const jump = decoder.decode(code, address + skip) catch return false;
     return jump.flow == .jump and jump.rip_relative_address == slot;
 }
 
 /// Collects direct branches from ELF executable sections.
-pub fn collectBranches(allocator: std.mem.Allocator, bytes: []const u8, branches: *std.ArrayList(branch_index.DirectBranch)) !void {
+pub fn collectBranches(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    branches: *std.ArrayList(branch_index.DirectBranch),
+) !void {
     const image = try readImage(bytes);
     const stride = @sizeOf(SectionHeader);
     for (0..image.sections.len / stride) |index| {

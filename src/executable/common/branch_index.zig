@@ -4,7 +4,12 @@ const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
 
 /// Collects direct branches from a single executable section.
-pub fn scan(allocator: std.mem.Allocator, branches: *std.ArrayList(DirectBranch), code: []const u8, address: u64) !void {
+pub fn scan(
+    allocator: std.mem.Allocator,
+    branches: *std.ArrayList(DirectBranch),
+    code: []const u8,
+    address: u64,
+) !void {
     var offset: usize = 0;
     while (offset < code.len) {
         const source = address + offset;
@@ -65,7 +70,13 @@ pub const BranchIndex = struct {
     }
 
     /// Marks inline patches with conflicting direct entries.
-    pub fn markInlineBranchEntries(self: *BranchIndex, allocator: std.mem.Allocator, bytes: []const u8, comptime Candidate: type, candidates: []Candidate) !void {
+    pub fn markInlineBranchEntries(
+        self: *BranchIndex,
+        allocator: std.mem.Allocator,
+        bytes: []const u8,
+        comptime Candidate: type,
+        candidates: []Candidate,
+    ) !void {
         if (candidates.len == 0) return;
         const branches = try self.get(allocator, bytes);
         for (candidates) |*candidate| {
@@ -86,7 +97,12 @@ pub const BranchIndex = struct {
     }
 
     /// Checks whether a branch enters a traced region from outside or lands mid-instruction.
-    pub fn hasExternalBranchEntry(self: *BranchIndex, allocator: std.mem.Allocator, bytes: []const u8, region: *const std.AutoHashMap(u64, bool)) !bool {
+    pub fn hasExternalBranchEntry(
+        self: *BranchIndex,
+        allocator: std.mem.Allocator,
+        bytes: []const u8,
+        region: *const std.AutoHashMap(u64, bool),
+    ) !bool {
         const branches = try self.get(allocator, bytes);
         var keys = region.iterator();
         while (keys.next()) |entry| {

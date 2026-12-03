@@ -170,7 +170,10 @@ def classify(original, installed, patched_layout, literal, refs):
     ):
         return "relocated"
 
-    if any(ref["offset_in_string"] == 0 and paragraph_stub_patched(original, installed, patched_layout, ref, literal) for ref in refs):
+    if any(
+        ref["offset_in_string"] == 0 and paragraph_stub_patched(original, installed, patched_layout, ref, literal)
+        for ref in refs
+    ):
         return "relocated"
 
     if installed[offset:end] != original[offset:end]:

@@ -56,7 +56,12 @@ pub const Candidate = struct {
 };
 
 /// Locates bounded RVA tables selecting sibling copies into the same scratch field.
-pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: executable_layout.Section) ![]Candidate {
+pub fn find(
+    allocator: std.mem.Allocator,
+    branches: *BranchIndex,
+    executable: []const u8,
+    section: executable_layout.Section,
+) ![]Candidate {
     const text = (try pe.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
     const code = executable[text.offset..][0..text.size];
     const data = executable[section.offset..][0..section.size];
@@ -81,7 +86,15 @@ pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []
             field = displacement;
             const start = case[BUFFER_LEA_SIZE..];
             const copy_address = @as(u64, target) + BUFFER_LEA_SIZE;
-            const candidate = recover(start, copy_address, @intFromPtr(start.ptr) - @intFromPtr(executable.ptr), data, section.address) orelse break;
+            const candidate = recover(
+                start,
+                copy_address,
+                @intFromPtr(start.ptr) - @intFromPtr(
+                    executable.ptr,
+                ),
+                data,
+                section.address,
+            ) orelse break;
             if (!try verifyTail(executable, start[candidate.span..], candidate.address + candidate.span)) break;
             capacity = @max(capacity, candidate.original_len + 1);
             family[count] = candidate;
@@ -91,7 +104,8 @@ pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []
         for (family[0..count]) |*candidate| candidate.capacity = capacity;
         try candidates.appendSlice(allocator, family[0..count]);
     }
-    if (candidates.items.len != 0) try branches.markInlineBranchEntries(allocator, executable, Candidate, candidates.items);
+    if (candidates.items.len != 0)
+        try branches.markInlineBranchEntries(allocator, executable, Candidate, candidates.items);
     return candidates.toOwnedSlice(allocator);
 }
 
@@ -116,7 +130,13 @@ fn findTable(executable: []const u8, code: []const u8, address: u64) !?[]const u
 }
 
 /// Reassembles consecutive loads and stores and requires an explicit copied NUL.
-fn recover(code: []const u8, address: u64, file_offset: usize, data: []const u8, data_rva: u64) ?Candidate {
+fn recover(
+    code: []const u8,
+    address: u64,
+    file_offset: usize,
+    data: []const u8,
+    data_rva: u64,
+) ?Candidate {
     var original: [MAX_ORIGINAL]u8 = @splat(0);
     var cursor: usize = 0;
     var length: usize = 0;
@@ -132,7 +152,13 @@ fn recover(code: []const u8, address: u64, file_offset: usize, data: []const u8,
     }
     if (length < 2 or original[length - 1] != 0 or std.mem.indexOfScalar(u8, original[0 .. length - 1], 0) != null)
         return null;
-    return .{ .address = address, .file_offset = file_offset, .span = cursor, .original = original, .original_len = length - 1 };
+    return .{
+        .address = address,
+        .file_offset = file_offset,
+        .span = cursor,
+        .original = original,
+        .original_len = length - 1,
+    };
 }
 
 /// Checks a load and adjacent store to the next byte of the common buffer.
@@ -140,7 +166,8 @@ fn matchChunk(code: []const u8, offset: usize) ?Chunk {
     for (chunks) |chunk| {
         const load_size = chunk.load.len + @sizeOf(i32);
         if (chunk.offset == offset and code.len >= load_size + chunk.store.len and
-            std.mem.startsWith(u8, code, chunk.load) and std.mem.startsWith(u8, code[load_size..], chunk.store)) return chunk;
+            std.mem.startsWith(u8, code, chunk.load) and
+            std.mem.startsWith(u8, code[load_size..], chunk.store)) return chunk;
     }
     return null;
 }
@@ -151,7 +178,8 @@ fn verifyTail(executable: []const u8, code: []const u8, address: u64) !bool {
     var cursor: usize = NUL_SCAN.len;
     const padding = decoder.decode(code[cursor..], address + cursor) catch return false;
     if (code[cursor] == 0x90 or std.mem.startsWith(u8, code[cursor..], MULTIBYTE_NOP_PREFIX)) cursor += padding.length;
-    if (!std.mem.startsWith(u8, code[cursor..], NUL_SCAN_LOOP ++ CENTER_LABEL_CODE ++ x86_constants.LEA_RCX_RIP_PREFIX)) return false;
+    if (!std.mem.startsWith(u8, code[cursor..], NUL_SCAN_LOOP ++ CENTER_LABEL_CODE ++
+        x86_constants.LEA_RCX_RIP_PREFIX)) return false;
     cursor += NUL_SCAN_LOOP.len + CENTER_LABEL_CODE.len + decoder.RIP_LEA_SIZE + CALL_SIZE;
     if (cursor >= code.len or !std.mem.startsWith(u8, code[cursor..], CONSTRUCT)) return false;
     cursor += CONSTRUCT.len;
@@ -188,19 +216,44 @@ pub fn payloadWidth(candidate: Candidate, length: usize) ?usize {
 pub fn write(executable: []u8, candidate: Candidate, target: u64, width: usize) !void {
     const code = executable[candidate.file_offset..][0..candidate.span];
     @memset(code, 0x90);
-    try writeLoad(code, candidate.address, target, "\x0f\x10\x05", "\x0f\x11\x03");
+    try writeLoad(
+        code,
+        candidate.address,
+        target,
+        "\x0f\x10\x05",
+        "\x0f\x11\x03",
+    );
     switch (width) {
         16 => {},
-        20 => try writeLoad(code[10..], candidate.address + 10, target + 16, "\x8b\x05", "\x89\x43\x10"),
-        32 => try writeLoad(code[10..], candidate.address + 10, target + 16, "\x0f\x10\x05", "\x0f\x11\x43\x10"),
+        20 => try writeLoad(
+            code[10..],
+            candidate.address + 10,
+            target + 16,
+            "\x8b\x05",
+            "\x89\x43\x10",
+        ),
+        32 => try writeLoad(
+            code[10..],
+            candidate.address + 10,
+            target + 16,
+            "\x0f\x10\x05",
+            "\x0f\x11\x43\x10",
+        ),
         else => return error.InvalidStringReference,
     }
 }
 
 /// Writes a RIP-relative load with its adjacent buffer store.
-fn writeLoad(code: []u8, address: u64, target: u64, load: []const u8, store: []const u8) !void {
+fn writeLoad(
+    code: []u8,
+    address: u64,
+    target: u64,
+    load: []const u8,
+    store: []const u8,
+) !void {
     const load_size = load.len + @sizeOf(i32);
-    const displacement = std.math.cast(i32, @as(i128, target) - address - load_size) orelse return error.InvalidStringReference;
+    const displacement = std.math.cast(i32, @as(i128, target) - address - load_size) orelse
+        return error.InvalidStringReference;
     @memcpy(code[0..load.len], load);
     std.mem.writeInt(i32, code[load.len..][0..4], displacement, .little);
     @memcpy(code[load_size..][0..store.len], store);
@@ -210,7 +263,13 @@ test "pe_menu_copy: grows a sixteen-byte label using the proven shared capacity"
     const code = "\x0f\x10\x05\xf9\x0f\x00\x00\x0f\x11\x03" ++
         "\x0f\xb6\x05\xff\x0f\x00\x00\x88\x43\x10";
     const original = "ABCDEFGHIJKLMNOP\x00";
-    var candidate = recover(code, 0x1000, 0, original, 0x2000).?;
+    var candidate = recover(
+        code,
+        0x1000,
+        0,
+        original,
+        0x2000,
+    ).?;
     try std.testing.expectEqualStrings(original[0..16], candidate.original[0..candidate.original_len]);
     candidate.capacity = 17;
     try std.testing.expect(payloadWidth(candidate, 17) == null);
