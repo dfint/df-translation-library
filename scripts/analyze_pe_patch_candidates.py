@@ -219,6 +219,12 @@ def was_patched(original, patched, sections, literal, refs):
     return False
 
 
+def dictionary_key(literal):
+    """Read the original bytes from either JSON representation of the literal."""
+    text = literal["text"]
+    return text.encode() if isinstance(text, str) else bytes(text)
+
+
 def group_growth(image, literals, references, traces, lengths, patched=None):
     """Group unmatched growth sites by pointer register, endpoint and length encoding."""
     counts = Counter()
@@ -226,21 +232,34 @@ def group_growth(image, literals, references, traces, lengths, patched=None):
     examples = defaultdict(list)
     blockers = defaultdict(Counter)
     unsupported_targets = defaultdict(set)
+    observed_blockers = defaultdict(set)
+    patched_keys = set()
+    unsupported_sites = defaultdict(set)
     sections = pe_sections(patched) if patched is not None else None
     for address, literal in literals.items():
         status = literal["status"]
         initial = literal["status_without_overlap"]
-        if initial not in {"length_analysis_required", "too_long"} or status == "patchable_with_padding":
+        if literal["translation_bytes"] is None:
             continue
+        key_text = dictionary_key(literal)
         if patched is not None and was_patched(image, patched, sections, literal, references[address]):
+            patched_keys.add(key_text)
             continue
+        if initial not in {"length_analysis_required", "too_long"} or status == "patchable_with_padding":
+            observed_blockers[key_text].add(None)
+            continue
+        if status not in {"length_analysis_required", "too_long"}:
+            observed_blockers[key_text].add(None)
         counts[status] += 1
         rejected = {
             ref["pe_relocation"] for ref in references[address]
             if ref.get("pe_relocation") not in (None, "supported")
         }
+        if not references[address]:
+            observed_blockers[key_text].add(None)
         for ref in references[address]:
             if ref["reference_kind"] != "rip_relative" or ref["offset_in_string"]:
+                observed_blockers[key_text].add(None)
                 continue
             source = ref["source_address"]
             shape = reference_shape(image, ref)
@@ -253,7 +272,12 @@ def group_growth(image, literals, references, traces, lengths, patched=None):
                         shapes.add(f"{image[offset:offset + byte_offset].hex()}:{bit_size}")
                 target = trace_target(image, ref, trace)
                 if ref.get("pe_relocation") == "unsupported_consumer":
-                    unsupported_targets[trace["end"], target].add(address)
+                    endpoint = trace["end"], target
+                    unsupported_targets[endpoint].add(address)
+                    unsupported_sites[endpoint].add(source)
+                    observed_blockers[key_text].add(endpoint if target is not None else None)
+                else:
+                    observed_blockers[key_text].add(None)
                 key = initial, status, shape, trace["end"], target, tuple(sorted(shapes)), adjacent
                 if address in groups[key]:
                     continue
@@ -271,10 +295,21 @@ def group_growth(image, literals, references, traces, lengths, patched=None):
             "distinct_literals": len(addresses), "examples": examples[key],
             "blockers_by_distinct_literal": dict(blockers[key].most_common()),
         })
-    targets = [
-        {"trace_end": ending, "target_rva": target, "distinct_literals": len(addresses)}
-        for (ending, target), addresses in sorted(unsupported_targets.items(), key=lambda item: -len(item[1]))
-    ]
+    targets = []
+    for endpoint, addresses in sorted(unsupported_targets.items(), key=lambda item: -len(item[1])):
+        ending, target = endpoint
+        keys = {dictionary_key(literals[address]) for address in addresses}
+        targets.append({
+            "trace_end": ending,
+            "target_rva": target,
+            "distinct_literals": len(addresses),
+            "distinct_reference_sites": len(unsupported_sites[endpoint]),
+            "distinct_keys": len(keys),
+            "keys_with_only_this_observed_blocker": sum(
+                key not in patched_keys and observed_blockers[key] == {endpoint}
+                for key in keys
+            ) if target is not None else 0,
+        })
     return dict(counts), rows, targets
 
 
