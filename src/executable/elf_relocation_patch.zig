@@ -11,7 +11,7 @@ const MUTATION_PREFIX_SIZE = 18;
 const MUTATION_SUFFIX_SIZE = 39;
 
 /// Finds the length fields for a recognized ELF consumer and checks shared code.
-pub fn relocationLengths(executable: []const u8, ref: padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, new_length: usize, allow_mutation: bool, ostream_slot: ?u64) !?padding.RelocationLengths {
+pub fn relocationLengths(executable: []const u8, ref: padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, new_length: usize, allow_mutation: bool, imports: CStringImports) !?padding.RelocationLengths {
     const length = try padding.elfLengthOperand(executable, ref, old_length) orelse
         try padding.elfReplaceLengthOperand(executable, ref, old_length);
     if (length) |operand| {
@@ -21,7 +21,7 @@ pub fn relocationLengths(executable: []const u8, ref: padding.Reference, index: 
     if (allow_mutation) {
         if (try mutationLengths(executable, ref, index, owner, old_length, new_length)) |lengths| return lengths;
     }
-    return if (try usesNullTerminatorWithImports(executable, ref, .{ .ostream_insert = ostream_slot })) .{} else null;
+    return if (try usesNullTerminatorWithImports(executable, ref, imports)) .{} else null;
 }
 
 /// Finds the allocation, size and terminator edits for one verified stack mutation.
@@ -238,6 +238,9 @@ test "elf_relocation_patch: compact append must call the strlen import" {
     };
     try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot }));
     try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot + 8 }));
+    const index = intersections.Index{};
+    try std.testing.expect(try relocationLengths(&bytes, ref, &index, ref.target, 5, 10, false, .{ .strlen = strlen_slot }) != null);
+    try std.testing.expect(try relocationLengths(&bytes, ref, &index, ref.target, 5, 10, false, .{ .strlen = strlen_slot + 8 }) == null);
 }
 
 test "elf_relocation_patch: only a confirmed C-string reference redirects a suffix" {
@@ -275,6 +278,6 @@ test "elf_relocation_patch: growth through stream insertion requires the matchin
     const ref = padding.Reference{ .kind = .rip_relative, .source = 0x1000, .file_offset = 544, .target = 0, .instruction_length = 7, .code_remaining = 20 };
     const index = intersections.Index{};
     const slot = ref.source + (564 - 544) + 6;
-    try std.testing.expect(try relocationLengths(&bytes, ref, &index, 0, 5, 10, false, slot) != null);
-    try std.testing.expect(try relocationLengths(&bytes, ref, &index, 0, 5, 10, false, slot + 8) == null);
+    try std.testing.expect(try relocationLengths(&bytes, ref, &index, 0, 5, 10, false, .{ .ostream_insert = slot }) != null);
+    try std.testing.expect(try relocationLengths(&bytes, ref, &index, 0, 5, 10, false, .{ .ostream_insert = slot + 8 }) == null);
 }
