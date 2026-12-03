@@ -365,6 +365,7 @@ pub const TranslationLayout = struct {
     section_offset: usize,
     raw_offset: u32,
     address: u32,
+    has_code_header: bool = false,
 };
 
 /// Locates room for an appended read-only section without moving existing bytes.
@@ -405,6 +406,9 @@ pub fn translationLayout(bytes: []const u8) !?TranslationLayout {
         .section_offset = section_offset,
         .raw_offset = alignField(bytes.len, optional.file_alignment) orelse return null,
         .address = alignField(virtual_end, optional.section_alignment) orelse return null,
+        .has_code_header = header.number_of_sections + 1 < spec.MAX_IMAGE_SECTIONS and
+            section_offset + 2 * stride <= optional.size_of_headers and
+            std.mem.indexOfNone(u8, bytes[section_offset + stride ..][0..stride], &.{0}) == null,
     };
 }
 
@@ -416,6 +420,11 @@ fn alignField(value: u64, alignment: u32) ?u32 {
 
 /// Appends the payload and updates the COFF and optional headers.
 pub fn addTranslationSection(allocator: std.mem.Allocator, bytes: []const u8, layout: TranslationLayout, payload: []const u8) ![]u8 {
+    return (try addTranslationSections(allocator, bytes, layout, payload, 0)).bytes;
+}
+
+/// Appends read-only text data and an optional separately executable code section.
+pub fn addTranslationSections(allocator: std.mem.Allocator, bytes: []const u8, layout: TranslationLayout, payload: []const u8, code_size: usize) !struct { bytes: []u8, code: ?format.Section } {
     const optional_offset = layout.header_offset + @sizeOf(coff.Header);
     var header = try format.read(coff.Header, bytes, layout.header_offset);
     var optional = try format.read(OptionalHeader, bytes, optional_offset);
@@ -424,7 +433,17 @@ pub fn addTranslationSection(allocator: std.mem.Allocator, bytes: []const u8, la
     optional.standard.size_of_initialized_data = try std.math.add(u32, optional.standard.size_of_initialized_data, raw_size);
     optional.checksum = 0;
     header.number_of_sections += 1;
-    const output_size = try std.math.add(u32, layout.raw_offset, raw_size);
+    var output_size = try std.math.add(u32, layout.raw_offset, raw_size);
+    const code: ?format.Section = if (code_size == 0) null else code: {
+        if (!layout.has_code_header) return error.InvalidExecutable;
+        const section: format.Section = .{ .offset = output_size, .size = code_size, .address = optional.size_of_image };
+        const code_raw_size = alignField(code_size, optional.file_alignment) orelse return error.InvalidExecutable;
+        output_size = try std.math.add(u32, output_size, code_raw_size);
+        optional.size_of_image = alignField(section.address + code_raw_size, optional.section_alignment) orelse return error.InvalidExecutable;
+        optional.standard.size_of_code = try std.math.add(u32, optional.standard.size_of_code, code_raw_size);
+        header.number_of_sections += 1;
+        break :code section;
+    };
     const result = try allocator.alloc(u8, output_size);
     @memcpy(result[0..bytes.len], bytes);
     @memset(result[bytes.len..], 0);
@@ -440,7 +459,19 @@ pub fn addTranslationSection(allocator: std.mem.Allocator, bytes: []const u8, la
     entry.flags.CNT_INITIALIZED_DATA = true;
     entry.flags.MEM_READ = true;
     format.write(coff.SectionHeader, result, layout.section_offset, entry);
-    return result;
+    if (code) |section| {
+        var code_entry = std.mem.zeroes(coff.SectionHeader);
+        code_entry.name = spec.COPY_CODE_SECTION_NAME.*;
+        code_entry.virtual_size = @intCast(section.size);
+        code_entry.virtual_address = @intCast(section.address);
+        code_entry.size_of_raw_data = output_size - @as(u32, @intCast(section.offset));
+        code_entry.pointer_to_raw_data = @intCast(section.offset);
+        code_entry.flags.CNT_CODE = true;
+        code_entry.flags.MEM_READ = true;
+        code_entry.flags.MEM_EXECUTE = true;
+        format.write(coff.SectionHeader, result, layout.section_offset + @sizeOf(coff.SectionHeader), code_entry);
+    }
+    return .{ .bytes = result, .code = code };
 }
 
 test "pe: relocates a long C-string translation into an aligned read-only section" {
@@ -520,14 +551,19 @@ pub fn markInlineBranchEntries(bytes: []const u8, comptime Candidate: type, cand
         const code = try format.region(bytes, entry.pointer_to_raw_data, @min(entry.virtual_size, entry.size_of_raw_data));
         var offset: usize = 0;
         while (offset < code.len) {
-            const instruction = decoder.decode(code[offset..], @as(u64, entry.virtual_address) + offset) catch {
+            const source = @as(u64, entry.virtual_address) + offset;
+            const instruction = decoder.decode(code[offset..], source) catch {
                 offset += 1;
                 continue;
             };
             offset += instruction.length;
             const target = instruction.branch_target orelse continue;
             for (candidates) |*candidate| {
-                if (target > candidate.address and target - candidate.address < candidate.span) candidate.blocked = true;
+                if (@hasDecl(Candidate, "blocksBranch")) {
+                    if (candidate.blocksBranch(source, target)) candidate.blocked = true;
+                } else if (target > candidate.address and target - candidate.address < candidate.span) {
+                    candidate.blocked = true;
+                }
             }
         }
     }

@@ -9,6 +9,7 @@ const mutation_copy = @import("elf_branch_mutation.zig");
 const elf_consumer = @import("elf_relocation_patch.zig");
 const pe = @import("pe.zig");
 const pe_inline = @import("pe_inline_copy.zig");
+const pe_pair = @import("pe_paired_length.zig");
 const padding = @import("padding_patch.zig");
 const intersections = @import("trace_intersections.zig");
 
@@ -50,6 +51,13 @@ const MutationCopy = struct {
     stub_offset: usize,
 };
 
+const PePairStub = struct {
+    candidate: pe_pair.Candidate,
+    offsets: [2]usize,
+    lengths: [2]u32,
+    stub_offset: usize,
+};
+
 pub const Plan = struct {
     allocator: std.mem.Allocator,
     payload: std.ArrayList(u8) = .empty,
@@ -59,6 +67,7 @@ pub const Plan = struct {
     allocated_copies: std.ArrayList(AllocatedCopy) = .empty,
     mutation_copies: std.ArrayList(MutationCopy) = .empty,
     pe_inline_copies: std.ArrayList(PeInlineCopy) = .empty,
+    pe_pair_stubs: std.ArrayList(PePairStub) = .empty,
     inline_code_size: usize = 0,
     stub_count: usize = 0,
     checked_appends: std.AutoHashMapUnmanaged(u64, usize) = .empty,
@@ -72,6 +81,7 @@ pub const Plan = struct {
         self.allocated_copies.deinit(self.allocator);
         self.mutation_copies.deinit(self.allocator);
         self.pe_inline_copies.deinit(self.allocator);
+        self.pe_pair_stubs.deinit(self.allocator);
         self.checked_appends.deinit(self.allocator);
     }
 
@@ -94,7 +104,7 @@ pub const Plan = struct {
             const lengths = if (self.pe_layout) |layout| lengths: {
                 const target = try std.math.add(u64, layout.address, offset);
                 if (decoder.ripLeaDisplacement(ref.source, target) == null) return false;
-                const assessment = try assessPeReference(executable, ref, index, owner, old_length);
+                const assessment = try assessPeTarget(executable, ref, index, owner, address, old_length);
                 break :lengths if (assessment == .supported) assessment.supported else null;
             } else if (self.checked_appends.get(ref.source)) |limit|
                 if (translation.len <= limit and std.mem.startsWith(u8, code, "\x48\x8d\x35")) padding.RelocationLengths{} else null
@@ -110,6 +120,52 @@ pub const Plan = struct {
         self.replacements.appendAssumeCapacity(.{ .payload_offset = offset, .length = @intCast(translation.len), .edits = edits });
         keep = true;
         return true;
+    }
+
+    /// Stages the two selected literals and their common length as one operation.
+    pub fn recordPePair(self: *Plan, candidate: pe_pair.Candidate, first: []const u8, second: []const u8) !bool {
+        const layout = self.pe_layout orelse return false;
+        if (candidate.blocked or @max(first.len, second.len) > std.math.maxInt(u32) or
+            std.mem.indexOfScalar(u8, first, 0) != null or std.mem.indexOfScalar(u8, second, 0) != null) return false;
+        const first_offset = self.payload.items.len;
+        const second_offset = first_offset + first.len + 1;
+        if (first.len != second.len) {
+            if (!layout.has_code_header) return false;
+            const code_size = try std.math.add(usize, self.inline_code_size, pe_pair.STUB_SIZE);
+            try self.payload.ensureUnusedCapacity(self.allocator, first.len + second.len + 2);
+            try self.pe_pair_stubs.append(self.allocator, .{
+                .candidate = candidate,
+                .offsets = .{ first_offset, second_offset },
+                .lengths = .{ @intCast(first.len), @intCast(second.len) },
+                .stub_offset = self.inline_code_size,
+            });
+            self.appendPePairPayload(first, second);
+            self.inline_code_size = code_size;
+            return true;
+        }
+        if (decoder.ripLeaDisplacement(candidate.first.source, @as(u64, layout.address) + first_offset) == null or
+            decoder.ripLeaDisplacement(candidate.second.source, @as(u64, layout.address) + second_offset) == null) return false;
+        const first_edits = try self.allocator.dupe(ReferenceEdit, &.{.{
+            .reference = candidate.first,
+            .lengths = .{ .argument = candidate.operand.file_offset },
+        }});
+        errdefer self.allocator.free(first_edits);
+        const second_edits = try self.allocator.dupe(ReferenceEdit, &.{.{ .reference = candidate.second, .lengths = .{} }});
+        errdefer self.allocator.free(second_edits);
+        try self.payload.ensureUnusedCapacity(self.allocator, first.len + second.len + 2);
+        try self.replacements.ensureUnusedCapacity(self.allocator, 2);
+        self.appendPePairPayload(first, second);
+        self.replacements.appendAssumeCapacity(.{ .payload_offset = first_offset, .length = @intCast(first.len), .edits = first_edits });
+        self.replacements.appendAssumeCapacity(.{ .payload_offset = second_offset, .length = @intCast(second.len), .edits = second_edits });
+        return true;
+    }
+
+    /// Appends the reserved space for two independent NUL-terminated translations.
+    fn appendPePairPayload(self: *Plan, first: []const u8, second: []const u8) void {
+        self.payload.appendSliceAssumeCapacity(first);
+        self.payload.appendAssumeCapacity(0);
+        self.payload.appendSliceAssumeCapacity(second);
+        self.payload.appendAssumeCapacity(0);
     }
 
     /// Stages the padded payload and the code patch for a verified inline copy.
@@ -204,8 +260,8 @@ pub const Plan = struct {
     pub fn apply(self: Plan, bytes: []const u8) !?[]u8 {
         if (self.payload.items.len == 0) return null;
         const image: struct { bytes: []u8, address: u64, code: ?@import("format.zig").Section = null } = if (self.pe_layout) |layout| image: {
-            const result = try pe.addTranslationSection(self.allocator, bytes, layout, self.payload.items);
-            break :image .{ .bytes = result, .address = layout.address };
+            const result = try pe.addTranslationSections(self.allocator, bytes, layout, self.payload.items, self.inline_code_size);
+            break :image .{ .bytes = result.bytes, .address = layout.address, .code = result.code };
         } else image: {
             const result = try elf.addTranslationSections(self.allocator, bytes, self.payload.items, self.inline_code_size);
             break :image .{ .bytes = result.bytes, .address = result.section.address, .code = result.code };
@@ -266,6 +322,17 @@ pub const Plan = struct {
                 .size = allocated_copy.copyStubSize(copy.length),
             });
         }
+        for (self.pe_pair_stubs.items) |copy| {
+            const code = image.code.?;
+            try pe_pair.writeStub(image.bytes, copy.candidate, .{
+                try std.math.add(u64, image.address, copy.offsets[0]),
+                try std.math.add(u64, image.address, copy.offsets[1]),
+            }, copy.lengths, .{
+                .address = code.address + copy.stub_offset,
+                .offset = code.offset + copy.stub_offset,
+                .size = pe_pair.STUB_SIZE,
+            });
+        }
         return image.bytes;
     }
 };
@@ -285,9 +352,14 @@ pub const PeReferenceAssessment = union(enum) {
 
 /// Describes whether this PE reference has a usable relocation, or why it was rejected.
 pub fn assessPeReference(executable: []const u8, ref: padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize) !PeReferenceAssessment {
+    return assessPeTarget(executable, ref, index, owner, owner, old_length);
+}
+
+/// Checks an exact PE target while retaining the enclosing literal as trace owner.
+fn assessPeTarget(executable: []const u8, ref: padding.Reference, index: *const intersections.Index, owner: u64, target: u64, old_length: usize) !PeReferenceAssessment {
     if (ref.pointer_table) return .pointer_table;
     if (ref.kind != .rip_relative) return .absolute_pointer;
-    if (ref.target != owner) return .interior_reference;
+    if (ref.target != target) return .interior_reference;
     if (ref.instruction_length != decoder.RIP_LEA_SIZE or ref.code_remaining < decoder.RIP_LEA_SIZE) return .unsupported_pointer;
     const code = executable[ref.file_offset..][0..ref.code_remaining];
     if (!decoder.isRipLea(code)) return .unsupported_pointer;

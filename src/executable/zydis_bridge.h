@@ -45,6 +45,8 @@ typedef struct {
     uint8_t memory_base;
     uint8_t memory_index;
     bool writes;
+    bool reads;
+    bool unconditional_write;
     bool high_byte;
     bool has_index;
     bool flat_segment;

@@ -16,6 +16,8 @@ pub const Effects = struct {
     memory_width: u16 = 0,
     registers_written: u16 = 0,
     registers_accessed: u16 = 0,
+    registers_read: u16 = 0,
+    registers_fully_written: u16 = 0,
     memory_base: u8 = 0,
     destination_register: u8 = 0,
     source_register: u8 = 0,
@@ -108,12 +110,16 @@ fn registerBit(slot: u8) u16 {
 fn decodeEffects(decoded: *const c.DfDecodedInstruction) Effects {
     var effects: Effects = .{};
     for (decoded.operands[0..decoded.operand_count]) |operand| {
-        effects.registers_accessed |= registerBit(operand.register_slot) |
-            registerBit(operand.memory_base) | registerBit(operand.memory_index);
+        const address_registers = registerBit(operand.memory_base) | registerBit(operand.memory_index);
+        effects.registers_accessed |= registerBit(operand.register_slot) | address_registers;
+        effects.registers_read |= address_registers;
+        if (operand.reads) effects.registers_read |= registerBit(operand.register_slot);
         if (!operand.writes) continue;
         switch (operand.kind) {
             c.DF_OPERAND_REGISTER => {
                 effects.registers_written |= registerBit(operand.register_slot);
+                if (operand.unconditional_write and operand.bit_size >= 32)
+                    effects.registers_fully_written |= registerBit(operand.register_slot);
             },
             c.DF_OPERAND_MEMORY => {
                 if (!effects.writes_memory and !operand.has_index and operand.flat_segment and

@@ -1,0 +1,99 @@
+//! Recognizes two literal choices with a common explicit length on Win64.
+
+const std = @import("std");
+const decoder = @import("x86_decoder.zig");
+const padding = @import("padding_patch.zig");
+const pe = @import("pe.zig");
+const format = @import("format.zig");
+
+const POINTER = "\x48\x8d\x15";
+const TEST_SIZE = 2;
+const BRANCH_SIZE = 2;
+const POINTER_SIZE = decoder.RIP_LEA_SIZE;
+const BRANCH_OFFSET = POINTER_SIZE + TEST_SIZE;
+const ALTERNATE_OFFSET = BRANCH_OFFSET + BRANCH_SIZE;
+const LENGTH_OFFSET = ALTERNATE_OFFSET + POINTER_SIZE;
+const SETUP_SIZE = LENGTH_OFFSET + pe.R8D_LOAD_SIZE;
+const JUMP_SIZE = 5;
+const ARM_SIZE = POINTER_SIZE + pe.R8D_LOAD_SIZE + JUMP_SIZE;
+pub const STUB_SIZE = TEST_SIZE + BRANCH_SIZE + 2 * ARM_SIZE;
+
+pub const Candidate = struct {
+    first: padding.Reference,
+    second: padding.Reference,
+    operand: padding.Edit,
+    blocked: bool = false,
+
+    /// Allows entry at either pointer but only the verified conditional at the shared length.
+    pub fn blocksBranch(self: Candidate, source: u64, target: u64) bool {
+        if (target <= self.first.source or target == self.second.source or target >= self.first.source + SETUP_SIZE) return false;
+        return source != self.first.source + BRANCH_OFFSET or target != self.first.source + LENGTH_OFFSET;
+    }
+};
+
+/// Finds the alternate source selected by the local test and short branch.
+pub fn alternate(executable: []const u8, first: padding.Reference) ?struct { source: u64, target: u64 } {
+    if (first.code_remaining < SETUP_SIZE or first.kind != .rip_relative or first.instruction_length != POINTER_SIZE) return null;
+    const code = executable[first.file_offset..][0..first.code_remaining];
+    if (!std.mem.startsWith(u8, code, POINTER) or
+        !(std.mem.eql(u8, code[POINTER_SIZE..][0..TEST_SIZE], "\x84\xc0") or
+            std.mem.eql(u8, code[POINTER_SIZE..][0..TEST_SIZE], "\x85\xc0")) or
+        !std.mem.startsWith(u8, code[ALTERNATE_OFFSET..], POINTER) or
+        !std.mem.startsWith(u8, code[LENGTH_OFFSET..], pe.R8D_LOAD_PREFIX)) return null;
+    const jump = decoder.decode(code[BRANCH_OFFSET..], first.source + BRANCH_OFFSET) catch return null;
+    if (jump.flow != .conditional or jump.length != BRANCH_SIZE or jump.branch_target != first.source + LENGTH_OFFSET)
+        return null;
+    const source = first.source + ALTERNATE_OFFSET;
+    const pointer = decoder.decode(code[ALTERNATE_OFFSET..], source) catch return null;
+    const target = pointer.rip_relative_address orelse return null;
+    if (target == first.target) return null;
+    return .{ .source = source, .target = target };
+}
+
+/// Verifies the common immediate and recognized consumer for both references.
+pub fn verify(executable: []const u8, first: padding.Reference, second: padding.Reference, original_length: usize) !?Candidate {
+    const choice = alternate(executable, first) orelse return null;
+    if (choice.source != second.source or choice.target != second.target or
+        first.pointer_table or second.pointer_table or second.file_offset != first.file_offset + ALTERNATE_OFFSET)
+        return null;
+    var probe = second;
+    // Both pointer loads and the intentional entry to the length are validated together.
+    probe.preceding_r8d_distance = 0;
+    probe.next_entry_distance = std.math.maxInt(u8);
+    const operand = (try padding.peLengthOperand(executable, probe, original_length)) orelse return null;
+    if (operand.file_offset != first.file_offset + LENGTH_OFFSET + pe.R8D_LOAD_PREFIX.len) return null;
+    return .{ .first = first, .second = second, .operand = operand };
+}
+
+/// Replaces the setup with two register-only paths that each set the matching byte count.
+pub fn writeStub(executable: []u8, candidate: Candidate, targets: [2]u64, lengths: [2]u32, stub: format.Section) !void {
+    const setup = executable[candidate.first.file_offset..][0..SETUP_SIZE];
+    const code = executable[stub.offset..][0..STUB_SIZE];
+    @memcpy(code[0..TEST_SIZE], setup[POINTER_SIZE..][0..TEST_SIZE]);
+    code[TEST_SIZE] = setup[BRANCH_OFFSET];
+    code[TEST_SIZE + 1] = ARM_SIZE;
+    const continuation = candidate.first.source + SETUP_SIZE;
+    // The taken branch uses the first pointer. Fallthrough uses the second.
+    for ([_]usize{ 1, 0 }, 0..) |arm, index| {
+        const start = TEST_SIZE + BRANCH_SIZE + index * ARM_SIZE;
+        const path = code[start..][0..ARM_SIZE];
+        const address = stub.address + start;
+        @memcpy(path[0..POINTER.len], POINTER);
+        const displacement = decoder.ripLeaDisplacement(address, targets[arm]) orelse return error.InvalidStringReference;
+        std.mem.writeInt(i32, path[POINTER.len..][0..4], displacement, .little);
+        @memcpy(path[POINTER_SIZE..][0..pe.R8D_LOAD_PREFIX.len], pe.R8D_LOAD_PREFIX);
+        std.mem.writeInt(u32, path[POINTER_SIZE + pe.R8D_LOAD_PREFIX.len ..][0..4], lengths[arm], .little);
+        try writeJump(path[ARM_SIZE - JUMP_SIZE ..][0..JUMP_SIZE], address + ARM_SIZE - JUMP_SIZE, continuation);
+    }
+    try writeJump(setup[0..JUMP_SIZE], candidate.first.source, stub.address);
+    @memset(setup[JUMP_SIZE..], 0x90);
+    // Other branches may enter the second pointer directly, without executing the test.
+    try writeJump(setup[ALTERNATE_OFFSET..][0..JUMP_SIZE], candidate.second.source, stub.address + TEST_SIZE + BRANCH_SIZE);
+}
+
+/// Emits a near jump without changing Win64 argument registers or flags.
+fn writeJump(code: *[JUMP_SIZE]u8, address: u64, target: u64) !void {
+    const displacement = std.math.cast(i32, @as(i128, target) - address - JUMP_SIZE) orelse return error.InvalidStringReference;
+    code[0] = 0xe9;
+    std.mem.writeInt(i32, code[1..][0..4], displacement, .little);
+}

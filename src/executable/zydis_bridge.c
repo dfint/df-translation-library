@@ -16,6 +16,8 @@ static DfOperand copy_operand(const ZydisDecodedOperand *operand)
     DfOperand result = {
         .bit_size = operand->size,
         .writes = (operand->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0,
+        .reads = (operand->actions & ZYDIS_OPERAND_ACTION_MASK_READ) != 0,
+        .unconditional_write = (operand->actions & ZYDIS_OPERAND_ACTION_WRITE) != 0,
     };
     switch (operand->type) {
     case ZYDIS_OPERAND_TYPE_REGISTER:

@@ -7,6 +7,7 @@ const load_csv_dictionary = @import("load_csv_dictionary.zig");
 const elf = @import("executable/elf.zig");
 const pe = @import("executable/pe.zig");
 const pe_inline = @import("executable/pe_inline_copy.zig");
+const pe_pair = @import("executable/pe_paired_length.zig");
 const relocation = @import("executable/relocation_patch.zig");
 pub const assessPeReference = relocation.assessPeReference;
 const checked_append = @import("executable/elf_checked_append.zig");
@@ -275,8 +276,54 @@ fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: form
             try planBranchMutations(allocator, executable, section, refs, &index, entries, dictionary, plan);
             return planLongSuffixes(executable, section, refs, &index, &shared, dictionary, plan);
         }
+    } else if (relocation_plan) |plan| {
+        try planPePairs(allocator, executable, section, refs, entries, plan);
+        return planLongSuffixes(executable, section, refs, &index, &shared, dictionary, plan);
     }
     return 0;
+}
+
+/// Finds both alternatives and commits their length and pointer changes together.
+fn planPePairs(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, refs: []const padding_patch.Reference, entries: *Entries, plan: *relocation.Plan) !void {
+    const data = executable[section.offset..][0..section.size];
+    var candidates: std.ArrayList(pe_pair.Candidate) = .empty;
+    defer candidates.deinit(allocator);
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        const original = item.key_ptr.*;
+        if (entry.relocated or entry.ambiguous or entry.pointer_table or entry.length_operand != null) continue;
+        const first = uniqueReference(refs, section.address + entry.offset, original.len) orelse continue;
+        const choice = pe_pair.alternate(executable, first) orelse continue;
+        if (choice.target < section.address or choice.target - section.address >= data.len) continue;
+        const offset: usize = @intCast(choice.target - section.address);
+        const alternate = std.mem.sliceTo(data[offset..], 0);
+        if (alternate.len != original.len) continue;
+        const other = entries.get(alternate) orelse continue;
+        if (other.offset != offset or other.relocated or other.ambiguous or other.pointer_table or
+            other.length_operand != null) continue;
+        const second = uniqueReference(refs, choice.target, alternate.len) orelse continue;
+        if (try pe_pair.verify(executable, first, second, original.len)) |candidate|
+            try candidates.append(allocator, candidate);
+    }
+
+    if (candidates.items.len == 0) return;
+    try pe.markInlineBranchEntries(executable, pe_pair.Candidate, candidates.items);
+    for (candidates.items) |candidate| {
+        const first = entries.getPtr(std.mem.sliceTo(data[@intCast(candidate.first.target - section.address)..], 0)) orelse continue;
+        const second = entries.getPtr(std.mem.sliceTo(data[@intCast(candidate.second.target - section.address)..], 0)) orelse continue;
+        if (first.relocated or second.relocated) continue;
+        if (!try plan.recordPePair(candidate, first.translation, second.translation)) continue;
+        first.relocated = true;
+        second.relocated = true;
+    }
+}
+
+/// Returns the only reference when it addresses the complete literal.
+fn uniqueReference(refs: []const padding_patch.Reference, address: u64, length: usize) ?padding_patch.Reference {
+    var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+    const matching = padding_patch.referencesFor(refs, &cursor, address, length + 1);
+    return if (matching.len == 1 and matching[0].target == address) matching[0] else null;
 }
 
 /// Plans verified appends where both the inline copy and _M_mutate use the same literal.
@@ -356,6 +403,7 @@ fn planLongSuffixes(executable: []const u8, section: format.Section, refs: []con
         const owner = section.address + offset;
         const references = padding_patch.referencesFor(refs, &cursor, owner, text.len);
         if (shared.contains(owner)) continue;
+        if (plan.pe_layout != null and padding_patch.hasPointerTableReference(references)) continue;
         // A suffix with further interior references does not establish one string span.
         var first = references.len;
         while (first > 0 and references[first - 1].target == references[references.len - 1].target) first -= 1;

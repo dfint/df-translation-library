@@ -256,3 +256,47 @@ pub fn buildSeparatedLengthCall(bytes: []u8, consumer: []const u8, before: bool,
     }
     return length + rcx_setup.len + 2;
 }
+
+/// Builds a conditional choice between two literals followed by a common explicit length.
+pub fn buildPairedLengthCall(bytes: []u8, consumer: []const u8) !void {
+    _ = try buildPaddingCandidate(bytes, consumer, false);
+    try setImageAlignments(bytes);
+    // TEST AL,AL chooses either Hello or Other. Both originals contain five bytes.
+    const caller = "\x48\x8d\x15\xf9\x0f\x00\x00\x84\xc0\x74\x07" ++
+        "\x48\x8d\x15\xfa\x0f\x00\x00\x41\xb8\x05\x00\x00\x00\xe8\x00\x00\x00\x00";
+    try writeTestText(bytes, caller, consumer);
+}
+
+/// Sets R8D via R15D and optionally reads the temporary after the string call.
+pub fn buildForwardedLengthCall(bytes: []u8, consumer: []const u8, reads_temporary: bool) !usize {
+    _ = try buildPaddingCandidate(bytes, consumer, false);
+    const caller = "\x48\x8d\x15\xf9\x0f\x00\x00\x41\xbf\x05\x00\x00\x00" ++
+        "\x45\x8b\xc7\xe8\x06\x00\x00\x00";
+    const restore = if (reads_temporary) "\x45\x85\xff" else "\x90\x90\x90";
+    var body = (caller ++ "\x90\x90\x90\x41\x5f\xc3").*;
+    @memcpy(body[caller.len..][0..restore.len], restore);
+    try writeTestText(bytes, &body, consumer);
+    return 640 + @import("x86_decoder.zig").RIP_LEA_SIZE + 2;
+}
+
+/// Points a regular explicit-length call at the interior of a longer literal.
+pub fn buildSuffixLengthCall(bytes: []u8, consumer: []const u8) !void {
+    const target = try buildPaddingCandidate(bytes, consumer, false);
+    try setImageAlignments(bytes);
+    @memcpy(bytes[512..][0..9], "Hi Hello\x00");
+    const pointer_operand = target - 15;
+    const displacement = std.mem.readInt(i32, bytes[pointer_operand..][0..4], .little);
+    std.mem.writeInt(i32, bytes[pointer_operand..][0..4], displacement + 3, .little);
+}
+
+/// Writes a caller and its consumer into the fixture's code section.
+fn writeTestText(bytes: []u8, caller: []const u8, consumer: []const u8) !void {
+    const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
+    const text_offset = optional_offset + @sizeOf(OptionalHeader) + 6 * @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
+    var text = try format.read(coff.SectionHeader, bytes, text_offset);
+    text.virtual_size = @intCast(caller.len + consumer.len);
+    text.size_of_raw_data = text.virtual_size;
+    format.writeFixture(coff.SectionHeader, bytes, text_offset, text);
+    @memcpy(bytes[text.pointer_to_raw_data..][0..caller.len], caller);
+    @memcpy(bytes[text.pointer_to_raw_data + caller.len ..][0..consumer.len], consumer);
+}
