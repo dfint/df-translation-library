@@ -1,5 +1,6 @@
 //! Recognizes an initialized C-string prefix followed by checked append branches.
 
+const x86_constants = @import("x86_constants.zig");
 const std = @import("std");
 const elf = @import("elf.zig");
 const decoder = @import("x86_decoder.zig");
@@ -8,6 +9,16 @@ const inline_copy = @import("elf_inline_copy.zig");
 const format = @import("format.zig");
 const Dictionary = @import("../Dictionary.zig");
 const Plan = @import("relocation_patch.zig").Plan;
+
+const STORE_RAX_AT_RBX_DISP32_PREFIX = "\x48\x89\x83";
+const STORE_DWORD_AT_RBP_PLUS_8_PREFIX = "\xc7\x45\x08";
+const STORE_AX_AT_RBP_PLUS_12 = "\x66\x89\x45\x0c";
+const MOV_RDI_RBP = "\x48\x89\xef";
+const NOP = "\x90";
+const NOP_DWORD_AT_RAX = "\x0f\x1f\x40\x00";
+const CMP_EDX_IMM8_PREFIX = "\x83\xfa";
+const LOAD_RELATIVE_TABLE_ENTRY_AND_JUMP = "\x89\xd2\x48\x63\x04\x91\x48\x01\xc8\x3e\xff\xe0";
+const LOAD_RDI_FROM_RBX_AND_CALL_PREFIX = "\x48\x89\xdf\xe8";
 
 const BUFFER_BASE_LEA_PREFIX = "\x48\x8d\xab";
 const PREFIX_SIZE = 13;
@@ -42,12 +53,12 @@ const Code = struct {
 
 /// Recovers an 8+4+1 byte initializer and checks that RBX and RBP alias its base.
 fn matchPrefix(code: []const u8, base_displacement: []const u8) ?[32]u8 {
-    if (code.len < INIT_SIZE or !std.mem.startsWith(u8, code, "\x48\xb8") or
-        !std.mem.eql(u8, code[10..13], "\x48\x89\x83") or
+    if (code.len < INIT_SIZE or !std.mem.startsWith(u8, code, x86_constants.MOV_RAX_IMM64_PREFIX) or
+        !std.mem.eql(u8, code[10..13], STORE_RAX_AT_RBX_DISP32_PREFIX) or
         !std.mem.eql(u8, code[13..17], base_displacement) or code[17] != 0xb8 or
         code[19] != 0 or code[20] != 0 or code[21] != 0 or
-        !std.mem.eql(u8, code[22..25], "\xc7\x45\x08") or
-        !std.mem.eql(u8, code[29..33], "\x66\x89\x45\x0c")) return null;
+        !std.mem.eql(u8, code[22..25], STORE_DWORD_AT_RBP_PLUS_8_PREFIX) or
+        !std.mem.eql(u8, code[29..33], STORE_AX_AT_RBP_PLUS_12)) return null;
     var text: [32]u8 = @splat(0);
     @memcpy(text[0..8], code[2..10]);
     @memcpy(text[8..12], code[25..29]);
@@ -64,7 +75,7 @@ fn appendOnPath(executable: []const u8, path: trace.Path, code: []const u8, text
     for (path.steps[0 .. path.steps.len - 1]) |step| {
         const effects = step.instruction.effects;
         const instruction = code[@intCast(step.address - text.address)..][0..step.instruction.length];
-        const loads_destination = std.mem.eql(u8, instruction, "\x48\x89\xef");
+        const loads_destination = std.mem.eql(u8, instruction, MOV_RDI_RBP);
         if (effects.writes_memory or effects.registers_accessed & ARG_RBX != 0 or
             (effects.registers_accessed & ARG_RBP != 0 and !loads_destination) or
             (pointer != null and effects.registers_accessed & ARG_RSI != 0) or
@@ -76,12 +87,12 @@ fn appendOnPath(executable: []const u8, path: trace.Path, code: []const u8, text
                 null;
         }
         if (effects.registers_written & ARG_RSI != 0) {
-            pointer = if (std.mem.startsWith(u8, instruction, "\x48\x8d\x35"))
+            pointer = if (std.mem.startsWith(u8, instruction, x86_constants.LEA_RSI_RIP_PREFIX))
                 .{ .source = step.address, .target = step.instruction.rip_relative_address orelse return null }
             else
                 null;
         }
-        if (effects.registers_written & ARG_RDI != 0) destination = std.mem.eql(u8, instruction, "\x48\x89\xef");
+        if (effects.registers_written & ARG_RDI != 0) destination = std.mem.eql(u8, instruction, MOV_RDI_RBP);
     }
     const call = path.steps[path.steps.len - 1].instruction.branch_target orelse return null;
     if (!destination or !try elf.isImportThunk(executable, call, slot)) return null;
@@ -133,8 +144,8 @@ fn continuation(code: Code, start: u64, members: *std.AutoHashMap(u64, bool)) !?
         const offset = code.offset(address) orelse return null;
         const tail = bytes[offset..];
         const instruction = decoder.decode(tail, address) catch return null;
-        const is_padding = std.mem.startsWith(u8, tail, "\x90") or
-            std.mem.startsWith(u8, tail, "\x0f\x1f\x40\x00");
+        const is_padding = std.mem.startsWith(u8, tail, NOP) or
+            std.mem.startsWith(u8, tail, NOP_DWORD_AT_RAX);
         if (!is_padding and instruction.flow != .jump) return address;
         const steps = [_]trace.Step{.{ .address = address, .instruction = instruction }};
         if (!try addPath(members, .{ .steps = &steps, .end = .outside_code, .end_address = address })) return null;
@@ -152,10 +163,10 @@ fn switchTable(code: Code, address: u64) !?[]const u8 {
     if (offset < indirect_offset or code.text.size - offset < 3) return null;
     const start = offset - indirect_offset;
     const dispatch = code.bytes[code.text.offset + start ..][0..28];
-    if (!std.mem.startsWith(u8, dispatch, "\x83\xfa") or
-        !std.mem.eql(u8, dispatch[3..5], "\x0f\x87") or
-        !std.mem.eql(u8, dispatch[9..12], "\x48\x8d\x0d") or
-        !std.mem.eql(u8, dispatch[16..], "\x89\xd2\x48\x63\x04\x91\x48\x01\xc8\x3e\xff\xe0")) return null;
+    if (!std.mem.startsWith(u8, dispatch, CMP_EDX_IMM8_PREFIX) or
+        !std.mem.eql(u8, dispatch[3..5], x86_constants.JA_REL32_PREFIX) or
+        !std.mem.eql(u8, dispatch[9..12], x86_constants.LEA_RCX_RIP_PREFIX) or
+        !std.mem.eql(u8, dispatch[16..], LOAD_RELATIVE_TABLE_ENTRY_AND_JUMP)) return null;
     const count = @as(usize, dispatch[2]) + 1;
     if (count > 32) return null;
     const address_of_lea = code.text.address + start + table_lea_offset;
@@ -250,7 +261,7 @@ fn collectTail(allocator: std.mem.Allocator, code: Code, first: []const Append, 
         }
     }
     const end = code.offset(exit orelse return false) orelse return false;
-    return table_seen and std.mem.startsWith(u8, bytes[end..], "\x48\x89\xdf\xe8");
+    return table_seen and std.mem.startsWith(u8, bytes[end..], LOAD_RDI_FROM_RBX_AND_CALL_PREFIX);
 }
 
 /// Bounds a stage by its longest original or translated alternative.
@@ -285,7 +296,7 @@ pub fn plan(allocator: std.mem.Allocator, executable: []const u8, strings: forma
         cursor = base + BUFFER_BASE_LEA_PREFIX.len;
         if (code.len - base < 7) break;
         const recent = code[base + 7 ..][0..@min(code.len - base - 7, 32)];
-        const offset = base + 7 + (std.mem.indexOf(u8, recent, "\x48\xb8") orelse continue);
+        const offset = base + 7 + (std.mem.indexOf(u8, recent, x86_constants.MOV_RAX_IMM64_PREFIX) orelse continue);
         const original = matchPrefix(code[offset..], code[base + 3 ..][0..4]) orelse continue;
         if (!preservesBaseRegisters(code[base + 7 .. offset], text.address + base + 7)) continue;
         const translation = (try dictionary.get(.{ .original_string = original[0..PREFIX_SIZE] })) orelse continue;

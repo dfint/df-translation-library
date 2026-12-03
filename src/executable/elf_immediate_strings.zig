@@ -1,5 +1,6 @@
 //! Recognizes the GCC stack-string construction observed in DF 53.17.
 
+const x86_constants = @import("x86_constants.zig");
 const std = @import("std");
 
 pub const Fragment = struct {
@@ -23,7 +24,7 @@ const before_head = "\x00\x00" ++
     "\x48\x8d\x94\x24\x90\x00\x00\x00\xbe\x4d\x1d\x00\x00" ++
     "\x48\x89\x84\x24\xe0\x01\x00\x00\x31\xc0\x66\x89\x84\x24\xec\x01\x00\x00" ++
     "\x48\x8d\x84\x24\xa0\x00\x00\x00\x48\x89\x44\x24\x08\x48\x89\x84\x24\x90\x00\x00\x00" ++
-    "\x48\xb8";
+    x86_constants.MOV_RAX_IMM64_PREFIX;
 
 // movabs supplied the first eight bytes. The stores target rsp+a0, rsp+a8 and rsp+aa.
 const before_tail = "\x48\x89\x84\x24\xa0\x00\x00\x00" ++

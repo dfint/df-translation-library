@@ -1,5 +1,6 @@
 //! Recognizes one GCC append shape with inline and _M_mutate paths.
 
+const x86_constants = @import("x86_constants.zig");
 const std = @import("std");
 const elf = @import("elf.zig");
 const decoder = @import("x86_decoder.zig");
@@ -10,10 +11,8 @@ const Dictionary = @import("../Dictionary.zig");
 const format = @import("format.zig");
 const intersections = @import("trace_intersections.zig");
 
-const MOV_R8D_IMM32_PREFIX = "\x41\xb8";
 const MUTATE_ARGUMENT_SETUP = "\x31\xd2\x48\x89\xde\x48\x89\xef";
-const LEA_RCX_RIP_PREFIX = "\x48\x8d\x0d";
-const SLOW_SIZE = MOV_R8D_IMM32_PREFIX.len + 4 + MUTATE_ARGUMENT_SETUP.len;
+const SLOW_SIZE = x86_constants.MOV_R8D_IMM32_PREFIX.len + 4 + MUTATE_ARGUMENT_SETUP.len;
 const CALL_SIZE = 5;
 const JUMP_SIZE = 5;
 const CHECK_HEAD = "\x48\x8b\x45\x00\x48\x8d\x55\x10\x4c\x8d\x63";
@@ -63,9 +62,9 @@ pub fn find(allocator: std.mem.Allocator, executable: []const u8, strings: forma
     const slow = ref.source - SLOW_SIZE;
     const code = (try elf.codeAt(executable, slow)) orelse return null;
     if (code.ptr != executable[ref.file_offset - SLOW_SIZE ..].ptr or code.len < SLOW_SIZE + decoder.RIP_LEA_SIZE + CALL_SIZE + 2 or
-        !std.mem.startsWith(u8, code, MOV_R8D_IMM32_PREFIX) or
-        std.mem.readInt(u32, code[MOV_R8D_IMM32_PREFIX.len..][0..4], .little) != original.len or
-        !std.mem.startsWith(u8, code[MOV_R8D_IMM32_PREFIX.len + 4 ..], MUTATE_ARGUMENT_SETUP ++ LEA_RCX_RIP_PREFIX)) return null;
+        !std.mem.startsWith(u8, code, x86_constants.MOV_R8D_IMM32_PREFIX) or
+        std.mem.readInt(u32, code[x86_constants.MOV_R8D_IMM32_PREFIX.len..][0..4], .little) != original.len or
+        !std.mem.startsWith(u8, code[x86_constants.MOV_R8D_IMM32_PREFIX.len + 4 ..], MUTATE_ARGUMENT_SETUP ++ x86_constants.LEA_RCX_RIP_PREFIX)) return null;
 
     const call_offset = SLOW_SIZE + decoder.RIP_LEA_SIZE;
     const call = decoder.decode(code[call_offset..], slow + call_offset) catch return null;
@@ -135,7 +134,7 @@ fn matchGuard(executable: []const u8, code: []const u8, address: u64, slow: u64,
     if (sso_back.flow != .jump or sso_back.branch_target != address + CMP_OFFSET) return null;
 
     const branch = code[BRANCH_OFFSET..];
-    if (branch[0] != 0x77 and !std.mem.startsWith(u8, branch, "\x0f\x87")) return null;
+    if (branch[0] != 0x77 and !std.mem.startsWith(u8, branch, x86_constants.JA_REL32_PREFIX)) return null;
     const instruction = decoder.decode(branch, address + BRANCH_OFFSET) catch return null;
     if (instruction.branch_target != slow) return null;
     const fallthrough = branch[instruction.length..];
@@ -172,7 +171,7 @@ pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32, s
     @memset(copy[JUMP_SIZE..], 0x90);
     executable[offset + CHECK_HEAD.len] = @intCast(length);
     executable[rejoin_offset + FINALIZE.len] = @intCast(length);
-    const operand = candidate.ref.file_offset - SLOW_SIZE + MOV_R8D_IMM32_PREFIX.len;
+    const operand = candidate.ref.file_offset - SLOW_SIZE + x86_constants.MOV_R8D_IMM32_PREFIX.len;
     std.mem.writeInt(u32, executable[operand..][0..4], length, .little);
     const ref = candidate.ref;
     try decoder.redirectRipLea(executable, executable[ref.file_offset..][0..ref.code_remaining], ref.source, ref.file_offset, ref.target, target);

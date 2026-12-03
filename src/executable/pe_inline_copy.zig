@@ -1,5 +1,6 @@
 //! Copies verified short Win64 string objects from the PE translation section.
 
+const x86_constants = @import("x86_constants.zig");
 const std = @import("std");
 const decoder = @import("x86_decoder.zig");
 const pe = @import("pe.zig");
@@ -8,7 +9,6 @@ pub const PAYLOAD_SIZE = 16;
 const ZERO_XMM0 = "\x0f\x57\xc0";
 const INIT_STORE_PREFIX = "\x0f\x11";
 const FIELD_STORE_PREFIX = "\x48\xc7";
-const MOVABS_RAX_PREFIX = "\x48\xb8";
 const CONSUMER_PROLOGUE = "\x40\x53\x56\x57\x48\x83\xec\x50\x48\x8b\x05";
 const CONSUMER_STRING_USE = "\x48\x33\xc4\x48\x89\x44\x24\x40\x49\x63\xd9\x48\x8b\xf9\x48\x83\x7a\x10\x00";
 
@@ -83,8 +83,8 @@ fn match(code: []const u8, address: u64, file_offset: usize) ?Candidate {
         @memcpy(candidate.original[0..4], code[cursor + store.end ..][0..4]);
         cursor += store.end + 4;
     } else {
-        if (code.len - cursor < 10 or !std.mem.startsWith(u8, code[cursor..], MOVABS_RAX_PREFIX)) return null;
-        @memcpy(&candidate.original, code[cursor + MOVABS_RAX_PREFIX.len ..][0..8]);
+        if (code.len - cursor < 10 or !std.mem.startsWith(u8, code[cursor..], x86_constants.MOV_RAX_IMM64_PREFIX)) return null;
+        @memcpy(&candidate.original, code[cursor + x86_constants.MOV_RAX_IMM64_PREFIX.len ..][0..8]);
         cursor += 10;
         const store = memory(code[cursor..], "\x48\x89", 0) orelse return null;
         if (store.displacement != storage.displacement) return null;
@@ -108,7 +108,7 @@ fn verifyConsumer(executable: []const u8, candidate: Candidate, tail: []const u8
     const storage = memory(candidate.store[0..candidate.store_len], INIT_STORE_PREFIX, 0).?;
     if (object.displacement != storage.displacement) return false;
     cursor += object.end;
-    if (tail.len - cursor < 12 or !std.mem.startsWith(u8, tail[cursor..], "\x48\x8d\x0d")) return false;
+    if (tail.len - cursor < 12 or !std.mem.startsWith(u8, tail[cursor..], x86_constants.LEA_RCX_RIP_PREFIX)) return false;
     cursor += 7;
     const call = decoder.decode(tail[cursor..], candidate.address + candidate.span + cursor) catch return false;
     if (call.flow != .call) return false;

@@ -1,12 +1,16 @@
 //! Recognizes two literal choices with a common explicit length on Win64.
 
+const x86_constants = @import("x86_constants.zig");
 const std = @import("std");
 const decoder = @import("x86_decoder.zig");
 const padding = @import("padding_patch.zig");
 const pe = @import("pe.zig");
 const format = @import("format.zig");
 
-const LEA_RDX_RIP_PREFIX = "\x48\x8d\x15";
+const JUMP_OVER_SECOND_LEA = "\xeb\x07";
+const TEST_AL_AL = "\x84\xc0";
+const TEST_EAX_EAX = "\x85\xc0";
+
 const TEST_SIZE = 2;
 const SHORT_BRANCH_SIZE = 2;
 const RIP_LEA_SIZE = decoder.RIP_LEA_SIZE;
@@ -35,15 +39,15 @@ pub const Candidate = struct {
 pub fn alternate(executable: []const u8, first: padding.Reference) ?struct { source: u64, target: u64 } {
     if (first.kind != .rip_relative or first.instruction_length != RIP_LEA_SIZE) return null;
     const code = executable[first.file_offset..][0..first.code_remaining];
-    if (!std.mem.startsWith(u8, code, LEA_RDX_RIP_PREFIX) or code.len < DIRECT_SECOND_LEA_OFFSET) return null;
-    const direct = std.mem.eql(u8, code[RIP_LEA_SIZE..DIRECT_SECOND_LEA_OFFSET], "\xeb\x07");
+    if (!std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX) or code.len < DIRECT_SECOND_LEA_OFFSET) return null;
+    const direct = std.mem.eql(u8, code[RIP_LEA_SIZE..DIRECT_SECOND_LEA_OFFSET], JUMP_OVER_SECOND_LEA);
     const alternate_offset: usize = if (direct) DIRECT_SECOND_LEA_OFFSET else CONDITIONAL_SECOND_LEA_OFFSET;
     const length_offset = alternate_offset + RIP_LEA_SIZE;
-    if (code.len < length_offset + pe.R8D_LOAD_SIZE or !std.mem.startsWith(u8, code[alternate_offset..], LEA_RDX_RIP_PREFIX) or
+    if (code.len < length_offset + pe.R8D_LOAD_SIZE or !std.mem.startsWith(u8, code[alternate_offset..], x86_constants.LEA_RDX_RIP_PREFIX) or
         !std.mem.startsWith(u8, code[length_offset..], pe.R8D_LOAD_PREFIX)) return null;
     if (!direct) {
         const test_bytes = code[RIP_LEA_SIZE..][0..TEST_SIZE];
-        if (!std.mem.eql(u8, test_bytes, "\x84\xc0") and !std.mem.eql(u8, test_bytes, "\x85\xc0")) return null;
+        if (!std.mem.eql(u8, test_bytes, TEST_AL_AL) and !std.mem.eql(u8, test_bytes, TEST_EAX_EAX)) return null;
         const jump = decoder.decode(code[CONDITIONAL_BRANCH_OFFSET..], first.source + CONDITIONAL_BRANCH_OFFSET) catch return null;
         if (jump.flow != .conditional or jump.length != SHORT_BRANCH_SIZE or jump.branch_target != first.source + length_offset) return null;
     }
@@ -90,9 +94,9 @@ pub fn writeStub(executable: []u8, candidate: Candidate, targets: [2]u64, length
         const start = TEST_SIZE + SHORT_BRANCH_SIZE + index * STUB_ARM_SIZE;
         const path = code[start..][0..STUB_ARM_SIZE];
         const address = stub.address + start;
-        @memcpy(path[0..LEA_RDX_RIP_PREFIX.len], LEA_RDX_RIP_PREFIX);
+        @memcpy(path[0..x86_constants.LEA_RDX_RIP_PREFIX.len], x86_constants.LEA_RDX_RIP_PREFIX);
         const displacement = decoder.ripLeaDisplacement(address, targets[arm]) orelse return error.InvalidStringReference;
-        std.mem.writeInt(i32, path[LEA_RDX_RIP_PREFIX.len..][0..4], displacement, .little);
+        std.mem.writeInt(i32, path[x86_constants.LEA_RDX_RIP_PREFIX.len..][0..4], displacement, .little);
         @memcpy(path[RIP_LEA_SIZE..][0..pe.R8D_LOAD_PREFIX.len], pe.R8D_LOAD_PREFIX);
         std.mem.writeInt(u32, path[RIP_LEA_SIZE + pe.R8D_LOAD_PREFIX.len ..][0..4], lengths[arm], .little);
         try writeJump(path[STUB_ARM_SIZE - NEAR_JUMP_SIZE ..][0..NEAR_JUMP_SIZE], address + STUB_ARM_SIZE - NEAR_JUMP_SIZE, continuation);

@@ -1,10 +1,16 @@
 //! Recognizes ELF string consumers and their length fields.
 
+const x86_constants = @import("x86_constants.zig");
 const std = @import("std");
 const decoder = @import("x86_decoder.zig");
 const elf = @import("elf.zig");
 const padding = @import("padding_patch.zig");
 const intersections = @import("trace_intersections.zig");
+
+const LEA_RDI_RSP_DISP32_PREFIX = "\x48\x8d\xbc\x24";
+const MUTATION_ARGUMENT_SETUP_PREFIX = "\x31\xd2\x31\xf6" ++ x86_constants.LEA_RCX_RIP_PREFIX;
+const LOAD_STACK_STRING_POINTER_PREFIX = "\x48\x8b\x84\x24";
+const STORE_STACK_STRING_LENGTH_PREFIX = "\x48\xc7\x84\x24";
 
 const StackMutation = struct { argument: usize, finalization: padding.RelocationLengths.Finalization };
 const MUTATION_PREFIX_SIZE = 18;
@@ -40,18 +46,18 @@ fn stackMutation(bytes: []const u8, ref: padding.Reference, old_length: usize, n
     const code = (try elf.codeAt(bytes, ref.source - MUTATION_PREFIX_SIZE)) orelse return null;
     if (code.ptr != bytes[start..].ptr or code.len < MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE) return null;
 
-    if (!std.mem.startsWith(u8, code, "\x48\x8d\xbc\x24") or
-        !std.mem.eql(u8, code[8..10], "\x41\xb8") or
-        !std.mem.eql(u8, code[14..21], "\x31\xd2\x31\xf6\x48\x8d\x0d")) return null;
+    if (!std.mem.startsWith(u8, code, LEA_RDI_RSP_DISP32_PREFIX) or
+        !std.mem.eql(u8, code[8..10], x86_constants.MOV_R8D_IMM32_PREFIX) or
+        !std.mem.eql(u8, code[14..21], MUTATION_ARGUMENT_SETUP_PREFIX)) return null;
     if (std.mem.readInt(u32, code[10..14], .little) != old_length) return null;
     const call = decoder.decode(code[25..], ref.source + 7) catch return null;
     if (call.flow != .call or call.length != 5) return null;
     const body = (try elf.codeAt(bytes, call.branch_target orelse return null)) orelse return null;
     if (!std.mem.startsWith(u8, body, padding.ELF_CONSUMER)) return null;
 
-    if (!std.mem.eql(u8, code[30..34], "\x48\x8b\x84\x24") or
-        !std.mem.eql(u8, code[41..45], "\x48\xc7\x84\x24") or
-        !std.mem.eql(u8, code[53..55], "\xc6\x40") or code[56] != 0) return null;
+    if (!std.mem.eql(u8, code[30..34], LOAD_STACK_STRING_POINTER_PREFIX) or
+        !std.mem.eql(u8, code[41..45], STORE_STACK_STRING_LENGTH_PREFIX) or
+        !std.mem.eql(u8, code[53..55], x86_constants.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX) or code[56] != 0) return null;
     // Only a self-XOR of a high register may separate the pointer load from the size store.
     if (code[38] != 0x45 or code[39] != 0x31 or code[40] & 0xc0 != 0xc0 or
         (code[40] >> 3) & 7 != code[40] & 7) return null;
@@ -101,7 +107,7 @@ fn measuresCString(executable: []const u8, address: u64, body: []const u8, slot:
         .{ wide_append_prefix, wide_append_suffix },
         .{ compact_assign_prefix, compact_assign_suffix },
     };
-    const endbr = "\xf3\x0f\x1e\xfa";
+    const endbr = x86_constants.ENDBR64;
     const start: usize = if (std.mem.startsWith(u8, body, endbr)) endbr.len else 0;
     inline for (patterns) |pattern| {
         const call_offset = start + pattern[0].len;
@@ -125,7 +131,7 @@ pub fn usesNullTerminator(executable: []const u8, ref: padding.Reference) !bool 
 pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Reference, imports: CStringImports) !bool {
     if (ref.kind != .rip_relative or ref.instruction_length != 7 or ref.code_remaining < 7) return false;
     const code = executable[ref.file_offset..][0..ref.code_remaining];
-    if (!std.mem.startsWith(u8, code, "\x48\x8d\x35")) return false;
+    if (!std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) return false;
     var offset: usize = 7;
     for (0..12) |_| {
         if (offset >= code.len) return false;
@@ -225,7 +231,7 @@ test "elf_relocation_patch: compact append must call the strlen import" {
     const thunk_address = body_address + body.len;
     const strlen_slot = 0x3000;
     std.mem.writeInt(i32, bytes[body_offset + compact_append_prefix.len + 1 ..][0..4], compact_append_suffix.len, .little);
-    @memcpy(bytes[thunk_offset..][0..2], "\xff\x25");
+    @memcpy(bytes[thunk_offset..][0..2], x86_constants.JMP_INDIRECT_RIP_PREFIX);
     std.mem.writeInt(i32, bytes[thunk_offset + 2 ..][0..4], strlen_slot - (thunk_address + 6), .little);
 
     const ref: padding.Reference = .{

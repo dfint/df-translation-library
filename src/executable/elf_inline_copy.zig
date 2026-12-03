@@ -1,5 +1,6 @@
 //! Recognizes bounded copies into the shared ELF menu-label buffer.
 
+const x86_constants = @import("x86_constants.zig");
 const std = @import("std");
 const elf = @import("elf.zig");
 const decoder = @import("x86_decoder.zig");
@@ -91,7 +92,7 @@ const Parse = struct {
                 switch (op) {
                     .imm4 => @memcpy(self.string[0..4], (try self.take("\xc7\x06", 4))[2..]),
                     .imm8 => {
-                        @memcpy(self.string[0..8], (try self.take("\x48\xb8", 8))[2..]);
+                        @memcpy(self.string[0..8], (try self.take(x86_constants.MOV_RAX_IMM64_PREFIX, 8))[2..]);
                         _ = try self.take("\x48\x89\x06", 0);
                     },
                     .simd => {

@@ -1,5 +1,6 @@
 //! ELF64 section lookup.
 
+const x86_constants = @import("x86_constants.zig");
 const std = @import("std");
 const format = @import("format.zig");
 const decoder = @import("x86_decoder.zig");
@@ -300,13 +301,15 @@ pub fn findImportSlot(bytes: []const u8, name: []const u8) !?u64 {
     return null;
 }
 
+const BND_PREFIX = "\xf2";
+
 /// Checks that a direct target is a PLT jump through the expected GOT slot.
 pub fn isImportThunk(bytes: []const u8, address: u64, slot: u64) !bool {
     var code = (try codeAt(bytes, address)) orelse return false;
-    const endbr = "\xf3\x0f\x1e\xfa";
+    const endbr = x86_constants.ENDBR64;
     const skip = if (std.mem.startsWith(u8, code, endbr)) endbr.len else 0;
     code = code[skip..];
-    if (!std.mem.startsWith(u8, code, "\xff\x25") and !std.mem.startsWith(u8, code, "\xf2\xff\x25")) return false;
+    if (!std.mem.startsWith(u8, code, x86_constants.JMP_INDIRECT_RIP_PREFIX) and !std.mem.startsWith(u8, code, BND_PREFIX ++ x86_constants.JMP_INDIRECT_RIP_PREFIX)) return false;
     const jump = decoder.decode(code, address + skip) catch return false;
     return jump.flow == .jump and jump.rip_relative_address == slot;
 }

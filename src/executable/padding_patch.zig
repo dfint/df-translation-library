@@ -1,10 +1,13 @@
 //! In-place resizing for recognized x86-64 string consumers.
 
+const x86_constants = @import("x86_constants.zig");
 const std = @import("std");
 const decoder = @import("x86_decoder.zig");
 const elf = @import("elf.zig");
 const pe = @import("pe.zig");
 const format = @import("format.zig");
+
+const MUTATE_ARGUMENT_SETUP_PREFIX = "\x31\xd2\x48\x89\xde" ++ x86_constants.LEA_RCX_RIP_PREFIX;
 
 pub const Reference = struct {
     kind: enum { rip_relative, dir64 },
@@ -161,7 +164,7 @@ pub fn elfLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?
         return null;
     const beginning = ref.file_offset - preceding_size;
     const code = bytes[beginning..][0..23];
-    if (!std.mem.eql(u8, code[6..14], "\x31\xd2\x48\x89\xde\x48\x8d\x0d")) return null;
+    if (!std.mem.eql(u8, code[6..14], MUTATE_ARGUMENT_SETUP_PREFIX)) return null;
     const branch = decoder.decode(code[18..], ref.source + 7) catch return null;
     if (branch.flow != .call) return null;
     const target = branch.branch_target orelse return null;
@@ -185,7 +188,7 @@ pub fn elfReplaceLengthOperand(executable: []const u8, ref: Reference, old_lengt
     const address = ref.source - prefix_size;
     const code = (try elf.codeAt(executable, address)) orelse return null;
     if (code.len < prefix_size + 12 or code.ptr != executable[start..].ptr or
-        !std.mem.startsWith(u8, code, "\x41\xb8") or !std.mem.eql(u8, code[6..16], replace_arguments)) return null;
+        !std.mem.startsWith(u8, code, x86_constants.MOV_R8D_IMM32_PREFIX) or !std.mem.eql(u8, code[6..16], replace_arguments)) return null;
     const mov = decoder.decode(code, address) catch return null;
     const immediate = mov.immediates[0] orelse return null;
     if (mov.length != 6 or immediate.bit_size != 32 or immediate.value != old_length) return null;
@@ -207,7 +210,7 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
     const lea_size = decoder.RIP_LEA_SIZE;
     if (ref.code_remaining < lea_size) return null;
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
-    if (!std.mem.startsWith(u8, code, "\x48\x8d\x15")) return null;
+    if (!std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX)) return null;
 
     var operand = beforePeLength(bytes, ref, old_length);
     var cursor: usize = lea_size;
@@ -324,7 +327,7 @@ fn targetOrder(target: u64, ref: Reference) std.math.Order {
 
 /// Validates the decoded mov r8d, imm32 before returning the operand position.
 fn checkLength(code: []const u8, offset: usize, address: u64, old_length: usize) ?usize {
-    if (!std.mem.startsWith(u8, code, "\x41\xb8")) return null;
+    if (!std.mem.startsWith(u8, code, x86_constants.MOV_R8D_IMM32_PREFIX)) return null;
     const instruction = decoder.decode(code, address) catch return null;
     const immediate = instruction.immediates[0] orelse return null;
     if (instruction.length != 6 or immediate.bit_size != 32 or immediate.value != old_length) return null;

@@ -6,6 +6,9 @@ const pe = @import("pe.zig");
 const format = @import("format.zig");
 const Dictionary = @import("../Dictionary.zig");
 
+const LEA_RCX_AT_RBX_MINUS_ONE = "\x48\x8d\x4b\xff";
+const LEA_RAX_AT_RBX_MINUS_ONE = "\x48\x8d\x43\xff";
+
 const BUFFER_BASE_LEA_PREFIX = "\x49\x8d\x9e";
 const BUFFER_BASE_LEA_SIZE = BUFFER_BASE_LEA_PREFIX.len + @sizeOf(i32);
 const RANDOM_FUNCTION_PREFIX = "\x40\x53\x48\x83\xec\x10\x48\x0f\xbf\x05";
@@ -201,7 +204,7 @@ const Scan = struct { end: usize, register: Register };
 /// Checks the loop that finds NUL from the unchanged shared buffer base.
 fn scanEnd(code: []const u8, address: u64, start: usize, family: *Family) ?Scan {
     const tail = code[start..];
-    const register: Register = if (std.mem.startsWith(u8, tail, "\x48\x8d\x4b\xff")) .rcx else if (std.mem.startsWith(u8, tail, "\x48\x8d\x43\xff")) .rax else return null;
+    const register: Register = if (std.mem.startsWith(u8, tail, LEA_RCX_AT_RBX_MINUS_ONE)) .rcx else if (std.mem.startsWith(u8, tail, LEA_RAX_AT_RBX_MINUS_ONE)) .rax else return null;
     var cursor = start + 4;
     for ([_][]const u8{ "\x66\x90", "\x0f\x1f\x44\x00\x00", "\x66\x0f\x1f\x44\x00\x00", "\x0f\x1f\x84\x00\x00\x00\x00\x00" }) |nop| {
         if (std.mem.startsWith(u8, code[cursor..], nop)) {

@@ -1,10 +1,14 @@
 //! Rewrites switch arms that inherit a constant string length in Win64 RBX.
+const x86_constants = @import("x86_constants.zig");
 const std = @import("std");
 const pe = @import("pe.zig");
 const decoder = @import("x86_decoder.zig");
 const padding = @import("padding_patch.zig");
 
-const arm_prefix = "\x4c\x8b\xc3\x48\x8d\x15";
+const LOAD_RCX_FROM_RSI_AND_CALL_PREFIX = "\x48\x8b\xce\xe8";
+const SIGN_EXTEND_INDEX_AND_LOAD_IMAGE_BASE_PREFIX = "\x48\x98" ++ x86_constants.LEA_RCX_RIP_PREFIX;
+
+const arm_prefix = "\x4c\x8b\xc3" ++ x86_constants.LEA_RDX_RIP_PREFIX;
 const table_load = "\x8b\x84\x81";
 const dispatch_end = "\x48\x03\xc1\xff\xe0";
 const arm_size = 15;
@@ -72,7 +76,7 @@ pub fn recognize(bytes: []const u8, ref: padding.Reference, length: usize) !?Can
     const previous = bytes[offset - 5 .. offset];
     if (previous[0] != 0xe9 or (decoder.decode(previous, arm - 5) catch return null).branch_target != exit) return null;
     const tail = (try pe.codeAt(bytes, exit)) orelse return null;
-    if (!std.mem.startsWith(u8, tail, "\x48\x8b\xce\xe8")) return null;
+    if (!std.mem.startsWith(u8, tail, LOAD_RCX_FROM_RSI_AND_CALL_PREFIX)) return null;
     const consumer = (decoder.decode(tail[3..], exit + 3) catch return null).branch_target orelse return null;
     const body = (try pe.codeAt(bytes, consumer)) orelse return null;
     if (!padding.isPeLengthConsumer(body)) return null;
@@ -83,8 +87,8 @@ pub fn recognize(bytes: []const u8, ref: padding.Reference, length: usize) !?Can
     if (end < 27) return null;
     const dispatch = before[end - 27 ..][0..27];
     const start = arm - window + end - 27;
-    if (dispatch[0] != 0x3d or !std.mem.eql(u8, dispatch[5..7], "\x0f\x87") or
-        !std.mem.eql(u8, dispatch[11..16], "\x48\x98\x48\x8d\x0d") or
+    if (dispatch[0] != 0x3d or !std.mem.eql(u8, dispatch[5..7], x86_constants.JA_REL32_PREFIX) or
+        !std.mem.eql(u8, dispatch[11..16], SIGN_EXTEND_INDEX_AND_LOAD_IMAGE_BASE_PREFIX) or
         !std.mem.eql(u8, dispatch[20..23], table_load)) return null;
     const base = decoder.decode(dispatch[13..], start + 13) catch return null;
     if (base.rip_relative_address != 0) return null;

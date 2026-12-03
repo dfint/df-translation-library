@@ -1,5 +1,6 @@
 //! PE32+ section lookup.
 
+const x86_constants = @import("x86_constants.zig");
 const std = @import("std");
 const format = @import("format.zig");
 const decoder = @import("x86_decoder.zig");
@@ -59,7 +60,7 @@ pub fn stringSection(bytes: []const u8) format.FormatError!format.Section {
     return found orelse error.MissingStringSection;
 }
 
-pub const R8D_LOAD_PREFIX = "\x41\xb8";
+pub const R8D_LOAD_PREFIX = x86_constants.MOV_R8D_IMM32_PREFIX;
 pub const R8D_LOAD_SIZE = 6;
 pub const LENGTH_SETUP_WINDOW = 32;
 pub const LENGTH_REGISTERS: u16 = (1 << 2) | (1 << 8);
@@ -134,7 +135,7 @@ pub fn findCrossReferences(allocator: std.mem.Allocator, bytes: []const u8, stri
     }
     for (search.references.items) |*ref| {
         if (ref.instruction_length != decoder.RIP_LEA_SIZE or
-            !std.mem.startsWith(u8, bytes[ref.source_file_offset..], "\x48\x8d\x15")) continue;
+            !std.mem.startsWith(u8, bytes[ref.source_file_offset..], x86_constants.LEA_RDX_RIP_PREFIX)) continue;
         search.guardLengthSetup(ref);
     }
     try scanRelocations(&search, image, bytes);
@@ -345,7 +346,7 @@ pub const CStringPath = enum {
 /// Checks that the reference reaches a known Win64 C-string consumer with RDX untouched.
 pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CStringPath {
     const lea_size = 7;
-    if (code.len < lea_size or !std.mem.startsWith(u8, code, "\x48\x8d\x15")) return .unsupported_pointer;
+    if (code.len < lea_size or !std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX)) return .unsupported_pointer;
     var offset: usize = lea_size;
     for (0..12) |_| {
         if (offset >= code.len) return .control_flow;
@@ -389,7 +390,7 @@ fn isCStringConcat(bytes: []const u8, address: u64, body: []const u8) !bool {
     const second = directCallTarget(body, address, CONCAT_SECOND_COPY_OFFSET) orelse return false;
     if (first != second) return false;
     const thunk = (try codeAt(bytes, first)) orelse return false;
-    if (!std.mem.startsWith(u8, thunk, "\xff\x25")) return false;
+    if (!std.mem.startsWith(u8, thunk, x86_constants.JMP_INDIRECT_RIP_PREFIX)) return false;
     const jump = decoder.decode(thunk, first) catch return false;
     const slot = jump.rip_relative_address orelse return false;
     return isNamedImport(bytes, std.math.cast(u32, slot) orelse return false, "VCRUNTIME140.dll", "memcpy");

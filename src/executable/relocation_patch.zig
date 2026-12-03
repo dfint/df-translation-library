@@ -1,5 +1,6 @@
 //! Plans and applies relocations for both executable formats.
 
+const x86_constants = @import("x86_constants.zig");
 const std = @import("std");
 const decoder = @import("x86_decoder.zig");
 const elf = @import("elf.zig");
@@ -159,7 +160,7 @@ pub const Plan = struct {
             return if (assessment == .supported) assessment.supported else null;
         }
         if (self.checked_appends.get(ref.source)) |limit|
-            return if (new_length <= limit and std.mem.startsWith(u8, code, "\x48\x8d\x35")) .{} else null;
+            return if (new_length <= limit and std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) .{} else null;
         if (short_imports) |imports|
             return if (try elf_consumer.usesNullTerminatorWithImports(executable, ref, imports)) .{} else null;
         return elf_consumer.relocationLengths(executable, ref, index, owner, old_length, new_length, unique and owner == address, self.elf_relocation_imports);

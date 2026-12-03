@@ -1,10 +1,13 @@
 //! Replaces split C-string copies into a verified shared PE menu buffer.
 
+const x86_constants = @import("x86_constants.zig");
 const std = @import("std");
 const decoder = @import("x86_decoder.zig");
 const inline_copy = @import("pe_inline_copy.zig");
 const pe = @import("pe.zig");
 const format = @import("format.zig");
+
+const MULTIBYTE_NOP_PREFIX = "\x0f\x1f";
 
 const DISPATCH = "\x4a\x63\x0c\x28\x83\xf9";
 const TABLE_BASE_LEA_PREFIX = "\x4c\x8d\x0d";
@@ -19,7 +22,6 @@ const CALL_SIZE = 5;
 const NUL_SCAN = "\x48\xc7\xc0\xff\xff\xff\xff";
 const NUL_SCAN_LOOP = "\x48\xff\xc0\x80\x3c\x03\x00\x75\xf7";
 const CENTER_LABEL_CODE = "\xff\xc8\xd1\xf8\x46\x8d\x04\x36\x41\xd1\xf8\x44\x2b\xc0\x41\x8b\xd7";
-const SCREEN_LEA_PREFIX = "\x48\x8d\x0d";
 const CONSTRUCT = "\x48\x8b\xd3\x48\x8d\x4d\xd0";
 const DRAW = "\x90\x45\x33\xc9\x41\xb0\x01\x48\x8d\x55\xd0";
 
@@ -100,7 +102,7 @@ fn findTable(executable: []const u8, code: []const u8, address: u64) !?[]const u
     const table_offset = base_offset + decoder.RIP_LEA_SIZE;
     const jump_offset = table_offset + TABLE_LOAD.len + @sizeOf(u32);
     if (code.len < jump_offset + TABLE_JUMP.len or code[limit_offset] >= DISPATCH_LIMIT or
-        !std.mem.startsWith(u8, code[branch_offset..], "\x0f\x87") or
+        !std.mem.startsWith(u8, code[branch_offset..], x86_constants.JA_REL32_PREFIX) or
         !std.mem.startsWith(u8, code[base_offset..], TABLE_BASE_LEA_PREFIX) or
         !std.mem.startsWith(u8, code[table_offset..], TABLE_LOAD) or
         !std.mem.startsWith(u8, code[jump_offset..], TABLE_JUMP)) return null;
@@ -147,15 +149,15 @@ fn verifyTail(executable: []const u8, code: []const u8, address: u64) !bool {
     if (!std.mem.startsWith(u8, code, NUL_SCAN)) return false;
     var cursor: usize = NUL_SCAN.len;
     const padding = decoder.decode(code[cursor..], address + cursor) catch return false;
-    if (code[cursor] == 0x90 or std.mem.startsWith(u8, code[cursor..], "\x0f\x1f")) cursor += padding.length;
-    if (!std.mem.startsWith(u8, code[cursor..], NUL_SCAN_LOOP ++ CENTER_LABEL_CODE ++ SCREEN_LEA_PREFIX)) return false;
+    if (code[cursor] == 0x90 or std.mem.startsWith(u8, code[cursor..], MULTIBYTE_NOP_PREFIX)) cursor += padding.length;
+    if (!std.mem.startsWith(u8, code[cursor..], NUL_SCAN_LOOP ++ CENTER_LABEL_CODE ++ x86_constants.LEA_RCX_RIP_PREFIX)) return false;
     cursor += NUL_SCAN_LOOP.len + CENTER_LABEL_CODE.len + decoder.RIP_LEA_SIZE + CALL_SIZE;
     if (cursor >= code.len or !std.mem.startsWith(u8, code[cursor..], CONSTRUCT)) return false;
     cursor += CONSTRUCT.len;
     const constructor = (try callCode(executable, code, address, cursor)) orelse return false;
     if (!pe.isCStringConstructor(constructor)) return false;
     cursor += CALL_SIZE;
-    if (!std.mem.startsWith(u8, code[cursor..], DRAW ++ SCREEN_LEA_PREFIX)) return false;
+    if (!std.mem.startsWith(u8, code[cursor..], DRAW ++ x86_constants.LEA_RCX_RIP_PREFIX)) return false;
     cursor += DRAW.len + decoder.RIP_LEA_SIZE;
     const consumer = (try callCode(executable, code, address, cursor)) orelse return false;
     return inline_copy.isTextConsumer(consumer);

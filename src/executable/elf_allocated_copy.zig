@@ -1,5 +1,6 @@
 //! Recognizes short translations of GCC heap-backed std::string assembly.
 
+const x86_constants = @import("x86_constants.zig");
 const std = @import("std");
 const elf = @import("elf.zig");
 const decoder = @import("x86_decoder.zig");
@@ -99,7 +100,7 @@ fn safeInstruction(instruction: decoder.Instruction, code: []const u8, original_
             effects.displacement + effects.memory_width <= @as(i64, original_length) + 1 and
             (effects.immediate_source or effects.source_register != 0 or instruction.vector.store_register != 0);
     }
-    return instruction.vector.load_register != 0 or std.mem.startsWith(u8, code, "\x48\x8d\x3d") or
+    return instruction.vector.load_register != 0 or std.mem.startsWith(u8, code, x86_constants.LEA_RDI_RIP_PREFIX) or
         (effects.destination_register != 0 and
             (effects.immediate_source or effects.source_register != 0 or effects.zero_source));
 }
@@ -125,12 +126,10 @@ fn matchObject(code: []const u8, address: u64, start: usize, original_length: u3
 
 const MOV_ECX_IMM32_OPCODE = 0xb9;
 const MOV_EDX_IMM32_OPCODE = 0xba;
-const LEA_RSI_RIP_PREFIX = "\x48\x8d\x35";
 const REP_MOVSB_OPCODE = 0xa4;
 const REP_MOVSD_OPCODE = 0xa5;
 const SET_COPY_DESTINATION_AND_SAVE_POINTER = "\x48\x89\xc7" ++ STORE_OBJECT_POINTER;
 const REP_PREFIX = "\xf3";
-const STORE_NUL_AT_RAX_DISP8_PREFIX = "\xc6\x40";
 const PARAGRAPH_ARGUMENT_SETUP_PREFIX = "\x48\x89\xee\x48\x8d\x3d";
 
 const REP_COUNT_LOAD_OFFSET = LOAD_OFFSET;
@@ -140,7 +139,7 @@ const COPY_DESTINATION_SETUP_OFFSET = REP_SOURCE_LEA_OFFSET + decoder.RIP_LEA_SI
 const REP_PREFIX_OFFSET = COPY_DESTINATION_SETUP_OFFSET + SET_COPY_DESTINATION_AND_SAVE_POINTER.len;
 const REP_OPCODE_OFFSET = REP_PREFIX_OFFSET + REP_PREFIX.len;
 const REP_NUL_STORE_OFFSET = REP_OPCODE_OFFSET + 1;
-const REP_NUL_DISPLACEMENT_OFFSET = REP_NUL_STORE_OFFSET + STORE_NUL_AT_RAX_DISP8_PREFIX.len;
+const REP_NUL_DISPLACEMENT_OFFSET = REP_NUL_STORE_OFFSET + x86_constants.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX.len;
 const REP_NUL_VALUE_OFFSET = REP_NUL_DISPLACEMENT_OFFSET + 1;
 const PARAGRAPH_ARGUMENT_SETUP_OFFSET = REP_NUL_VALUE_OFFSET + 1;
 const REP_CAPACITY_STORE_OFFSET = PARAGRAPH_ARGUMENT_SETUP_OFFSET + PARAGRAPH_ARGUMENT_SETUP_PREFIX.len + FIELD_SIZE;
@@ -154,9 +153,9 @@ fn matchRepCopy(body: []const u8, address: u64, file_offset: usize, length: u32,
     if (body.len < PARAGRAPH_CALL_OFFSET + CALL_SIZE or length > 127 or
         body[REP_COUNT_LOAD_OFFSET] != MOV_ECX_IMM32_OPCODE or
         body[PARAGRAPH_FLAGS_LOAD_OFFSET] != MOV_EDX_IMM32_OPCODE or
-        !std.mem.startsWith(u8, body[REP_SOURCE_LEA_OFFSET..], LEA_RSI_RIP_PREFIX) or
+        !std.mem.startsWith(u8, body[REP_SOURCE_LEA_OFFSET..], x86_constants.LEA_RSI_RIP_PREFIX) or
         !std.mem.startsWith(u8, body[COPY_DESTINATION_SETUP_OFFSET..], SET_COPY_DESTINATION_AND_SAVE_POINTER ++ REP_PREFIX) or
-        !std.mem.startsWith(u8, body[REP_NUL_STORE_OFFSET..], STORE_NUL_AT_RAX_DISP8_PREFIX) or
+        !std.mem.startsWith(u8, body[REP_NUL_STORE_OFFSET..], x86_constants.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX) or
         body[REP_NUL_DISPLACEMENT_OFFSET] != length or body[REP_NUL_VALUE_OFFSET] != 0 or
         !std.mem.startsWith(u8, body[PARAGRAPH_ARGUMENT_SETUP_OFFSET..], PARAGRAPH_ARGUMENT_SETUP_PREFIX) or
         !std.mem.startsWith(u8, body[REP_CAPACITY_STORE_OFFSET..], STORE_OBJECT_CAPACITY_PREFIX) or
@@ -260,7 +259,7 @@ pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32) !
         const displacement = decoder.ripLeaDisplacement(candidate.address + REP_SOURCE_LEA_OFFSET, target) orelse return error.InvalidStringReference;
         std.mem.writeInt(u32, executable[start + 1 ..][0..4], length + 1, .little);
         std.mem.writeInt(u32, executable[start + REP_COUNT_LOAD_OFFSET + 1 ..][0..4], length + 1, .little);
-        std.mem.writeInt(i32, executable[candidate.load_file_offset + LEA_RSI_RIP_PREFIX.len ..][0..4], displacement, .little);
+        std.mem.writeInt(i32, executable[candidate.load_file_offset + x86_constants.LEA_RSI_RIP_PREFIX.len ..][0..4], displacement, .little);
         executable[start + REP_OPCODE_OFFSET] = REP_MOVSB_OPCODE;
         @memset(executable[start + REP_NUL_STORE_OFFSET .. start + PARAGRAPH_ARGUMENT_SETUP_OFFSET], 0x90);
         std.mem.writeInt(u32, executable[start + REP_CAPACITY_OFFSET ..][0..4], length, .little);
