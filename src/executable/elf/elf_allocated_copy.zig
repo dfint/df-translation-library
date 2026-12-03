@@ -34,6 +34,8 @@ const consumers = [_][]const u8{
     "_ZN9graphicst10addst_flagERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE13justificationij",
 };
 
+const MenuTail = struct { offset: usize, width: usize };
+
 pub const Candidate = struct {
     block: u64,
     address: u64,
@@ -42,6 +44,7 @@ pub const Candidate = struct {
     length_file_offset: usize,
     original: []const u8,
     rep_copy: bool = false,
+    menu: ?MenuShape = null,
     blocked: bool = false,
 };
 
@@ -201,6 +204,154 @@ fn matchRepCopy(body: []const u8, address: u64, file_offset: usize, length: u32,
     };
 }
 
+const MenuInstructionBytes = struct { offset: usize, bytes: []const u8 };
+const MenuShape = struct {
+    instructions: []const MenuInstructionBytes,
+    span: usize,
+    load: usize,
+    allocate: usize,
+    render: usize,
+    capacity: usize,
+    length: usize,
+    object_slot: usize,
+    pointer_slot: usize,
+    capacity_slot: usize,
+    length_slot: usize,
+    terminator: usize,
+    tails: []const MenuTail,
+};
+
+// The relative offsets locate operands within each checked instruction sequence.
+const prompt_instructions = [_]MenuInstructionBytes{
+    .{ .offset = 0, .bytes = "\xbf" },
+    .{ .offset = 5, .bytes = "\x48\x8d\xac\x24" },
+    .{ .offset = 13, .bytes = "\x89\xd0\x4c\x8d\xb4\x24" },
+    .{ .offset = 23, .bytes = "\x48\x89\x6c\x24" },
+    .{ .offset = 28, .bytes = "\xc1\xe8\x1f\x4c\x89\x74\x24" },
+    .{ .offset = 36, .bytes = "\x01\xd0\x4c\x89\xb4\x24" },
+    .{ .offset = 46, .bytes = "\xc7\x05" },
+    .{ .offset = 52, .bytes = "\x07\x00\x01\x01\xd1\xf8\x89\x44\x24" },
+    .{ .offset = 62, .bytes = "\x83\xe8\x0e\x89\x05" },
+    .{ .offset = 71, .bytes = "\x8b\x44\x24" },
+    .{ .offset = 75, .bytes = "\x83\xe8\x02\x89\x05" },
+    .{ .offset = 84, .bytes = "\xe8" },
+    .{ .offset = 89, .bytes = "\x31\xc9\x31\xd2\x48\x89\xee\x48\xbf" },
+    .{ .offset = 106, .bytes = "\x66\x0f\x6f\x05" },
+    .{ .offset = 114, .bytes = "\xc6\x40" },
+    .{ .offset = 117, .bytes = "\x00\x48\x89\x78\x10\x4c\x89\xff\xc7\x40\x18" },
+    .{ .offset = 132, .bytes = "\x0f\x11\x00\x48\x89\x84\x24" },
+    .{ .offset = 143, .bytes = "\x48\xc7\x84\x24" },
+    .{ .offset = 155, .bytes = "\x48\xc7\x84\x24" },
+    .{ .offset = 167, .bytes = "\xe8" },
+};
+const prompt_shape: MenuShape = .{
+    .instructions = &prompt_instructions,
+    .span = 172,
+    .load = 106,
+    .allocate = 84,
+    .render = 167,
+    .capacity = 151,
+    .length = 163,
+    .object_slot = 9,
+    .pointer_slot = 139,
+    .capacity_slot = 147,
+    .length_slot = 159,
+    .terminator = 116,
+    .tails = &.{ .{ .offset = 98, .width = 8 }, .{ .offset = 128, .width = 4 } },
+};
+
+const back_instructions = [_]MenuInstructionBytes{
+    .{ .offset = 0, .bytes = "\xbf" },
+    .{ .offset = 5, .bytes = "\x4c\x89\xb4\x24" },
+    .{ .offset = 13, .bytes = "\xe8" },
+    .{ .offset = 18, .bytes = "\x41\xb8" },
+    .{ .offset = 22, .bytes = "\x00\x00\x31\xc9\x31\xd2\x66\x0f\x6f\x05" },
+    .{ .offset = 36, .bytes = "\x48\x8b\x74\x24" },
+    .{ .offset = 41, .bytes = "\xc6\x40" },
+    .{ .offset = 44, .bytes = "\x00\x4c\x89\xff\x48\x89\x84\x24" },
+    .{ .offset = 56, .bytes = "\x66\x44\x89\x40\x10\x0f\x11\x00\x8b\x44\x24" },
+    .{ .offset = 68, .bytes = "\x48\xc7\x84\x24" },
+    .{ .offset = 80, .bytes = "\x48\xc7\x84\x24" },
+    .{ .offset = 92, .bytes = "\x83\xe8\x09\x89\x05" },
+    .{ .offset = 101, .bytes = "\x41\x8d\x44\x24\xff\x89\x05" },
+    .{ .offset = 112, .bytes = "\xe8" },
+};
+const back_shape: MenuShape = .{
+    .instructions = &back_instructions,
+    .span = 117,
+    .load = 28,
+    .allocate = 13,
+    .render = 112,
+    .capacity = 76,
+    .length = 88,
+    .object_slot = 9,
+    .pointer_slot = 52,
+    .capacity_slot = 72,
+    .length_slot = 84,
+    .terminator = 43,
+    .tails = &.{.{ .offset = 20, .width = 2 }},
+};
+
+/// Recognizes a heap-backed menu label passed to graphicst::addst.
+fn matchMenuLabel(executable: []const u8, code: []const u8, address: u64, shape: MenuShape, new_slot: u64, render_slot: u64) !bool {
+    if (code.len < shape.span) return false;
+    for (shape.instructions) |part| {
+        if (!std.mem.startsWith(u8, code[part.offset..], part.bytes)) return false;
+    }
+
+    const capacity = std.mem.readInt(u32, code[1..5], .little);
+    var original_length: usize = PAYLOAD_SIZE;
+    for (shape.tails) |tail| original_length += tail.width;
+    if (capacity != original_length + 1 or code[shape.terminator] != original_length or
+        std.mem.readInt(u32, code[shape.capacity..][0..4], .little) != original_length or
+        std.mem.readInt(u32, code[shape.length..][0..4], .little) != original_length) return false;
+    const slot: i64 = std.mem.readInt(i32, code[shape.pointer_slot..][0..4], .little);
+    if (std.mem.readInt(i32, code[shape.object_slot..][0..4], .little) != slot or
+        std.mem.readInt(i32, code[shape.capacity_slot..][0..4], .little) != slot + 16 or
+        std.mem.readInt(i32, code[shape.length_slot..][0..4], .little) != slot + 8) return false;
+
+    const allocation = decoder.decode(code[shape.allocate..], address + shape.allocate) catch return false;
+    const render = decoder.decode(code[shape.render..], address + shape.render) catch return false;
+    return (try elf.isImportThunk(executable, allocation.branch_target orelse return false, new_slot)) and
+        try elf.isImportThunk(executable, render.branch_target orelse return false, render_slot);
+}
+
+/// Discovers the stack-field layout variants used by the mode-selection screen.
+fn collectMenuLabels(allocator: std.mem.Allocator, executable: []const u8, section: executable_layout.Section, strings: executable_layout.Section, dictionary: *const Dictionary, new_slot: u64, render_slot: u64, candidates: *std.ArrayList(Candidate)) !void {
+    const code = executable[section.offset..][0..section.size];
+    const literals = executable[strings.offset..][0..strings.size];
+    var cursor: usize = 0;
+    var recovered: std.ArrayList(assembled.Match) = .empty;
+    defer recovered.deinit(allocator);
+    while (std.mem.indexOfPos(u8, code, cursor, MOVDQA_XMM0_RIP_PREFIX)) |load| {
+        cursor = load + MOVDQA_XMM0_RIP_PREFIX.len;
+        for ([_]MenuShape{ prompt_shape, back_shape }) |shape| {
+            if (load < shape.load) continue;
+            const start = load - shape.load;
+            const address = section.address + start;
+            const body = code[start..];
+            if (!try matchMenuLabel(executable, body, address, shape, new_slot, render_slot)) continue;
+
+            recovered.clearRetainingCapacity();
+            const after_allocate = shape.allocate + CALL_SIZE;
+            try assembled.scanCode(allocator, body[after_allocate..shape.render], address + after_allocate, literals, strings.address, dictionary, &recovered);
+            for (recovered.items) |match| {
+                if (match.base_register_slot != RAX_SLOT or match.displacement != 0 or !match.terminated or
+                    match.text.len + 1 != std.mem.readInt(u32, body[1..5], .little)) continue;
+                try candidates.append(allocator, .{
+                    .block = address,
+                    .address = address,
+                    .span = shape.span,
+                    .load_file_offset = section.offset + load,
+                    .length_file_offset = section.offset + start + shape.length,
+                    .original = match.text,
+                    .menu = shape,
+                });
+            }
+        }
+    }
+}
+
 /// Finds verified heap-backed constructions containing a dictionary original.
 pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, strings: executable_layout.Section, dictionary: *const Dictionary) ![]Candidate {
     const new_slot = (try elf.findImportSlot(executable, "_Znwm")) orelse return allocator.alloc(Candidate, 0);
@@ -255,6 +406,9 @@ pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []
         }
     }
 
+    if (slots[1]) |render_slot|
+        try collectMenuLabels(allocator, executable, code_section, strings, dictionary, new_slot, render_slot, &candidates);
+
     if (candidates.items.len != 0)
         try branches.markInlineBranchEntries(allocator, executable, Candidate, candidates.items);
     return candidates.toOwnedSlice(allocator);
@@ -283,7 +437,10 @@ pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32) !
         std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..4], length, .little);
         return;
     }
-    const load_offset = candidate.load_file_offset - (candidate.length_file_offset - (candidate.span - FIELD_SIZE));
+    const load_offset = if (candidate.menu) |shape|
+        shape.load
+    else
+        candidate.load_file_offset - (candidate.length_file_offset - (candidate.span - FIELD_SIZE));
     const displacement = std.math.cast(i32, @as(i128, target) - candidate.address - load_offset - SIMD_LOAD_INSTRUCTION_SIZE) orelse
         return error.InvalidStringReference;
     const load = executable[candidate.load_file_offset..][0..SIMD_LOAD_INSTRUCTION_SIZE];
@@ -292,6 +449,20 @@ pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32) !
     load[0] = 0xf3;
     std.mem.writeInt(i32, load[MOVDQA_XMM0_RIP_PREFIX.len..][0..FIELD_SIZE], displacement, .little);
     std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..FIELD_SIZE], length, .little);
+}
+
+/// Rewrites only the immediate payload bytes of the verified tail copies.
+pub fn writeMenuTails(executable: []u8, candidate: Candidate, translation: []const u8) void {
+    const shape = candidate.menu orelse return;
+    const start = candidate.load_file_offset - shape.load;
+    var text_offset: usize = PAYLOAD_SIZE;
+    for (shape.tails) |tail| {
+        const dest = executable[start + tail.offset ..][0..tail.width];
+        const end = @min(translation.len, text_offset + tail.width);
+        if (end > text_offset) @memcpy(dest[0 .. end - text_offset], translation[text_offset..end]);
+        @memset(dest[end -| text_offset..], 0);
+        text_offset += tail.width;
+    }
 }
 
 /// Copies a longer translation after the original stores and before setting the string length.
@@ -443,4 +614,24 @@ test "elf_allocated_copy: finds the vector load after an early terminator store"
     const early_nul = "\xc6\x40\x18\x00";
     try std.testing.expectEqual(@as(?usize, LOAD_OFFSET + early_nul.len), findHeadLoad(&(prefix ++ early_nul.* ++ load.*), 0, 24));
     try std.testing.expectEqual(@as(?usize, null), findHeadLoad(&(prefix ++ "\xc6\x40\x08\x00".* ++ load.*), 0, 24));
+}
+
+test "elf_allocated_copy: menu tails preserve instruction widths and terminate shorter payloads" {
+    var bytes: [prompt_shape.span]u8 = @splat(0xff);
+    const candidate: Candidate = .{
+        .block = 0,
+        .address = 0,
+        .span = prompt_shape.span,
+        .load_file_offset = prompt_shape.load,
+        .length_file_offset = prompt_shape.length,
+        .original = "Select a game type to begin!",
+        .menu = prompt_shape,
+    };
+    writeMenuTails(&bytes, candidate, "0123456789abcdefTAIL");
+    const first = prompt_shape.tails[0];
+    const second = prompt_shape.tails[1];
+    try std.testing.expectEqualSlices(u8, "TAIL\x00\x00\x00\x00", bytes[first.offset..][0..first.width]);
+    try std.testing.expectEqualSlices(u8, "\x00\x00\x00\x00", bytes[second.offset..][0..second.width]);
+    try std.testing.expectEqual(@as(u8, 0xff), bytes[first.offset - 1]);
+    try std.testing.expectEqual(@as(u8, 0xff), bytes[second.offset + second.width]);
 }

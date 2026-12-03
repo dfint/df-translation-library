@@ -313,8 +313,9 @@ pub const Plan = struct {
     pub fn recordAllocatedCopy(self: *Plan, candidate: allocated_copy.Candidate, translation: []const u8) !bool {
         if (candidate.blocked or translation.len == 0 or (if (candidate.rep_copy) translation.len >= std.math.maxInt(i32) else translation.len > candidate.original.len) or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
-        const out_of_line = !candidate.rep_copy and translation.len >= allocated_copy.PAYLOAD_SIZE;
-        const width = if (out_of_line or candidate.rep_copy) translation.len + 1 else allocated_copy.PAYLOAD_SIZE;
+        const out_of_line = !candidate.rep_copy and candidate.menu == null and translation.len >= allocated_copy.PAYLOAD_SIZE;
+        const minimum_width: usize = if (candidate.rep_copy) 0 else allocated_copy.PAYLOAD_SIZE;
+        const width = @max(translation.len + 1, minimum_width);
         const code_size = if (out_of_line)
             try std.math.add(usize, self.inline_code_size, allocated_copy.stubSize(translation.len))
         else
@@ -454,6 +455,7 @@ pub const Plan = struct {
                 });
             } else {
                 try allocated_copy.write(image.bytes, copy.candidate, address, copy.length);
+                allocated_copy.writeMenuTails(image.bytes, copy.candidate, self.payload.items[copy.payload_offset..][0..copy.length]);
             }
         }
         for (self.mutation_copies.items) |copy| {
