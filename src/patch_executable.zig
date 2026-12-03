@@ -590,10 +590,12 @@ fn planSharedElfReferences(executable: []const u8, text: []const u8, refs: []con
         const translation = (try dictionary.get(.{ .original_string = suffix })) orelse continue;
         if (translation.len < suffix.len) {
             if (try plan.recordShortElfReferences(executable, matching, index, owner, suffix.len, translation, imports)) count += 1;
-        } else if (address != owner and translation.len > suffix.len) {
-            const relocated = !shared_code and cursor == refs.len and
+        } else if (address != owner) {
+            const longer = translation.len > suffix.len;
+            const relocated = longer and !shared_code and cursor == refs.len and
                 try plan.record(executable, matching, index, owner, address, suffix.len, translation);
-            if (relocated or (!parent_written and try plan.recordLongIndependentReferences(executable, matching, index, owner, suffix.len, translation))) count += 1;
+            if (relocated or try plan.recordElfReplaceSuffix(executable, matching, index, owner, suffix.len, translation) or
+                (longer and !parent_written and try plan.recordLongIndependentReferences(executable, matching, index, owner, suffix.len, translation))) count += 1;
         }
     }
     return count;

@@ -19,6 +19,12 @@ const branch_index = @import("branch_index.zig");
 const intersections = @import("trace_intersections.zig");
 const executable_layout = @import("executable_layout.zig");
 
+const ReferenceSelection = union(enum) {
+    all,
+    independent: elf_consumer.CStringImports,
+    elf_replace_suffix,
+};
+
 const ReferenceEdit = struct {
     reference: padding.Reference,
     lengths: padding.RelocationLengths,
@@ -109,24 +115,31 @@ pub const Plan = struct {
 
     /// Records a move only when every reference uses a recognized consumer.
     pub fn record(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, address: u64, old_length: usize, translation: []const u8) !bool {
-        return self.recordReferences(executable, refs, index, owner, address, old_length, translation, null, null);
+        return self.recordReferences(executable, refs, index, owner, address, old_length, translation, .all, null);
     }
 
     /// Redirects confirmed references to one shorter shared ELF literal or suffix.
     pub fn recordShortElfReferences(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, translation: []const u8, imports: elf_consumer.CStringImports) !bool {
         if (refs.len == 0 or translation.len >= old_length or std.mem.indexOfScalar(u8, translation, 0) != null) return false;
-        return self.recordReferences(executable, refs, index, owner, refs[0].target, old_length, translation, imports, null);
+        return self.recordReferences(executable, refs, index, owner, refs[0].target, old_length, translation, .{ .independent = imports }, null);
     }
 
     /// Moves verified uses of one target while leaving the source literal in place.
     pub fn recordLongIndependentReferences(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, translation: []const u8) !bool {
         if (refs.len == 0 or refs[0].target < owner or translation.len <= old_length or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
-        return self.recordReferences(executable, refs, index, owner, refs[0].target, old_length, translation, self.elf_relocation_imports, null);
+        return self.recordReferences(executable, refs, index, owner, refs[0].target, old_length, translation, .{ .independent = self.elf_relocation_imports }, null);
+    }
+
+    /// Moves only suffix references that consume exactly the suffix via ELF _M_replace.
+    pub fn recordElfReplaceSuffix(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, translation: []const u8) !bool {
+        if (refs.len == 0 or refs[0].target <= owner or self.pe_layout != null or
+            std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        return self.recordReferences(executable, refs, index, owner, refs[0].target, old_length, translation, .elf_replace_suffix, null);
     }
 
     /// Validates pointer and length edits before staging a replacement.
-    fn recordReferences(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, address: u64, old_length: usize, translation: []const u8, cstring_imports: ?elf_consumer.CStringImports, switch_source: ?u64) !bool {
+    fn recordReferences(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, address: u64, old_length: usize, translation: []const u8, selection: ReferenceSelection, switch_source: ?u64) !bool {
         if (refs.len == 0 or translation.len > std.math.maxInt(u32)) return false;
         const offset = self.payload.items.len;
         var edits = try self.allocator.alloc(ReferenceEdit, refs.len);
@@ -136,11 +149,11 @@ pub const Plan = struct {
         var count: usize = 0;
         for (refs) |ref| {
             if (switch_source == ref.source) continue;
-            const lengths = try self.referenceLengths(executable, ref, index, owner, address, old_length, translation.len, offset, refs.len == 1, cstring_imports);
+            const lengths = try self.referenceLengths(executable, ref, index, owner, address, old_length, translation.len, offset, refs.len == 1, selection);
             if (lengths) |fields| {
                 edits[count] = .{ .reference = ref, .lengths = fields };
                 count += 1;
-            } else if (cstring_imports == null) return false;
+            } else if (selection == .all) return false;
         }
         if (count == 0 and switch_source == null) return false;
         if (count < edits.len) edits = try self.allocator.realloc(edits, count);
@@ -155,7 +168,7 @@ pub const Plan = struct {
     }
 
     /// Validates an individual LEA and resolves its consumer's length requirements.
-    fn referenceLengths(self: *Plan, executable: []const u8, ref: padding.Reference, index: *const intersections.Index, owner: u64, address: u64, old_length: usize, new_length: usize, offset: usize, unique: bool, cstring_imports: ?elf_consumer.CStringImports) !?padding.RelocationLengths {
+    fn referenceLengths(self: *Plan, executable: []const u8, ref: padding.Reference, index: *const intersections.Index, owner: u64, address: u64, old_length: usize, new_length: usize, offset: usize, unique: bool, selection: ReferenceSelection) !?padding.RelocationLengths {
         if (ref.target != address or ref.kind != .rip_relative or
             ref.instruction_length != decoder.RIP_LEA_SIZE or ref.code_remaining < decoder.RIP_LEA_SIZE)
             return null;
@@ -168,7 +181,7 @@ pub const Plan = struct {
             if (decoder.ripLeaDisplacement(ref.source, target) == null) return null;
             const assessment = try assessPeTarget(executable, ref, index, owner, address, old_length);
             if (assessment != .supported) return null;
-            if (cstring_imports != null) {
+            if (selection == .independent) {
                 // For a shared literal, change a length only when the full-string LEA
                 // precedes it on the guarded path. A preceding load may serve other entries.
                 if (assessment.supported.argument) |argument| {
@@ -176,6 +189,16 @@ pub const Plan = struct {
                 }
             }
             return assessment.supported;
+        }
+        if (address > owner and (selection == .elf_replace_suffix or selection == .all)) {
+            if (try padding.elfReplaceLengthOperand(executable, ref, old_length)) |operand| {
+                const start = operand.address - x86_constants.MOV_R8D_IMM32_PREFIX.len;
+                const call_end = ref.source + decoder.RIP_LEA_SIZE + 5;
+                if (branch_index.hasInteriorEntry(self.elf_branches, start, call_end) or
+                    index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
+                return if (new_length == old_length) .{} else .{ .argument = operand.file_offset };
+            }
+            if (selection == .elf_replace_suffix) return null;
         }
         if (self.checked_appends.get(ref.source)) |limit|
             return if (new_length <= limit and std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) .{} else null;
@@ -185,8 +208,8 @@ pub const Plan = struct {
                 return .{ .argument = operand.file_offset };
             }
         }
-        if (cstring_imports) |imports| {
-            if (try elf_consumer.usesNullTerminatorWithImports(executable, ref, imports)) return .{};
+        if (selection == .independent) {
+            if (try elf_consumer.usesNullTerminatorWithImports(executable, ref, selection.independent)) return .{};
         } else if (try elf_consumer.relocationLengths(executable, ref, index, owner, old_length, new_length, unique and owner == address, self.elf_relocation_imports)) |lengths| {
             return lengths;
         }
@@ -204,7 +227,7 @@ pub const Plan = struct {
         const offset = self.payload.items.len;
         try self.switch_arms.ensureUnusedCapacity(self.allocator, 1);
         const address = candidate.ref.target;
-        if (!try self.recordReferences(executable, refs, index, address, address, old_length, translation, null, candidate.ref.source)) return false;
+        if (!try self.recordReferences(executable, refs, index, address, address, old_length, translation, .all, candidate.ref.source)) return false;
         self.switch_arms.appendAssumeCapacity(.{
             .candidate = candidate,
             .offset = offset,

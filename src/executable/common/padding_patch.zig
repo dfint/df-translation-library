@@ -601,3 +601,36 @@ test "padding_patch: PE append keeps independent EAX lengths at a shared R8 tran
     try std.testing.expectEqual(@as(usize, 0), blocked.stats.relocated);
     try std.testing.expect(blocked.expanded_image == null);
 }
+
+test "padding_patch: ELF replace can redirect an equal-length suffix without redirecting other uses" {
+    const elf_fixture = @import("../elf/elf_fixture.zig");
+    const relocation_patch = @import("relocation_patch.zig");
+    const intersections = @import("trace_intersections.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [768]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, "", false, false);
+    const setup = x86_constants.MOV_R8D_IMM32_PREFIX ++ "\x03\x00\x00\x00" ++ replace_arguments ++
+        "\xee\x0f\x00\x00\xe8\x00\x00\x00\x00";
+    @memcpy(bytes[544..][0..setup.len], setup);
+    @memcpy(bytes[544 + setup.len ..][0..replace_prefix.len], replace_prefix);
+    const pointer_offset = 557;
+    const pointer: u64 = 0x100d;
+    const owner: u64 = 0x2000;
+    const refs = [_]Reference{
+        .{ .kind = .rip_relative, .source = pointer, .file_offset = pointer_offset, .target = owner + 2, .instruction_length = 7, .code_remaining = 12 },
+        .{ .kind = .rip_relative, .source = 0x1050, .file_offset = 624, .target = owner + 2, .instruction_length = 7, .code_remaining = 7 },
+    };
+    @memcpy(bytes[624..631], "\x48\x8d\x35\xab\x0f\x00\x00");
+
+    const index: intersections.Index = .{};
+    var plan: relocation_patch.Plan = .{ .allocator = allocator, .elf_branches = &.{.{ .source = 0x1090, .target = pointer }} };
+    defer plan.deinit();
+    try std.testing.expect(!try plan.recordElfReplaceSuffix(&bytes, &refs, &index, owner, 3, "ABC"));
+    plan.elf_branches = &.{};
+    try std.testing.expect(try plan.recordElfReplaceSuffix(&bytes, &refs, &index, owner, 3, "ABC"));
+    try std.testing.expectEqual(@as(usize, 1), plan.replacements.items[0].edits.len);
+    try std.testing.expectEqual(pointer, plan.replacements.items[0].edits[0].reference.source);
+    try std.testing.expectEqual(@as(?usize, null), plan.replacements.items[0].edits[0].lengths.argument);
+    try std.testing.expect(try plan.recordElfReplaceSuffix(&bytes, &refs, &index, owner, 3, "ABCD"));
+    try std.testing.expectEqual(@as(?usize, 546), plan.replacements.items[1].edits[0].lengths.argument);
+}
