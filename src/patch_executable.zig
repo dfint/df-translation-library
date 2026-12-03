@@ -341,7 +341,7 @@ fn planEdits(allocator: std.mem.Allocator, branches: *BranchIndex, executable: [
     return 0;
 }
 
-/// Relocates longer literals in verified RBX-length switch arms.
+/// Relocates longer literals in branches with a verified inherited length.
 fn planSwitchArms(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8, section: executable_layout.Section, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, entries: *Entries, plan: *relocation.Plan) !void {
     var candidates: std.ArrayList(switch_length.Candidate) = .empty;
     defer candidates.deinit(allocator);
@@ -356,6 +356,9 @@ fn planSwitchArms(allocator: std.mem.Allocator, branches: *BranchIndex, executab
             if (ref.target != address or ref.kind != .rip_relative or ref.instruction_length != 7 or ref.source < 3 or
                 index.touchesOtherOwner(ref.source - 3, 15, address)) continue;
             if (try switch_length.recognize(executable, ref, length)) |candidate| try candidates.append(allocator, candidate);
+            if (try switch_length.recognizeSharedLength(executable, ref, length)) |candidate| {
+                if (!index.touchesOtherOwner(ref.source, switch_length.SHARED_LENGTH_ARM_SIZE, address)) try candidates.append(allocator, candidate);
+            }
         }
     }
     if (candidates.items.len == 0) return;

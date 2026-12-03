@@ -83,7 +83,7 @@ pub const Plan = struct {
     pe_inline_copies: std.ArrayList(PeInlineCopy) = .empty,
     pe_menu_copies: std.ArrayList(PeMenuCopy) = .empty,
     pe_append_stubs: std.ArrayList(PeAppendStub) = .empty,
-    switch_arms: std.ArrayList(struct { candidate: switch_length.Candidate, offset: usize, length: u32 }) = .empty,
+    switch_arms: std.ArrayList(struct { candidate: switch_length.Candidate, offset: usize, length: u32, stub_offset: ?usize }) = .empty,
     pe_pair_stubs: std.ArrayList(PePairStub) = .empty,
     inline_code_size: usize = 0,
     stub_count: usize = 0,
@@ -177,13 +177,22 @@ pub const Plan = struct {
     /// Reserves a NUL-terminated translation for a verified switch arm.
     pub fn recordSwitchArm(self: *Plan, candidate: switch_length.Candidate, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, old_length: usize, translation: []const u8) !bool {
         const layout = self.pe_layout orelse return false;
+        const needs_stub = candidate.continuation != null;
         if (candidate.blocked or translation.len > std.math.maxInt(u32) or std.mem.indexOfScalar(u8, translation, 0) != null or
-            decoder.ripLeaDisplacement(candidate.ref.source + 3, layout.address + self.payload.items.len) == null) return false;
+            (needs_stub and !layout.has_code_header) or
+            (!needs_stub and decoder.ripLeaDisplacement(candidate.ref.source + 3, layout.address + self.payload.items.len) == null)) return false;
+        const code_size = if (needs_stub) try std.math.add(usize, self.inline_code_size, switch_length.SHARED_LENGTH_STUB_SIZE) else self.inline_code_size;
         const offset = self.payload.items.len;
         try self.switch_arms.ensureUnusedCapacity(self.allocator, 1);
         const address = candidate.ref.target;
         if (!try self.recordReferences(executable, refs, index, address, address, old_length, translation, null, candidate.ref.source)) return false;
-        self.switch_arms.appendAssumeCapacity(.{ .candidate = candidate, .offset = offset, .length = @intCast(translation.len) });
+        self.switch_arms.appendAssumeCapacity(.{
+            .candidate = candidate,
+            .offset = offset,
+            .length = @intCast(translation.len),
+            .stub_offset = if (needs_stub) self.inline_code_size else null,
+        });
+        self.inline_code_size = code_size;
         return true;
     }
 
@@ -425,7 +434,19 @@ pub const Plan = struct {
                 .size = pe_pair.STUB_SIZE,
             });
         }
-        for (self.switch_arms.items) |arm| try arm.candidate.write(image.bytes, image.address + arm.offset, arm.length);
+        for (self.switch_arms.items) |arm| {
+            const target = image.address + arm.offset;
+            if (arm.stub_offset) |offset| {
+                const code = image.code.?;
+                try arm.candidate.writeSharedLengthStub(image.bytes, target, arm.length, .{
+                    .address = code.address + offset,
+                    .offset = code.offset + offset,
+                    .size = switch_length.SHARED_LENGTH_STUB_SIZE,
+                });
+            } else {
+                try arm.candidate.write(image.bytes, target, arm.length);
+            }
+        }
         return image.bytes;
     }
 };
