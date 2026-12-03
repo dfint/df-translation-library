@@ -105,19 +105,23 @@ const concat_prefix = "\x41\x57\x41\x56\x49\x89\xf6\x41\x55\x41\x54\x49\x89\xfc\
 const concat_after_strlen = "\x41\xc6\x44\x24\x10\x00\x49\xc7\x44\x24\x08\x00\x00\x00\x00" ++
     "\x4c\x8b\x7b\x08\x49\x89\xc5\x49\x89\x2c\x24\x49\x01\xc7\x49\x83\xff\x0f" ++ x86_constants.JA_REL32_PREFIX;
 
+// Moves the RHS pointer from RDX to RDI for strlen and preserves it in R13.
+const concat_rhs_prefix = "\x41\x56\x41\x55\x49\x89\xd5\x41\x54\x49\x89\xfc\x48\x89\xd7\x55\x53\x48\x89\xf3";
+
 /// Checks that a known string routine measures the literal with imported strlen.
-fn measuresCString(executable: []const u8, address: u64, body: []const u8, slot: u64) !bool {
+fn measuresCString(executable: []const u8, address: u64, body: []const u8, slot: u64, from_rdx: bool) !bool {
     const patterns = .{
-        .{ compact_append_prefix, compact_append_suffix },
-        .{ wide_append_prefix, wide_append_suffix },
-        .{ compact_assign_prefix, compact_assign_suffix },
-        .{ concat_prefix, concat_after_strlen },
+        .{ compact_append_prefix, compact_append_suffix, false },
+        .{ wide_append_prefix, wide_append_suffix, false },
+        .{ compact_assign_prefix, compact_assign_suffix, false },
+        .{ concat_prefix, concat_after_strlen, false },
+        .{ concat_rhs_prefix, compact_append_suffix, true },
     };
     const endbr = x86_constants.ENDBR64;
     const start: usize = if (std.mem.startsWith(u8, body, endbr)) endbr.len else 0;
     inline for (patterns) |pattern| {
         const call_offset = start + pattern[0].len;
-        if (std.mem.startsWith(u8, body[start..], pattern[0]) and body.len >= call_offset + 5 and
+        if (from_rdx == pattern[2] and std.mem.startsWith(u8, body[start..], pattern[0]) and body.len >= call_offset + 5 and
             std.mem.startsWith(u8, body[call_offset + 5 ..], pattern[1]))
         {
             const call = decoder.decode(body[call_offset..], address + call_offset) catch return false;
@@ -133,11 +137,13 @@ pub fn usesNullTerminator(executable: []const u8, ref: padding.Reference) !bool 
     return usesNullTerminatorWithImports(executable, ref, .{});
 }
 
-/// Checks that RSI reaches a C-string consumer without any intervening reads or writes.
+/// Checks that the literal register reaches a C-string consumer without any intervening reads or writes.
 pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Reference, imports: CStringImports) !bool {
     if (ref.kind != .rip_relative or ref.instruction_length != 7 or ref.code_remaining < 7) return false;
     const code = executable[ref.file_offset..][0..ref.code_remaining];
-    if (!std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) return false;
+    const from_rdx = std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX);
+    if (!from_rdx and !std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) return false;
+    const literal_register: u16 = if (from_rdx) 1 << 2 else 1 << 6;
     var offset: usize = 7;
     for (0..12) |_| {
         if (offset >= code.len) return false;
@@ -145,22 +151,24 @@ pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Refere
         if (step.flow == .call or step.flow == .jump) {
             const target = step.branch_target orelse return false;
             const body = (try elf.codeAt(executable, target)) orelse return false;
-            if (std.mem.startsWith(u8, body, assign_prefix) or isCStringAppend(body) or
-                (step.flow == .call and std.mem.startsWith(u8, body, constructor_prefix))) return true;
-            if (imports.checked_append) |slot| {
-                if (try elf.isImportThunk(executable, target, slot)) return true;
-            }
-            if (imports.ostream_insert) |slot| {
-                if (try elf.isImportThunk(executable, target, slot)) return true;
+            if (!from_rdx) {
+                if (std.mem.startsWith(u8, body, assign_prefix) or isCStringAppend(body) or
+                    (step.flow == .call and std.mem.startsWith(u8, body, constructor_prefix))) return true;
+                if (imports.checked_append) |slot| {
+                    if (try elf.isImportThunk(executable, target, slot)) return true;
+                }
+                if (imports.ostream_insert) |slot| {
+                    if (try elf.isImportThunk(executable, target, slot)) return true;
+                }
             }
             if (imports.strlen) |slot| {
-                if (try measuresCString(executable, target, body, slot)) return true;
+                if (try measuresCString(executable, target, body, slot, from_rdx)) return true;
             }
             if (step.flow != .jump or target <= ref.source + offset or target - ref.source >= code.len) return false;
             offset = @intCast(target - ref.source);
             continue;
         }
-        if (step.flow != .next or step.effects.registers_accessed & (@as(u16, 1) << 6) != 0) return false;
+        if (step.flow != .next or step.effects.registers_accessed & literal_register != 0) return false;
         offset += step.length;
     }
     return false;
@@ -228,7 +236,7 @@ test "elf_relocation_patch: shortens the literal and finalizes its stack mutatio
 
 test "elf_relocation_patch: compact append and concat must call the strlen import" {
     const elf_fixture = @import("elf_fixture.zig");
-    inline for (.{ .{ compact_append_prefix, compact_append_suffix }, .{ concat_prefix, concat_after_strlen } }) |pattern| {
+    inline for (.{ .{ compact_append_prefix, compact_append_suffix, false }, .{ concat_prefix, concat_after_strlen, false }, .{ concat_rhs_prefix, compact_append_suffix, true } }) |pattern| {
         const body = pattern[0] ++ "\xe8\x00\x00\x00\x00" ++ pattern[1];
         var bytes: [768]u8 = undefined;
         try elf_fixture.buildCStringCandidate(&bytes, body, false, false);
@@ -251,6 +259,10 @@ test "elf_relocation_patch: compact append and concat must call the strlen impor
             .instruction_length = 7,
             .code_remaining = 80,
         };
+        if (pattern[2]) {
+            try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot }));
+            @memcpy(bytes[ref.file_offset..][0..x86_constants.LEA_RDX_RIP_PREFIX.len], x86_constants.LEA_RDX_RIP_PREFIX);
+        }
         try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot }));
         try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot + 8 }));
         const index = intersections.Index{};
