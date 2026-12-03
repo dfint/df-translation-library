@@ -6,6 +6,7 @@ const load_csv_dictionary = @import("load_csv_dictionary.zig");
 
 const elf = @import("executable/elf.zig");
 const pe = @import("executable/pe.zig");
+const pe_inline = @import("executable/pe_inline_copy.zig");
 const relocation = @import("executable/relocation_patch.zig");
 pub const assessPeReference = relocation.assessPeReference;
 const checked_append = @import("executable/elf_checked_append.zig");
@@ -127,14 +128,16 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
     if (is_elf and allow_relocation) try checked_append.plan(allocator, executable, section, &dictionary, &plan);
     const suffix_count = try planEdits(allocator, executable, section, &entries, &dictionary, relocation_plan, timings);
     if (is_elf and allow_relocation) try planInlineCopies(allocator, executable, section, &dictionary, &plan);
+    if (plan.pe_layout != null) try planPeInlineCopies(allocator, executable, &dictionary, &plan);
     const expanded = try plan.apply(executable);
     const destination = expanded orelse executable;
 
     var stats = applyTranslations(destination, destination[section.offset..][0..section.size], &entries);
     stats.out_of_line_copies = plan.stub_count;
-    stats.inline_copies = plan.inline_copies.items.len - plan.stub_count;
-    stats.patched += suffix_count + plan.inline_copies.items.len;
-    stats.relocated += suffix_count + plan.inline_copies.items.len;
+    const copied = plan.inline_copies.items.len + plan.pe_inline_copies.items.len;
+    stats.inline_copies = copied - plan.stub_count;
+    stats.patched += suffix_count + copied;
+    stats.relocated += suffix_count + copied;
     return .{ .stats = stats, .expanded_image = expanded };
 }
 
@@ -146,6 +149,17 @@ fn planInlineCopies(allocator: std.mem.Allocator, executable: []const u8, sectio
         const original = candidate.original[0..candidate.original_len];
         const translation = (try dictionary.get(.{ .original_string = original })) orelse continue;
         _ = try plan.recordInlineCopy(candidate, translation);
+    }
+}
+
+/// Looks up translations for verified PE inline string objects.
+fn planPeInlineCopies(allocator: std.mem.Allocator, executable: []const u8, dictionary: *const Dictionary, plan: *relocation.Plan) !void {
+    const candidates = try pe_inline.find(allocator, executable);
+    defer allocator.free(candidates);
+    for (candidates) |candidate| {
+        const original = candidate.original[0..candidate.original_len];
+        const translation = (try dictionary.get(.{ .original_string = original })) orelse continue;
+        _ = try plan.recordPeInlineCopy(candidate, translation);
     }
 }
 

@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""Survey x86-64 ELF strings assembled by scalar immediate stores."""
+"""Survey x86-64 ELF and PE strings assembled by scalar or vector stores."""
 
 import argparse
 import collections
+import csv
 import json
 import re
 import subprocess
+from pathlib import Path
 
 
 INSTRUCTION = re.compile(r"^\s*([0-9a-f]+):\s+(?:[0-9a-f]{2} )+\s*([a-z][a-z0-9]*)\s*(.*)$")
-MEMORY = re.compile(r"(BYTE|WORD|DWORD|QWORD) PTR \[([a-z0-9]+)(?:([+-])(0x[0-9a-f]+))?\]")
+MEMORY = re.compile(r"(BYTE|WORD|DWORD|QWORD|XMMWORD) PTR \[([a-z0-9]+)(?:([+-])(0x[0-9a-f]+))?\]")
 INTEGER = re.compile(r"-?(?:0x[0-9a-f]+|[0-9]+)$")
-WIDTHS = {"BYTE": 1, "WORD": 2, "DWORD": 4, "QWORD": 8}
+WIDTHS = {"BYTE": 1, "WORD": 2, "DWORD": 4, "QWORD": 8, "XMMWORD": 16}
+RIP_ADDRESS = re.compile(r"#\s*(?:0x)?([0-9a-f]+)\b")
+SECTION = re.compile(r"^\s*\d+\s+(\S+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+[0-9a-f]+\s+([0-9a-f]+)", re.M)
+MOVES = {"mov", "movabs", "movups", "movaps", "movdqu", "movdqa", "movd", "movq"}
 REGISTERS = {}
 for family in (
     ("rax", "eax", "ax", "al"), ("rbx", "ebx", "bx", "bl"),
@@ -26,7 +31,28 @@ for number in range(8, 16):
         REGISTERS[f"r{number}{suffix}"] = f"r{number}", width
 
 
-def survey(disassembly, minimum, include_unterminated):
+def read_scanned_data(path):
+    """Maps read-only section addresses to their backing bytes."""
+    image = path.read_bytes()
+    headers = subprocess.check_output(["objdump", "-h", "--", path], text=True)
+    sections = [
+        (int(address, 16), int(offset, 16), int(size, 16))
+        for name, size, address, offset in SECTION.findall(headers)
+        if name in {".rodata", ".rdata"}
+    ]
+
+    def read(address, width):
+        for base, offset, size in sections:
+            relative = address - base
+            if 0 <= relative <= size - width and offset + relative + width <= len(image):
+                start = offset + relative
+                return image[start:start + width]
+        return None
+
+    return read
+
+
+def survey(disassembly, minimum, include_unterminated, dictionary, read_data, include_terminator_store):
     """Track constant bytes within straight-line instruction runs."""
     registers = {}
     buffers = {}
@@ -34,6 +60,9 @@ def survey(disassembly, minimum, include_unterminated):
     forms = collections.Counter()
     examples = collections.defaultdict(list)
     observed = set()
+    dictionary_matches = []
+    next_call = None
+    moves = MOVES if read_data is not None else {"mov", "movabs"}
 
     def collect(base):
         """Record printable runs assembled by at least two writes."""
@@ -52,6 +81,8 @@ def survey(disassembly, minimum, include_unterminated):
                 continue
             payload = [cells[offset] for offset in range(start, end)]
             stores = list(dict.fromkeys(cell[1] for cell in payload))
+            if include_terminator_store and terminated and cells[end][1] not in stores:
+                stores.append(cells[end][1])
             if len(stores) < 2:
                 continue
             text = bytes(cell[0] for cell in payload).decode("ascii")
@@ -64,13 +95,24 @@ def survey(disassembly, minimum, include_unterminated):
             if any(offset in overwritten for offset in range(start, end)):
                 form += " / overlapping stores"
             forms[form] += 1
+            record = {
+                "text": text,
+                "base": base,
+                "displacement": start,
+                "stores": [hex(address) for address, _, _, _ in stores],
+                "sources": [hex(origin) for _, _, _, origin in stores],
+                "immediates": [hex(origin) for _, kind, _, origin in stores if kind != "data"],
+                "terminated": terminated,
+                "next_call": next_call,
+            }
             if len(examples[form]) < 4:
-                examples[form].append({
-                    "text": text,
-                    "base": base,
-                    "displacement": start,
-                    "stores": [hex(address) for address, _, _, _ in stores],
-                    "immediates": [hex(origin) for _, _, _, origin in stores],
+                examples[form].append(record)
+            if text in dictionary:
+                dictionary_matches.append({
+                    **record,
+                    "form": form,
+                    "translation_bytes": len(dictionary[text]),
+                    "original_bytes": len(text),
                 })
 
     def flush():
@@ -93,10 +135,12 @@ def survey(disassembly, minimum, include_unterminated):
         if mnemonic.startswith(("j", "call", "ret", "loop", "iret", "sys", "cmov")) or mnemonic in {
             "int", "int3", "ud2", "push", "pop", "leave", "enter",
         }:
+            next_call = destination if mnemonic.startswith("call") else None
             flush()
+            next_call = None
             continue
         # Restrict tracked effects to instructions with a modeled destination.
-        if mnemonic not in {"mov", "movabs", "lea", "xor", "nop", "endbr64"}:
+        if mnemonic not in moves | {"lea", "xor", "nop", "endbr64"}:
             flush()
             continue
         memory = MEMORY.fullmatch(destination)
@@ -105,11 +149,11 @@ def survey(disassembly, minimum, include_unterminated):
             width = WIDTHS[width]
             displacement = int(displacement or "0", 16) * (-1 if sign == "-" else 1)
             cells = buffers.setdefault(base, {})
-            source_register = REGISTERS.get(source)
+            source_register = (source, 16) if source.startswith("xmm") else REGISTERS.get(source)
             constant = registers.get(source_register[0]) if source_register else None
-            if mnemonic in {"mov", "movabs"} and INTEGER.fullmatch(source):
+            if mnemonic in MOVES and INTEGER.fullmatch(source):
                 value, origin, immediate = int(source, 0), "imm", address
-            elif mnemonic in {"mov", "movabs"} and constant and width <= min(constant[1], source_register[1]):
+            elif mnemonic in MOVES and constant and width <= min(constant[1], source_register[1]):
                 value, _, origin, immediate = constant
             else:
                 for offset in range(displacement, displacement + width):
@@ -126,11 +170,21 @@ def survey(disassembly, minimum, include_unterminated):
         if "[" in destination and mnemonic != "nop":
             flush()
             continue
+        if read_data is not None and destination.startswith("xmm"):
+            width = {"movd": 4, "movq": 8}.get(mnemonic, 16)
+            address_match = RIP_ADDRESS.search(line) if "[rip" in source else None
+            origin = int(address_match[1], 16) if address_match else None
+            data = read_data(origin, width) if origin is not None else None
+            if data is None:
+                registers.pop(destination, None)
+            else:
+                registers[destination] = int.from_bytes(data, "little"), width, "data", origin
+            continue
         if destination in REGISTERS:
             register, width = REGISTERS[destination]
             if register in buffers:
                 collect(register)
-            if mnemonic in {"mov", "movabs"} and INTEGER.fullmatch(source):
+            if mnemonic in MOVES and INTEGER.fullmatch(source):
                 registers[register] = int(source, 0), 8 if width == 4 else width, "reg", address
             elif mnemonic == "xor" and destination == source:
                 registers[register] = 0, 8 if width == 4 else width, "zero", address
@@ -139,33 +193,45 @@ def survey(disassembly, minimum, include_unterminated):
         elif destination in {"ah", "bh", "ch", "dh"}:
             flush()
     flush()
-    return [
-        {"form": form, "count": count, "examples": examples[form]}
-        for form, count in forms.most_common()
-    ]
+    return ([{"form": form, "count": count, "examples": examples[form]}
+             for form, count in forms.most_common()], dictionary_matches)
 
 
 def main():
-    """Disassemble an ELF file and print candidate forms as JSON."""
+    """Disassemble an executable and print candidate forms as JSON."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("elf", help="Path to the x86-64 ELF executable")
+    parser.add_argument("executable", type=Path, help="Path to the x86-64 ELF or PE executable")
     parser.add_argument("--min-length", type=int, default=4)
     parser.add_argument("--include-unterminated", action="store_true")
+    parser.add_argument("--dictionary", type=Path)
+    parser.add_argument("--include-data-loads", action="store_true")
+    parser.add_argument("--include-terminator-store", action="store_true")
     args = parser.parse_args()
     if args.min_length < 1:
         parser.error("--min-length must be positive")
-    header = subprocess.check_output(["objdump", "-f", "--", args.elf], text=True)
-    if "file format elf64-x86-64" not in header:
-        parser.error("expected an x86-64 ELF file")
+    header = subprocess.check_output(["objdump", "-f", "--", args.executable], text=True)
+    if not any(f"file format {name}" in header for name in ("elf64-x86-64", "pei-x86-64")):
+        parser.error("expected an x86-64 ELF or PE file")
+    dictionary = {}
+    if args.dictionary:
+        with args.dictionary.open(encoding="latin1", newline="") as stream:
+            dictionary = {row[0]: row[1] for row in csv.reader(stream) if len(row) == 2}
+    read_data = read_scanned_data(args.executable) if args.include_data_loads else None
     with subprocess.Popen(
-        ["objdump", "-d", "-w", "-Mintel", "--", args.elf],
+        ["objdump", "-d", "-w", "-Mintel", "--", args.executable],
         stdout=subprocess.PIPE,
         text=True,
     ) as objdump:
-        forms = survey(objdump.stdout, args.min_length, args.include_unterminated)
+        forms, matches = survey(objdump.stdout, args.min_length, args.include_unterminated,
+                                dictionary, read_data, args.include_terminator_store)
         if objdump.wait():
             parser.error("objdump failed")
-    print(json.dumps({"count": sum(item["count"] for item in forms), "forms": forms}, indent=2))
+    print(json.dumps({
+        "count": sum(item["count"] for item in forms), "forms": forms,
+        "dictionary_match_sites": len(matches),
+        "dictionary_match_strings": len({item["text"] for item in matches}),
+        "dictionary_matches": matches,
+    }, indent=2))
 
 
 if __name__ == "__main__":

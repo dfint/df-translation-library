@@ -465,3 +465,40 @@ test "pe: stream consumer must pass the measured length to its write" {
         body[C_STRING_STREAM_WRITE_OFFSET + 8] ^= 1;
     }
 }
+
+/// Finds a named file-backed executable PE section.
+pub fn namedCodeSection(bytes: []const u8, name: []const u8) !?format.Section {
+    const image = try readImage(bytes);
+    const stride = @sizeOf(coff.SectionHeader);
+    for (0..image.sections.len / stride) |index| {
+        const entry = try format.read(coff.SectionHeader, image.sections, index * stride);
+        if (!entry.flags.MEM_EXECUTE or !std.mem.eql(u8, std.mem.sliceTo(&entry.name, 0), name)) continue;
+        const size = @min(entry.virtual_size, entry.size_of_raw_data);
+        _ = try format.region(bytes, entry.pointer_to_raw_data, size);
+        return .{ .offset = entry.pointer_to_raw_data, .address = entry.virtual_address, .size = size };
+    }
+    return null;
+}
+
+/// Marks replacements whose interiors are reached by a direct PE branch.
+pub fn markInlineBranchEntries(bytes: []const u8, comptime Candidate: type, candidates: []Candidate) !void {
+    const image = try readImage(bytes);
+    const stride = @sizeOf(coff.SectionHeader);
+    for (0..image.sections.len / stride) |index| {
+        const entry = try format.read(coff.SectionHeader, image.sections, index * stride);
+        if (!entry.flags.MEM_EXECUTE) continue;
+        const code = try format.region(bytes, entry.pointer_to_raw_data, @min(entry.virtual_size, entry.size_of_raw_data));
+        var offset: usize = 0;
+        while (offset < code.len) {
+            const instruction = decoder.decode(code[offset..], @as(u64, entry.virtual_address) + offset) catch {
+                offset += 1;
+                continue;
+            };
+            offset += instruction.length;
+            const target = instruction.branch_target orelse continue;
+            for (candidates) |*candidate| {
+                if (target > candidate.address and target - candidate.address < candidate.span) candidate.blocked = true;
+            }
+        }
+    }
+}

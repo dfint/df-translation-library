@@ -6,6 +6,7 @@ const elf = @import("elf.zig");
 const inline_copy = @import("elf_inline_copy.zig");
 const elf_consumer = @import("elf_relocation_patch.zig");
 const pe = @import("pe.zig");
+const pe_inline = @import("pe_inline_copy.zig");
 const padding = @import("padding_patch.zig");
 const intersections = @import("trace_intersections.zig");
 
@@ -27,12 +28,19 @@ const InlineCopy = struct {
     stub_offset: ?usize,
 };
 
+const PeInlineCopy = struct {
+    candidate: pe_inline.Candidate,
+    payload_offset: usize,
+    length: u32,
+};
+
 pub const Plan = struct {
     allocator: std.mem.Allocator,
     payload: std.ArrayList(u8) = .empty,
     pe_layout: ?pe.TranslationLayout = null,
     replacements: std.ArrayList(Replacement) = .empty,
     inline_copies: std.ArrayList(InlineCopy) = .empty,
+    pe_inline_copies: std.ArrayList(PeInlineCopy) = .empty,
     inline_code_size: usize = 0,
     stub_count: usize = 0,
     checked_appends: std.AutoHashMapUnmanaged(u64, usize) = .empty,
@@ -43,6 +51,7 @@ pub const Plan = struct {
         self.replacements.deinit(self.allocator);
         self.payload.deinit(self.allocator);
         self.inline_copies.deinit(self.allocator);
+        self.pe_inline_copies.deinit(self.allocator);
         self.checked_appends.deinit(self.allocator);
     }
 
@@ -108,6 +117,25 @@ pub const Plan = struct {
         return true;
     }
 
+    /// Records a PE copy whose translation fits in the original inline object.
+    pub fn recordPeInlineCopy(self: *Plan, candidate: pe_inline.Candidate, translation: []const u8) !bool {
+        const layout = self.pe_layout orelse return false;
+        if (candidate.blocked or translation.len == 0 or translation.len >= pe_inline.PAYLOAD_SIZE or
+            std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        const offset = self.payload.items.len;
+        if (decoder.ripLeaDisplacement(candidate.address, @as(u64, layout.address) + offset) == null) return false;
+        try self.payload.ensureUnusedCapacity(self.allocator, pe_inline.PAYLOAD_SIZE);
+        try self.pe_inline_copies.ensureUnusedCapacity(self.allocator, 1);
+        self.payload.appendSliceAssumeCapacity(translation);
+        self.payload.appendNTimesAssumeCapacity(0, pe_inline.PAYLOAD_SIZE - translation.len);
+        self.pe_inline_copies.appendAssumeCapacity(.{
+            .candidate = candidate,
+            .payload_offset = offset,
+            .length = @intCast(translation.len),
+        });
+        return true;
+    }
+
     /// Creates the format-specific section and applies the confirmed edits.
     pub fn apply(self: Plan, bytes: []const u8) !?[]u8 {
         if (self.payload.items.len == 0) return null;
@@ -147,6 +175,10 @@ pub const Plan = struct {
             } else {
                 try inline_copy.write(image.bytes, copy.candidate, address, copy.width);
             }
+        }
+        for (self.pe_inline_copies.items) |copy| {
+            const address = try std.math.add(u64, image.address, copy.payload_offset);
+            try pe_inline.write(image.bytes, copy.candidate, address, copy.length);
         }
         return image.bytes;
     }
