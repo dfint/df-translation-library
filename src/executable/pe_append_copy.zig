@@ -6,17 +6,17 @@ const pe = @import("pe.zig");
 const format = @import("format.zig");
 const Dictionary = @import("../Dictionary.zig");
 
-const BASE = "\x49\x8d\x9e";
-const BASE_SIZE = BASE.len + @sizeOf(i32);
-const RANDOM = "\x40\x53\x48\x83\xec\x10\x48\x0f\xbf\x05";
+const BUFFER_BASE_LEA_PREFIX = "\x49\x8d\x9e";
+const BUFFER_BASE_LEA_SIZE = BUFFER_BASE_LEA_PREFIX.len + @sizeOf(i32);
+const RANDOM_FUNCTION_PREFIX = "\x40\x53\x48\x83\xec\x10\x48\x0f\xbf\x05";
 const CHOICE =
     "\x8b\xc8\xb8\x03\x00\x00\x00\xf7\xe1\x8b\xc1\x2b\xc2\xd1\xe8\x03\xc2\xc1\xe8\x1e" ++
     "\x69\xc0\x01\x00\x00\x80\x03\xc8\xb8\xff\xff\xff\x4f\xf7\xe1\xc1\xea\x1b\x85\xd2";
 const ARMS = 5;
 const MAX_SPAN = 512;
 const CALL_SIZE = 5;
-const MAX_BYTES = 14;
-const MAX_CODE = 32;
+const FRAGMENT_BUFFER_SIZE = 14;
+const MAX_FRAGMENT_CODE_SIZE = 32;
 const JUMP_SIZE = 5;
 
 const Register = enum(u8) { rax = 0, rcx = 1, rbx = 3 };
@@ -32,7 +32,7 @@ const Fragment = struct {
     offset: usize,
     span: usize,
     register: Register,
-    text: [MAX_BYTES]u8,
+    text: [FRAGMENT_BUFFER_SIZE]u8,
     len: usize,
 };
 
@@ -63,7 +63,7 @@ pub const Edit = struct {
     address: u64,
     span: usize,
     code_size: usize,
-    code: [MAX_CODE]u8,
+    code: [MAX_FRAGMENT_CODE_SIZE]u8,
 
     /// Returns whether a direct jump to a separate code block is required.
     pub fn needsStub(self: Edit) bool {
@@ -79,8 +79,8 @@ pub fn plan(allocator: std.mem.Allocator, executable: []const u8, section: forma
     var families: std.ArrayList(Family) = .empty;
     defer families.deinit(allocator);
     var cursor: usize = 0;
-    while (std.mem.indexOfPos(u8, code, cursor, BASE)) |start| {
-        cursor = start + BASE.len;
+    while (std.mem.indexOfPos(u8, code, cursor, BUFFER_BASE_LEA_PREFIX)) |start| {
+        cursor = start + BUFFER_BASE_LEA_PREFIX.len;
         const body = code[start..][0..@min(MAX_SPAN, code.len - start)];
         const family = try matchFamily(executable, body, text.address + start, text.offset + start, data, section.address) orelse continue;
         try families.append(allocator, family);
@@ -130,12 +130,12 @@ fn fitsPath(old_prefix: usize, old_arm: usize, old_separator: usize, new_prefix:
 
 /// Verifies the prefix, selection edges and all paths through the common separator.
 fn matchFamily(executable: []const u8, code: []const u8, address: u64, file_offset: usize, data: []const u8, data_address: u64) !?Family {
-    if (code.len < BASE_SIZE) return null;
-    const prefix = recover(code, address, BASE_SIZE, .rbx, &.{ 8, 4, 2 }, data, data_address) orelse return null;
+    if (code.len < BUFFER_BASE_LEA_SIZE) return null;
+    const prefix = recover(code, address, BUFFER_BASE_LEA_SIZE, .rbx, &.{ 8, 4, 2 }, data, data_address) orelse return null;
     var cursor = prefix.offset + prefix.span;
     const random = callTarget(code, address, cursor) orelse return null;
     const implementation = (try pe.codeAt(executable, random)) orelse return null;
-    if (!std.mem.startsWith(u8, implementation, RANDOM)) return null;
+    if (!std.mem.startsWith(u8, implementation, RANDOM_FUNCTION_PREFIX)) return null;
     cursor += CALL_SIZE;
     if (!std.mem.startsWith(u8, code[cursor..], CHOICE)) return null;
     cursor += CHOICE.len;
@@ -284,9 +284,9 @@ fn storeSize(code: []const u8, register: Register, width: usize, displacement: u
 
 /// Encodes exact-width stores so even the final NUL stays within the path's write budget.
 fn encode(base_offset: usize, address: u64, fragment: Fragment, translation: []const u8) ?Edit {
-    if (translation.len == 0 or translation.len >= MAX_BYTES or fragment.span > MAX_CODE or
+    if (translation.len == 0 or translation.len >= FRAGMENT_BUFFER_SIZE or fragment.span > MAX_FRAGMENT_CODE_SIZE or
         std.mem.indexOfScalar(u8, translation, 0) != null) return null;
-    var bytes: [MAX_BYTES]u8 = @splat(0);
+    var bytes: [FRAGMENT_BUFFER_SIZE]u8 = @splat(0);
     @memcpy(bytes[0..translation.len], translation);
     var edit: Edit = .{
         .offset = base_offset + fragment.offset,

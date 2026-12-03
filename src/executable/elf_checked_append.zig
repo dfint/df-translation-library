@@ -9,7 +9,7 @@ const format = @import("format.zig");
 const Dictionary = @import("../Dictionary.zig");
 const Plan = @import("relocation_patch.zig").Plan;
 
-const BASE_LOAD = "\x48\x8d\xab";
+const BUFFER_BASE_LEA_PREFIX = "\x48\x8d\xab";
 const PREFIX_SIZE = 13;
 const INIT_SIZE = 33;
 const ARG_RBX: u16 = 1 << 3;
@@ -281,8 +281,8 @@ pub fn plan(allocator: std.mem.Allocator, executable: []const u8, strings: forma
     const random_slot = (try elf.findImportSlot(executable, "_Z10mt_trandomv")) orelse return;
     const code = executable[text.offset..][0..text.size];
     var cursor: usize = 0;
-    while (std.mem.indexOfPos(u8, code, cursor, BASE_LOAD)) |base| {
-        cursor = base + BASE_LOAD.len;
+    while (std.mem.indexOfPos(u8, code, cursor, BUFFER_BASE_LEA_PREFIX)) |base| {
+        cursor = base + BUFFER_BASE_LEA_PREFIX.len;
         if (code.len - base < 7) break;
         const recent = code[base + 7 ..][0..@min(code.len - base - 7, 32)];
         const offset = base + 7 + (std.mem.indexOf(u8, recent, "\x48\xb8") orelse continue);

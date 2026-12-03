@@ -10,10 +10,10 @@ const Dictionary = @import("../Dictionary.zig");
 const format = @import("format.zig");
 const intersections = @import("trace_intersections.zig");
 
-const SLOW_PREFIX = "\x41\xb8";
-const SLOW_ARGS = "\x31\xd2\x48\x89\xde\x48\x89\xef";
-const LEA = "\x48\x8d\x0d";
-const SLOW_SIZE = SLOW_PREFIX.len + 4 + SLOW_ARGS.len;
+const MOV_R8D_IMM32_PREFIX = "\x41\xb8";
+const MUTATE_ARGUMENT_SETUP = "\x31\xd2\x48\x89\xde\x48\x89\xef";
+const LEA_RCX_RIP_PREFIX = "\x48\x8d\x0d";
+const SLOW_SIZE = MOV_R8D_IMM32_PREFIX.len + 4 + MUTATE_ARGUMENT_SETUP.len;
 const CALL_SIZE = 5;
 const JUMP_SIZE = 5;
 const CHECK_HEAD = "\x48\x8b\x45\x00\x48\x8d\x55\x10\x4c\x8d\x63";
@@ -41,7 +41,7 @@ pub const Candidate = struct {
 
     /// Rejects entries that would skip the length calculation or enter a replaced path.
     pub fn blocksBranch(self: Candidate, source: u64, target: u64) bool {
-        const sso_entry = self.sso_exit - SSO_CAPACITY.len;
+        const sso_entry = self.sso_exit - LOAD_SSO_CAPACITY.len;
         if (target >= sso_entry and target <= self.sso_exit)
             return target != sso_entry or source != self.guard + CHECK_HEAD.len + 1 + 3;
         if (target > self.guard and target < self.rejoin + FINALIZE.len + 2)
@@ -63,9 +63,9 @@ pub fn find(allocator: std.mem.Allocator, executable: []const u8, strings: forma
     const slow = ref.source - SLOW_SIZE;
     const code = (try elf.codeAt(executable, slow)) orelse return null;
     if (code.ptr != executable[ref.file_offset - SLOW_SIZE ..].ptr or code.len < SLOW_SIZE + decoder.RIP_LEA_SIZE + CALL_SIZE + 2 or
-        !std.mem.startsWith(u8, code, SLOW_PREFIX) or
-        std.mem.readInt(u32, code[SLOW_PREFIX.len..][0..4], .little) != original.len or
-        !std.mem.startsWith(u8, code[SLOW_PREFIX.len + 4 ..], SLOW_ARGS ++ LEA)) return null;
+        !std.mem.startsWith(u8, code, MOV_R8D_IMM32_PREFIX) or
+        std.mem.readInt(u32, code[MOV_R8D_IMM32_PREFIX.len..][0..4], .little) != original.len or
+        !std.mem.startsWith(u8, code[MOV_R8D_IMM32_PREFIX.len + 4 ..], MUTATE_ARGUMENT_SETUP ++ LEA_RCX_RIP_PREFIX)) return null;
 
     const call_offset = SLOW_SIZE + decoder.RIP_LEA_SIZE;
     const call = decoder.decode(code[call_offset..], slow + call_offset) catch return null;
@@ -118,7 +118,7 @@ pub fn find(allocator: std.mem.Allocator, executable: []const u8, strings: forma
 }
 
 const Guard = struct { copy_offset: usize, sso_exit: u64 };
-const SSO_CAPACITY = "\xba\x0f\x00\x00\x00";
+const LOAD_SSO_CAPACITY = "\xba\x0f\x00\x00\x00";
 
 /// Verifies the heap/SSO capacity join and the branch to the matching slow block.
 fn matchGuard(executable: []const u8, code: []const u8, address: u64, slow: u64, length: usize) !?Guard {
@@ -129,9 +129,9 @@ fn matchGuard(executable: []const u8, code: []const u8, address: u64, slow: u64,
     const sso_jump = decoder.decode(code[sso_check + 3 ..], address + sso_check + 3) catch return null;
     const sso = sso_jump.branch_target orelse return null;
     const sso_code = (try elf.codeAt(executable, sso)) orelse return null;
-    if (!std.mem.startsWith(u8, sso_code, SSO_CAPACITY)) return null;
-    const sso_exit = sso + SSO_CAPACITY.len;
-    const sso_back = decoder.decode(sso_code[SSO_CAPACITY.len..], sso_exit) catch return null;
+    if (!std.mem.startsWith(u8, sso_code, LOAD_SSO_CAPACITY)) return null;
+    const sso_exit = sso + LOAD_SSO_CAPACITY.len;
+    const sso_back = decoder.decode(sso_code[LOAD_SSO_CAPACITY.len..], sso_exit) catch return null;
     if (sso_back.flow != .jump or sso_back.branch_target != address + CMP_OFFSET) return null;
 
     const branch = code[BRANCH_OFFSET..];
@@ -172,7 +172,7 @@ pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32, s
     @memset(copy[JUMP_SIZE..], 0x90);
     executable[offset + CHECK_HEAD.len] = @intCast(length);
     executable[rejoin_offset + FINALIZE.len] = @intCast(length);
-    const operand = candidate.ref.file_offset - SLOW_SIZE + SLOW_PREFIX.len;
+    const operand = candidate.ref.file_offset - SLOW_SIZE + MOV_R8D_IMM32_PREFIX.len;
     std.mem.writeInt(u32, executable[operand..][0..4], length, .little);
     const ref = candidate.ref;
     try decoder.redirectRipLea(executable, executable[ref.file_offset..][0..ref.code_remaining], ref.source, ref.file_offset, ref.target, target);
@@ -197,7 +197,7 @@ test "elf_branch_mutation: checks incoming edges to both copy paths" {
     try std.testing.expect(candidate.blocksBranch(0x3000, candidate.slow));
     try std.testing.expect(candidate.blocksBranch(0x3000, candidate.rejoin));
     try std.testing.expect(candidate.blocksBranch(0x3000, candidate.fast_copy));
-    try std.testing.expect(candidate.blocksBranch(0x3000, candidate.sso_exit - SSO_CAPACITY.len));
+    try std.testing.expect(candidate.blocksBranch(0x3000, candidate.sso_exit - LOAD_SSO_CAPACITY.len));
 }
 
 test "elf_branch_mutation: fast copy rejects modifications outside the destination" {

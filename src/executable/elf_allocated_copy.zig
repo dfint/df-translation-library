@@ -12,17 +12,17 @@ const MAX_BODY_SIZE = 192;
 const ALLOCATION = "\x48\x89\x1c\x24\xe8";
 const CALL_SIZE = 5;
 const LOAD_OFFSET = 14;
-const LOAD_SIZE = 8;
-const LOAD = "\x66\x0f\x6f\x05";
+const SIMD_LOAD_INSTRUCTION_SIZE = 8;
+const MOVDQA_XMM0_RIP_PREFIX = "\x66\x0f\x6f\x05";
 const RESULT_STORE = "\x0f\x11\x00";
-const OBJECT_POINTER = "\x48\x89\x04\x24";
-const OBJECT_CAPACITY = "\x48\xc7\x44\x24\x10";
-const OBJECT_LENGTH = "\x48\xc7\x44\x24\x08";
+const STORE_OBJECT_POINTER = "\x48\x89\x04\x24";
+const STORE_OBJECT_CAPACITY_PREFIX = "\x48\xc7\x44\x24\x10";
+const STORE_OBJECT_LENGTH_PREFIX = "\x48\xc7\x44\x24\x08";
 const FIELD_SIZE = 4;
 const JUMP_SIZE = 5;
-const STUB_LOAD = "\xf3\x0f\x6f\x05";
-const STUB_STORE = "\x0f\x11\x80";
-const CHUNK_CODE_SIZE = STUB_LOAD.len + FIELD_SIZE + STUB_STORE.len + FIELD_SIZE;
+const STUB_LOAD_PREFIX = "\xf3\x0f\x6f\x05";
+const STUB_STORE_PREFIX = "\x0f\x11\x80";
+const CHUNK_CODE_SIZE = STUB_LOAD_PREFIX.len + FIELD_SIZE + STUB_STORE_PREFIX.len + FIELD_SIZE;
 const RAX_SLOT = 1;
 const RAX_BIT = 1 << (RAX_SLOT - 1);
 const RSP_BIT = 1 << 4;
@@ -44,7 +44,7 @@ pub const Candidate = struct {
 
 /// Returns the size of a stub that copies the translation including its NUL.
 pub fn stubSize(length: usize) usize {
-    return copyStubSize(length) + OBJECT_CAPACITY.len + FIELD_SIZE;
+    return copyStubSize(length) + STORE_OBJECT_CAPACITY_PREFIX.len + FIELD_SIZE;
 }
 
 /// Returns the size of a bounded copy and its return jump.
@@ -61,12 +61,12 @@ const Assembly = struct {
 
 /// Verifies the initial vector store and final heap string fields.
 fn matchBody(code: []const u8, address: u64, original_length: u32) ?Assembly {
-    var cursor: usize = LOAD_OFFSET + LOAD_SIZE;
+    var cursor: usize = LOAD_OFFSET + SIMD_LOAD_INSTRUCTION_SIZE;
     var stores_head = false;
     var original_vector_live = true;
     while (cursor < code.len) {
         const tail = code[cursor..];
-        if (std.mem.startsWith(u8, tail, OBJECT_POINTER)) {
+        if (std.mem.startsWith(u8, tail, STORE_OBJECT_POINTER)) {
             if (stores_head) return matchObject(tail, address + cursor, cursor, original_length);
             return null;
         }
@@ -105,19 +105,19 @@ fn safeInstruction(instruction: decoder.Instruction, code: []const u8, original_
 
 /// Checks the stored pointer, capacity, length, and following direct call.
 fn matchObject(code: []const u8, address: u64, start: usize, original_length: u32) ?Assembly {
-    const capacity = OBJECT_POINTER.len;
-    const length = capacity + OBJECT_CAPACITY.len + FIELD_SIZE;
-    const call = length + OBJECT_LENGTH.len + FIELD_SIZE;
+    const capacity = STORE_OBJECT_POINTER.len;
+    const length = capacity + STORE_OBJECT_CAPACITY_PREFIX.len + FIELD_SIZE;
+    const call = length + STORE_OBJECT_LENGTH_PREFIX.len + FIELD_SIZE;
     if (code.len < call + CALL_SIZE or
-        !std.mem.startsWith(u8, code[capacity..], OBJECT_CAPACITY) or
-        !std.mem.startsWith(u8, code[length..], OBJECT_LENGTH) or
+        !std.mem.startsWith(u8, code[capacity..], STORE_OBJECT_CAPACITY_PREFIX) or
+        !std.mem.startsWith(u8, code[length..], STORE_OBJECT_LENGTH_PREFIX) or
         code[call] != 0xe8) return null;
-    if (std.mem.readInt(u32, code[capacity + OBJECT_CAPACITY.len ..][0..FIELD_SIZE], .little) != original_length or
-        std.mem.readInt(u32, code[length + OBJECT_LENGTH.len ..][0..FIELD_SIZE], .little) != original_length) return null;
+    if (std.mem.readInt(u32, code[capacity + STORE_OBJECT_CAPACITY_PREFIX.len ..][0..FIELD_SIZE], .little) != original_length or
+        std.mem.readInt(u32, code[length + STORE_OBJECT_LENGTH_PREFIX.len ..][0..FIELD_SIZE], .little) != original_length) return null;
     const consumer = decoder.decode(code[call..], address + call) catch return null;
     return .{
         .end = start,
-        .length_offset = start + length + OBJECT_LENGTH.len,
+        .length_offset = start + length + STORE_OBJECT_LENGTH_PREFIX.len,
         .consumer = consumer.branch_target orelse return null,
     };
 }
@@ -143,8 +143,8 @@ pub fn find(allocator: std.mem.Allocator, executable: []const u8, strings: forma
         const start = anchor - CALL_SIZE;
         const body = code[start..][0..@min(MAX_BODY_SIZE, code.len - start)];
         const address = code_section.address + start;
-        if (body.len < LOAD_OFFSET + LOAD_SIZE or body[0] != 0xbf or
-            !std.mem.startsWith(u8, body[LOAD_OFFSET..], LOAD)) continue;
+        if (body.len < LOAD_OFFSET + SIMD_LOAD_INSTRUCTION_SIZE or body[0] != 0xbf or
+            !std.mem.startsWith(u8, body[LOAD_OFFSET..], MOVDQA_XMM0_RIP_PREFIX)) continue;
         const capacity = std.mem.readInt(u32, body[1..][0..FIELD_SIZE], .little);
         if (capacity <= PAYLOAD_SIZE or capacity > MAX_BODY_SIZE) continue;
         const original_length = capacity - 1;
@@ -185,24 +185,24 @@ fn isConsumer(executable: []const u8, target: u64, slots: []const ?u64) !bool {
 
 /// Redirects the first load to a NUL-padded replacement and updates only string length.
 pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32) !void {
-    const displacement = std.math.cast(i32, @as(i128, target) - candidate.address - LOAD_OFFSET - LOAD_SIZE) orelse
+    const displacement = std.math.cast(i32, @as(i128, target) - candidate.address - LOAD_OFFSET - SIMD_LOAD_INSTRUCTION_SIZE) orelse
         return error.InvalidStringReference;
-    const load = executable[candidate.load_file_offset..][0..LOAD_SIZE];
-    if (!std.mem.startsWith(u8, load, LOAD)) return error.InvalidStringReference;
+    const load = executable[candidate.load_file_offset..][0..SIMD_LOAD_INSTRUCTION_SIZE];
+    if (!std.mem.startsWith(u8, load, MOVDQA_XMM0_RIP_PREFIX)) return error.InvalidStringReference;
     // MOVDQU has the same length and operands as MOVDQA and supports unaligned payloads.
     load[0] = 0xf3;
-    std.mem.writeInt(i32, load[LOAD.len..][0..FIELD_SIZE], displacement, .little);
+    std.mem.writeInt(i32, load[MOVDQA_XMM0_RIP_PREFIX.len..][0..FIELD_SIZE], displacement, .little);
     std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..FIELD_SIZE], length, .little);
 }
 
 /// Copies a longer translation after the original stores and before setting the string length.
 pub fn writeStub(executable: []u8, candidate: Candidate, target: u64, length: u32, stub: format.Section) !void {
-    const capacity_size = OBJECT_CAPACITY.len + FIELD_SIZE;
-    const length_size = OBJECT_LENGTH.len + FIELD_SIZE;
-    const offset = candidate.length_file_offset - OBJECT_LENGTH.len - capacity_size;
+    const capacity_size = STORE_OBJECT_CAPACITY_PREFIX.len + FIELD_SIZE;
+    const length_size = STORE_OBJECT_LENGTH_PREFIX.len + FIELD_SIZE;
+    const offset = candidate.length_file_offset - STORE_OBJECT_LENGTH_PREFIX.len - capacity_size;
     const address = candidate.address + candidate.span - length_size - capacity_size;
     const capacity = executable[offset..][0..capacity_size];
-    if (!std.mem.startsWith(u8, capacity, OBJECT_CAPACITY)) return error.InvalidStringReference;
+    if (!std.mem.startsWith(u8, capacity, STORE_OBJECT_CAPACITY_PREFIX)) return error.InvalidStringReference;
 
     const code = executable[stub.offset..][0..stub.size];
     @memcpy(code[0..capacity_size], capacity);
@@ -221,15 +221,15 @@ pub fn writePayloadCopy(code: []u8, address: u64, target: u64, length: u32, cont
     while (copied < count) : (copied += PAYLOAD_SIZE) {
         // Overlap the last chunk so every store stays within the original buffer.
         const start = @min(copied, count - PAYLOAD_SIZE);
-        const load = code[cursor..][0 .. STUB_LOAD.len + FIELD_SIZE];
-        @memcpy(load[0..STUB_LOAD.len], STUB_LOAD);
+        const load = code[cursor..][0 .. STUB_LOAD_PREFIX.len + FIELD_SIZE];
+        @memcpy(load[0..STUB_LOAD_PREFIX.len], STUB_LOAD_PREFIX);
         const relative = std.math.cast(i32, @as(i128, target) + start - address - cursor - load.len) orelse
             return error.InvalidStringReference;
-        std.mem.writeInt(i32, load[STUB_LOAD.len..][0..FIELD_SIZE], relative, .little);
+        std.mem.writeInt(i32, load[STUB_LOAD_PREFIX.len..][0..FIELD_SIZE], relative, .little);
         cursor += load.len;
-        @memcpy(code[cursor..][0..STUB_STORE.len], STUB_STORE);
-        std.mem.writeInt(u32, code[cursor + STUB_STORE.len ..][0..FIELD_SIZE], @intCast(start), .little);
-        cursor += STUB_STORE.len + FIELD_SIZE;
+        @memcpy(code[cursor..][0..STUB_STORE_PREFIX.len], STUB_STORE_PREFIX);
+        std.mem.writeInt(u32, code[cursor + STUB_STORE_PREFIX.len ..][0..FIELD_SIZE], @intCast(start), .little);
+        cursor += STUB_STORE_PREFIX.len + FIELD_SIZE;
     }
     try writeJump(code[cursor..][0..JUMP_SIZE], address + cursor, continuation);
 }
@@ -243,10 +243,10 @@ pub fn writeJump(code: []u8, address: u64, target: u64) !void {
 }
 
 test "elf_allocated_copy: verifies object bookkeeping after the vector and tail stores" {
-    const prefix = "\xbf\x13\x00\x00\x00" ++ ALLOCATION ++ "\x00\x00\x00\x00" ++ LOAD ++ "\x00\x00\x00\x00";
+    const prefix = "\xbf\x13\x00\x00\x00" ++ ALLOCATION ++ "\x00\x00\x00\x00" ++ MOVDQA_XMM0_RIP_PREFIX ++ "\x00\x00\x00\x00";
     const tail_stores = "\x66\xc7\x40\x10d.\xc6\x40\x12\x00";
-    const fields = OBJECT_POINTER ++ OBJECT_CAPACITY ++ "\x12\x00\x00\x00" ++
-        OBJECT_LENGTH ++ "\x12\x00\x00\x00\xe8\x00\x00\x00\x00";
+    const fields = STORE_OBJECT_POINTER ++ STORE_OBJECT_CAPACITY_PREFIX ++ "\x12\x00\x00\x00" ++
+        STORE_OBJECT_LENGTH_PREFIX ++ "\x12\x00\x00\x00\xe8\x00\x00\x00\x00";
     const body = prefix ++ tail_stores ++ RESULT_STORE ++ fields;
     const shape = matchBody(body, 0, 18).?;
     try std.testing.expectEqual(prefix.len + tail_stores.len + RESULT_STORE.len, shape.end);
@@ -257,8 +257,8 @@ test "elf_allocated_copy: verifies object bookkeeping after the vector and tail 
 }
 
 test "elf_allocated_copy: changes vector source and size while retaining heap capacity" {
-    const original = LOAD ++ "\x00\x00\x00\x00" ++ OBJECT_CAPACITY ++ "\x12\x00\x00\x00" ++
-        OBJECT_LENGTH ++ "\x12\x00\x00\x00";
+    const original = MOVDQA_XMM0_RIP_PREFIX ++ "\x00\x00\x00\x00" ++ STORE_OBJECT_CAPACITY_PREFIX ++ "\x12\x00\x00\x00" ++
+        STORE_OBJECT_LENGTH_PREFIX ++ "\x12\x00\x00\x00";
     var bytes = original.*;
     const patch: Candidate = .{
         .block = 0x1000,
@@ -273,12 +273,12 @@ test "elf_allocated_copy: changes vector source and size while retaining heap ca
     const instruction = try decoder.decode(&bytes, patch.address + LOAD_OFFSET);
     try std.testing.expectEqual(@as(?u64, target), instruction.rip_relative_address);
     try std.testing.expectEqual(@as(u8, 0xf3), bytes[0]);
-    try std.testing.expectEqualSlices(u8, original[LOAD_SIZE .. bytes.len - FIELD_SIZE], bytes[LOAD_SIZE .. bytes.len - FIELD_SIZE]);
+    try std.testing.expectEqualSlices(u8, original[SIMD_LOAD_INSTRUCTION_SIZE .. bytes.len - FIELD_SIZE], bytes[SIMD_LOAD_INSTRUCTION_SIZE .. bytes.len - FIELD_SIZE]);
     try std.testing.expectEqual(@as(u32, 11), std.mem.readInt(u32, bytes[bytes.len - FIELD_SIZE ..][0..FIELD_SIZE], .little));
 }
 
 test "elf_allocated_copy: stub preserves capacity and bounds its final overlapping store" {
-    const original = OBJECT_CAPACITY ++ "\x12\x00\x00\x00" ++ OBJECT_LENGTH ++ "\x12\x00\x00\x00";
+    const original = STORE_OBJECT_CAPACITY_PREFIX ++ "\x12\x00\x00\x00" ++ STORE_OBJECT_LENGTH_PREFIX ++ "\x12\x00\x00\x00";
     const length = 17;
     const code_size = comptime stubSize(length);
     var bytes: [original.len + code_size]u8 = undefined;
@@ -299,7 +299,7 @@ test "elf_allocated_copy: stub preserves capacity and bounds its final overlappi
     try std.testing.expectEqual(@as(?u64, stub.address), entry.branch_target);
     try std.testing.expectEqual(@as(u32, length), std.mem.readInt(u32, bytes[candidate.length_file_offset..][0..FIELD_SIZE], .little));
     const code = bytes[stub.offset..];
-    const capacity_size = OBJECT_CAPACITY.len + FIELD_SIZE;
+    const capacity_size = STORE_OBJECT_CAPACITY_PREFIX.len + FIELD_SIZE;
     try std.testing.expectEqualSlices(u8, original[0..capacity_size], code[0..capacity_size]);
     for ([_]u64{ 0, 2 }, 0..) |displacement, index| {
         const cursor = capacity_size + index * CHUNK_CODE_SIZE;
