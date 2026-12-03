@@ -185,9 +185,12 @@ pub const Plan = struct {
                 return .{ .argument = operand.file_offset };
             }
         }
-        if (cstring_imports) |imports|
-            return if (try elf_consumer.usesNullTerminatorWithImports(executable, ref, imports)) .{} else null;
-        return elf_consumer.relocationLengths(executable, ref, index, owner, old_length, new_length, unique and owner == address, self.elf_relocation_imports);
+        if (cstring_imports) |imports| {
+            if (try elf_consumer.usesNullTerminatorWithImports(executable, ref, imports)) return .{};
+        } else if (try elf_consumer.relocationLengths(executable, ref, index, owner, old_length, new_length, unique and owner == address, self.elf_relocation_imports)) |lengths| {
+            return lengths;
+        }
+        return if (try elf_consumer.usesSettingsAssignment(executable, ref, self.elf_relocation_imports, self.elf_branches)) .{} else null;
     }
 
     /// Reserves a NUL-terminated translation for a verified switch arm.

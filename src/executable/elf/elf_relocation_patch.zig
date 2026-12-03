@@ -259,6 +259,74 @@ fn isHealthDescriptionConsumer(bytes: []const u8, address: u64, body: []const u8
         directTarget(copy_code, copy, copy_call + 5, .jump) == address + finish;
 }
 
+// GCC string assignment used for descriptions in the settings interface.
+const settings_assign_setup = "\x41\x56\x41\x55\x41\x54\x49\x89\xf4\x55\x53\x48\x89\xfb\x48\x89\xf7";
+const settings_capacity_setup = "\x48\x8b\x3b\x4c\x8b\x6b\x08\x48\x89\xc5\x48\x8d\x43\x10\x48\x39\xc7\x0f\x84";
+const settings_heap_capacity = "\x48\x8b\x43\x10\x48\x39\xc5\x0f\x87";
+const settings_copy_check = "\x4c\x39\xe7\x76\x31\x48\x85\xed\x74\x18\x48\x83\xfd\x01\x0f\x84";
+const settings_copy_arguments = "\x48\x89\xea\x4c\x89\xe6";
+const settings_finish = "\x48\x8b\x3b\x48\x89\x6b\x08\xc6\x04\x2f\x00\x5b\x5d\x41\x5c\x41\x5d\x41\x5e\xc3";
+const settings_grow_setup = "\x49\x89\xe8\x4c\x89\xe1\x4c\x89\xea\x31\xf6\x48\x89\xdf";
+const settings_grow_finish = "\x48\x8b\x3b";
+
+/// Recognizes the settings assignment on both the memcpy and allocation paths.
+fn isSettingsAssignment(bytes: []const u8, target: u64, imports: CStringImports) !bool {
+    const strlen_slot = imports.strlen orelse return false;
+    const memcpy_slot = imports.memcpy orelse return false;
+    const code = (try elf.codeAt(bytes, target)) orelse return false;
+    const strlen = settings_assign_setup.len;
+    const capacity_setup = strlen + 5;
+    const heap_capacity = capacity_setup + settings_capacity_setup.len + @sizeOf(i32);
+    const growth_branch = heap_capacity + settings_heap_capacity.len - 2;
+    const copy_check = heap_capacity + settings_heap_capacity.len + @sizeOf(i32);
+    const copy_arguments = copy_check + settings_copy_check.len + @sizeOf(i32);
+    const copy = copy_arguments + settings_copy_arguments.len;
+    const finish = copy + 5;
+    if (code.len < finish + settings_finish.len or
+        !std.mem.startsWith(u8, code, settings_assign_setup) or
+        !std.mem.startsWith(u8, code[capacity_setup..], settings_capacity_setup) or
+        !std.mem.startsWith(u8, code[heap_capacity..], settings_heap_capacity) or
+        !std.mem.startsWith(u8, code[copy_check..], settings_copy_check) or
+        !std.mem.startsWith(u8, code[copy_arguments..], settings_copy_arguments) or
+        !std.mem.startsWith(u8, code[finish..], settings_finish)) return false;
+    if (!try elf.isImportThunk(bytes, directTarget(code, target, strlen, .call) orelse return false, strlen_slot) or
+        !try elf.isImportThunk(bytes, directTarget(code, target, copy, .call) orelse return false, memcpy_slot)) return false;
+
+    const growth = directTarget(code, target, growth_branch, .conditional) orelse return false;
+    const grow_code = (try elf.codeAt(bytes, growth)) orelse return false;
+    const mutate_call = settings_grow_setup.len;
+    const grow_finish = mutate_call + 5;
+    if (grow_code.len < grow_finish + settings_grow_finish.len or
+        !std.mem.startsWith(u8, grow_code, settings_grow_setup) or
+        !std.mem.startsWith(u8, grow_code[grow_finish..], settings_grow_finish)) return false;
+    const mutate = directTarget(grow_code, growth, mutate_call, .call) orelse return false;
+    const mutate_code = (try elf.codeAt(bytes, mutate)) orelse return false;
+    return std.mem.startsWith(u8, mutate_code, padding.ELF_CONSUMER) and
+        directTarget(grow_code, growth, grow_finish + settings_grow_finish.len, .jump) == target + finish + settings_grow_finish.len;
+}
+
+/// Follows the longer straight-line setup for settings descriptions while preserving RSI.
+pub fn usesSettingsAssignment(bytes: []const u8, ref: padding.Reference, imports: CStringImports, branches: []const branch_index.DirectBranch) !bool {
+    if (imports.strlen == null or imports.memcpy == null) return false;
+    const code = bytes[ref.file_offset..][0..ref.code_remaining];
+    if (!std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) return false;
+
+    var offset: usize = decoder.RIP_LEA_SIZE;
+    for (0..40) |_| {
+        if (offset >= code.len) return false;
+        const address = ref.source + offset;
+        const step = decoder.decode(code[offset..], address) catch return false;
+        if (step.flow == .call) {
+            const target = step.branch_target orelse return false;
+            return !branch_index.hasInteriorEntry(branches, ref.source, address + step.length) and
+                try isSettingsAssignment(bytes, target, imports);
+        }
+        if (step.flow != .next or step.effects.registers_accessed & (@as(u16, 1) << 6) != 0) return false;
+        offset += step.length;
+    }
+    return false;
+}
+
 /// Checks for C-string consumers recognized directly by their implementation.
 pub fn usesNullTerminator(executable: []const u8, ref: padding.Reference) !bool {
     return usesNullTerminatorWithImports(executable, ref, .{});
@@ -560,4 +628,47 @@ test "elf_relocation_patch: health text requires the expected imports and copy p
     try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, imports));
     bytes[564 + sites[3] + 1] ^= 1;
     try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, imports));
+}
+
+test "elf_relocation_patch: settings assignment preserves RSI across the extended setup" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const rel32 = "\x00\x00\x00\x00";
+    const relative_call = "\xe8" ++ rel32;
+    const relative_jump = "\xe9" ++ rel32;
+    const thunk = "\xff\x25" ++ rel32;
+    const main = settings_assign_setup ++ relative_call ++ settings_capacity_setup ++ rel32 ++
+        settings_heap_capacity ++ rel32 ++ settings_copy_check ++ rel32 ++ settings_copy_arguments ++ relative_call ++ settings_finish;
+    const growth = settings_grow_setup ++ relative_call ++ settings_grow_finish ++ relative_jump;
+    const thunks = main.len + growth.len;
+    var body = (main ++ growth ++ thunk ++ thunk ++ padding.ELF_CONSUMER).*;
+    const growth_edge = settings_assign_setup.len + relative_call.len + settings_capacity_setup.len + @sizeOf(i32) + settings_heap_capacity.len;
+    const sites = [_]usize{
+        settings_assign_setup.len + 1,          growth_edge,           main.len - settings_finish.len - @sizeOf(i32),
+        main.len + settings_grow_setup.len + 1, thunks - @sizeOf(i32),
+    };
+    const targets = [_]usize{ thunks, main.len, thunks + thunk.len, thunks + 2 * thunk.len, main.len - settings_finish.len + settings_grow_finish.len };
+    for (sites, targets) |site, target| {
+        std.mem.writeInt(i32, body[site..][0..4], @as(i32, @intCast(target)) - @as(i32, @intCast(site + 4)), .little);
+    }
+
+    var bytes: [1024]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, &body, false, false);
+    const ref = padding.Reference{ .kind = .rip_relative, .source = 0x1000, .file_offset = 544, .target = 0x2000, .instruction_length = 7, .code_remaining = 44 };
+    @memcpy(bytes[720..][0..body.len], &body);
+    const Header = std.elf.Elf64.Ehdr;
+    const SectionHeader = std.elf.Elf64.Shdr;
+    const layout = @import("../common/executable_layout.zig");
+    const text_offset = @sizeOf(Header) + 3 * @sizeOf(SectionHeader);
+    var text = try layout.read(SectionHeader, &bytes, text_offset);
+    text.size = 720 - 544 + body.len;
+    layout.writeFixture(SectionHeader, &bytes, text_offset, text);
+    @memset(bytes[551..581], 0x90);
+    @memcpy(bytes[581..][0..relative_call.len], relative_call);
+    std.mem.writeInt(i32, bytes[582..586], 720 - 586, .little);
+    const strlen_slot = ref.source + (720 - 544) + thunks + thunk.len;
+    const imports: CStringImports = .{ .strlen = strlen_slot, .memcpy = strlen_slot + thunk.len };
+    try std.testing.expect(try usesSettingsAssignment(&bytes, ref, imports, &.{}));
+    try std.testing.expect(!try usesSettingsAssignment(&bytes, ref, imports, &.{.{ .source = 0x1100, .target = 0x1007 }}));
+    @memcpy(bytes[551..554], "\x48\x89\xf0");
+    try std.testing.expect(!try usesSettingsAssignment(&bytes, ref, imports, &.{}));
 }
