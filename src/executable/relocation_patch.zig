@@ -251,10 +251,10 @@ pub const Plan = struct {
 
     /// Records an ELF translation whose text and NUL fit in the original allocation.
     pub fn recordAllocatedCopy(self: *Plan, candidate: allocated_copy.Candidate, translation: []const u8) !bool {
-        if (candidate.blocked or translation.len == 0 or translation.len > candidate.original.len or
+        if (candidate.blocked or translation.len == 0 or (if (candidate.rep_copy) translation.len >= std.math.maxInt(i32) else translation.len > candidate.original.len) or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
-        const out_of_line = translation.len >= allocated_copy.PAYLOAD_SIZE;
-        const width = if (out_of_line) translation.len + 1 else allocated_copy.PAYLOAD_SIZE;
+        const out_of_line = !candidate.rep_copy and translation.len >= allocated_copy.PAYLOAD_SIZE;
+        const width = if (out_of_line or candidate.rep_copy) translation.len + 1 else allocated_copy.PAYLOAD_SIZE;
         const code_size = if (out_of_line)
             try std.math.add(usize, self.inline_code_size, allocated_copy.stubSize(translation.len))
         else
