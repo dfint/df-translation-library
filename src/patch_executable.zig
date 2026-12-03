@@ -357,7 +357,7 @@ fn planSwitchArms(allocator: std.mem.Allocator, branches: *BranchIndex, executab
                 index.touchesOtherOwner(ref.source - 3, 15, address)) continue;
             if (try switch_length.recognize(executable, ref, length)) |candidate| try candidates.append(allocator, candidate);
             if (try switch_length.recognizeSharedLength(executable, ref, length)) |candidate| {
-                if (!index.touchesOtherOwner(ref.source, switch_length.SHARED_LENGTH_ARM_SIZE, address)) try candidates.append(allocator, candidate);
+                if (!index.touchesOtherOwner(ref.source, candidate.shared_arm_size, address)) try candidates.append(allocator, candidate);
             }
         }
     }

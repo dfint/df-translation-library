@@ -15,7 +15,8 @@ const dispatch_end = "\x48\x03\xc1\xff\xe0";
 const arm_size = 15;
 const NEAR_JUMP_SIZE = 5;
 const NEAR_JUMP_OPCODE = 0xe9;
-pub const SHARED_LENGTH_ARM_SIZE = decoder.RIP_LEA_SIZE + NEAR_JUMP_SIZE;
+const SHORT_JUMP_OPCODE = 0xeb;
+const SHORT_JUMP_SIZE = 2;
 pub const SHARED_LENGTH_STUB_SIZE = decoder.RIP_LEA_SIZE + pe.R8D_LOAD_SIZE + NEAR_JUMP_SIZE;
 
 pub const Candidate = struct {
@@ -24,12 +25,13 @@ pub const Candidate = struct {
     dispatch_end: u64,
     relay: i8,
     continuation: ?u64 = null,
+    shared_arm_size: u8 = 0,
     blocked: bool = false,
 
     /// Rejects bypasses of the length initialization or entries inside the rewritten arm.
     pub fn blocksBranch(self: Candidate, source: u64, target: u64) bool {
         if (self.continuation != null)
-            return target > self.ref.source and target - self.ref.source < SHARED_LENGTH_ARM_SIZE;
+            return target > self.ref.source and target - self.ref.source < self.shared_arm_size;
         if (target > self.init and target < self.dispatch_end and (source < self.init or source >= self.dispatch_end)) return true;
         const arm = self.ref.source - 3;
         return target >= arm and target < arm + arm_size;
@@ -49,7 +51,7 @@ pub const Candidate = struct {
         const jump_offset = SHARED_LENGTH_STUB_SIZE - NEAR_JUMP_SIZE;
         try writeNearJump(code[jump_offset..][0..NEAR_JUMP_SIZE], stub.address + jump_offset, continuation);
 
-        const arm = bytes[self.ref.file_offset..][0..SHARED_LENGTH_ARM_SIZE];
+        const arm = bytes[self.ref.file_offset..][0..self.shared_arm_size];
         try writeNearJump(arm[0..NEAR_JUMP_SIZE], self.ref.source, stub.address);
         @memset(arm[NEAR_JUMP_SIZE..], 0x90);
     }
@@ -76,12 +78,19 @@ fn writeNearJump(code: *[NEAR_JUMP_SIZE]u8, address: u64, target: u64) !void {
 
 /// Recognizes an arm that loads its pointer and jumps to a shared immediate length.
 pub fn recognizeSharedLength(bytes: []const u8, ref: padding.Reference, length: usize) !?Candidate {
-    if (ref.code_remaining < SHARED_LENGTH_ARM_SIZE) return null;
-    const code = bytes[ref.file_offset..][0..SHARED_LENGTH_ARM_SIZE];
-    if (!std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX) or code[decoder.RIP_LEA_SIZE] != NEAR_JUMP_OPCODE) return null;
-    const jump = decoder.decode(code[decoder.RIP_LEA_SIZE..], ref.source + decoder.RIP_LEA_SIZE) catch return null;
+    if (ref.code_remaining < decoder.RIP_LEA_SIZE + SHORT_JUMP_SIZE) return null;
+    const code = bytes[ref.file_offset..][0..ref.code_remaining];
+    if (!std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX)) return null;
+    const jump_size: u8 = switch (code[decoder.RIP_LEA_SIZE]) {
+        NEAR_JUMP_OPCODE => NEAR_JUMP_SIZE,
+        SHORT_JUMP_OPCODE => SHORT_JUMP_SIZE,
+        else => return null,
+    };
+    const span = decoder.RIP_LEA_SIZE + jump_size;
+    if (code.len < span) return null;
+    const jump = decoder.decode(code[decoder.RIP_LEA_SIZE..span], ref.source + decoder.RIP_LEA_SIZE) catch return null;
     const target = jump.branch_target orelse return null;
-    if (target < ref.source + SHARED_LENGTH_ARM_SIZE) return null;
+    if (target < ref.source + span) return null;
     const tail = (try pe.codeAt(bytes, target)) orelse return null;
     if (tail.len < pe.R8D_LOAD_SIZE or !std.mem.startsWith(u8, tail, pe.R8D_LOAD_PREFIX) or
         std.mem.readInt(u32, tail[pe.R8D_LOAD_PREFIX.len..][0..4], .little) != length) return null;
@@ -93,7 +102,7 @@ pub fn recognizeSharedLength(bytes: []const u8, ref: padding.Reference, length: 
         if (step.flow == .call) {
             const consumer = (try pe.codeAt(bytes, step.branch_target orelse return null)) orelse return null;
             if (!padding.isPeLengthConsumer(consumer)) return null;
-            return .{ .ref = ref, .init = 0, .dispatch_end = 0, .relay = 0, .continuation = continuation };
+            return .{ .ref = ref, .init = 0, .dispatch_end = 0, .relay = 0, .continuation = continuation, .shared_arm_size = span };
         }
         if (step.flow != .next or step.effects.registers_accessed & pe.LENGTH_REGISTERS != 0) return null;
         cursor += step.length;
@@ -194,29 +203,33 @@ test "pe_switch_length: prelude preserves RBX on all local paths" {
 }
 
 test "pe_switch_length: shared length arm sets its own pointer and length" {
-    const candidate: Candidate = .{
-        .ref = .{ .kind = .rip_relative, .source = 0x1000, .file_offset = 0, .target = 0, .instruction_length = 7, .code_remaining = SHARED_LENGTH_ARM_SIZE },
-        .init = 0,
-        .dispatch_end = 0,
-        .relay = 0,
-        .continuation = 0x2006,
-    };
-    try std.testing.expect(!candidate.blocksBranch(0x900, 0x1000));
-    try std.testing.expect(candidate.blocksBranch(0x900, 0x1007));
-    var bytes: [SHARED_LENGTH_ARM_SIZE + SHARED_LENGTH_STUB_SIZE]u8 = @splat(0);
-    try candidate.writeSharedLengthStub(&bytes, 0x4000, 22, .{
-        .address = 0x3000,
-        .offset = SHARED_LENGTH_ARM_SIZE,
-        .size = SHARED_LENGTH_STUB_SIZE,
-    });
-    const entry = try decoder.decode(&bytes, 0x1000);
-    try std.testing.expectEqual(@as(?u64, 0x3000), entry.branch_target);
-    const stub = bytes[SHARED_LENGTH_ARM_SIZE..];
-    const lea = try decoder.decode(stub, 0x3000);
-    try std.testing.expectEqual(@as(?u64, 0x4000), lea.rip_relative_address);
-    const load = try decoder.decode(stub[lea.length..], 0x3000 + @as(u64, lea.length));
-    try std.testing.expectEqual(@as(u64, 22), load.immediates[0].?.value);
-    const jump_offset = SHARED_LENGTH_STUB_SIZE - NEAR_JUMP_SIZE;
-    const exit = try decoder.decode(stub[jump_offset..], 0x3000 + jump_offset);
-    try std.testing.expectEqual(candidate.continuation, exit.branch_target);
+    for ([_]u8{ SHORT_JUMP_SIZE, NEAR_JUMP_SIZE }) |jump_size| {
+        const span = decoder.RIP_LEA_SIZE + jump_size;
+        const candidate: Candidate = .{
+            .ref = .{ .kind = .rip_relative, .source = 0x1000, .file_offset = 0, .target = 0, .instruction_length = 7, .code_remaining = span },
+            .init = 0,
+            .dispatch_end = 0,
+            .relay = 0,
+            .continuation = 0x2006,
+            .shared_arm_size = span,
+        };
+        try std.testing.expect(!candidate.blocksBranch(0x900, 0x1000));
+        try std.testing.expect(candidate.blocksBranch(0x900, 0x1007));
+        var bytes: [decoder.RIP_LEA_SIZE + NEAR_JUMP_SIZE + SHARED_LENGTH_STUB_SIZE]u8 = @splat(0);
+        try candidate.writeSharedLengthStub(&bytes, 0x4000, 22, .{
+            .address = 0x3000,
+            .offset = span,
+            .size = SHARED_LENGTH_STUB_SIZE,
+        });
+        const entry = try decoder.decode(&bytes, 0x1000);
+        try std.testing.expectEqual(@as(?u64, 0x3000), entry.branch_target);
+        const stub = bytes[span..];
+        const lea = try decoder.decode(stub, 0x3000);
+        try std.testing.expectEqual(@as(?u64, 0x4000), lea.rip_relative_address);
+        const load = try decoder.decode(stub[lea.length..], 0x3000 + @as(u64, lea.length));
+        try std.testing.expectEqual(@as(u64, 22), load.immediates[0].?.value);
+        const jump_offset = SHARED_LENGTH_STUB_SIZE - NEAR_JUMP_SIZE;
+        const exit = try decoder.decode(stub[jump_offset..], 0x3000 + jump_offset);
+        try std.testing.expectEqual(candidate.continuation, exit.branch_target);
+    }
 }
