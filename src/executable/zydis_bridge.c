@@ -53,6 +53,56 @@ static DfOperand copy_operand(const ZydisDecodedOperand *operand)
     return result;
 }
 
+/* Resolves direct branches and RIP-relative memory operands. */
+static bool copy_addresses(const ZydisDecodedInstruction *instruction,
+                           const ZydisDecodedOperand *operands, uint64_t address,
+                           DfInstructionAddresses *result)
+{
+    for (uint8_t i = 0; i < instruction->operand_count_visible; ++i) {
+        const ZydisDecodedOperand *operand = &operands[i];
+        if (operand->type == ZYDIS_OPERAND_TYPE_IMMEDIATE && operand->imm.is_relative &&
+            (instruction->meta.category == ZYDIS_CATEGORY_CALL ||
+             instruction->meta.category == ZYDIS_CATEGORY_UNCOND_BR ||
+             instruction->meta.category == ZYDIS_CATEGORY_COND_BR)) {
+            if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(instruction, operand, address,
+                                                       &result->branch_target))) {
+                return false;
+            }
+            result->has_branch_target = true;
+        }
+        if (operand->type == ZYDIS_OPERAND_TYPE_MEMORY && operand->mem.base == ZYDIS_REGISTER_RIP) {
+            if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(instruction, operand, address,
+                                                       &result->rip_relative_address))) {
+                return false;
+            }
+            result->has_rip_relative_address = true;
+        }
+    }
+    return true;
+}
+
+bool df_scan_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
+                    DfInstructionAddresses *result)
+{
+    ZydisDecoder decoder;
+    ZydisDecoderContext context;
+    ZydisDecodedInstruction instruction;
+    if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64,
+                                      ZYDIS_STACK_WIDTH_64)) ||
+        !ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&decoder, &context, bytes, size, &instruction))) {
+        return false;
+    }
+    *result = (DfInstructionAddresses){ .length = instruction.length };
+    if (!(instruction.attributes & ZYDIS_ATTRIB_IS_RELATIVE)) return true;
+
+    ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeOperands(&decoder, &context, &instruction,
+                                                operands, instruction.operand_count_visible))) {
+        return false;
+    }
+    return copy_addresses(&instruction, operands, address, result);
+}
+
 bool df_decode_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
                       DfDecodedInstruction *result)
 {
@@ -100,25 +150,12 @@ bool df_decode_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
         }
         break;
     }
-    for (uint8_t i = 0; i < instruction.operand_count_visible; ++i) {
-        const ZydisDecodedOperand *operand = &operands[i];
-        if (operand->type == ZYDIS_OPERAND_TYPE_IMMEDIATE && operand->imm.is_relative &&
-            (result->flow == DF_FLOW_CALL || result->flow == DF_FLOW_JUMP ||
-             result->flow == DF_FLOW_CONDITIONAL)) {
-            if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&instruction, operand, address,
-                                                       &result->branch_target))) {
-                return false;
-            }
-            result->has_branch_target = true;
-        }
-        if (operand->type == ZYDIS_OPERAND_TYPE_MEMORY && operand->mem.base == ZYDIS_REGISTER_RIP) {
-            if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&instruction, operand, address,
-                                                       &result->rip_relative_address))) {
-                return false;
-            }
-            result->has_rip_relative_address = true;
-        }
-    }
+    DfInstructionAddresses addresses = {0};
+    if (!copy_addresses(&instruction, operands, address, &addresses)) return false;
+    result->branch_target = addresses.branch_target;
+    result->rip_relative_address = addresses.rip_relative_address;
+    result->has_branch_target = addresses.has_branch_target;
+    result->has_rip_relative_address = addresses.has_rip_relative_address;
 
     for (size_t i = 0; i < sizeof(result->immediates) / sizeof(result->immediates[0]); ++i) {
         if (instruction.raw.imm[i].size != 0) {

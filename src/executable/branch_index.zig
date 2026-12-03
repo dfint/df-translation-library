@@ -8,7 +8,7 @@ pub fn scan(allocator: std.mem.Allocator, branches: *std.ArrayList(DirectBranch)
     var offset: usize = 0;
     while (offset < code.len) {
         const source = address + offset;
-        const instruction = decoder.decode(code[offset..], source) catch {
+        const instruction = decoder.scanAddresses(code[offset..], source) catch {
             offset += 1;
             continue;
         };

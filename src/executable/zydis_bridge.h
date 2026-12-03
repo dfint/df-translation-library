@@ -72,4 +72,16 @@ typedef struct {
 bool df_decode_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
                       DfDecodedInstruction *result);
 
+typedef struct {
+    uint64_t branch_target;
+    uint64_t rip_relative_address;
+    uint8_t length;
+    bool has_branch_target;
+    bool has_rip_relative_address;
+} DfInstructionAddresses;
+
+/* Decodes instruction boundaries and relative destinations for linear scans. */
+bool df_scan_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
+                    DfInstructionAddresses *result);
+
 #endif

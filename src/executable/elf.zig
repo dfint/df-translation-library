@@ -93,7 +93,7 @@ pub fn findCrossReferencesAndBranches(allocator: std.mem.Allocator, bytes: []con
         var offset: usize = 0;
         while (offset < code.len) {
             const address = entry.addr + offset;
-            const instruction = decoder.decode(code[offset..], address) catch {
+            const instruction = decoder.scanAddresses(code[offset..], address) catch {
                 offset += 1;
                 continue;
             };

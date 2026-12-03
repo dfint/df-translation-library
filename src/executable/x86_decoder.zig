@@ -69,6 +69,38 @@ fn decodeVectorEffects(decoded: *const c.DfDecodedInstruction) VectorEffects {
     return result;
 }
 
+pub const InstructionAddresses = struct {
+    length: u8,
+    branch_target: ?u64,
+    rip_relative_address: ?u64,
+};
+
+/// Decodes instruction length and destinations without computing operand effects.
+pub fn scanAddresses(bytes: []const u8, address: u64) error{InvalidInstruction}!InstructionAddresses {
+    // SAFETY: The bridge initializes the result before returning success.
+    var decoded: c.DfInstructionAddresses = undefined;
+    if (!c.df_scan_x86_64(bytes.ptr, bytes.len, address, &decoded)) return error.InvalidInstruction;
+    return .{
+        .length = decoded.length,
+        .branch_target = if (decoded.has_branch_target) decoded.branch_target else null,
+        .rip_relative_address = if (decoded.has_rip_relative_address) decoded.rip_relative_address else null,
+    };
+}
+
+test "x86_decoder: address scan agrees with full decoding" {
+    const code = "\x48\x8d\x35\xff\x00\x00\x00\x75\xf7\xe8\x00\x00\x00\x00\x48\x83\xec\x28\x67\x48\x8b\x05\x00\x00\x00\x00";
+    var offset: usize = 0;
+    while (offset < code.len) {
+        const full = try decode(code[offset..], 0x1000 + offset);
+        const scan = try scanAddresses(code[offset..], 0x1000 + offset);
+        try std.testing.expectEqual(full.length, scan.length);
+        try std.testing.expectEqual(full.branch_target, scan.branch_target);
+        try std.testing.expectEqual(full.rip_relative_address, scan.rip_relative_address);
+        offset += scan.length;
+    }
+    try std.testing.expectError(error.InvalidInstruction, scanAddresses("\x48", 0x1000));
+}
+
 /// Decodes one 64-bit x86 instruction at the given virtual address.
 pub fn decode(bytes: []const u8, address: u64) error{InvalidInstruction}!Instruction {
     // SAFETY: The bridge initializes the result before returning success.
