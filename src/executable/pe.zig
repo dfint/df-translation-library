@@ -252,6 +252,12 @@ pub fn codeAt(bytes: []const u8, rva: u64) format.FormatError!?[]const u8 {
 const C_STRING_LENGTH_LOOP = "\x49\xc7\xc0\xff\xff\xff\xff\x66\x0f\x1f\x84\x00\x00\x00\x00\x00\x49\xff\xc0\x42\x80\x3c\x02\x00\x75\xf6\xe9";
 const C_STRING_CONSTRUCTOR = "\x40\x53\x48\x83\xec\x20\x33\xc0\x0f\x57\xc0\x0f\x11\x01\x48\x89\x41\x10\x48\x8b\xd9\x48\x89\x41\x18\x49\xc7\xc0\xff\xff\xff\xff\x49\xff\xc0\x42\x38\x04\x02\x75\xf7\xe8";
 const C_STRING_CONSTRUCTOR_RETURN = "\x48\x8b\xc3\x48\x83\xc4\x20\x5b\xc3";
+// MSVC stream insertion saves the pointer in R15 and measures its length in R14.
+const C_STRING_STREAM_PREFIX = "\x48\x89\x5c\x24\x10\x48\x89\x4c\x24\x08\x56\x57\x41\x54\x41\x56\x41\x57\x48\x83\xec\x30\x4c\x8b\xfa\x48\x8b\xf1\x33\xdb\x89\x5c\x24\x70\x49\xc7\xc6\xff\xff\xff\xff\x0f\x1f\x80\x00\x00\x00\x00\x49\xff\xc6\x42\x38\x1c\x32\x75\xf7";
+const C_STRING_STREAM_WRITE_OFFSET = 0x10d;
+// R8 and RDX receive that length and pointer before the stream-buffer write.
+const C_STRING_STREAM_WRITE = "\x48\x8b\x06\x48\x63\x48\x04\x4d\x8b\xc6\x49\x8b\xd7\x48\x8b\x4c\x31\x48\xff\x15";
+
 const RDX_MASK: u16 = 1 << 2;
 
 pub const CStringPath = enum {
@@ -274,7 +280,7 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
             const target = step.branch_target orelse return .control_flow;
             const body = (try codeAt(bytes, target)) orelse return .control_flow;
             const after_call = C_STRING_CONSTRUCTOR.len + @sizeOf(i32);
-            const recognized = std.mem.startsWith(u8, body, C_STRING_LENGTH_LOOP) or
+            const recognized = std.mem.startsWith(u8, body, C_STRING_LENGTH_LOOP) or isCStringStream(body) or
                 (std.mem.startsWith(u8, body, C_STRING_CONSTRUCTOR) and body.len >= after_call and
                     std.mem.startsWith(u8, body[after_call..], C_STRING_CONSTRUCTOR_RETURN));
             if (recognized) return .recognized;
@@ -287,6 +293,13 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
         offset += step.length;
     }
     return .control_flow;
+}
+
+/// Recognizes both the NUL scan and the handoff to the stream-buffer write.
+fn isCStringStream(body: []const u8) bool {
+    return std.mem.startsWith(u8, body, C_STRING_STREAM_PREFIX) and
+        body.len >= C_STRING_STREAM_WRITE_OFFSET + C_STRING_STREAM_WRITE.len + @sizeOf(i32) and
+        std.mem.startsWith(u8, body[C_STRING_STREAM_WRITE_OFFSET..], C_STRING_STREAM_WRITE);
 }
 
 /// Maps a forward jump target within the same code window to a file-relative cursor.
@@ -437,4 +450,18 @@ test "pe: relocates C strings on independent paths to a single consumer" {
     try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
     try std.testing.expectEqualSlices(u8, bytes[649..655], output[649..655]);
     try std.testing.expectEqualSlices(u8, bytes[664..673], output[664..673]);
+}
+
+test "pe: stream consumer must pass the measured length to its write" {
+    const patcher = @import("../patch_executable.zig");
+    var body: [C_STRING_STREAM_WRITE_OFFSET + C_STRING_STREAM_WRITE.len + @sizeOf(i32)]u8 = @splat(0x90);
+    @memcpy(body[0..C_STRING_STREAM_PREFIX.len], C_STRING_STREAM_PREFIX);
+    @memcpy(body[C_STRING_STREAM_WRITE_OFFSET..][0..C_STRING_STREAM_WRITE.len], C_STRING_STREAM_WRITE);
+    for ([_]bool{ true, false }) |matches| {
+        var bytes: [1024]u8 = undefined;
+        _ = try @import("pe_fixture.zig").buildPaddingCandidate(&bytes, &body, false);
+        const stats = try patcher.patch(std.testing.allocator, &bytes, "Hello,Hi");
+        try std.testing.expectEqual(@as(usize, if (matches) 1 else 0), stats.shortened_without_spaces);
+        body[C_STRING_STREAM_WRITE_OFFSET + 8] ^= 1;
+    }
 }
