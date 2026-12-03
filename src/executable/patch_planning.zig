@@ -263,83 +263,24 @@ fn planLiteralEdits(
             .counted_ostream_insert = imports.counted_ostream_insert,
         };
     }
+    const analysis: LiteralAnalysis = .{
+        .refs = refs,
+        .index = &index,
+        .shared = &shared,
+        .imports = imports,
+        .is_elf = is_elf,
+    };
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
-        const entry = item.value_ptr;
-        const address = section.address + entry.offset;
-        const old_length = item.key_ptr.len;
-        if (entry.ambiguous or entry.pointer_table or entry.translation.len == old_length) continue;
-        const shared_code = shared.contains(address);
-        if (entry.translation.len < old_length) {
-            var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
-            const matching = padding_patch.referencesFor(refs, &cursor, address, old_length + 1);
-            const edit_count = short_edits.items.len;
-            if (try planShortening(
-                allocator,
-                executable,
-                matching,
-                &index,
-                address,
-                old_length,
-                @intCast(
-                    entry.translation.len,
-                ),
-                imports,
-                shared_code,
-                short_edits,
-            )) {
-                entry.shorten_at_nul = true;
-            } else {
-                short_edits.shrinkRetainingCapacity(edit_count);
-            }
-            continue;
-        }
-        if (relocation_plan) |plan| {
-            var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
-            const full = padding_patch.referencesFor(refs, &cursor, address, 1);
-            if (full.len != 0 and cursor < refs.len and refs[cursor].target - address <= old_length) {
-                // Keep the source bytes for interior consumers and redirect only independent full-string uses.
-                entry.relocated = try plan.recordLongIndependentReferences(
-                    executable,
-                    full,
-                    &index,
-                    address,
-                    old_length,
-                    entry.translation,
-                );
-                if (is_elf or entry.relocated) continue;
-            }
-        }
-        if (shared_code and (is_elf or relocation_plan == null)) continue;
-        if (!shared_code) {
-            if (try padding_patch.lengthOperand(
-                executable,
-                is_elf,
-                section,
-                refs,
-                entry.offset,
-                old_length,
-                entry.translation.len,
-            )) |edit| {
-                if (!index.touchesOtherOwner(edit.address, 4, address)) {
-                    entry.length_operand = edit.file_offset;
-                    continue;
-                }
-            }
-        }
-        if (relocation_plan) |plan| {
-            var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
-            const matching = padding_patch.referencesFor(refs, &cursor, address, old_length + 1);
-            entry.relocated = try plan.record(
-                executable,
-                matching,
-                &index,
-                address,
-                address,
-                old_length,
-                entry.translation,
-            );
-        }
+        try planLiteralEdit(
+            allocator,
+            context,
+            item.value_ptr,
+            item.key_ptr.len,
+            &analysis,
+            relocation_plan,
+            short_edits,
+        );
     }
     if (is_elf) {
         if (relocation_plan) |plan| {
@@ -402,6 +343,102 @@ fn planLiteralEdits(
         );
     }
     return 0;
+}
+
+const LiteralAnalysis = struct {
+    refs: []const padding_patch.Reference,
+    index: *const trace_intersections.Index,
+    shared: *const std.AutoHashMap(u64, void),
+    imports: CStringImports,
+    is_elf: bool,
+};
+
+/// Plans shortening or relocation for one literal and records the outcome on its entry.
+fn planLiteralEdit(
+    allocator: std.mem.Allocator,
+    context: *const PatchPlanningContext,
+    entry: *Entry,
+    old_length: usize,
+    analysis: *const LiteralAnalysis,
+    relocation_plan: ?*relocation.Plan,
+    short_edits: *std.ArrayList(ShorteningEdit),
+) !void {
+    const executable = context.executable;
+    const section = context.section;
+    const address = section.address + entry.offset;
+    if (entry.ambiguous or entry.pointer_table or entry.translation.len == old_length) return;
+    const refs = analysis.refs;
+    const index = analysis.index;
+    const is_elf = analysis.is_elf;
+    const shared_code = analysis.shared.contains(address);
+    if (entry.translation.len < old_length) {
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+        const matching = padding_patch.referencesFor(refs, &cursor, address, old_length + 1);
+        const edit_count = short_edits.items.len;
+        if (try planShortening(
+            allocator,
+            executable,
+            matching,
+            index,
+            address,
+            old_length,
+            @intCast(entry.translation.len),
+            analysis.imports,
+            shared_code,
+            short_edits,
+        )) {
+            entry.shorten_at_nul = true;
+        } else {
+            short_edits.shrinkRetainingCapacity(edit_count);
+        }
+        return;
+    }
+    if (relocation_plan) |plan| {
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+        const full = padding_patch.referencesFor(refs, &cursor, address, 1);
+        if (full.len != 0 and cursor < refs.len and refs[cursor].target - address <= old_length) {
+            // Keep the source bytes for interior consumers and redirect only independent full-string uses.
+            entry.relocated = try plan.recordLongIndependentReferences(
+                executable,
+                full,
+                index,
+                address,
+                old_length,
+                entry.translation,
+            );
+            if (is_elf or entry.relocated) return;
+        }
+    }
+    if (shared_code and (is_elf or relocation_plan == null)) return;
+    if (!shared_code) {
+        if (try padding_patch.lengthOperand(
+            executable,
+            is_elf,
+            section,
+            refs,
+            entry.offset,
+            old_length,
+            entry.translation.len,
+        )) |edit| {
+            if (!index.touchesOtherOwner(edit.address, 4, address)) {
+                entry.length_operand = edit.file_offset;
+                return;
+            }
+        }
+    }
+    if (relocation_plan) |plan| {
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+        const matching = padding_patch.referencesFor(refs, &cursor, address, old_length + 1);
+        entry.relocated = try plan.record(
+            executable,
+            matching,
+            index,
+            address,
+            address,
+            old_length,
+            entry.translation,
+        );
+    }
 }
 
 /// Redirects verified C-string assignments left over after full-literal planning.
