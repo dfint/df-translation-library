@@ -538,7 +538,12 @@ fn planSuffixes(executable: []const u8, section: executable_layout.Section, refs
                 !parent.ambiguous and !parent.relocated and !parent.shorten_at_nul and parent.offset == offset
             else
                 false;
-            count += try planShortSharedReferences(executable, text, references, index, owner, dictionary, plan, imports, translate_parent);
+            count += try planSharedElfReferences(executable, text, references, index, owner, dictionary, plan, imports, translate_parent, shared.contains(owner), if (entry) |parent|
+                !parent.ambiguous and !parent.relocated and
+                    (parent.translation.len <= text.len or parent.length_operand != null)
+            else
+                false);
+            continue;
         }
         if (shared.contains(owner)) continue;
         if (plan.pe_layout != null and padding_patch.hasPointerTableReference(references)) continue;
@@ -555,8 +560,8 @@ fn planSuffixes(executable: []const u8, section: executable_layout.Section, refs
     return count;
 }
 
-/// Redirects confirmed C-string uses of the parent and its suffixes.
-fn planShortSharedReferences(executable: []const u8, text: []const u8, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, owner: u64, dictionary: *const Dictionary, plan: *relocation.Plan, imports: CStringImports, translate_parent: bool) !usize {
+/// Redirects confirmed uses of the parent and independently consumed ELF suffixes.
+fn planSharedElfReferences(executable: []const u8, text: []const u8, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, owner: u64, dictionary: *const Dictionary, plan: *relocation.Plan, imports: CStringImports, translate_parent: bool, shared_code: bool, parent_written: bool) !usize {
     var count: usize = 0;
     var cursor: usize = 0;
     while (cursor < refs.len) {
@@ -565,7 +570,13 @@ fn planShortSharedReferences(executable: []const u8, text: []const u8, refs: []c
         if (address == owner and !translate_parent) continue;
         const suffix = text[@intCast(address - owner)..];
         const translation = (try dictionary.get(.{ .original_string = suffix })) orelse continue;
-        if (try plan.recordShortElfReferences(executable, matching, index, owner, suffix.len, translation, imports)) count += 1;
+        if (translation.len < suffix.len) {
+            if (try plan.recordShortElfReferences(executable, matching, index, owner, suffix.len, translation, imports)) count += 1;
+        } else if (address != owner and translation.len > suffix.len) {
+            const relocated = !shared_code and cursor == refs.len and
+                try plan.record(executable, matching, index, owner, address, suffix.len, translation);
+            if (relocated or (!parent_written and try plan.recordLongElfSuffix(executable, matching, index, owner, suffix.len, translation))) count += 1;
+        }
     }
     return count;
 }
@@ -702,9 +713,9 @@ test "patch_executable: splits a checked append from other references to a short
     const index: trace_intersections.Index = .{};
 
     try plan.checked_appends.put(allocator, refs[0].source, 2);
-    try std.testing.expectEqual(@as(usize, 0), try planShortSharedReferences(executable, "% and ", &refs, &index, owner, &dictionary, &plan, .{}, true));
+    try std.testing.expectEqual(@as(usize, 0), try planSharedElfReferences(executable, "% and ", &refs, &index, owner, &dictionary, &plan, .{}, true, false, false));
     try plan.checked_appends.put(allocator, refs[0].source, 3);
-    try std.testing.expectEqual(@as(usize, 1), try planShortSharedReferences(executable, "% and ", &refs, &index, owner, &dictionary, &plan, .{}, true));
+    try std.testing.expectEqual(@as(usize, 1), try planSharedElfReferences(executable, "% and ", &refs, &index, owner, &dictionary, &plan, .{}, true, false, false));
     try std.testing.expectEqualSlices(u8, " X \x00", plan.payload.items);
     try std.testing.expectEqual(refs[0].source, plan.replacements.items[0].edits[0].reference.source);
 }
