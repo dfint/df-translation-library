@@ -62,6 +62,7 @@ const LiteralIterator = struct {
 };
 
 const LiteralContext = struct {
+    c_string_imports: library.patch_executable.CStringImports,
     dictionary: *const Dictionary,
     counts: *const std.StringHashMap(usize),
     shared: *const std.AutoHashMap(u64, void),
@@ -127,6 +128,7 @@ pub fn analyzeExecutable(io: std.Io, allocator: std.mem.Allocator, source: []con
         .counts = &counts,
         .shared = &shared,
         .trace_index = &trace_index,
+        .c_string_imports = try library.patch_executable.findCStringImports(executable),
         .skip_untranslated = skip_untranslated,
     }, &seen, &totals);
     try reportImmediateStrings(allocator, writer, input.executable, &dictionary, immediate_matches, &shared, skip_untranslated, &seen, &totals);
@@ -268,13 +270,13 @@ fn reportLiteral(writer: *std.Io.Writer, input: Input, context: LiteralContext, 
     const has_shared_code = context.shared.contains(address);
     const blocked_by_table = original_status != .no_translation and original_status != .unaligned and
         original_status != .ambiguous and padding_patch.hasPointerTableReference(literal.references);
-    const shorter_c_string = !blocked_by_table and !has_shared_code and original_status == .patchable and
+    const shorter_c_string = !blocked_by_table and original_status == .patchable and
         translation.?.len < text.len and try library.patch_executable.canShortenCString(
         input.executable,
         input.refs,
-        context.trace_index,
         address,
         text.len,
+        context.c_string_imports,
     );
     if (shorter_c_string) totals.shorter_c_strings += 1;
     if (has_shared_code and original_status == .length_analysis_required) totals.blocked_padding += 1;

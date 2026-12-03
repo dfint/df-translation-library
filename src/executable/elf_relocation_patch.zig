@@ -19,12 +19,16 @@ pub fn relocationLengths(executable: []const u8, ref: padding.Reference, index: 
         return .{ .argument = operand.file_offset };
     }
     if (allow_mutation) {
-        if (try stackMutation(executable, ref, old_length, new_length)) |match| {
-            if (index.touchesOtherOwner(ref.source - MUTATION_PREFIX_SIZE, MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE, owner)) return null;
-            return .{ .argument = match.argument, .finalization = match.finalization };
-        }
+        if (try mutationLengths(executable, ref, index, owner, old_length, new_length)) |lengths| return lengths;
     }
     return if (try usesNullTerminator(executable, ref)) .{} else null;
+}
+
+/// Finds the allocation, size and terminator edits for one verified stack mutation.
+pub fn mutationLengths(executable: []const u8, ref: padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, new_length: usize) !?padding.RelocationLengths {
+    const match = (try stackMutation(executable, ref, old_length, new_length)) orelse return null;
+    if (index.touchesOtherOwner(ref.source - MUTATION_PREFIX_SIZE, MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE, owner)) return null;
+    return .{ .argument = match.argument, .finalization = match.finalization };
 }
 
 /// Matches an empty-range _M_mutate followed by direct finalization of the same stack object.
@@ -72,8 +76,52 @@ fn isCStringAppend(body: []const u8) bool {
         std.mem.startsWith(u8, body[after_call..], append_after_strlen);
 }
 
-/// Checks that RSI reaches a recognized C-string consumer through a direct call or tail jump.
+pub const CStringImports = struct { strlen: ?u64 = null, ostream_insert: ?u64 = null };
+
+/// Resolves the C-string consumers used by the executable's PLT.
+pub fn findCStringImports(executable: []const u8) !CStringImports {
+    return .{
+        .strlen = try elf.findImportSlot(executable, "strlen"),
+        .ostream_insert = try elf.findImportSlot(executable, "_ZStlsISt11char_traitsIcEERSt13basic_ostreamIcT_ES5_PKc"),
+    };
+}
+
+const compact_append_prefix = "\x41\x54\x49\x89\xf4\x55\x53\x48\x89\xfb\x48\x89\xf7";
+const compact_append_suffix = "\x48\x8b\x73\x08\x49\x89\xc0\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x29\xf0\x49\x39\xc0\x0f\x87";
+const wide_append_prefix = "\x41\x57\x41\x56\x49\x89\xf6\x41\x55\x41\x54\x55\x53\x48\x89\xfb\x48\x89\xf7\x48\x83\xec\x18";
+const wide_append_suffix = "\x48\x8b\x53\x08\x49\x89\xc4\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x29\xd0\x49\x39\xc4\x0f\x87";
+const compact_assign_prefix = "\x41\x56\x41\x55\x41\x54\x49\x89\xf4\x55\x53\x48\x89\xfb\x48\x89\xf7";
+const compact_assign_suffix = "\x48\x8b\x3b\x4c\x8b\x6b\x08\x48\x89\xc5\x48\x8d\x43\x10\x48\x39\xc7";
+
+/// Checks that a known string routine measures the literal with imported strlen.
+fn measuresCString(executable: []const u8, address: u64, body: []const u8, slot: u64) !bool {
+    const patterns = .{
+        .{ compact_append_prefix, compact_append_suffix },
+        .{ wide_append_prefix, wide_append_suffix },
+        .{ compact_assign_prefix, compact_assign_suffix },
+    };
+    const endbr = "\xf3\x0f\x1e\xfa";
+    const start: usize = if (std.mem.startsWith(u8, body, endbr)) endbr.len else 0;
+    inline for (patterns) |pattern| {
+        const call_offset = start + pattern[0].len;
+        if (std.mem.startsWith(u8, body[start..], pattern[0]) and body.len >= call_offset + 5 and
+            std.mem.startsWith(u8, body[call_offset + 5 ..], pattern[1]))
+        {
+            const call = decoder.decode(body[call_offset..], address + call_offset) catch return false;
+            if (call.flow != .call or call.length != 5) return false;
+            return elf.isImportThunk(executable, call.branch_target orelse return false, slot);
+        }
+    }
+    return false;
+}
+
+/// Checks for C-string consumers recognized directly by their implementation.
 pub fn usesNullTerminator(executable: []const u8, ref: padding.Reference) !bool {
+    return usesNullTerminatorWithImports(executable, ref, .{});
+}
+
+/// Checks that RSI reaches a C-string consumer without any intervening reads or writes.
+pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Reference, imports: CStringImports) !bool {
     if (ref.kind != .rip_relative or ref.instruction_length != 7 or ref.code_remaining < 7) return false;
     const code = executable[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, "\x48\x8d\x35")) return false;
@@ -84,11 +132,19 @@ pub fn usesNullTerminator(executable: []const u8, ref: padding.Reference) !bool 
         if (step.flow == .call or step.flow == .jump) {
             const target = step.branch_target orelse return false;
             const body = (try elf.codeAt(executable, target)) orelse return false;
-            return std.mem.startsWith(u8, body, assign_prefix) or
-                isCStringAppend(body) or
-                (step.flow == .call and std.mem.startsWith(u8, body, constructor_prefix));
+            if (std.mem.startsWith(u8, body, assign_prefix) or isCStringAppend(body) or
+                (step.flow == .call and std.mem.startsWith(u8, body, constructor_prefix))) return true;
+            if (imports.ostream_insert) |slot| {
+                if (try elf.isImportThunk(executable, target, slot)) return true;
+            }
+            if (imports.strlen) |slot| {
+                if (try measuresCString(executable, target, body, slot)) return true;
+            }
+            if (step.flow != .jump or target <= ref.source + offset or target - ref.source >= code.len) return false;
+            offset = @intCast(target - ref.source);
+            continue;
         }
-        if (step.flow != .next or step.effects.registers_written & (@as(u16, 1) << 6) != 0) return false;
+        if (step.flow != .next or step.effects.registers_accessed & (@as(u16, 1) << 6) != 0) return false;
         offset += step.length;
     }
     return false;
@@ -138,4 +194,44 @@ test "elf_relocation_patch: stack mutation requires matching size and terminator
     try std.testing.expectEqual(@as(?StackMutation, null), try stackMutation(&bytes, ref, 5, 128));
     bytes[589] ^= 1;
     try std.testing.expectEqual(@as(?StackMutation, null), try stackMutation(&bytes, ref, 5, 20));
+}
+
+test "elf_relocation_patch: shortens the literal and finalizes its stack mutation" {
+    const patcher = @import("../patch_executable.zig");
+    var bytes: [768]u8 = undefined;
+    try @import("elf_fixture.zig").buildStackMutation(&bytes, padding.ELF_CONSUMER);
+    const stats = try patcher.patch(std.testing.allocator, &bytes, "Hello,Hi");
+    try std.testing.expectEqual(@as(usize, 1), stats.shortened_without_spaces);
+    try std.testing.expectEqualSlices(u8, "Hi\x00\x00\x00\x00", bytes[512..518]);
+    try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, bytes[554..558], .little));
+    try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, bytes[593..597], .little));
+    try std.testing.expectEqual(@as(u8, 2), bytes[599]);
+}
+
+test "elf_relocation_patch: compact append must call the strlen import" {
+    const fixture = @import("elf_fixture.zig");
+    const body = compact_append_prefix ++ "\xe8\x00\x00\x00\x00" ++ compact_append_suffix;
+    var bytes: [768]u8 = undefined;
+    try fixture.buildCStringCandidate(&bytes, body, false, false);
+
+    // The wrapper's call lands after the suffix, at a synthetic PLT thunk.
+    const body_offset = 564;
+    const body_address = 0x1014;
+    const thunk_offset = body_offset + body.len;
+    const thunk_address = body_address + body.len;
+    const strlen_slot = 0x3000;
+    std.mem.writeInt(i32, bytes[body_offset + compact_append_prefix.len + 1 ..][0..4], compact_append_suffix.len, .little);
+    @memcpy(bytes[thunk_offset..][0..2], "\xff\x25");
+    std.mem.writeInt(i32, bytes[thunk_offset + 2 ..][0..4], strlen_slot - (thunk_address + 6), .little);
+
+    const ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 544,
+        .target = 0x2000,
+        .instruction_length = 7,
+        .code_remaining = 80,
+    };
+    try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot }));
+    try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot + 8 }));
 }

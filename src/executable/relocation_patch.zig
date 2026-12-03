@@ -309,13 +309,7 @@ pub const Plan = struct {
                 const ref = edit.reference;
                 const mapped = (try codeAt(image.bytes, ref.source)) orelse return error.InvalidStringReference;
                 try decoder.redirectRipLea(image.bytes, mapped, ref.source, ref.file_offset, ref.target, address);
-                if (edit.lengths.argument) |offset| {
-                    std.mem.writeInt(u32, image.bytes[offset..][0..4], replacement.length, .little);
-                }
-                if (edit.lengths.finalization) |finalization| {
-                    std.mem.writeInt(u32, image.bytes[finalization.size..][0..4], replacement.length, .little);
-                    image.bytes[finalization.terminator] = @intCast(replacement.length);
-                }
+                edit.lengths.apply(image.bytes, replacement.length);
             }
         }
         for (self.inline_copies.items) |copy| {

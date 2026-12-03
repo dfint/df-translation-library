@@ -118,6 +118,15 @@ pub const RelocationLengths = struct {
     pub const Finalization = struct { size: usize, terminator: usize };
     argument: ?usize = null,
     finalization: ?Finalization = null,
+
+    /// Updates the verified length and, when present, the string object's finalization.
+    pub fn apply(self: RelocationLengths, bytes: []u8, length: u32) void {
+        if (self.argument) |offset| std.mem.writeInt(u32, bytes[offset..][0..4], length, .little);
+        if (self.finalization) |edit| {
+            std.mem.writeInt(u32, bytes[edit.size..][0..4], length, .little);
+            bytes[edit.terminator] = @intCast(length);
+        }
+    }
 };
 
 /// Locates the length operand for a unique direct reference to a recognized string consumer.
@@ -470,4 +479,26 @@ test "padding_patch: PE relocates a verified suffix independently of its parent"
     defer allocator.free(output);
     try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
     try std.testing.expectEqualSlices(u8, "Hi Hello\x00", output[512..521]);
+}
+
+test "padding_patch: shortens all PE references or leaves every length unchanged" {
+    const fixture = @import("pe_fixture.zig");
+    const patcher = @import("../patch_executable.zig");
+    for ([_]bool{ true, false }) |verified| {
+        var bytes: [768]u8 = undefined;
+        try fixture.buildJoinedStringCalls(&bytes, PE_APPEND_CONSUMER);
+
+        // Point both independently initialized call paths at Hello. In the fallback
+        // case the second path contains a different length that cannot be verified.
+        std.mem.writeInt(i32, bytes[643..647], 0xff9, .little);
+        if (!verified) bytes[664] = 4;
+        const section = try pe.stringSection(&bytes);
+        const stats = try patcher.patch(std.testing.allocator, &bytes, "Hello,Hi");
+
+        try std.testing.expectEqual(@as(usize, if (verified) 1 else 0), stats.shortened_without_spaces);
+        try std.testing.expectEqual(@as(usize, if (verified) 0 else 1), stats.shortened_with_spaces);
+        try std.testing.expectEqualSlices(u8, if (verified) "Hi\x00\x00\x00\x00" else "Hi   \x00", bytes[section.offset..][0..6]);
+        try std.testing.expectEqual(@as(u32, if (verified) 2 else 5), std.mem.readInt(u32, bytes[649..653], .little));
+        try std.testing.expectEqual(@as(u32, if (verified) 2 else 4), std.mem.readInt(u32, bytes[664..668], .little));
+    }
 }

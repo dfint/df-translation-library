@@ -131,7 +131,9 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
     if (allow_relocation and !is_elf) plan.pe_layout = try pe.translationLayout(executable);
     const relocation_plan = if (allow_relocation and (is_elf or plan.pe_layout != null)) &plan else null;
     if (is_elf and allow_relocation) try checked_append.plan(allocator, executable, section, &dictionary, &plan);
-    const suffix_count = try planEdits(allocator, executable, section, &entries, &dictionary, relocation_plan, timings);
+    var short_edits: std.ArrayList(ShorteningEdit) = .empty;
+    defer short_edits.deinit(allocator);
+    const suffix_count = try planEdits(allocator, executable, section, &entries, &dictionary, relocation_plan, timings, &short_edits);
     if (is_elf and allow_relocation) {
         try planInlineCopies(allocator, executable, section, &dictionary, &plan);
         try planAllocatedCopies(allocator, executable, section, &dictionary, &plan);
@@ -154,6 +156,9 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
         if (!edit.needsStub())
             @memcpy(destination[edit.offset..][0..edit.span], edit.code[0..edit.span]);
     }
+
+    for (short_edits.items) |edit|
+        edit.fields.apply(destination, edit.length);
 
     var stats = applyTranslations(destination, destination[section.offset..][0..section.size], &entries);
     stats.out_of_line_copies = plan.stub_count + plan.pe_append_stubs.items.len;
@@ -247,8 +252,10 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) Stat
     return stats;
 }
 
+const ShorteningEdit = struct { fields: padding_patch.RelocationLengths, length: u32 };
+
 /// Plans code and data edits against the original bytes before any writes.
-fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, entries: *Entries, dictionary: *const Dictionary, relocation_plan: ?*relocation.Plan, timings: ?*Timings) !usize {
+fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: format.Section, entries: *Entries, dictionary: *const Dictionary, relocation_plan: ?*relocation.Plan, timings: ?*Timings, short_edits: *std.ArrayList(ShorteningEdit)) !usize {
     const data = executable[section.offset..][0..section.size];
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     const needs_resize = relocation_plan != null or hasResizeCandidates(data, entries);
@@ -273,6 +280,7 @@ fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: form
         profile.planning = started.durationTo(timestamp(timings));
     };
 
+    const imports = try findCStringImports(executable);
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
@@ -280,7 +288,18 @@ fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: form
         const old_length = item.key_ptr.len;
         if (entry.ambiguous or entry.pointer_table or entry.translation.len == old_length) continue;
         const shared_code = shared.contains(address);
-        if (shared_code and (is_elf or relocation_plan == null or entry.translation.len < old_length)) continue;
+        if (entry.translation.len < old_length) {
+            var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+            const matching = padding_patch.referencesFor(refs, &cursor, address, old_length + 1);
+            const edit_count = short_edits.items.len;
+            if (try planShortening(allocator, executable, matching, &index, address, old_length, @intCast(entry.translation.len), imports, shared_code, short_edits)) {
+                entry.shorten_at_nul = true;
+            } else {
+                short_edits.shrinkRetainingCapacity(edit_count);
+            }
+            continue;
+        }
+        if (shared_code and (is_elf or relocation_plan == null)) continue;
         if (!shared_code) {
             if (try padding_patch.lengthOperand(executable, is_elf, section, refs, entry.offset, old_length, entry.translation.len)) |edit| {
                 if (!index.touchesOtherOwner(edit.address, 4, address)) {
@@ -288,10 +307,6 @@ fn planEdits(allocator: std.mem.Allocator, executable: []const u8, section: form
                     continue;
                 }
             }
-        }
-        if (entry.translation.len < old_length) {
-            entry.shorten_at_nul = try canShortenCString(executable, refs, &index, address, old_length);
-            continue;
         }
         if (relocation_plan) |plan| {
             var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
@@ -320,7 +335,7 @@ fn planPePairs(allocator: std.mem.Allocator, executable: []const u8, section: fo
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const original = item.key_ptr.*;
-        if (entry.relocated or entry.ambiguous or entry.pointer_table or entry.length_operand != null) continue;
+        if (entry.relocated or entry.ambiguous or entry.pointer_table or entry.length_operand != null or entry.shorten_at_nul) continue;
         const first = uniqueReference(refs, section.address + entry.offset, original.len) orelse continue;
         const choice = pe_pair.alternate(executable, first) orelse continue;
         if (choice.target < section.address or choice.target - section.address >= data.len) continue;
@@ -329,7 +344,7 @@ fn planPePairs(allocator: std.mem.Allocator, executable: []const u8, section: fo
         if (alternate.len != original.len) continue;
         const other = entries.get(alternate) orelse continue;
         if (other.offset != offset or other.relocated or other.ambiguous or other.pointer_table or
-            other.length_operand != null) continue;
+            other.length_operand != null or other.shorten_at_nul) continue;
         const second = uniqueReference(refs, choice.target, alternate.len) orelse continue;
         if (try pe_pair.verify(executable, first, second, original.len)) |candidate|
             try candidates.append(allocator, candidate);
@@ -395,22 +410,64 @@ fn markTableEntries(section: format.Section, refs: []const padding_patch.Referen
     }
 }
 
+/// Plans all explicit length changes and verifies the remaining C-string consumers.
+fn planShortening(allocator: std.mem.Allocator, executable: []const u8, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, address: u64, old_length: usize, new_length: u32, imports: elf_relocation.CStringImports, shared_code: bool, edits: *std.ArrayList(ShorteningEdit)) !bool {
+    const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
+    if (refs.len == 0) return false;
+    for (refs) |ref| {
+        if (!isFullLiteralReference(ref, address)) return false;
+        if (is_elf) {
+            if (try elf_relocation.mutationLengths(executable, ref, index, address, old_length, new_length)) |fields| {
+                try edits.append(allocator, .{ .fields = fields, .length = new_length });
+                continue;
+            }
+        }
+        const operand = if (is_elf)
+            (try padding_patch.elfReplaceLengthOperand(executable, ref, old_length)) orelse
+                if (refs.len == 1 and !shared_code) try padding_patch.elfLengthOperand(executable, ref, old_length) else null
+        else
+            try padding_patch.peLengthOperand(executable, ref, old_length);
+        if (operand) |edit| {
+            if (index.touchesOtherOwner(edit.address, 4, address)) return false;
+            try edits.append(allocator, .{ .fields = .{ .argument = edit.file_offset }, .length = new_length });
+        } else if (!try usesNullTerminator(executable, is_elf, ref, imports)) return false;
+    }
+    return true;
+}
+
+/// Resolves platform imports for repeated C-string analysis.
+pub fn findCStringImports(executable: []const u8) !elf_relocation.CStringImports {
+    return if (std.mem.startsWith(u8, executable, std.elf.MAGIC))
+        elf_relocation.findCStringImports(executable)
+    else
+        .{};
+}
+
+pub const CStringImports = elf_relocation.CStringImports;
+
 /// Checks that every reference consumes the full literal through a recognized C-string call.
-pub fn canShortenCString(executable: []const u8, refs: []const padding_patch.Reference, index: *const trace_intersections.Index, address: u64, old_length: usize) !bool {
+pub fn canShortenCString(executable: []const u8, refs: []const padding_patch.Reference, address: u64, old_length: usize, imports: elf_relocation.CStringImports) !bool {
     var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
     const matching = padding_patch.referencesFor(refs, &cursor, address, old_length + 1);
     if (matching.len == 0) return false;
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     for (matching) |ref| {
-        if (ref.kind != .rip_relative or ref.instruction_length != 7 or ref.target != address or
-            index.touchesOtherOwner(ref.source, 7, address)) return false;
-        const recognized = if (is_elf)
-            try elf_relocation.usesNullTerminator(executable, ref)
-        else
-            try pe.usesNullTerminator(executable, ref.source, executable[ref.file_offset..][0..ref.code_remaining]);
-        if (!recognized) return false;
+        if (!isFullLiteralReference(ref, address) or !try usesNullTerminator(executable, is_elf, ref, imports)) return false;
     }
     return true;
+}
+
+/// Requires a direct reference to the start of the literal.
+fn isFullLiteralReference(ref: padding_patch.Reference, address: u64) bool {
+    return ref.kind == .rip_relative and ref.instruction_length == 7 and ref.target == address;
+}
+
+/// Checks the platform's calling convention and known null-terminated consumers.
+fn usesNullTerminator(executable: []const u8, is_elf: bool, ref: padding_patch.Reference, imports: elf_relocation.CStringImports) !bool {
+    return if (is_elf)
+        elf_relocation.usesNullTerminatorWithImports(executable, ref, imports)
+    else
+        pe.usesNullTerminator(executable, ref.source, executable[ref.file_offset..][0..ref.code_remaining]);
 }
 
 /// Compares a literal address with the target of an ordered reference.
