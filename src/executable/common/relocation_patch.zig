@@ -116,8 +116,8 @@ pub const Plan = struct {
         return self.recordReferences(executable, refs, index, owner, refs[0].target, old_length, translation, imports, null);
     }
 
-    /// Moves only verified C-string uses while leaving the source literal in place.
-    pub fn recordLongCStringReferences(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, translation: []const u8) !bool {
+    /// Moves verified uses of one target while leaving the source literal in place.
+    pub fn recordLongIndependentReferences(self: *Plan, executable: []const u8, refs: []const padding.Reference, index: *const intersections.Index, owner: u64, old_length: usize, translation: []const u8) !bool {
         if (refs.len == 0 or refs[0].target < owner or translation.len <= old_length or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         return self.recordReferences(executable, refs, index, owner, refs[0].target, old_length, translation, self.elf_relocation_imports, null);
@@ -166,7 +166,13 @@ pub const Plan = struct {
             if (decoder.ripLeaDisplacement(ref.source, target) == null) return null;
             const assessment = try assessPeTarget(executable, ref, index, owner, address, old_length);
             if (assessment != .supported) return null;
-            if (cstring_imports != null and assessment.supported.argument != null) return null;
+            if (cstring_imports != null) {
+                // For a shared literal, change a length only when the full-string LEA
+                // precedes it on the guarded path. A preceding load may serve other entries.
+                if (assessment.supported.argument) |argument| {
+                    if (argument < ref.file_offset + decoder.RIP_LEA_SIZE) return null;
+                }
+            }
             return assessment.supported;
         }
         if (self.checked_appends.get(ref.source)) |limit|

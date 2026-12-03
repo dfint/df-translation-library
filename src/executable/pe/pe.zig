@@ -923,3 +923,35 @@ test "pe: R8 constructor requires memcpy on both buffer paths" {
     bytes[file_offset + heap_call + 1] ^= 1;
     try std.testing.expect(!try isR8CStringConstructorWrapper(&bytes, address, mapped));
 }
+
+test "pe: separates an explicit-length full literal from its interior reference" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
+    const allocator = std.testing.allocator;
+    const translation = "A much longer translation";
+    const interior_pointer = "\x48\x8d\x05\xfa\x0f\x00\x00\xc3";
+    const shared_pointer = "\x48\x8d\x15\xfa\x0f\x00\x00\xeb\x0a";
+    for ([_]bool{ false, true }) |shared_length| {
+        var original: [768]u8 = undefined;
+        const consumer = try pe_fixture.buildPaddingCandidate(&original, STRING_ASSIGN_PREFIX, false);
+        try pe_fixture.setImageAlignments(&original);
+        const interior = if (shared_length) shared_pointer else interior_pointer;
+        @memcpy(original[640..][0..interior.len], interior);
+        const layout = (try translationLayout(&original)).?;
+        const result = try patch_executable.patchWithRelocation(allocator, &original, "Hello," ++ translation);
+        if (shared_length) {
+            try std.testing.expectEqual(@as(usize, 0), result.stats.relocated);
+            try std.testing.expect(result.expanded_image == null);
+            continue;
+        }
+        const output = result.expanded_image.?;
+        defer allocator.free(output);
+        try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
+        try std.testing.expectEqualSlices(u8, "Hello\x00", output[512..518]);
+        try std.testing.expectEqualSlices(u8, interior, output[640..][0..interior.len]);
+        const full = try decoder.decode(output[652..], 0x100c);
+        try std.testing.expectEqual(@as(?u64, layout.address), full.rip_relative_address);
+        try std.testing.expectEqual(@as(u32, translation.len), std.mem.readInt(u32, output[consumer - DIRECT_CALL_SIZE - 4 ..][0..4], .little));
+        try std.testing.expectEqualSlices(u8, translation ++ "\x00", output[layout.raw_offset..][0 .. translation.len + 1]);
+    }
+}

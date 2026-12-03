@@ -317,8 +317,8 @@ fn planEdits(allocator: std.mem.Allocator, branches: *BranchIndex, executable: [
             var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
             const full = padding_patch.referencesFor(refs, &cursor, address, 1);
             if (full.len != 0 and cursor < refs.len and refs[cursor].target - address <= old_length) {
-                // Keep the source bytes for interior consumers and redirect only full C-string uses.
-                entry.relocated = try plan.recordLongCStringReferences(executable, full, &index, address, old_length, entry.translation);
+                // Keep the source bytes for interior consumers and redirect only independent full-string uses.
+                entry.relocated = try plan.recordLongIndependentReferences(executable, full, &index, address, old_length, entry.translation);
                 if (is_elf or entry.relocated) continue;
             }
         }
@@ -587,7 +587,7 @@ fn planSharedElfReferences(executable: []const u8, text: []const u8, refs: []con
         } else if (address != owner and translation.len > suffix.len) {
             const relocated = !shared_code and cursor == refs.len and
                 try plan.record(executable, matching, index, owner, address, suffix.len, translation);
-            if (relocated or (!parent_written and try plan.recordLongCStringReferences(executable, matching, index, owner, suffix.len, translation))) count += 1;
+            if (relocated or (!parent_written and try plan.recordLongIndependentReferences(executable, matching, index, owner, suffix.len, translation))) count += 1;
         }
     }
     return count;

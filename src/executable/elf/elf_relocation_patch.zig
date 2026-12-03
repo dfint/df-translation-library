@@ -299,8 +299,8 @@ test "elf_relocation_patch: only a confirmed C-string reference redirects a suff
     try std.testing.expect(try plan.recordShortElfReferences(&bytes, &refs, &index, 0, 3, "lo", .{}));
     try std.testing.expectEqual(@as(usize, 1), plan.replacements.items[0].edits.len);
     try std.testing.expectEqualSlices(u8, "lo\x00", plan.payload.items);
-    try std.testing.expect(!try plan.recordLongCStringReferences(&bytes, refs[1..], &index, 0, 3, "long suffix"));
-    try std.testing.expect(try plan.recordLongCStringReferences(&bytes, &refs, &index, 0, 3, "long suffix"));
+    try std.testing.expect(!try plan.recordLongIndependentReferences(&bytes, refs[1..], &index, 0, 3, "long suffix"));
+    try std.testing.expect(try plan.recordLongIndependentReferences(&bytes, &refs, &index, 0, 3, "long suffix"));
     try std.testing.expectEqual(@as(usize, 1), plan.replacements.items[1].edits.len);
     try std.testing.expectEqualSlices(u8, "lo\x00long suffix\x00", plan.payload.items);
 }
