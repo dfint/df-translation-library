@@ -11,6 +11,7 @@ const pe = @import("pe.zig");
 const pe_inline = @import("pe_inline_copy.zig");
 const pe_pair = @import("pe_paired_length.zig");
 const pe_menu = @import("pe_menu_copy.zig");
+const pe_append = @import("pe_append_copy.zig");
 const padding = @import("padding_patch.zig");
 const intersections = @import("trace_intersections.zig");
 
@@ -44,6 +45,8 @@ const PeMenuCopy = struct {
     width: usize,
 };
 
+const PeAppendStub = struct { edit: pe_append.Edit, offset: usize };
+
 const AllocatedCopy = struct {
     candidate: allocated_copy.Candidate,
     payload_offset: usize,
@@ -75,6 +78,7 @@ pub const Plan = struct {
     mutation_copies: std.ArrayList(MutationCopy) = .empty,
     pe_inline_copies: std.ArrayList(PeInlineCopy) = .empty,
     pe_menu_copies: std.ArrayList(PeMenuCopy) = .empty,
+    pe_append_stubs: std.ArrayList(PeAppendStub) = .empty,
     pe_pair_stubs: std.ArrayList(PePairStub) = .empty,
     inline_code_size: usize = 0,
     stub_count: usize = 0,
@@ -90,6 +94,7 @@ pub const Plan = struct {
         self.mutation_copies.deinit(self.allocator);
         self.pe_inline_copies.deinit(self.allocator);
         self.pe_menu_copies.deinit(self.allocator);
+        self.pe_append_stubs.deinit(self.allocator);
         self.pe_pair_stubs.deinit(self.allocator);
         self.checked_appends.deinit(self.allocator);
     }
@@ -276,6 +281,16 @@ pub const Plan = struct {
         self.payload.appendNTimesAssumeCapacity(0, width - translation.len);
     }
 
+    /// Reserves executable space for an append fragment that outgrows its instructions.
+    pub fn recordPeAppendStub(self: *Plan, edit: pe_append.Edit) !void {
+        const code_size = try std.math.add(usize, self.inline_code_size, pe_append.stubSize(edit));
+        try self.pe_append_stubs.ensureUnusedCapacity(self.allocator, 1);
+        // The PE section writer requires a nonempty read-only payload even for code-only edits.
+        if (self.payload.items.len == 0) try self.payload.append(self.allocator, 0);
+        self.pe_append_stubs.appendAssumeCapacity(.{ .edit = edit, .offset = self.inline_code_size });
+        self.inline_code_size = code_size;
+    }
+
     /// Creates the format-specific section and applies the confirmed edits.
     pub fn apply(self: Plan, bytes: []const u8) !?[]u8 {
         if (self.payload.items.len == 0) return null;
@@ -323,6 +338,14 @@ pub const Plan = struct {
         for (self.pe_menu_copies.items) |copy| {
             const address = try std.math.add(u64, image.address, copy.payload_offset);
             try pe_menu.write(image.bytes, copy.candidate, address, copy.width);
+        }
+        for (self.pe_append_stubs.items) |stub| {
+            const code = image.code.?;
+            try pe_append.writeStub(image.bytes, stub.edit, .{
+                .address = code.address + stub.offset,
+                .offset = code.offset + stub.offset,
+                .size = pe_append.stubSize(stub.edit),
+            });
         }
         for (self.allocated_copies.items) |copy| {
             const address = try std.math.add(u64, image.address, copy.payload_offset);

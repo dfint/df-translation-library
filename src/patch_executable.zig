@@ -8,6 +8,7 @@ const elf = @import("executable/elf.zig");
 const pe = @import("executable/pe.zig");
 const pe_inline = @import("executable/pe_inline_copy.zig");
 const pe_menu = @import("executable/pe_menu_copy.zig");
+const pe_append = @import("executable/pe_append_copy.zig");
 const pe_pair = @import("executable/pe_paired_length.zig");
 const relocation = @import("executable/relocation_patch.zig");
 pub const assessPeReference = relocation.assessPeReference;
@@ -139,15 +140,27 @@ fn patchImage(allocator: std.mem.Allocator, executable: []u8, csv: []const u8, a
         try planPeInlineCopies(allocator, executable, &dictionary, &plan);
         try planPeMenuCopies(allocator, executable, section, &dictionary, &plan);
     }
+    const append_edits = if (allow_relocation and !is_elf)
+        try pe_append.plan(allocator, executable, section, &dictionary, if (plan.pe_layout) |layout| layout.has_code_header else false)
+    else
+        &.{};
+    defer if (allow_relocation and !is_elf) allocator.free(append_edits);
+    for (append_edits) |edit| {
+        if (edit.needsStub()) try plan.recordPeAppendStub(edit);
+    }
     const expanded = try plan.apply(executable);
     const destination = expanded orelse executable;
+    for (append_edits) |edit| {
+        if (!edit.needsStub())
+            @memcpy(destination[edit.offset..][0..edit.span], edit.code[0..edit.span]);
+    }
 
     var stats = applyTranslations(destination, destination[section.offset..][0..section.size], &entries);
-    stats.out_of_line_copies = plan.stub_count;
+    stats.out_of_line_copies = plan.stub_count + plan.pe_append_stubs.items.len;
     const copied = plan.inline_copies.items.len + plan.allocated_copies.items.len +
         plan.pe_inline_copies.items.len + plan.pe_menu_copies.items.len;
-    stats.inline_copies = copied + plan.mutation_copies.items.len - plan.stub_count;
-    stats.patched += suffix_count + copied;
+    stats.inline_copies = copied + plan.mutation_copies.items.len + append_edits.len - stats.out_of_line_copies;
+    stats.patched += suffix_count + copied + append_edits.len;
     stats.relocated += suffix_count + copied;
     return .{ .stats = stats, .expanded_image = expanded };
 }
