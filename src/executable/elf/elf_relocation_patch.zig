@@ -107,8 +107,23 @@ pub fn findCStringImports(executable: []const u8) !CStringImports {
 const MOV_EDX_IMM32_SIZE = 1 + @sizeOf(u32);
 const STREAM_TEXT_AND_LENGTH_REGISTERS: u16 = (1 << 6) | (1 << 2);
 
+const CountedConsumer = union(enum) {
+    ostream: u64,
+    append: u64,
+};
+
 /// Finds a byte count that reaches the imported stream writer with the literal in RSI.
 pub fn ostreamLengthOperand(bytes: []const u8, ref: padding.Reference, old_length: usize, slot: u64, branches: []const branch_index.DirectBranch) !?padding.Edit {
+    return countedLengthOperand(bytes, ref, old_length, .{ .ostream = slot }, branches);
+}
+
+/// Finds a byte count that reaches the explicit-length append with the literal in RSI.
+pub fn countedAppendLengthOperand(bytes: []const u8, ref: padding.Reference, old_length: usize, memcpy_slot: u64, branches: []const branch_index.DirectBranch) !?padding.Edit {
+    return countedLengthOperand(bytes, ref, old_length, .{ .append = memcpy_slot }, branches);
+}
+
+/// Checks the pointer and byte count along a guarded, straight-line argument setup.
+fn countedLengthOperand(bytes: []const u8, ref: padding.Reference, old_length: usize, consumer: CountedConsumer, branches: []const branch_index.DirectBranch) !?padding.Edit {
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) return null;
 
@@ -130,9 +145,12 @@ pub fn ostreamLengthOperand(bytes: []const u8, ref: padding.Reference, old_lengt
         if (step.flow == .call or step.flow == .jump) {
             const operand = length orelse return null;
             const target = step.branch_target orelse return null;
-            if (branch_index.hasInteriorEntry(branches, start, address + step.length) or
-                !try elf.isImportThunk(bytes, target, slot)) return null;
-            return operand;
+            if (branch_index.hasInteriorEntry(branches, start, address + step.length)) return null;
+            const matched = switch (consumer) {
+                .ostream => |slot| try elf.isImportThunk(bytes, target, slot),
+                .append => |slot| try isCountedAppend(bytes, target, slot),
+            };
+            return if (matched) operand else null;
         }
         if (step.flow != .next) return null;
         if (length == null and step.length == MOV_EDX_IMM32_SIZE and matchesStreamLength(code[offset..][0..step.length], old_length)) {
@@ -141,6 +159,42 @@ pub fn ostreamLengthOperand(bytes: []const u8, ref: padding.Reference, old_lengt
         offset += step.length;
     }
     return null;
+}
+
+const counted_append_setup = "\xf3\x0f\x1e\xfa\x41\x54\x49\x89\xfc\x53\x49\x8d\x44\x24\x10\x48\x83\xec\x08\x4c\x8b\x4f" ++
+    "\x08\x48\x8b\x3f\x49\x8d\x1c\x11\x48\x39\xc7\x74";
+const counted_append_capacity = "\x49\x8b\x44\x24\x10\x48\x39\xc3\x77";
+const counted_append_copy = "\x48\x85\xd2\x74\x12\x4c\x01\xcf\x48\x83\xfa\x01\x74\x55";
+const counted_append_finish = "\x49\x8b\x3c\x24\x49\x89\x5c\x24\x08\x4c\x89\xe0\xc6\x04\x1f\x00\x48\x83\xc4\x08\x5b\x41" ++
+    "\x5c\xc3";
+const counted_append_growth = "\x49\x89\xd0\x48\x89\xf1\x4c\x89\xe7\x31\xd2\x4c\x89\xce";
+const counted_append_growth_finish = "\x49\x8b\x3c\x24";
+
+/// Verifies _M_append's byte copy and growth calls, and common NUL finalization.
+fn isCountedAppend(bytes: []const u8, address: u64, memcpy_slot: u64) !bool {
+    const code = (try elf.codeAt(bytes, address)) orelse return false;
+    const capacity = counted_append_setup.len + 1;
+    const growth_edge = capacity + counted_append_capacity.len - 1;
+    const copy_setup = growth_edge + 2;
+    const copy = copy_setup + counted_append_copy.len;
+    const finish = copy + 5;
+    if (code.len < finish + counted_append_finish.len or
+        !std.mem.startsWith(u8, code, counted_append_setup) or
+        !std.mem.startsWith(u8, code[capacity..], counted_append_capacity) or
+        !std.mem.startsWith(u8, code[copy_setup..], counted_append_copy) or
+        !std.mem.startsWith(u8, code[finish..], counted_append_finish)) return false;
+    const copy_target = directTarget(code, address, copy, .call) orelse return false;
+    if (!try elf.isImportThunk(bytes, copy_target, memcpy_slot)) return false;
+
+    const growth = directTarget(code, address, growth_edge, .conditional) orelse return false;
+    const grow_code = (try elf.codeAt(bytes, growth)) orelse return false;
+    const grow_finish = counted_append_growth.len + 5;
+    if (grow_code.len < grow_finish + counted_append_growth_finish.len or
+        !std.mem.startsWith(u8, grow_code, counted_append_growth) or
+        !std.mem.startsWith(u8, grow_code[grow_finish..], counted_append_growth_finish) or
+        directTarget(grow_code, growth, grow_finish + counted_append_growth_finish.len, .jump) != address + finish + counted_append_growth_finish.len) return false;
+    const mutate = directTarget(grow_code, growth, counted_append_growth.len, .call) orelse return false;
+    return std.mem.startsWith(u8, (try elf.codeAt(bytes, mutate)) orelse return false, padding.ELF_CONSUMER);
 }
 
 /// Matches a zero-extending load of the original byte count into RDX.
@@ -760,4 +814,34 @@ test "elf_relocation_patch: orders append follows the measured capacity and copy
     try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, imports));
     bytes[564 + edits[5]] ^= 1;
     try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, imports));
+}
+
+test "elf_relocation_patch: counted append checks the literal length and call paths" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const rel32 = "\x00\x00\x00\x00";
+    const call = "\xe8" ++ rel32;
+    const jump = "\xe9" ++ rel32;
+    const thunk = "\xff\x25" ++ rel32;
+    const main = counted_append_setup ++ "\x00" ++ counted_append_capacity ++ "\x00" ++ counted_append_copy ++ call ++ counted_append_finish;
+    const grow = counted_append_growth ++ call ++ counted_append_growth_finish ++ jump;
+    var body = (main ++ grow ++ thunk ++ padding.ELF_CONSUMER).*;
+    const branch_imm = counted_append_setup.len + 1 + counted_append_capacity.len;
+    body[branch_imm] = @intCast(main.len - branch_imm - 1);
+    const finish = main.len - counted_append_finish.len;
+    const edits = [_]usize{ finish - 4, main.len + counted_append_growth.len + 1, main.len + grow.len - 4 };
+    const targets = [_]usize{ main.len + grow.len, main.len + grow.len + thunk.len, finish + counted_append_growth_finish.len };
+    for (edits, targets) |edit, target| {
+        std.mem.writeInt(i32, body[edit..][0..4], @as(i32, @intCast(target)) - @as(i32, @intCast(edit + 4)), .little);
+    }
+    var bytes: [1024]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, &body, false, false);
+    const caller = "\xba\x05\x00\x00\x00\x48\x8d\x35\xf4\x0f\x00\x00\xe8\x03\x00\x00\x00";
+    @memcpy(bytes[544..][0..caller.len], caller);
+    const ref = padding.Reference{ .kind = .rip_relative, .source = 0x1005, .file_offset = 549, .target = 0x2000, .instruction_length = 7, .code_remaining = 15, .previous_instruction_length = 5 };
+    const slot = 0x1014 + main.len + grow.len + thunk.len;
+    const operand = (try countedAppendLengthOperand(&bytes, ref, 5, slot, &.{})).?;
+    try std.testing.expectEqual(@as(usize, 545), operand.file_offset);
+    try std.testing.expect(try countedAppendLengthOperand(&bytes, ref, 4, slot, &.{}) == null);
+    try std.testing.expect(try countedAppendLengthOperand(&bytes, ref, 5, slot, &.{.{ .source = 0x1200, .target = 0x1005 }}) == null);
+    try std.testing.expect(try countedAppendLengthOperand(&bytes, ref, 5, slot + 8, &.{}) == null);
 }

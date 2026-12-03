@@ -213,6 +213,12 @@ pub const Plan = struct {
         } else if (try elf_consumer.relocationLengths(executable, ref, index, owner, old_length, new_length, unique and owner == address, self.elf_relocation_imports)) |lengths| {
             return lengths;
         }
+        if (self.elf_relocation_imports.memcpy) |slot| {
+            if (try elf_consumer.countedAppendLengthOperand(executable, ref, old_length, slot, self.elf_branches)) |operand| {
+                if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
+                return .{ .argument = operand.file_offset };
+            }
+        }
         return if (try elf_consumer.usesSettingsAssignment(executable, ref, self.elf_relocation_imports, self.elf_branches)) .{} else null;
     }
 
