@@ -121,8 +121,16 @@ const Scan = struct {
         const offset = effects.displacement;
         const index = base - 1;
         const bit = @as(u16, 1) << @intCast(index);
-        // A write through an aliased register may overwrite cells tracked under another base.
-        self.active &= ~(self.aliases[index] & ~bit);
+        var aliases = self.aliases[index] & self.active & ~bit;
+        while (aliases != 0) {
+            const alias = &self.buffers[@ctz(aliases)];
+            aliases &= aliases - 1;
+            const start = @max(offset, alias.start);
+            const stop = @min(offset + width, alias.start + BUFFER_SIZE);
+            if (stop > start) {
+                @memset(alias.cells[@intCast(start - alias.start)..@intCast(stop - alias.start)], null);
+            }
+        }
         const buffer = &self.buffers[index];
         if (source.len != 0 and (self.active & bit == 0 or
             offset < buffer.start or offset + width > buffer.start + BUFFER_SIZE))
@@ -342,4 +350,11 @@ test "elf_assembled_strings: does not join writes across jumps or base changes" 
         "\xc6\x01X"; // mov byte [rcx], 'X'
     try scanCode(allocator, prefix ++ alias_write ++ suffix, 0, "", 0, &dictionary, &matches);
     try std.testing.expectEqual(@as(usize, 0), matches.items.len);
+
+    const disjoint =
+        "\x48\x89\xc1" ++ // mov rcx, rax
+        "\xc6\x41\x08X"; // mov byte [rcx+8], 'X'
+    try scanCode(allocator, prefix ++ disjoint ++ suffix, 0, "", 0, &dictionary, &matches);
+    try std.testing.expectEqual(@as(usize, 1), matches.items.len);
+    try std.testing.expectEqualStrings("ABC", matches.items[0].text);
 }
