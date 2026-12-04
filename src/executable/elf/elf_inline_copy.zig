@@ -303,6 +303,147 @@ fn writesBufferSlot(step: decoder.Instruction, slot: i32) bool {
     return location < @as(i64, slot) + @sizeOf(u64) and location + effects.memory_width > slot;
 }
 
+// GCC dispatch guarded by an unsigned case-index bound.
+const MENU_CASE_BOUND =
+    "\x42\x83\x3c\x2a"; // cmp dword ptr [rdx+r13], imm8
+const MENU_CASE_LOAD =
+    "\x42\x8b\x04\x2a"; // mov eax, [rdx+r13]
+const MENU_CASE_JUMP =
+    "\x48\x63\x04\x87" ++ // movsxd rax, dword ptr [rdi+rax*4]
+    "\x48\x01\xf8" ++ // add rax, rdi
+    "\x3e\xff\xe0"; // notrack jmp rax
+
+const MenuTable = struct {
+    guard: usize,
+    jump: usize,
+    address: u64,
+    entries: []const u8,
+};
+
+/// Resolves a bounded relative table from a read-only data section.
+fn menuTable(code: []const u8, base: u64, data: []const u8, data_address: u64) ?MenuTable {
+    const bound_size = MENU_CASE_BOUND.len + 1;
+    const skip_size = x86.JA_REL32_PREFIX.len + @sizeOf(i32);
+    const lea_size = x86.LEA_RDI_RIP_PREFIX.len + @sizeOf(i32);
+    var cursor: usize = BUFFER_ORIGIN_SIZE;
+    while (std.mem.indexOfPos(u8, code, cursor, MENU_CASE_BOUND)) |guard| {
+        cursor = guard + MENU_CASE_BOUND.len;
+        const load = guard + bound_size + skip_size;
+        const lea = load + MENU_CASE_LOAD.len;
+        const jump = lea + lea_size + MENU_CASE_JUMP.len - 3;
+        if (jump + 3 > code.len or
+            !std.mem.startsWith(u8, code[guard + bound_size ..], x86.JA_REL32_PREFIX) or
+            !std.mem.startsWith(u8, code[load..], MENU_CASE_LOAD ++ x86.LEA_RDI_RIP_PREFIX) or
+            !std.mem.startsWith(u8, code[lea + lea_size ..], MENU_CASE_JUMP)) continue;
+        const count = @as(usize, code[guard + MENU_CASE_BOUND.len]) + 1;
+        if (count > MAX_TEXT) continue;
+        const instruction = decoder.decode(code[lea..], base + lea) catch continue;
+        const address = instruction.rip_relative_address orelse continue;
+        if (address < data_address or address - data_address >= data.len) continue;
+        const start: usize = @intCast(address - data_address);
+        const length = count * @sizeOf(i32);
+        if (length > data.len - start) continue;
+        return .{ .guard = guard, .jump = jump, .address = address, .entries = data[start..][0..length] };
+    }
+    return null;
+}
+
+const MenuFlow = struct {
+    code: []const u8,
+    base: u64,
+    table: MenuTable,
+    slot: i32,
+    first: usize,
+    second: usize,
+
+    /// Adds an edge inside the inspection window and treats other direct targets as exits.
+    fn follow(self: MenuFlow, next: *BufferOffsets, target: u64) void {
+        if (target >= self.base and target - self.base < self.code.len) {
+            next.set(@intCast(target - self.base));
+        }
+    }
+
+    /// Checks all switch arms, including paths that return to the dispatch on later iterations.
+    fn verify(self: MenuFlow, region: *std.AutoHashMap(u64, bool)) !bool {
+        var pending = [2]BufferOffsets{ .empty, .empty };
+        var visited = [2]BufferOffsets{ .empty, .empty };
+        pending[0].set(BUFFER_ORIGIN_SIZE);
+        // Entry at the start of the definition is valid; entry into its middle is not.
+        for (1..BUFFER_ORIGIN_SIZE) |byte| try region.put(self.base + byte, false);
+        while (true) {
+            const state: usize = if (pending[0].findFirstSet() != null) 0 else 1;
+            const offset = pending[state].findFirstSet() orelse break;
+            pending[state].unset(offset);
+            if (visited[state].isSet(offset)) continue;
+            if (offset < BUFFER_ORIGIN_SIZE) return false;
+            visited[state].set(offset);
+
+            const address = self.base + offset;
+            const step = decoder.decode(self.code[offset..], address) catch return false;
+            if (offset + step.length > self.code.len) return false;
+            const entry = try region.getOrPut(address);
+            if (entry.found_existing and !entry.value_ptr.*) return false;
+            entry.value_ptr.* = true;
+            for (1..step.length) |byte| {
+                const interior = try region.getOrPut(address + byte);
+                if (interior.found_existing and interior.value_ptr.*) return false;
+                interior.value_ptr.* = false;
+            }
+
+            // The private frame slot must never be exposed to a callee or another store.
+            const effects = step.effects;
+            const frames = Gpr.rbp.mask() | Gpr.rsp.mask();
+            if (effects.registers_written & Gpr.rbp.mask() != 0 or
+                effects.registers_used_as_values & frames != 0) return false;
+            const buffer_write = state != 0 and effects.memory_base == Gpr.rsi.slot() and
+                effects.displacement >= 0 and effects.displacement + effects.memory_width <= MAX_TEXT + 1;
+            if (writesBufferSlot(step, self.slot) and !buffer_write and step.flow != .call and step.flow != .ret)
+                return false;
+
+            const load = std.mem.startsWith(u8, self.code[offset..], BUFFER_LOAD_PREFIX) and
+                step.length == BUFFER_LOAD_SIZE and
+                std.mem.readInt(i32, self.code[offset + BUFFER_LOAD_PREFIX.len ..][0..4], .little) == self.slot;
+            const buffer_live = load or (state != 0 and step.flow != .call and
+                effects.registers_written & Gpr.rsi.mask() == 0);
+            const next = &pending[@intFromBool(buffer_live)];
+            switch (step.flow) {
+                .jump, .conditional => {
+                    if (step.branch_target) |target| {
+                        self.follow(next, target);
+                    } else if (offset == self.table.jump) {
+                        var entries = self.table.entries;
+                        while (entries.len != 0) : (entries = entries[@sizeOf(i32)..]) {
+                            const displacement = std.mem.readInt(i32, entries[0..@sizeOf(i32)], .little);
+                            const target = @as(i128, self.table.address) + displacement;
+                            if (target < self.base or target - self.base <= self.table.jump or
+                                target - self.base >= self.code.len) return false;
+                            const case_offset: usize = @intCast(target - self.base);
+                            const body = self.code[case_offset..];
+                            if (body.len < BUFFER_LOAD_SIZE or !std.mem.startsWith(u8, body, BUFFER_LOAD_PREFIX) or
+                                std.mem.readInt(i32, body[BUFFER_LOAD_PREFIX.len..][0..4], .little) != self.slot)
+                                return false;
+                            self.follow(next, @intCast(target));
+                        }
+                    } else return false;
+                },
+                else => {},
+            }
+            switch (step.flow) {
+                .next, .conditional, .call => self.follow(next, address + step.length),
+                .jump, .ret, .stop => {},
+            }
+        }
+
+        // Direct entries into the bounds check's interior could dispatch with an unchecked index.
+        for (self.table.guard + 1..self.table.jump + 1) |byte| {
+            if (region.getPtr(self.base + byte)) |member| member.* = false;
+        }
+        const jump_seen = visited[0].isSet(self.table.jump) or visited[1].isSet(self.table.jump);
+        return jump_seen and (visited[0].isSet(self.first) or visited[1].isSet(self.first)) and
+            (visited[0].isSet(self.second) or visited[1].isSet(self.second));
+    }
+};
+
 /// Finds menu labels sharing the verified buffer and blocks direct entries into the edits.
 pub fn find(
     allocator: std.mem.Allocator,
@@ -352,16 +493,28 @@ pub fn find(
             const search_start = start -| ORIGIN_LOOKBACK;
             const origin = search_start + (bufferOrigin(code[search_start..start], slot) orelse continue);
             const base = text.address + origin;
-            if (!stableBufferSlot(
-                code[origin..],
-                base,
-                start - origin,
-                end - origin,
-                slot,
-            ) or
-                try branches.hasOutsideEntry(allocator, executable, base, base + BUFFER_ORIGIN_SIZE) or
-                try branches.hasOutsideEntry(allocator, executable, base, text.address + end + BUFFER_LOAD_SIZE))
-                continue;
+            const direct = stableBufferSlot(code[origin..], base, start - origin, end - origin, slot);
+            if (direct) {
+                if (try branches.hasOutsideEntry(allocator, executable, base, base + BUFFER_ORIGIN_SIZE) or
+                    try branches.hasOutsideEntry(allocator, executable, base, text.address + end + BUFFER_LOAD_SIZE))
+                    continue;
+            } else {
+                const window = code[origin..][0..@min(code.len - origin, BUFFER_CHECK_WINDOW)];
+                const table = menuTable(window, base, data, strings.address) orelse continue;
+                const flow: MenuFlow = .{
+                    .code = window,
+                    .base = base,
+                    .table = table,
+                    .slot = slot,
+                    .first = start - origin,
+                    .second = end - origin,
+                };
+                if (flow.second >= window.len) continue;
+                var region = std.AutoHashMap(u64, bool).init(allocator);
+                defer region.deinit();
+                if (!try flow.verify(&region) or
+                    try branches.hasExternalBranchEntry(allocator, executable, &region)) continue;
+            }
             try verified.append(allocator, candidate);
             break;
         }
@@ -586,4 +739,53 @@ test "elf_inline_copy: rejects an indirect write through a frame slot alias" {
         code.len - load.len,
         -0x220,
     ));
+}
+
+test "elf_inline_copy: follows bounded menu cases and rejects a frame address escape" {
+    const frame_slot = -0x220;
+    const origin: [BUFFER_ORIGIN_SIZE]u8 = @splat(x86.NOP_OPCODE);
+    const load = BUFFER_LOAD_PREFIX ++ "\xe0\xfd\xff\xff"; // mov rsi, [rbp-0x220]
+    const ret = [_]u8{x86.RET_NEAR_OPCODE}; // ret
+    const dispatch =
+        MENU_CASE_BOUND ++ "\x01" ++ // cmp dword ptr [rdx+r13], 1
+        x86.JA_REL32_PREFIX ++ "\x00\x00\x00\x00" ++ // ja default
+        MENU_CASE_LOAD ++
+        x86.LEA_RDI_RIP_PREFIX ++ "\x00\x00\x00\x00" ++ // lea rdi, [rip+table]
+        MENU_CASE_JUMP;
+    const frame_escape = "\x48\x8d\x8d\xe0\xfd\xff\xff"; // lea rcx, [rbp-0x220]
+    const first_case = origin.len + dispatch.len;
+    const second_case = first_case + load.len + frame_escape.len + ret.len;
+    const default_case = second_case + load.len + ret.len;
+    const lea_end = first_case - MENU_CASE_JUMP.len;
+    const ja_end = origin.len + MENU_CASE_BOUND.len + 1 + x86.JA_REL32_PREFIX.len + @sizeOf(i32);
+    const base = 0x1000;
+    const table_address = 0x2000;
+
+    const instructions = origin ++ dispatch ++ load ++ frame_escape ++ ret ++ load ++ ret ++ ret;
+    var code = instructions.*;
+    std.mem.writeInt(i32, code[lea_end - @sizeOf(i32) ..][0..4], table_address - (base + lea_end), .little);
+    std.mem.writeInt(i32, code[ja_end - @sizeOf(i32) ..][0..4], default_case - ja_end, .little);
+    var entries: [2 * @sizeOf(i32)]u8 = undefined;
+    std.mem.writeInt(i32, entries[0..4], base + @as(i32, first_case) - table_address, .little);
+    std.mem.writeInt(i32, entries[4..8], base + @as(i32, second_case) - table_address, .little);
+
+    var region = std.AutoHashMap(u64, bool).init(std.testing.allocator);
+    defer region.deinit();
+    const flow: MenuFlow = .{
+        .code = &code,
+        .base = base,
+        .table = menuTable(&code, base, &entries, table_address).?,
+        .slot = frame_slot,
+        .first = first_case,
+        .second = second_case,
+    };
+    try std.testing.expect(!try flow.verify(&region));
+
+    @memset(code[first_case + load.len ..][0..frame_escape.len], x86.NOP_OPCODE);
+    region.clearRetainingCapacity();
+    try std.testing.expect(try flow.verify(&region));
+
+    std.mem.writeInt(i32, entries[4..8], base + @as(i32, second_case) + 1 - table_address, .little);
+    region.clearRetainingCapacity();
+    try std.testing.expect(!try flow.verify(&region));
 }

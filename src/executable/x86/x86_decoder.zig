@@ -23,6 +23,7 @@ pub const Effects = struct {
     registers_written: u16 = 0,
     registers_accessed: u16 = 0,
     registers_read: u16 = 0,
+    registers_used_as_values: u16 = 0,
     registers_fully_written: u16 = 0,
     memory_base: u8 = 0,
     destination_register: u8 = 0,
@@ -161,11 +162,15 @@ pub fn decode(bytes: []const u8, address: u64) error{InvalidInstruction}!Instruc
 /// Interprets explicit and hidden operands for the stack-value tracer.
 fn decodeEffects(decoded: *const c.DfDecodedInstruction) Effects {
     var effects: Effects = .{};
-    for (decoded.operands[0..decoded.operand_count]) |operand| {
+    for (decoded.operands[0..decoded.operand_count], 0..) |operand, index| {
         const address_registers =
             registers.registerBit(operand.memory_base) | registers.registerBit(operand.memory_index);
         effects.registers_accessed |= registers.registerBit(operand.register_slot) | address_registers;
         effects.registers_read |= address_registers;
+        if (index < decoded.visible_operand_count) {
+            effects.registers_used_as_values |= registers.registerBit(operand.register_slot);
+            if (decoded.opcode == c.DF_OPCODE_LEA) effects.registers_used_as_values |= address_registers;
+        }
         if (operand.reads) effects.registers_read |= registers.registerBit(operand.register_slot);
         if (!operand.writes) continue;
         switch (operand.kind) {
