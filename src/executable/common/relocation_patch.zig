@@ -417,6 +417,16 @@ pub const Plan = struct {
                 return .{ .argument = operand.file_offset };
             }
         }
+        if (selection == .all and unique and owner == address) {
+            if (try elf_consumer.heapMutationLengths(
+                executable,
+                ref,
+                index,
+                old_length,
+                new_length,
+                self.elf_branches,
+            )) |fields| return fields;
+        }
         if (selection == .independent) {
             if (try elf_consumer.usesNullTerminatorWithImports(executable, ref, selection.independent)) return .{};
         } else if (try elf_consumer.relocationLengths(

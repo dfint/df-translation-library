@@ -94,6 +94,77 @@ fn stackMutation(bytes: []const u8, ref: padding.Reference, old_length: usize, n
     return .{ .argument = start + 10, .finalization = .{ .size = start + 49, .terminator = start + 55 } };
 }
 
+const HEAP_OBJECT_SETUP = "\x48\x89\xc5\x48\x8d\x40\x10";
+const ZERO_MUTATE_POSITION = "\x31\xf6";
+const ZERO_MUTATE_REMOVED_LENGTH = "\x31\xd2";
+const STORE_HEAP_OBJECT_POINTER = "\x48\x89\x45\x00";
+const SET_HEAP_OBJECT_ARGUMENT = "\x48\x89\xef";
+const INIT_EMPTY_HEAP_OBJECT = "\x48\xc7\x45\x08\x00\x00\x00\x00\xc6\x45\x10\x00";
+const SPILL_HEAP_OBJECT = "\x48\x89\x6c\x24";
+const LOAD_HEAP_OBJECT_POINTER = "\x48\x8b\x45\x00";
+const STORE_HEAP_OBJECT_LENGTH = "\x48\xc7\x45\x08";
+
+/// Matches straight-line initialization and finalization of a heap-allocated string object.
+pub fn heapMutationLengths(
+    executable: []const u8,
+    ref: padding.Reference,
+    index: *const intersections.Index,
+    old_length: usize,
+    new_length: usize,
+    branches: []const branch_index.DirectBranch,
+) !?padding.RelocationLengths {
+    if (old_length > 127 or new_length > 127) return null;
+    const before_size = HEAP_OBJECT_SETUP.len + x86_constants.MOV_R8D_IMM32_PREFIX.len + 4 +
+        ZERO_MUTATE_REMOVED_LENGTH.len + STORE_HEAP_OBJECT_POINTER.len;
+    if (ref.file_offset < before_size or ref.source < before_size) return null;
+    const early_pointer = std.mem.startsWith(u8, executable[ref.file_offset - before_size ..], HEAP_OBJECT_SETUP);
+    const later_size = before_size - STORE_HEAP_OBJECT_POINTER.len + ZERO_MUTATE_POSITION.len;
+    const prefix_size = if (early_pointer) before_size else later_size;
+    const start = ref.source - prefix_size;
+    const offset = ref.file_offset - prefix_size;
+    const code = (try elf.codeAt(executable, start)) orelse return null;
+    if (code.len < prefix_size or code.ptr != executable[offset..].ptr) return null;
+    const prefix = code[0..prefix_size];
+    const length_load = if (early_pointer) HEAP_OBJECT_SETUP.len else ZERO_MUTATE_POSITION.len;
+    if (!std.mem.startsWith(u8, prefix[length_load..], x86_constants.MOV_R8D_IMM32_PREFIX)) return null;
+    const argument = length_load + x86_constants.MOV_R8D_IMM32_PREFIX.len;
+    if (std.mem.readInt(u32, prefix[argument..][0..4], .little) != old_length) return null;
+    const tail = prefix[argument + 4 ..];
+    const expected_tail = if (early_pointer)
+        ZERO_MUTATE_REMOVED_LENGTH ++ STORE_HEAP_OBJECT_POINTER
+    else
+        ZERO_MUTATE_REMOVED_LENGTH ++ HEAP_OBJECT_SETUP;
+    if ((!early_pointer and !std.mem.startsWith(u8, prefix, ZERO_MUTATE_POSITION)) or
+        !std.mem.eql(u8, tail, expected_tail)) return null;
+
+    const setup = if (early_pointer) ZERO_MUTATE_POSITION else STORE_HEAP_OBJECT_POINTER;
+    const setup_start = prefix_size + decoder.RIP_LEA_SIZE;
+    const call_offset = setup_start + setup.len + SET_HEAP_OBJECT_ARGUMENT.len + INIT_EMPTY_HEAP_OBJECT.len +
+        SPILL_HEAP_OBJECT.len + 1;
+    const final = call_offset + 5;
+    const length = final + LOAD_HEAP_OBJECT_POINTER.len + STORE_HEAP_OBJECT_LENGTH.len;
+    const nul = length + 4 + x86_constants.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX.len;
+    const end = nul + 2;
+    const initialization = SET_HEAP_OBJECT_ARGUMENT ++ INIT_EMPTY_HEAP_OBJECT ++ SPILL_HEAP_OBJECT;
+    if (code.len < end or !std.mem.startsWith(u8, code[prefix_size..], x86_constants.LEA_RCX_RIP_PREFIX) or
+        !std.mem.startsWith(u8, code[setup_start..], setup) or
+        !std.mem.startsWith(u8, code[setup_start + setup.len ..], initialization) or
+        !std.mem.startsWith(u8, code[final..], LOAD_HEAP_OBJECT_POINTER ++ STORE_HEAP_OBJECT_LENGTH) or
+        !std.mem.startsWith(u8, code[length + 4 ..], x86_constants.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX) or
+        std.mem.readInt(u32, code[length..][0..4], .little) != old_length or code[nul] != old_length or
+        code[nul + 1] != 0) return null;
+    const call = decoder.decode(code[call_offset..], start + call_offset) catch return null;
+    if (call.flow != .call or call.length != 5) return null;
+    const consumer = (try elf.codeAt(executable, call.branch_target orelse return null)) orelse return null;
+    if (!std.mem.startsWith(u8, consumer, padding.ELF_CONSUMER) or
+        branch_index.hasInteriorEntry(branches, start, start + end) or
+        index.touchesOtherOwner(start, @intCast(end), ref.target)) return null;
+    return .{
+        .argument = offset + argument,
+        .finalization = .{ .size = offset + length, .terminator = offset + nul },
+    };
+}
+
 // libstdc++ C-string consumers and the GCC C-string constructor.
 const assign_prefix = "\xf3\x0f\x1e\xfa\x41\x56\x41\x55\x49\x89\xf5\x41\x54\x49\x89\xfc\x48\x89\xf7\x55\x53\xe8";
 const constructor_prefix = "\x41\x55\x4c\x8d\x6f\x10\x41\x54\x55\x53\x48\x83\xec\x08\x4c\x89\x2f\x48\x85\xf6" ++
@@ -1336,4 +1407,32 @@ test "elf_relocation_patch: fragment append verifies allocation and copies on bo
     try std.testing.expect(try isFragmentAppend(&bytes, function, slot, slot + thunk.len));
     bytes[564 + offsets[2]] ^= 1;
     try std.testing.expect(!try isFragmentAppend(&bytes, function, slot, slot + thunk.len));
+}
+
+test "elf_relocation_patch: heap object mutation requires a straight-line finalization" {
+    const fixture = @import("elf_fixture.zig");
+    var bytes: [768]u8 = undefined;
+    try fixture.buildWithReferences(&bytes);
+    const prefix = HEAP_OBJECT_SETUP ++ x86_constants.MOV_R8D_IMM32_PREFIX ++ "\x05\x00\x00\x00" ++
+        ZERO_MUTATE_REMOVED_LENGTH ++ STORE_HEAP_OBJECT_POINTER;
+    const middle = x86_constants.LEA_RCX_RIP_PREFIX ++ "\xe6\xef\xff\xff" ++ ZERO_MUTATE_POSITION ++
+        SET_HEAP_OBJECT_ARGUMENT ++ INIT_EMPTY_HEAP_OBJECT ++ SPILL_HEAP_OBJECT ++ "\x40\xe8\x10\x00\x00\x00";
+    const tail = LOAD_HEAP_OBJECT_POINTER ++ STORE_HEAP_OBJECT_LENGTH ++ "\x05\x00\x00\x00" ++
+        x86_constants.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX ++ "\x05\x00";
+    const code = prefix ++ middle ++ tail ++ padding.ELF_CONSUMER;
+    @memcpy(bytes[544..][0..code.len], code);
+    const ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000 + prefix.len,
+        .file_offset = 544 + prefix.len,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = code.len - prefix.len,
+    };
+    const index: intersections.Index = .{};
+    const fields = (try heapMutationLengths(&bytes, ref, &index, 5, 20, &.{})).?;
+    try std.testing.expectEqual(@as(?usize, 544 + HEAP_OBJECT_SETUP.len + 2), fields.argument);
+    try std.testing.expectEqual(@as(usize, 544 + prefix.len + middle.len + 8), fields.finalization.?.size);
+    const edge: branch_index.DirectBranch = .{ .source = 0x1300, .target = ref.source };
+    try std.testing.expect((try heapMutationLengths(&bytes, ref, &index, 5, 20, &.{edge})) == null);
 }
