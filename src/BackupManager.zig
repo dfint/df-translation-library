@@ -326,7 +326,7 @@ test "BackupManager: full test" {
     try std.testing.expectEqualStrings(file_contents, restored_content);
 }
 
-test "BackupManager: preserves group-write and execute permissions in the first backup" {
+test "BackupManager: preserves group-write and execute permissions in the backup and translated file" {
     const builtin = @import("builtin");
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
@@ -341,6 +341,11 @@ test "BackupManager: preserves group-write and execute permissions in the first 
     try manager.backup();
     const saved = try temp.dir.statFile(io, "game.bak", .{});
     try std.testing.expectEqual(permissions.toMode(), saved.permissions.toMode() & 0o7777);
+
+    const identity = try manager.identify("");
+    try manager.publishTranslation(identity, "translated");
+    const installed = try temp.dir.statFile(io, "game", .{});
+    try std.testing.expectEqual(permissions.toMode(), installed.permissions.toMode() & 0o7777);
 }
 
 test "BackupManager: readBackup returns the saved file contents" {
@@ -633,6 +638,7 @@ pub fn publishTranslation(self: Self, before: PatchIdentity, bytes: []const u8) 
     });
     defer output.deinit(self.io);
     try output.file.writeStreamingAll(self.io, bytes);
+    try output.file.setPermissions(self.io, stat.permissions);
     try self.publishPrepared(identity, &output);
 }
 

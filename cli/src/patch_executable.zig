@@ -56,6 +56,7 @@ pub fn patchExecutable(
     defer output.deinit(io);
     const patched = result.expanded_image orelse executable;
     try output.file.writeStreamingAll(io, patched);
+    try output.file.setPermissions(io, stat.permissions);
     if (report) |*writer| try writer.interface.flush();
     if (identity) |before| try backup.publish(before, patched, &output) else try output.link(io);
     if (coverage) |*file| file.link(io) catch |err| {
