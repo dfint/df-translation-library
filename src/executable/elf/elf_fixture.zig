@@ -1,4 +1,5 @@
 const std = @import("std");
+const x86_constants = @import("../x86/x86_constants.zig");
 const executable_layout = @import("../common/executable_layout.zig");
 const spec = @import("elf_constants.zig");
 
@@ -96,9 +97,9 @@ pub fn buildCStringCandidate(bytes: []u8, body: []const u8, interior: bool, tail
     try buildWithReferences(bytes);
 
     // Replace the reference fixture's code with a direct call or jump and an optional suffix reference.
-    @memset(bytes[544..], 0x90);
+    @memset(bytes[544..], x86_constants.NOP_OPCODE);
     @memcpy(bytes[544..][0..C_STRING_CALLER.len], C_STRING_CALLER);
-    if (tail_jump) bytes[551] = 0xe9;
+    if (tail_jump) bytes[551] = x86_constants.JMP_REL32_OPCODE;
     if (interior) @memcpy(bytes[557..564], "\x48\x8d\x05\xee\xef\xff\xff");
 
     // Extend the code section when the synthetic consumer needs more room.

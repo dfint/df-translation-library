@@ -11,22 +11,13 @@ const LOAD_RCX_FROM_RSI_AND_CALL_PREFIX = "\x48\x8b\xce\xe8";
 const SIGN_EXTEND_INDEX_AND_LOAD_IMAGE_BASE_PREFIX = "\x48\x98" ++ x86_constants.LEA_RCX_RIP_PREFIX;
 
 const arm_prefix = "\x4c\x8b\xc3" ++ x86_constants.LEA_RDX_RIP_PREFIX;
-const table_load = "\x8b\x84\x81";
 const dispatch_end = "\x48\x03\xc1\xff\xe0";
 const arm_size = 15;
 const NEAR_JUMP_SIZE = 5;
-const NEAR_JUMP_OPCODE = 0xe9;
-const SHORT_JUMP_OPCODE = 0xeb;
 const SHORT_JUMP_SIZE = 2;
-const MOV_R15D_IMM32_PREFIX = "\x41\xbf";
-const MOV_R13D_IMM32_PREFIX = "\x41\xbd";
-const MOV_R12D_IMM32_PREFIX = "\x41\xbc";
-const TEMPORARY_LENGTH_LOAD_SIZE = MOV_R15D_IMM32_PREFIX.len + @sizeOf(u32);
-const MOV_R8_R15 = "\x4d\x8b\xc7";
-const MOV_R8_R13 = "\x4d\x8b\xc5";
+const TEMPORARY_LENGTH_LOAD_SIZE = x86_constants.MOV_R15D_IMM32_PREFIX.len + @sizeOf(u32);
 const OBJECT_MOVE_SIZE = 3;
-const CMP_EDX_IMM8_PREFIX = "\x83\xfa";
-const CMP_EDX_IMM8_SIZE = CMP_EDX_IMM8_PREFIX.len + 1;
+const CMP_EDX_IMM8_SIZE = x86_constants.CMP_EDX_IMM8_PREFIX.len + 1;
 const NEAR_CONDITIONAL_SIZE = 6;
 const CHOICE_PRELUDE_SIZE = pe.R8D_LOAD_SIZE + CMP_EDX_IMM8_SIZE + decoder.RIP_LEA_SIZE + NEAR_CONDITIONAL_SIZE;
 const PreservedLength = struct {
@@ -107,7 +98,7 @@ pub const Candidate = struct {
 
         const arm = bytes[self.ref.file_offset - self.prefix_size ..][0..self.shared_arm_size];
         try writeNearJump(arm[0..NEAR_JUMP_SIZE], self.ref.source - self.prefix_size, stub.address);
-        @memset(arm[NEAR_JUMP_SIZE..], 0x90);
+        @memset(arm[NEAR_JUMP_SIZE..], x86_constants.NOP_OPCODE);
     }
 
     /// Emits an independent immediate length, relocated address and short jump to the shared exit.
@@ -119,7 +110,7 @@ pub const Candidate = struct {
         std.mem.writeInt(u32, code[2..6], length, .little);
         @memcpy(code[6..9], arm_prefix[3..]);
         std.mem.writeInt(i32, code[9..13], displacement, .little);
-        code[13] = 0xeb;
+        code[13] = x86_constants.JMP_REL8_OPCODE;
         code[14] = @bitCast(self.relay);
     }
 };
@@ -128,7 +119,7 @@ pub const Candidate = struct {
 fn writeNearJump(code: *[NEAR_JUMP_SIZE]u8, address: u64, target: u64) !void {
     const rel = std.math.cast(i32, @as(i128, target) - address - NEAR_JUMP_SIZE) orelse
         return error.InvalidStringReference;
-    code[0] = NEAR_JUMP_OPCODE;
+    code[0] = x86_constants.JMP_REL32_OPCODE;
     std.mem.writeInt(i32, code[1..5], rel, .little);
 }
 
@@ -138,8 +129,8 @@ pub fn recognizeSharedLength(bytes: []const u8, ref: padding.Reference, length: 
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX)) return null;
     const jump_size: u8 = switch (code[decoder.RIP_LEA_SIZE]) {
-        NEAR_JUMP_OPCODE => NEAR_JUMP_SIZE,
-        SHORT_JUMP_OPCODE => SHORT_JUMP_SIZE,
+        x86_constants.JMP_REL32_OPCODE => NEAR_JUMP_SIZE,
+        x86_constants.JMP_REL8_OPCODE => SHORT_JUMP_SIZE,
         else => return null,
     };
     const span = decoder.RIP_LEA_SIZE + jump_size;
@@ -267,7 +258,7 @@ pub fn recognizeChoiceFallthrough(bytes: []const u8, ref: padding.Reference, len
 fn hasChoicePrelude(code: []const u8, length: usize) bool {
     return std.mem.startsWith(u8, code, pe.R8D_LOAD_PREFIX) and
         std.mem.readInt(u32, code[pe.R8D_LOAD_PREFIX.len..][0..4], .little) == length and
-        std.mem.startsWith(u8, code[pe.R8D_LOAD_SIZE..], CMP_EDX_IMM8_PREFIX) and
+        std.mem.startsWith(u8, code[pe.R8D_LOAD_SIZE..], x86_constants.CMP_EDX_IMM8_PREFIX) and
         std.mem.startsWith(u8, code[pe.R8D_LOAD_SIZE + CMP_EDX_IMM8_SIZE ..], x86_constants.LEA_RDX_RIP_PREFIX);
 }
 
@@ -277,9 +268,9 @@ pub fn recognizeTemporaryLength(bytes: []const u8, ref: padding.Reference, lengt
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (code.len <= setup or !std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX)) return null;
     const length_load = code[decoder.RIP_LEA_SIZE..][0..TEMPORARY_LENGTH_LOAD_SIZE];
-    const uses_r13 = std.mem.startsWith(u8, length_load, MOV_R13D_IMM32_PREFIX);
-    if (!uses_r13 and !std.mem.startsWith(u8, length_load, MOV_R15D_IMM32_PREFIX)) return null;
-    const original = std.mem.readInt(u32, length_load[MOV_R15D_IMM32_PREFIX.len..][0..4], .little);
+    const uses_r13 = std.mem.startsWith(u8, length_load, x86_constants.MOV_R13D_IMM32_PREFIX);
+    if (!uses_r13 and !std.mem.startsWith(u8, length_load, x86_constants.MOV_R15D_IMM32_PREFIX)) return null;
+    const original = std.mem.readInt(u32, length_load[x86_constants.MOV_R15D_IMM32_PREFIX.len..][0..4], .little);
     if (original != length) return null;
 
     var span = setup;
@@ -292,13 +283,13 @@ pub fn recognizeTemporaryLength(bytes: []const u8, ref: padding.Reference, lengt
     }
     const tail = (try pe.codeAt(bytes, join)) orelse return null;
     const join_load = if (uses_r13 and tail.len >= TEMPORARY_LENGTH_LOAD_SIZE and
-        std.mem.startsWith(u8, tail, MOV_R12D_IMM32_PREFIX))
+        std.mem.startsWith(u8, tail, x86_constants.MOV_R12D_IMM32_PREFIX))
         tail[0..TEMPORARY_LENGTH_LOAD_SIZE].*
     else
         null;
     const object_offset: usize = if (join_load != null) TEMPORARY_LENGTH_LOAD_SIZE else 0;
     const object_code = tail[object_offset..];
-    const transfer_prefix = if (uses_r13) MOV_R8_R13 else MOV_R8_R15;
+    const transfer_prefix = if (uses_r13) x86_constants.MOV_R8_R13 else x86_constants.MOV_R8_R15;
     const object_move = if (std.mem.startsWith(u8, object_code, transfer_prefix))
         null
     else
@@ -387,10 +378,11 @@ pub fn recognize(bytes: []const u8, ref: padding.Reference, length: usize) !?Can
     const arm = ref.source - 3;
     const offset = ref.file_offset - 3;
     const code = bytes[offset..][0..arm_size];
-    if (!std.mem.startsWith(u8, code, arm_prefix) or code[10] != 0xe9) return null;
+    if (!std.mem.startsWith(u8, code, arm_prefix) or code[10] != x86_constants.JMP_REL32_OPCODE) return null;
     const exit = (decoder.decode(code[10..], arm + 10) catch return null).branch_target orelse return null;
     const previous = bytes[offset - 5 .. offset];
-    if (previous[0] != 0xe9 or (decoder.decode(previous, arm - 5) catch return null).branch_target != exit) return null;
+    if (previous[0] != x86_constants.JMP_REL32_OPCODE or
+        (decoder.decode(previous, arm - 5) catch return null).branch_target != exit) return null;
     const tail = (try pe.codeAt(bytes, exit)) orelse return null;
     if (!std.mem.startsWith(u8, tail, LOAD_RCX_FROM_RSI_AND_CALL_PREFIX)) return null;
     const consumer = (decoder.decode(tail[3..], exit + 3) catch return null).branch_target orelse return null;
@@ -405,7 +397,7 @@ pub fn recognize(bytes: []const u8, ref: padding.Reference, length: usize) !?Can
     const start = arm - window + end - 27;
     if (dispatch[0] != 0x3d or !std.mem.eql(u8, dispatch[5..7], x86_constants.JA_REL32_PREFIX) or
         !std.mem.eql(u8, dispatch[11..16], SIGN_EXTEND_INDEX_AND_LOAD_IMAGE_BASE_PREFIX) or
-        !std.mem.eql(u8, dispatch[20..23], table_load)) return null;
+        !std.mem.eql(u8, dispatch[20..23], x86_constants.MOV_EAX_RCX_RAX_SCALE4_DISP32_PREFIX)) return null;
     const base = decoder.decode(dispatch[13..], start + 13) catch return null;
     if (base.rip_relative_address != 0) return null;
     const bound = std.mem.readInt(u32, dispatch[1..5], .little);
@@ -423,7 +415,8 @@ pub fn recognize(bytes: []const u8, ref: padding.Reference, length: usize) !?Can
         const distance = std.math.cast(i8, @as(i128, entry) + 13 - (arm + arm_size)) orelse continue;
         const other = (try pe.codeAt(bytes, entry)) orelse continue;
         if (other.len < 18 or !std.mem.startsWith(u8, other, pe.R8D_LOAD_PREFIX) or
-            !std.mem.startsWith(u8, other[6..], arm_prefix[3..]) or other[13] != 0xe9) continue;
+            !std.mem.startsWith(u8, other[6..], arm_prefix[3..]) or
+            other[13] != x86_constants.JMP_REL32_OPCODE) continue;
         const jump = decoder.decode(other[13..], entry + 13) catch continue;
         if (jump.branch_target == exit) relay = distance;
     }
@@ -558,7 +551,7 @@ test "pe_switch_length: shared R15 transfer keeps the existing RCX argument" {
     try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
     const output = result.expanded_image.?;
     defer allocator.free(output);
-    try std.testing.expectEqualSlices(u8, MOV_R8_R15, output[672..675]);
+    try std.testing.expectEqualSlices(u8, x86_constants.MOV_R8_R15, output[672..675]);
     const entry = try decoder.decode(output[644..], 0x1004);
     const address = entry.branch_target.?;
     const stub = (try pe.codeAt(output, address)).?;
@@ -573,7 +566,7 @@ test "pe_switch_length: preceding length patch guards entries that bypass the lo
     var bytes: [768]u8 = undefined;
     try fixture.buildDirectStringCall(&bytes, pe.STRING_APPEND_PREFIX, true, false);
     // One multibyte NOP keeps the call within the bounded instruction scan.
-    const nop = "\x66\x0f\x1f\x44\x00\x00";
+    const nop = x86_constants.NOP_6_BYTES;
     @memcpy(bytes[659..][0..nop.len], nop);
     const ref: padding.Reference = .{
         .kind = .rip_relative,
@@ -604,7 +597,7 @@ test "pe_switch_length: translates a shared-length arm while preserving the othe
     defer allocator.free(patched);
     try std.testing.expectEqualSlices(u8, "Hello\x00", patched[512..518]);
     try std.testing.expectEqualSlices(u8, bytes[671..679], patched[671..679]);
-    try std.testing.expectEqual(@as(u8, NEAR_JUMP_OPCODE), patched[644]);
+    try std.testing.expectEqual(@as(u8, x86_constants.JMP_REL32_OPCODE), patched[644]);
 }
 
 test "pe_switch_length: a following length load stays in the same guarded block" {
@@ -629,7 +622,7 @@ test "pe_switch_length: a following length load stays in the same guarded block"
 
 test "pe_switch_length: fallthrough choice preserves the taken path and guards entries" {
     const fixture = @import("pe_fixture.zig");
-    const gap: [48]u8 = @splat(0x90);
+    const gap: [48]u8 = @splat(x86_constants.NOP_OPCODE);
     const consumer = gap ++ pe.STRING_APPEND_PREFIX;
     var bytes: [896]u8 = undefined;
     const consumer_offset = try fixture.buildPaddingCandidate(&bytes, consumer, false);
@@ -641,7 +634,7 @@ test "pe_switch_length: fallthrough choice preserves the taken path and guards e
     @memcpy(bytes[start..][0..block.len], block);
     const join_offset = 36;
     const call = start + join_offset;
-    bytes[call] = 0xe8;
+    bytes[call] = x86_constants.CALL_REL32_OPCODE;
     std.mem.writeInt(i32, bytes[call + 1 ..][0..4], @intCast(consumer_offset + 48 - call - 5), .little);
     const ref: padding.Reference = .{
         .kind = .rip_relative,

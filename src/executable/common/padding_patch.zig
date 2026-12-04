@@ -335,7 +335,6 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
 
 const RAX_MASK = Gpr.rax.mask();
 const MOV_EAX_IMM32_SIZE = 1 + @sizeOf(u32);
-const MOV_R8_RAX = "\x4c\x8b\xc0";
 
 /// Follows a verified MOV EAX, imm32 to a local, possibly shared MOV R8, RAX.
 fn peRaxLengthTransfer(
@@ -362,8 +361,8 @@ fn peRaxLengthTransfer(
             mapped,
         ) orelse return null;
     }
-    if (!std.mem.startsWith(u8, code[transfer..], MOV_R8_RAX)) return null;
-    return transfer + MOV_R8_RAX.len;
+    if (!std.mem.startsWith(u8, code[transfer..], x86_constants.MOV_R8_RAX)) return null;
+    return transfer + x86_constants.MOV_R8_RAX.len;
 }
 
 const ForwardedLength = struct { operand: Edit, register: u16, size: usize };
@@ -468,7 +467,7 @@ test "padding_patch: discovers an operand for an arbitrary PE literal" {
     try std.testing.expectEqual(@as(usize, 661), edit.file_offset);
     try std.testing.expectEqual(@as(u64, 0x1015), edit.address);
 
-    bytes[consumer_offset] = 0x90;
+    bytes[consumer_offset] = x86_constants.NOP_OPCODE;
     try std.testing.expectEqual(@as(?Edit, null), try lengthOperand(
         &bytes,
         false,

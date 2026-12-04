@@ -7,9 +7,6 @@ const decoder = @import("../x86/x86_decoder.zig");
 const pe = @import("pe.zig");
 
 pub const PAYLOAD_SIZE = 16;
-const ZERO_XMM0 = "\x0f\x57\xc0";
-const INIT_STORE_PREFIX = "\x0f\x11";
-const FIELD_STORE_PREFIX = "\x48\xc7";
 const CONSUMER_PROLOGUE = "\x40\x53\x56\x57\x48\x83\xec\x50\x48\x8b\x05";
 const CONSUMER_STRING_USE = "\x48\x33\xc4\x48\x89\x44\x24\x40\x49\x63\xd9\x48\x8b\xf9\x48\x83\x7a\x10\x00";
 
@@ -49,9 +46,9 @@ fn memory(code: []const u8, prefix: []const u8, register: u8) ?Memory {
 
 /// Matches the inline MSVC string object and recovers its four- or eight-byte contents.
 fn match(code: []const u8, address: u64, file_offset: usize) ?Candidate {
-    if (!std.mem.startsWith(u8, code, ZERO_XMM0)) return null;
-    var cursor = ZERO_XMM0.len;
-    const storage = memory(code[cursor..], INIT_STORE_PREFIX, 0) orelse return null;
+    if (!std.mem.startsWith(u8, code, x86_constants.XORPS_XMM0_XMM0)) return null;
+    var cursor = x86_constants.XORPS_XMM0_XMM0.len;
+    const storage = memory(code[cursor..], x86_constants.MOVUPS_STORE_PREFIX, 0) orelse return null;
     var candidate: Candidate = .{
         .address = address,
         .file_offset = file_offset,
@@ -68,7 +65,7 @@ fn match(code: []const u8, address: u64, file_offset: usize) ?Candidate {
     @memcpy(candidate.store[0..storage.end], code[cursor..][0..storage.end]);
     cursor += storage.end;
     for (0..2) |_| {
-        const field = memory(code[cursor..], FIELD_STORE_PREFIX, 0) orelse return null;
+        const field = memory(code[cursor..], x86_constants.MOV_RM64_IMM32_PREFIX, 0) orelse return null;
         const end = field.end + @sizeOf(u32);
         if (code.len - cursor < end) return null;
         const value = std.mem.readInt(u32, code[cursor + field.end ..][0..4], .little);
@@ -87,7 +84,7 @@ fn match(code: []const u8, address: u64, file_offset: usize) ?Candidate {
         cursor += end;
     }
     if (candidate.original_len == 4) {
-        const store = memory(code[cursor..], "\xc7", 0) orelse return null;
+        const store = memory(code[cursor..], x86_constants.MOV_IMM_TO_RM_PREFIX, 0) orelse return null;
         if (store.displacement != storage.displacement or code.len - cursor < store.end + 4) return null;
         @memcpy(candidate.original[0..4], code[cursor + store.end ..][0..4]);
         cursor += store.end + 4;
@@ -100,12 +97,12 @@ fn match(code: []const u8, address: u64, file_offset: usize) ?Candidate {
         if (store.displacement != storage.displacement) return null;
         cursor += store.end;
     }
-    const nul = memory(code[cursor..], "\xc6", 0) orelse return null;
+    const nul = memory(code[cursor..], x86_constants.MOV_BYTE_IMM_TO_RM_PREFIX, 0) orelse return null;
     if (nul.displacement != storage.displacement + candidate.original_len or
         code.len - cursor <= nul.end or code[cursor + nul.end] != 0) return null;
     candidate.span = cursor + nul.end + 1;
     if (7 + candidate.store_len + candidate.size_field_len + candidate.capacity_field_len +
-        ZERO_XMM0.len > candidate.span) return null;
+        x86_constants.XORPS_XMM0_XMM0.len > candidate.span) return null;
     if (std.mem.indexOfScalar(u8, candidate.original[0..candidate.original_len], 0) != null) return null;
     return candidate;
 }
@@ -115,7 +112,7 @@ pub fn verifyConsumer(executable: []const u8, tail: []const u8, address: u64, sl
     const zero_r9 = "\x45\x33\xc9";
     if (!std.mem.startsWith(u8, tail, zero_r9)) return false;
     var cursor: usize = zero_r9.len;
-    const object = memory(tail[cursor..], "\x48\x8d", 2) orelse return false;
+    const object = memory(tail[cursor..], x86_constants.LEA_QWORD_PREFIX, 2) orelse return false;
     if (object.displacement != slot) return false;
     cursor += object.end;
     if (tail.len - cursor < 12 or !std.mem.startsWith(u8, tail[cursor..], x86_constants.LEA_RCX_RIP_PREFIX))
@@ -141,10 +138,10 @@ pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []
     var candidates: std.ArrayList(Candidate) = .empty;
     errdefer candidates.deinit(allocator);
     var cursor: usize = 0;
-    while (std.mem.indexOfPos(u8, code, cursor, ZERO_XMM0)) |offset| {
-        cursor = offset + ZERO_XMM0.len;
+    while (std.mem.indexOfPos(u8, code, cursor, x86_constants.XORPS_XMM0_XMM0)) |offset| {
+        cursor = offset + x86_constants.XORPS_XMM0_XMM0.len;
         const candidate = match(code[offset..], text.address + offset, text.offset + offset) orelse continue;
-        const storage = memory(candidate.store[0..candidate.store_len], INIT_STORE_PREFIX, 0).?;
+        const storage = memory(candidate.store[0..candidate.store_len], x86_constants.MOVUPS_STORE_PREFIX, 0).?;
         if (!try verifyConsumer(
             executable,
             code[offset + candidate.span ..],
@@ -164,8 +161,8 @@ pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32) !
     const displacement = decoder.ripLeaDisplacement(candidate.address, target) orelse
         return error.StringReferenceOutOfRange;
     const code = executable[candidate.file_offset..][0..candidate.span];
-    @memset(code, 0x90);
-    @memcpy(code[0..3], "\x0f\x10\x05");
+    @memset(code, x86_constants.NOP_OPCODE);
+    @memcpy(code[0..3], x86_constants.MOVUPS_XMM0_RIP_PREFIX);
     std.mem.writeInt(i32, code[3..7], displacement, .little);
     var cursor: usize = 7;
     @memcpy(code[cursor..][0..candidate.store_len], candidate.store[0..candidate.store_len]);
@@ -175,11 +172,11 @@ pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32) !
     std.mem.writeInt(u32, code[cursor - 4 ..][0..4], length, .little);
     @memcpy(code[cursor..][0..candidate.capacity_field_len], candidate.capacity_field[0..candidate.capacity_field_len]);
     cursor += candidate.capacity_field_len;
-    @memcpy(code[cursor..][0..ZERO_XMM0.len], ZERO_XMM0);
+    @memcpy(code[cursor..][0..x86_constants.XORPS_XMM0_XMM0.len], x86_constants.XORPS_XMM0_XMM0);
 }
 
 test "pe_inline_copy: matches an inline object and checks its size and capacity fields" {
-    const sample = ZERO_XMM0 ++ "\x0f\x11\x45\xd8" ++
+    const sample = x86_constants.XORPS_XMM0_XMM0 ++ "\x0f\x11\x45\xd8" ++
         "\x48\xc7\x45\xe8\x04\x00\x00\x00\x48\xc7\x45\xf0\x0f\x00\x00\x00" ++
         "\xc7\x45\xd8Test\xc6\x45\xdc\x00";
     const candidate = match(sample, 0x1000, 0).?;

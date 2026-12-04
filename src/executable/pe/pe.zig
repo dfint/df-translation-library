@@ -356,7 +356,8 @@ pub fn codeAt(bytes: []const u8, rva: u64) executable_layout.FormatError!?[]cons
 }
 
 // MSVC wrappers that compute the byte count from RDX before passing it in R8.
-const C_STRING_LENGTH_LOOP = "\x49\xc7\xc0\xff\xff\xff\xff\x66\x0f\x1f\x84\x00\x00\x00\x00\x00\x49\xff\xc0\x42" ++
+const C_STRING_LENGTH_LOOP = "\x49\xc7\xc0\xff\xff\xff\xff\x66" ++
+    x86_constants.NOP_8_BYTES ++ "\x49\xff\xc0\x42" ++
     "\x80\x3c\x02\x00\x75\xf6\xe9";
 const C_STRING_CONSTRUCTOR = "\x40\x53\x48\x83\xec\x20\x33\xc0\x0f\x57\xc0\x0f\x11\x01\x48\x89\x41\x10\x48\x8b" ++
     "\xd9\x48\x89\x41\x18\x49\xc7\xc0\xff\xff\xff\xff\x49\xff\xc0\x42\x38\x04\x02\x75" ++
@@ -371,8 +372,6 @@ const C_STRING_STREAM_WRITE_OFFSET = 0x10d;
 const C_STRING_STREAM_WRITE = "\x48\x8b\x06\x48\x63\x48\x04\x4d\x8b\xc6\x49\x8b\xd7\x48\x8b\x4c\x31\x48\xff\x15";
 
 // A nullable string is copied into a heap-allocated, initially empty MSVC string object.
-const HEAP_C_STRING_NULL_TEST = "\x48\x85\xd2";
-const HEAP_C_STRING_NULL_JUMP = "\x0f\x84";
 const HEAP_C_STRING_SETUP = "\x48\x89\x5c\x24\x18\x56\x48\x83\xec\x20\x48\x8b\xf1\x48\x89\x7c\x24\x30\xb9\x20" ++
     "\x00\x00\x00\x48\x8b\xda";
 const HEAP_C_STRING_SCAN = "\x0f\x57\xc0\x48\x89\x44\x24\x38\x48\x8b\xf8\x49\xc7\xc0\xff\xff\xff\xff\x0f\x11" ++
@@ -380,8 +379,8 @@ const HEAP_C_STRING_SCAN = "\x0f\x57\xc0\x48\x89\x44\x24\x38\x48\x8b\xf8\x49\xc7
     "\x49\xff\xc0\x42\x80\x3c\x03\x00\x75\xf6\x48\x8b\xd3\x48\x8b\xcf";
 const HEAP_C_STRING_ALLOCATOR = "\x40\x53\x48\x83\xec\x20\x48\x8b\xd9\xeb\x0f\x48\x8b\xcb\xe8";
 const DIRECT_CALL_SIZE = 5;
-const HEAP_NULL_JUMP_OFFSET = HEAP_C_STRING_NULL_TEST.len;
-const HEAP_SETUP_OFFSET = HEAP_NULL_JUMP_OFFSET + HEAP_C_STRING_NULL_JUMP.len + @sizeOf(i32);
+const HEAP_NULL_JUMP_OFFSET = x86_constants.TEST_RDX_RDX.len;
+const HEAP_SETUP_OFFSET = HEAP_NULL_JUMP_OFFSET + x86_constants.JE_REL32_PREFIX.len + @sizeOf(i32);
 const HEAP_ALLOCATE_OFFSET = HEAP_SETUP_OFFSET + HEAP_C_STRING_SETUP.len;
 const HEAP_SCAN_OFFSET = HEAP_ALLOCATE_OFFSET + DIRECT_CALL_SIZE;
 const HEAP_ASSIGN_OFFSET = HEAP_SCAN_OFFSET + HEAP_C_STRING_SCAN.len;
@@ -646,7 +645,7 @@ fn cStringChoiceJoin(code: []const u8, source: u64) ?usize {
 test "pe: a conditional choice skips exactly one alternative RDX load" {
     const lea = x86_constants.LEA_RDX_RIP_PREFIX ++ "\x00\x00\x00\x00";
     const conditional_skip = "\x7e\x07";
-    const code = lea ++ conditional_skip ++ lea ++ "\x90";
+    const code = lea ++ conditional_skip ++ lea ++ x86_constants.NOP_1_BYTE;
     try std.testing.expectEqual(@as(?usize, 16), cStringChoiceJoin(code, 0x1000));
 
     var invalid = code.*;
@@ -696,7 +695,7 @@ fn isMemcpyThunk(bytes: []const u8, address: u64) !bool {
 
 /// Reads the target of a direct rel32 call.
 fn directCallTarget(body: []const u8, address: u64, offset: usize) ?u64 {
-    if (body[offset] != 0xe8) return null;
+    if (body[offset] != x86_constants.CALL_REL32_OPCODE) return null;
     const call = decoder.decode(body[offset..], address + offset) catch return null;
     return call.branch_target;
 }
@@ -767,13 +766,13 @@ fn importName(bytes: []const u8, image: Image, rva: u32, size: usize) ?[]const u
 /// Verifies the null guard, byte scan, and direct handoff to MSVC string assignment.
 fn isHeapCStringWrapper(image: []const u8, address: u64, body: []const u8) !bool {
     if (body.len < HEAP_ASSIGN_OFFSET + DIRECT_CALL_SIZE or
-        !std.mem.startsWith(u8, body, HEAP_C_STRING_NULL_TEST ++ HEAP_C_STRING_NULL_JUMP) or
+        !std.mem.startsWith(u8, body, x86_constants.TEST_RDX_RDX ++ x86_constants.JE_REL32_PREFIX) or
         !std.mem.startsWith(u8, body[HEAP_SETUP_OFFSET..], HEAP_C_STRING_SETUP) or
         !std.mem.startsWith(u8, body[HEAP_SCAN_OFFSET..], HEAP_C_STRING_SCAN)) return false;
 
     const guard = decoder.decode(body[HEAP_NULL_JUMP_OFFSET..], address + HEAP_NULL_JUMP_OFFSET) catch return false;
     const on_null = (try codeAt(image, guard.branch_target orelse return false)) orelse return false;
-    if (on_null[0] != 0xc3) return false;
+    if (on_null[0] != x86_constants.RET_NEAR_OPCODE) return false;
     return (try callsWithPrefix(
         image,
         address,
@@ -849,9 +848,9 @@ test "pe: relocates strings passed to a heap wrapper only with the verified NUL 
     const pe_fixture = @import("pe_fixture.zig");
     const patch_executable = @import("../../patch_executable.zig");
     const allocator = std.testing.allocator;
-    const call = "\xe8\x00\x00\x00\x00";
+    const call = x86_constants.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
     const wrapper =
-        HEAP_C_STRING_NULL_TEST ++ HEAP_C_STRING_NULL_JUMP ++ "\x00\x00\x00\x00" ++
+        x86_constants.TEST_RDX_RDX ++ x86_constants.JE_REL32_PREFIX ++ "\x00\x00\x00\x00" ++
         HEAP_C_STRING_SETUP ++ call ++ HEAP_C_STRING_SCAN ++ call;
     const null_return = wrapper.len;
     const allocator_target = null_return + 1;
@@ -882,10 +881,10 @@ test "pe: relocates a concatenation prefix only when the measured length reaches
     const pe_fixture = @import("pe_fixture.zig");
     const patch_executable = @import("../../patch_executable.zig");
     const allocator = std.testing.allocator;
-    const call = "\xe8\x00\x00\x00\x00";
+    const call = x86_constants.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
     const body = C_STRING_CONCAT_SCAN ++ "\x00\x00\x00\x00" ++ C_STRING_CONCAT_ALLOCATE ++ call ++
         C_STRING_CONCAT_PREFIX_COPY ++ call ++ C_STRING_CONCAT_SUFFIX_COPY ++ call ++ C_STRING_CONCAT_RETURN;
-    const thunk = "\xff\x25\x00\x00\x00\x00";
+    const thunk = x86_constants.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00";
     for ([_]enum { verified, wrong_copy_length, wrong_import }{
         .verified, .wrong_copy_length, .wrong_import,
     }) |shape| {
@@ -1111,7 +1110,8 @@ test "pe: relocates C strings on independent paths to a single consumer" {
 test "pe: stream consumer must pass the measured length to its write" {
     const pe_fixture = @import("pe_fixture.zig");
     const patch_executable = @import("../../patch_executable.zig");
-    var body: [C_STRING_STREAM_WRITE_OFFSET + C_STRING_STREAM_WRITE.len + @sizeOf(i32)]u8 = @splat(0x90);
+    const body_size = C_STRING_STREAM_WRITE_OFFSET + C_STRING_STREAM_WRITE.len + @sizeOf(i32);
+    var body: [body_size]u8 = @splat(x86_constants.NOP_OPCODE);
     @memcpy(body[0..C_STRING_STREAM_PREFIX.len], C_STRING_STREAM_PREFIX);
     @memcpy(body[C_STRING_STREAM_WRITE_OFFSET..][0..C_STRING_STREAM_WRITE.len], C_STRING_STREAM_WRITE);
     for ([_]bool{ true, false }) |matches| {
@@ -1181,24 +1181,24 @@ test "pe: R8 C-string wrapper must receive the pointer and call append" {
     const body = R8_C_STRING_APPEND_WRAPPER_PREFIX ++ "\x00\x00\x00\x00" ++ STRING_APPEND_PREFIX;
     var bytes: [896]u8 = undefined;
     const wrapper = try pe_fixture.buildPaddingCandidate(&bytes, body, false);
-    bytes[wrapper - DIRECT_CALL_SIZE] = 0xe8;
+    bytes[wrapper - DIRECT_CALL_SIZE] = x86_constants.CALL_REL32_OPCODE;
     const lea_offset = 652;
     const lea_rva = 0x100c;
     const code = bytes[lea_offset .. wrapper + body.len];
     @memcpy(code[0..x86_constants.LEA_R8_RIP_PREFIX.len], x86_constants.LEA_R8_RIP_PREFIX);
     try std.testing.expectEqual(CStringPath.r8_access, try classifyCStringPath(&bytes, lea_rva, code));
-    @memset(code[decoder.RIP_LEA_SIZE..][0..R8D_LOAD_SIZE], 0x90);
+    @memset(code[decoder.RIP_LEA_SIZE..][0..R8D_LOAD_SIZE], x86_constants.NOP_OPCODE);
     try std.testing.expectEqual(CStringPath.recognized, try classifyCStringPath(&bytes, lea_rva, code));
     @memcpy(code[0..x86_constants.LEA_RDX_RIP_PREFIX.len], x86_constants.LEA_RDX_RIP_PREFIX);
     try std.testing.expectEqual(CStringPath.unsupported_consumer, try classifyCStringPath(&bytes, lea_rva, code));
     @memcpy(code[0..x86_constants.LEA_R8_RIP_PREFIX.len], x86_constants.LEA_R8_RIP_PREFIX);
-    bytes[wrapper + R8_C_STRING_APPEND_WRAPPER_PREFIX.len + 4] = 0x90;
+    bytes[wrapper + R8_C_STRING_APPEND_WRAPPER_PREFIX.len + 4] = x86_constants.NOP_OPCODE;
     try std.testing.expectEqual(CStringPath.unsupported_consumer, try classifyCStringPath(&bytes, lea_rva, code));
 }
 
 test "pe: R8 constructor requires memcpy on both buffer paths" {
     const pe_fixture = @import("pe_fixture.zig");
-    const call = "\xe8\x00\x00\x00\x00";
+    const call = x86_constants.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
     const thunk = x86_constants.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00";
     const wrapper = R8_C_STRING_CONSTRUCTOR_WRAPPER_PREFIX ++ call ++ R8_C_STRING_CONSTRUCTOR_WRAPPER_RETURN;
     const constructor = LENGTH_CONSTRUCTOR_INLINE_SETUP ++ call ++ LENGTH_CONSTRUCTOR_HEAP_SETUP ++ call ++
@@ -1274,7 +1274,7 @@ test "pe: separates an explicit-length full literal from its interior reference"
 test "pe: relocates the UI label passed through a saved R8 argument" {
     const pe_fixture = @import("pe_fixture.zig");
     const patch_executable = @import("../../patch_executable.zig");
-    const call = "\xe8\x00\x00\x00\x00";
+    const call = x86_constants.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
     const rip_displacement = "\x00\x00\x00\x00";
     const thunk = x86_constants.JMP_INDIRECT_RIP_PREFIX ++ rip_displacement;
     const wrapper = R8_UI_LABEL_WRAPPER_SETUP ++ call;
@@ -1337,7 +1337,7 @@ test "pe: relocates the UI label passed through a saved R8 argument" {
     ), .little);
     const lea_offset = 652;
     @memcpy(bytes[lea_offset..][0..x86_constants.LEA_R8_RIP_PREFIX.len], x86_constants.LEA_R8_RIP_PREFIX);
-    @memset(bytes[lea_offset + decoder.RIP_LEA_SIZE ..][0..R8D_LOAD_SIZE], 0x90);
+    @memset(bytes[lea_offset + decoder.RIP_LEA_SIZE ..][0..R8D_LOAD_SIZE], x86_constants.NOP_OPCODE);
 
     const translation = "A longer interface label";
     const result = try patch_executable.patchWithRelocation(std.testing.allocator, &bytes, "Hello," ++ translation);

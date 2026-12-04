@@ -1,6 +1,7 @@
 //! Recognizes ELF string consumers and their length fields.
 
-const x86_constants = @import("../x86/x86_constants.zig");
+const elf_constants = @import("elf_constants.zig");
+const x86 = @import("../x86/x86_constants.zig");
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
 const Gpr = decoder.Gpr;
@@ -9,10 +10,7 @@ const padding = @import("../common/padding_patch.zig");
 const branch_index = @import("../common/branch_index.zig");
 const intersections = @import("../common/trace_intersections.zig");
 
-const LEA_RDI_RSP_DISP32_PREFIX = "\x48\x8d\xbc\x24";
-const MUTATION_ARGUMENT_SETUP_PREFIX = "\x31\xd2\x31\xf6" ++ x86_constants.LEA_RCX_RIP_PREFIX;
-const LOAD_STACK_STRING_POINTER_PREFIX = "\x48\x8b\x84\x24";
-const STORE_STACK_STRING_LENGTH_PREFIX = "\x48\xc7\x84\x24";
+const MUTATION_ARGUMENT_SETUP_PREFIX = "\x31\xd2\x31\xf6" ++ x86.LEA_RCX_RIP_PREFIX;
 
 const StackMutation = struct { argument: usize, finalization: padding.RelocationLengths.Finalization };
 const MUTATION_PREFIX_SIZE = 18;
@@ -72,8 +70,8 @@ fn stackMutation(bytes: []const u8, ref: padding.Reference, old_length: usize, n
     const code = (try elf.codeAt(bytes, ref.source - MUTATION_PREFIX_SIZE)) orelse return null;
     if (code.ptr != bytes[start..].ptr or code.len < MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE) return null;
 
-    if (!std.mem.startsWith(u8, code, LEA_RDI_RSP_DISP32_PREFIX) or
-        !std.mem.eql(u8, code[8..10], x86_constants.MOV_R8D_IMM32_PREFIX) or
+    if (!std.mem.startsWith(u8, code, x86.LEA_RDI_RSP_DISP32_PREFIX) or
+        !std.mem.eql(u8, code[8..10], x86.MOV_R8D_IMM32_PREFIX) or
         !std.mem.eql(u8, code[14..21], MUTATION_ARGUMENT_SETUP_PREFIX)) return null;
     if (std.mem.readInt(u32, code[10..14], .little) != old_length) return null;
     const call = decoder.decode(code[25..], ref.source + 7) catch return null;
@@ -81,9 +79,9 @@ fn stackMutation(bytes: []const u8, ref: padding.Reference, old_length: usize, n
     const body = (try elf.codeAt(bytes, call.branch_target orelse return null)) orelse return null;
     if (!std.mem.startsWith(u8, body, padding.ELF_CONSUMER)) return null;
 
-    if (!std.mem.eql(u8, code[30..34], LOAD_STACK_STRING_POINTER_PREFIX) or
-        !std.mem.eql(u8, code[41..45], STORE_STACK_STRING_LENGTH_PREFIX) or
-        !std.mem.eql(u8, code[53..55], x86_constants.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX) or code[56] != 0) return null;
+    if (!std.mem.eql(u8, code[30..34], x86.MOV_RAX_RSP_DISP32_PREFIX) or
+        !std.mem.eql(u8, code[41..45], x86.MOV_QWORD_RSP_DISP32_IMM32_PREFIX) or
+        !std.mem.eql(u8, code[53..55], x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX) or code[56] != 0) return null;
     // Only a self-XOR of a high register may separate the pointer load from the size store.
     if (code[38] != 0x45 or code[39] != 0x31 or code[40] & 0xc0 != 0xc0 or
         (code[40] >> 3) & 7 != code[40] & 7) return null;
@@ -96,14 +94,9 @@ fn stackMutation(bytes: []const u8, ref: padding.Reference, old_length: usize, n
 }
 
 const HEAP_OBJECT_SETUP = "\x48\x89\xc5\x48\x8d\x40\x10";
-const ZERO_MUTATE_POSITION = "\x31\xf6";
-const ZERO_MUTATE_REMOVED_LENGTH = "\x31\xd2";
 const STORE_HEAP_OBJECT_POINTER = "\x48\x89\x45\x00";
-const SET_HEAP_OBJECT_ARGUMENT = "\x48\x89\xef";
 const INIT_EMPTY_HEAP_OBJECT = "\x48\xc7\x45\x08\x00\x00\x00\x00\xc6\x45\x10\x00";
-const SPILL_HEAP_OBJECT = "\x48\x89\x6c\x24";
 const LOAD_HEAP_OBJECT_POINTER = "\x48\x8b\x45\x00";
-const STORE_HEAP_OBJECT_LENGTH = "\x48\xc7\x45\x08";
 
 /// Matches straight-line initialization and finalization of a heap-allocated string object.
 pub fn heapMutationLengths(
@@ -115,43 +108,43 @@ pub fn heapMutationLengths(
     branches: []const branch_index.DirectBranch,
 ) !?padding.RelocationLengths {
     if (old_length > 127 or new_length > 127) return null;
-    const before_size = HEAP_OBJECT_SETUP.len + x86_constants.MOV_R8D_IMM32_PREFIX.len + 4 +
-        ZERO_MUTATE_REMOVED_LENGTH.len + STORE_HEAP_OBJECT_POINTER.len;
+    const before_size = HEAP_OBJECT_SETUP.len + x86.MOV_R8D_IMM32_PREFIX.len + 4 +
+        x86.XOR_EDX_EDX.len + STORE_HEAP_OBJECT_POINTER.len;
     if (ref.file_offset < before_size or ref.source < before_size) return null;
     const early_pointer = std.mem.startsWith(u8, executable[ref.file_offset - before_size ..], HEAP_OBJECT_SETUP);
-    const later_size = before_size - STORE_HEAP_OBJECT_POINTER.len + ZERO_MUTATE_POSITION.len;
+    const later_size = before_size - STORE_HEAP_OBJECT_POINTER.len + x86.XOR_ESI_ESI.len;
     const prefix_size = if (early_pointer) before_size else later_size;
     const start = ref.source - prefix_size;
     const offset = ref.file_offset - prefix_size;
     const code = (try elf.codeAt(executable, start)) orelse return null;
     if (code.len < prefix_size or code.ptr != executable[offset..].ptr) return null;
     const prefix = code[0..prefix_size];
-    const length_load = if (early_pointer) HEAP_OBJECT_SETUP.len else ZERO_MUTATE_POSITION.len;
-    if (!std.mem.startsWith(u8, prefix[length_load..], x86_constants.MOV_R8D_IMM32_PREFIX)) return null;
-    const argument = length_load + x86_constants.MOV_R8D_IMM32_PREFIX.len;
+    const length_load = if (early_pointer) HEAP_OBJECT_SETUP.len else x86.XOR_ESI_ESI.len;
+    if (!std.mem.startsWith(u8, prefix[length_load..], x86.MOV_R8D_IMM32_PREFIX)) return null;
+    const argument = length_load + x86.MOV_R8D_IMM32_PREFIX.len;
     if (std.mem.readInt(u32, prefix[argument..][0..4], .little) != old_length) return null;
     const tail = prefix[argument + 4 ..];
     const expected_tail = if (early_pointer)
-        ZERO_MUTATE_REMOVED_LENGTH ++ STORE_HEAP_OBJECT_POINTER
+        x86.XOR_EDX_EDX ++ STORE_HEAP_OBJECT_POINTER
     else
-        ZERO_MUTATE_REMOVED_LENGTH ++ HEAP_OBJECT_SETUP;
-    if ((!early_pointer and !std.mem.startsWith(u8, prefix, ZERO_MUTATE_POSITION)) or
+        x86.XOR_EDX_EDX ++ HEAP_OBJECT_SETUP;
+    if ((!early_pointer and !std.mem.startsWith(u8, prefix, x86.XOR_ESI_ESI)) or
         !std.mem.eql(u8, tail, expected_tail)) return null;
 
-    const setup = if (early_pointer) ZERO_MUTATE_POSITION else STORE_HEAP_OBJECT_POINTER;
+    const setup = if (early_pointer) x86.XOR_ESI_ESI else STORE_HEAP_OBJECT_POINTER;
     const setup_start = prefix_size + decoder.RIP_LEA_SIZE;
-    const call_offset = setup_start + setup.len + SET_HEAP_OBJECT_ARGUMENT.len + INIT_EMPTY_HEAP_OBJECT.len +
-        SPILL_HEAP_OBJECT.len + 1;
+    const call_offset = setup_start + setup.len + x86.MOV_RDI_RBP.len + INIT_EMPTY_HEAP_OBJECT.len +
+        x86.MOV_RSP_DISP8_RBP_PREFIX.len + 1;
     const final = call_offset + 5;
-    const length = final + LOAD_HEAP_OBJECT_POINTER.len + STORE_HEAP_OBJECT_LENGTH.len;
-    const nul = length + 4 + x86_constants.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX.len;
+    const length = final + LOAD_HEAP_OBJECT_POINTER.len + x86.MOV_QWORD_RBP_PLUS_8_IMM32_PREFIX.len;
+    const nul = length + 4 + x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX.len;
     const end = nul + 2;
-    const initialization = SET_HEAP_OBJECT_ARGUMENT ++ INIT_EMPTY_HEAP_OBJECT ++ SPILL_HEAP_OBJECT;
-    if (code.len < end or !std.mem.startsWith(u8, code[prefix_size..], x86_constants.LEA_RCX_RIP_PREFIX) or
+    const initialization = x86.MOV_RDI_RBP ++ INIT_EMPTY_HEAP_OBJECT ++ x86.MOV_RSP_DISP8_RBP_PREFIX;
+    if (code.len < end or !std.mem.startsWith(u8, code[prefix_size..], x86.LEA_RCX_RIP_PREFIX) or
         !std.mem.startsWith(u8, code[setup_start..], setup) or
         !std.mem.startsWith(u8, code[setup_start + setup.len ..], initialization) or
-        !std.mem.startsWith(u8, code[final..], LOAD_HEAP_OBJECT_POINTER ++ STORE_HEAP_OBJECT_LENGTH) or
-        !std.mem.startsWith(u8, code[length + 4 ..], x86_constants.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX) or
+        !std.mem.startsWith(u8, code[final..], LOAD_HEAP_OBJECT_POINTER ++ x86.MOV_QWORD_RBP_PLUS_8_IMM32_PREFIX) or
+        !std.mem.startsWith(u8, code[length + 4 ..], x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX) or
         std.mem.readInt(u32, code[length..][0..4], .little) != old_length or code[nul] != old_length or
         code[nul + 1] != 0) return null;
     const call = decoder.decode(code[call_offset..], start + call_offset) catch return null;
@@ -168,8 +161,6 @@ pub fn heapMutationLengths(
 
 // libstdc++ C-string consumers and the GCC C-string constructor.
 const assign_prefix = "\xf3\x0f\x1e\xfa\x41\x56\x41\x55\x49\x89\xf5\x41\x54\x49\x89\xfc\x48\x89\xf7\x55\x53\xe8";
-const constructor_prefix = "\x41\x55\x4c\x8d\x6f\x10\x41\x54\x55\x53\x48\x83\xec\x08\x4c\x89\x2f\x48\x85\xf6" ++
-    "\x74\x72\x48\x89\xfd\x48\x89\xf7\x49\x89\xf4\xe8";
 const append_prefix = "\xf3\x0f\x1e\xfa\x41\x55\x49\x89\xf5\x41\x54\x49\x89\xfc\x48\x89\xf7\x53\xe8";
 const append_after_strlen = "\x49\x8b\x74\x24\x08\x49\x89\xc0\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x29" ++
     "\xf0\x4c\x39\xc0";
@@ -260,7 +251,7 @@ fn countedLengthOperand(
     branches: []const branch_index.DirectBranch,
 ) !?padding.Edit {
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
-    if (!std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) return null;
+    if (!std.mem.startsWith(u8, code, x86.LEA_RSI_RIP_PREFIX)) return null;
 
     var start = ref.source;
     var length: ?padding.Edit = null;
@@ -396,7 +387,7 @@ fn isFragmentAppend(bytes: []const u8, address: u64, memcpy_slot: u64, allocate_
 
 /// Matches a zero-extending load of the original byte count into RDX.
 fn matchesStreamLength(code: []const u8, old_length: usize) bool {
-    return code[0] == x86_constants.MOV_EDX_IMM32_OPCODE and std.mem.readInt(u32, code[1..5], .little) == old_length;
+    return code[0] == x86.MOV_EDX_IMM32_OPCODE and std.mem.readInt(u32, code[1..5], .little) == old_length;
 }
 
 const compact_append_prefix = "\x41\x54\x49\x89\xf4\x55\x53\x48\x89\xfb\x48\x89\xf7";
@@ -413,7 +404,7 @@ const compact_assign_suffix = "\x48\x8b\x3b\x4c\x8b\x6b\x08\x48\x89\xc5\x48\x8d\
 const concat_prefix = "\x41\x57\x41\x56\x49\x89\xf6\x41\x55\x41\x54\x49\x89\xfc\x48\x89\xf7\x55\x49\x8d" ++
     "\x6c\x24\x10\x53\x48\x89\xd3\x48\x83\xec\x18";
 const concat_after_strlen = "\x41\xc6\x44\x24\x10\x00\x49\xc7\x44\x24\x08\x00\x00\x00\x00" ++
-    "\x4c\x8b\x7b\x08\x49\x89\xc5\x49\x89\x2c\x24\x49\x01\xc7\x49\x83\xff\x0f" ++ x86_constants.JA_REL32_PREFIX;
+    "\x4c\x8b\x7b\x08\x49\x89\xc5\x49\x89\x2c\x24\x49\x01\xc7\x49\x83\xff\x0f" ++ x86.JA_REL32_PREFIX;
 
 // Moves the RHS pointer from RDX to RDI for strlen and preserves it in R13.
 const concat_rhs_prefix = "\x41\x56\x41\x55\x49\x89\xd5\x41\x54\x49\x89\xfc\x48\x89\xd7\x55\x53\x48\x89\xf3";
@@ -439,7 +430,7 @@ fn measuresCString(
         .{ .before_call = concat_prefix, .after_call = concat_after_strlen, .from_rdx = false },
         .{ .before_call = concat_rhs_prefix, .after_call = compact_append_suffix, .from_rdx = true },
     };
-    const endbr = x86_constants.ENDBR64;
+    const endbr = x86.ENDBR64;
     const start: usize = if (std.mem.startsWith(u8, body, endbr)) endbr.len else 0;
     inline for (patterns) |pattern| {
         const call_offset = start + pattern.before_call.len;
@@ -589,7 +580,7 @@ pub fn usesSettingsAssignment(
 ) !bool {
     if (imports.strlen == null or imports.memcpy == null) return false;
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
-    if (!std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) return false;
+    if (!std.mem.startsWith(u8, code, x86.LEA_RSI_RIP_PREFIX)) return false;
 
     var offset: usize = decoder.RIP_LEA_SIZE;
     for (0..40) |_| {
@@ -683,7 +674,7 @@ const wide_assign_growth_finish = "\x49\x8b\x3c\x24";
 fn isWideCStringAssign(bytes: []const u8, address: u64, code: []const u8, imports: CStringImports) !bool {
     const strlen_slot = imports.strlen orelse return false;
     const memcpy_slot = imports.memcpy orelse return false;
-    const endbr = x86_constants.ENDBR64;
+    const endbr = x86.ENDBR64;
     const start: usize = if (std.mem.startsWith(u8, code, endbr)) endbr.len else 0;
     const strlen = start + wide_assign_setup.len;
     const inline_check = strlen + 5;
@@ -724,7 +715,7 @@ pub fn usesWideCStringAssign(
     branches: []const branch_index.DirectBranch,
 ) !bool {
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
-    if (!std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) return false;
+    if (!std.mem.startsWith(u8, code, x86.LEA_RSI_RIP_PREFIX)) return false;
     var offset: usize = decoder.RIP_LEA_SIZE;
     // Some callers initialize a group of widget fields before assigning the title.
     for (0..40) |_| {
@@ -751,8 +742,8 @@ pub fn usesNullTerminator(executable: []const u8, ref: padding.Reference) !bool 
 pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Reference, imports: CStringImports) !bool {
     if (ref.kind != .rip_relative or ref.instruction_length != 7 or ref.code_remaining < 7) return false;
     const code = executable[ref.file_offset..][0..ref.code_remaining];
-    const from_rdx = std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX);
-    if (!from_rdx and !std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) return false;
+    const from_rdx = std.mem.startsWith(u8, code, x86.LEA_RDX_RIP_PREFIX);
+    if (!from_rdx and !std.mem.startsWith(u8, code, x86.LEA_RSI_RIP_PREFIX)) return false;
     const literal_register: u16 = if (from_rdx) Gpr.rdx.mask() else Gpr.rsi.mask();
     var offset: usize = 7;
     for (0..12) |_| {
@@ -765,7 +756,8 @@ pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Refere
                 if (try isHealthDescriptionConsumer(executable, target, body, imports) or
                     try isOrdersAppend(executable, target, body, imports)) return true;
                 if (std.mem.startsWith(u8, body, assign_prefix) or isCStringAppend(body) or
-                    (step.flow == .call and std.mem.startsWith(u8, body, constructor_prefix))) return true;
+                    (step.flow == .call and
+                        std.mem.startsWith(u8, body, elf_constants.C_STRING_CONSTRUCTOR_PREFIX))) return true;
                 if (imports.checked_append) |slot| {
                     if (try elf.isImportThunk(executable, target, slot)) return true;
                 }
@@ -860,7 +852,7 @@ test "elf_relocation_patch: compact append and concat must call the strlen impor
         .{ .before_call = concat_rhs_prefix, .after_call = compact_append_suffix, .from_rdx = true },
     };
     inline for (patterns) |pattern| {
-        const body = pattern.before_call ++ "\xe8\x00\x00\x00\x00" ++ pattern.after_call;
+        const body = pattern.before_call ++ x86.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00" ++ pattern.after_call;
         var bytes: [768]u8 = undefined;
         try elf_fixture.buildCStringCandidate(&bytes, body, false, false);
 
@@ -872,7 +864,7 @@ test "elf_relocation_patch: compact append and concat must call the strlen impor
         const strlen_slot = 0x3000;
         const call_displacement = body_offset + pattern.before_call.len + 1;
         std.mem.writeInt(i32, bytes[call_displacement..][0..4], pattern.after_call.len, .little);
-        @memcpy(bytes[thunk_offset..][0..2], x86_constants.JMP_INDIRECT_RIP_PREFIX);
+        @memcpy(bytes[thunk_offset..][0..2], x86.JMP_INDIRECT_RIP_PREFIX);
         std.mem.writeInt(i32, bytes[thunk_offset + 2 ..][0..4], strlen_slot - (thunk_address + 6), .little);
 
         const ref: padding.Reference = .{
@@ -886,8 +878,8 @@ test "elf_relocation_patch: compact append and concat must call the strlen impor
         if (pattern.from_rdx) {
             try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot }));
             @memcpy(
-                bytes[ref.file_offset..][0..x86_constants.LEA_RDX_RIP_PREFIX.len],
-                x86_constants.LEA_RDX_RIP_PREFIX,
+                bytes[ref.file_offset..][0..x86.LEA_RDX_RIP_PREFIX.len],
+                x86.LEA_RDX_RIP_PREFIX,
             );
         }
         try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot }));
@@ -979,7 +971,7 @@ test "elf_relocation_patch: only a confirmed C-string reference redirects a suff
 test "elf_relocation_patch: growth through stream insertion requires the matching PLT slot" {
     const elf_fixture = @import("elf_fixture.zig");
     var bytes: [768]u8 = undefined;
-    try elf_fixture.buildCStringCandidate(&bytes, "\xff\x25\x00\x00\x00\x00", false, false);
+    try elf_fixture.buildCStringCandidate(&bytes, x86.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00", false, false);
     const ref = padding.Reference{
         .kind = .rip_relative,
         .source = 0x1000,
@@ -1057,8 +1049,8 @@ test "elf_relocation_patch: counted stream output requires both arguments to rea
     const elf_fixture = @import("elf_fixture.zig");
     const original_length = 5;
     const length_load = "\xba\x05\x00\x00\x00";
-    const stream_setup = "\x48\x89\xc7";
-    const thunk = "\xff\x25\x00\x00\x00\x00";
+    const stream_setup = x86.MOV_RDI_RAX;
+    const thunk = x86.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00";
     var bytes: [768]u8 = undefined;
 
     for ([_]bool{ false, true }) |length_first| {
@@ -1123,15 +1115,15 @@ test "elf_relocation_patch: counted stream output requires both arguments to rea
 
 test "elf_relocation_patch: health text requires the expected imports and copy paths" {
     const elf_fixture = @import("elf_fixture.zig");
-    const call = "\xe8\x00\x00\x00\x00";
-    const jump = "\xe9\x00\x00\x00\x00";
+    const call = x86.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
+    const jump = x86.JMP_REL32_PREFIX ++ "\x00\x00\x00\x00";
     const inline_setup = "\x4d\x8d\x3c\x06\x4d\x39\xf5\x0f\x84\x00\x00\x00\x00\x48\x85\xc0\x75\x00";
     const main = health_allocate_setup ++ call ++ health_strlen_setup ++ call ++
         health_length_check ++ "\x00" ++ inline_setup ++ health_finish;
     const grow = health_grow_setup ++ call ++ health_grow_finish ++ jump;
     const copy = health_copy_check ++ "\x00" ++ health_copy_setup ++ call ++ jump;
     const single = health_single_byte_copy ++ jump;
-    const thunk = "\xff\x25\x00\x00\x00\x00";
+    const thunk = x86.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00";
     const thunks = main.len + grow.len + copy.len + single.len;
     const finish = main.len - health_finish.len;
     var body = (main ++ grow ++ copy ++ single ++ thunk ++ thunk ++ thunk ++ padding.ELF_CONSUMER).*;
@@ -1213,7 +1205,7 @@ test "elf_relocation_patch: settings assignment preserves RSI across the extende
     var text = try layout.read(SectionHeader, &bytes, text_offset);
     text.size = 720 - 544 + body.len;
     layout.writeFixture(SectionHeader, &bytes, text_offset, text);
-    @memset(bytes[551..581], 0x90);
+    @memset(bytes[551..581], x86.NOP_OPCODE);
     @memcpy(bytes[581..][0..relative_call.len], relative_call);
     std.mem.writeInt(i32, bytes[582..586], 720 - 586, .little);
     const strlen_slot = ref.source + (720 - 544) + thunks + thunk.len;
@@ -1345,13 +1337,13 @@ test "elf_relocation_patch: wide C-string assignment checks its imports and grow
     const call = "\xe8" ++ rel32;
     const jump = "\xe9" ++ rel32;
     const thunk = "\xff\x25" ++ rel32;
-    const main = x86_constants.ENDBR64 ++ wide_assign_setup ++ call ++ wide_assign_inline_check ++ rel32 ++
+    const main = x86.ENDBR64 ++ wide_assign_setup ++ call ++ wide_assign_inline_check ++ rel32 ++
         wide_assign_capacity ++ rel32 ++ wide_assign_copy_check ++ rel32 ++
         wide_assign_copy_arguments ++ call ++ wide_assign_finish;
     const grow = wide_assign_growth ++ call ++ wide_assign_growth_finish ++ jump;
     const thunks = main.len + grow.len;
     var body = (main ++ grow ++ thunk ++ thunk ++ padding.ELF_CONSUMER).*;
-    const strlen = x86_constants.ENDBR64.len + wide_assign_setup.len;
+    const strlen = x86.ENDBR64.len + wide_assign_setup.len;
     const growth_edge = strlen + call.len + wide_assign_inline_check.len + rel32.len + wide_assign_capacity.len;
     const finish = main.len - wide_assign_finish.len;
     const edits = [_]usize{ strlen + 1, growth_edge, finish - 4, main.len + wide_assign_growth.len + 1, thunks - 4 };
@@ -1369,7 +1361,7 @@ test "elf_relocation_patch: wide C-string assignment checks its imports and grow
     const stub_offset = 564;
     const original_call = 551;
     const setup_call = stub_offset + setup.len - call.len;
-    @memset(bytes[original_call..stub_offset], 0x90);
+    @memset(bytes[original_call..stub_offset], x86.NOP_OPCODE);
     const ref = padding.Reference{
         .kind = .rip_relative,
         .source = 0x1000,
@@ -1422,12 +1414,12 @@ test "elf_relocation_patch: heap object mutation requires a straight-line finali
     const fixture = @import("elf_fixture.zig");
     var bytes: [768]u8 = undefined;
     try fixture.buildWithReferences(&bytes);
-    const prefix = HEAP_OBJECT_SETUP ++ x86_constants.MOV_R8D_IMM32_PREFIX ++ "\x05\x00\x00\x00" ++
-        ZERO_MUTATE_REMOVED_LENGTH ++ STORE_HEAP_OBJECT_POINTER;
-    const middle = x86_constants.LEA_RCX_RIP_PREFIX ++ "\xe6\xef\xff\xff" ++ ZERO_MUTATE_POSITION ++
-        SET_HEAP_OBJECT_ARGUMENT ++ INIT_EMPTY_HEAP_OBJECT ++ SPILL_HEAP_OBJECT ++ "\x40\xe8\x10\x00\x00\x00";
-    const tail = LOAD_HEAP_OBJECT_POINTER ++ STORE_HEAP_OBJECT_LENGTH ++ "\x05\x00\x00\x00" ++
-        x86_constants.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX ++ "\x05\x00";
+    const prefix = HEAP_OBJECT_SETUP ++ x86.MOV_R8D_IMM32_PREFIX ++ "\x05\x00\x00\x00" ++
+        x86.XOR_EDX_EDX ++ STORE_HEAP_OBJECT_POINTER;
+    const middle = x86.LEA_RCX_RIP_PREFIX ++ "\xe6\xef\xff\xff" ++ x86.XOR_ESI_ESI ++
+        x86.MOV_RDI_RBP ++ INIT_EMPTY_HEAP_OBJECT ++ x86.MOV_RSP_DISP8_RBP_PREFIX ++ "\x40\xe8\x10\x00\x00\x00";
+    const tail = LOAD_HEAP_OBJECT_POINTER ++ x86.MOV_QWORD_RBP_PLUS_8_IMM32_PREFIX ++ "\x05\x00\x00\x00" ++
+        x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX ++ "\x05\x00";
     const code = prefix ++ middle ++ tail ++ padding.ELF_CONSUMER;
     @memcpy(bytes[544..][0..code.len], code);
     const ref: padding.Reference = .{

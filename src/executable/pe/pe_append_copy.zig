@@ -1,5 +1,6 @@
 //! Translates a bounded prefix and the branches that append to it in a PE scratch buffer.
 
+const x86_constants = @import("../x86/x86_constants.zig");
 const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
@@ -11,8 +12,7 @@ const Dictionary = @import("../../Dictionary.zig");
 const LEA_RCX_AT_RBX_MINUS_ONE = "\x48\x8d\x4b\xff";
 const LEA_RAX_AT_RBX_MINUS_ONE = "\x48\x8d\x43\xff";
 
-const BUFFER_BASE_LEA_PREFIX = "\x49\x8d\x9e";
-const BUFFER_BASE_LEA_SIZE = BUFFER_BASE_LEA_PREFIX.len + @sizeOf(i32);
+const BUFFER_BASE_LEA_SIZE = x86_constants.LEA_RBX_R14_DISP32_PREFIX.len + @sizeOf(i32);
 const RANDOM_FUNCTION_PREFIX = "\x40\x53\x48\x83\xec\x10\x48\x0f\xbf\x05";
 const CHOICE =
     "\x8b\xc8\xb8\x03\x00\x00\x00\xf7\xe1\x8b\xc1\x2b\xc2\xd1\xe8\x03\xc2\xc1\xe8\x1e" ++
@@ -26,10 +26,10 @@ const JUMP_SIZE = 5;
 
 const Load = struct { prefix: []const u8, width: usize };
 const loads = [_]Load{
-    .{ .prefix = "\xf2\x0f\x10\x05", .width = 8 },
-    .{ .prefix = "\x8b\x05", .width = 4 },
-    .{ .prefix = "\x0f\xb7\x05", .width = 2 },
-    .{ .prefix = "\x0f\xb6\x05", .width = 1 },
+    .{ .prefix = x86_constants.MOVSD_XMM0_RIP_PREFIX, .width = 8 },
+    .{ .prefix = x86_constants.MOV_EAX_RIP_PREFIX, .width = 4 },
+    .{ .prefix = x86_constants.MOVZX_EAX_WORD_RIP_PREFIX, .width = 2 },
+    .{ .prefix = x86_constants.MOVZX_EAX_BYTE_RIP_PREFIX, .width = 1 },
 };
 
 const Fragment = struct {
@@ -92,8 +92,8 @@ pub fn plan(
     var families: std.ArrayList(Family) = .empty;
     defer families.deinit(allocator);
     var cursor: usize = 0;
-    while (std.mem.indexOfPos(u8, code, cursor, BUFFER_BASE_LEA_PREFIX)) |start| {
-        cursor = start + BUFFER_BASE_LEA_PREFIX.len;
+    while (std.mem.indexOfPos(u8, code, cursor, x86_constants.LEA_RBX_R14_DISP32_PREFIX)) |start| {
+        cursor = start + x86_constants.LEA_RBX_R14_DISP32_PREFIX.len;
         const body = code[start..][0..@min(MAX_SPAN, code.len - start)];
         const family = try matchFamily(
             executable,
@@ -204,7 +204,7 @@ fn matchFamily(
             code,
             &cursor,
             address,
-            0x74,
+            x86_constants.JE_REL8_OPCODE,
             &family,
         ) orelse return null;
     }
@@ -215,7 +215,7 @@ fn matchFamily(
         code,
         &cursor,
         address,
-        0x75,
+        x86_constants.JNZ_REL8_OPCODE,
         &family,
     ) orelse return null;
     targets[ARMS - 1] = cursor;
@@ -265,7 +265,7 @@ fn matchFamily(
 
 /// Resolves a near call without following it.
 fn callTarget(code: []const u8, address: u64, offset: usize) ?u64 {
-    if (offset >= code.len or code[offset] != 0xe8) return null;
+    if (offset >= code.len or code[offset] != x86_constants.CALL_REL32_OPCODE) return null;
     const instruction = decoder.decode(code[offset..], address + offset) catch return null;
     return instruction.branch_target;
 }
@@ -301,10 +301,10 @@ fn scanEnd(code: []const u8, address: u64, start: usize, family: *Family) ?Scan 
     )) .rcx else if (std.mem.startsWith(u8, tail, LEA_RAX_AT_RBX_MINUS_ONE)) .rax else return null;
     var cursor = start + 4;
     const nop_encodings = [_][]const u8{
-        "\x66\x90",
-        "\x0f\x1f\x44\x00\x00",
-        "\x66\x0f\x1f\x44\x00\x00",
-        "\x0f\x1f\x84\x00\x00\x00\x00\x00",
+        x86_constants.NOP_2_BYTES,
+        x86_constants.NOP_5_BYTES,
+        x86_constants.NOP_6_BYTES,
+        x86_constants.NOP_8_BYTES,
     };
     for (nop_encodings) |nop| {
         if (std.mem.startsWith(u8, code[cursor..], nop)) {
@@ -419,10 +419,10 @@ fn recover(
 /// Matches a store to the expected base register and byte displacement.
 fn storeSize(code: []const u8, register: Gpr, width: usize, displacement: usize) ?usize {
     const op = switch (width) {
-        8 => "\xf2\x0f\x11",
-        4 => "\x89",
-        2 => "\x66\x89",
-        1 => "\x88",
+        8 => x86_constants.MOVSD_STORE_PREFIX,
+        4 => x86_constants.MOV_REG_TO_RM_PREFIX,
+        2 => x86_constants.MOV_WORD_REG_TO_RM_PREFIX,
+        1 => x86_constants.MOV_BYTE_REG_TO_RM_PREFIX,
         else => return null,
     };
     const size = op.len + 1 + @as(usize, @intFromBool(displacement != 0));
@@ -446,7 +446,7 @@ fn encode(base_offset: usize, address: u64, fragment: Fragment, translation: []c
         .address = address + fragment.offset,
         .span = fragment.span,
         .code_size = 0,
-        .code = @splat(0x90),
+        .code = @splat(x86_constants.NOP_OPCODE),
     };
     var cursor: usize = 0;
     var offset: usize = 0;
@@ -455,9 +455,9 @@ fn encode(base_offset: usize, address: u64, fragment: Fragment, translation: []c
         const remaining = end - offset;
         const width: usize = if (remaining >= 4) 4 else if (remaining >= 2) 2 else 1;
         const opcode: []const u8 = switch (width) {
-            4 => "\xc7",
-            2 => "\x66\xc7",
-            else => "\xc6",
+            4 => x86_constants.MOV_IMM_TO_RM_PREFIX,
+            2 => x86_constants.MOV_WORD_IMM_TO_RM_PREFIX,
+            else => x86_constants.MOV_BYTE_IMM_TO_RM_PREFIX,
         };
         const mode: u8 = if (offset == 0) 0 else 0x40;
         const size = opcode.len + 1 + @as(usize, @intFromBool(offset != 0)) + width;
@@ -490,14 +490,14 @@ pub fn writeStub(bytes: []u8, edit: Edit, stub: executable_layout.Section) !void
     @memcpy(code[0..edit.code_size], edit.code[0..edit.code_size]);
     try writeJump(code[edit.code_size..][0..JUMP_SIZE], stub.address + edit.code_size, edit.address + edit.span);
     try writeJump(original[0..JUMP_SIZE], edit.address, stub.address);
-    @memset(original[JUMP_SIZE..], 0x90);
+    @memset(original[JUMP_SIZE..], x86_constants.NOP_OPCODE);
 }
 
 /// Emits a direct jump without changing any general-purpose registers or flags.
 fn writeJump(code: *[JUMP_SIZE]u8, address: u64, target: u64) !void {
     const displacement = std.math.cast(i32, @as(i128, target) - address - JUMP_SIZE) orelse
         return error.InvalidStringReference;
-    code[0] = 0xe9;
+    code[0] = x86_constants.JMP_REL32_OPCODE;
     std.mem.writeInt(i32, code[1..][0..4], displacement, .little);
 }
 

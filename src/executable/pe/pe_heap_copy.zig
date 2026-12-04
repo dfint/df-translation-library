@@ -12,21 +12,13 @@ const pe = @import("pe.zig");
 const inline_copy = @import("pe_inline_copy.zig");
 const Dictionary = @import("../../Dictionary.zig");
 
-const ALLOCATION = "\xb9";
 const CALL_SIZE = 5;
-const SAVE_ALLOCATED_POINTER = "\x48\x8b\xc8";
-const SAVE_RENDER_BUFFER = "\x48\x8b\xd0";
-const LOAD_FIELDS = "\x66\x0f\x6f\x05";
-const SAVE_FIELDS_PREFIX = "\xf3\x0f\x7f";
-const LOAD_ECX_RIP_PREFIX = "\x8b\x0d";
-const WRITE_LENGTH_PREFIX = "\x48\xc7\x85";
-const WRITE_LENGTH_SIZE = WRITE_LENGTH_PREFIX.len + 2 * @sizeOf(u32);
+const WRITE_LENGTH_SIZE = x86.MOV_QWORD_RBP_DISP32_IMM32_PREFIX.len + 2 * @sizeOf(u32);
 const MAX_LENGTH = 512;
 const COPY_SETUP = "\x4c\x8b\xd6\x4c\x8b\xdf\x48\x8b\xf8";
-const COPY_COUNT = "\xb9";
 const COPY_AND_RESTORE = "\xf3\xa4\x49\x8b\xf2\x49\x8b\xfb\x48\x8b\xc8";
 const JMP_REL32_SIZE = 5;
-const STUB_SIZE = COPY_SETUP.len + decoder.RIP_LEA_SIZE + COPY_COUNT.len + @sizeOf(u32) +
+const STUB_SIZE = COPY_SETUP.len + decoder.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32) +
     COPY_AND_RESTORE.len + JMP_REL32_SIZE;
 
 const LoadShape = struct {
@@ -36,15 +28,15 @@ const LoadShape = struct {
 };
 
 const loads = [_]LoadShape{
-    .{ .opcode_prefix = "\x0f\x10\x05", .byte_width = 16, .vector_register = .xmm0 },
-    .{ .opcode_prefix = "\x0f\x10\x0d", .byte_width = 16, .vector_register = .xmm1 },
-    .{ .opcode_prefix = LOAD_ECX_RIP_PREFIX, .byte_width = 4 },
-    .{ .opcode_prefix = "\x0f\x28\x05", .byte_width = 16, .vector_register = .xmm0 },
-    .{ .opcode_prefix = "\x0f\x28\x0d", .byte_width = 16, .vector_register = .xmm1 },
-    .{ .opcode_prefix = "\xf2\x0f\x10\x05", .byte_width = 8, .vector_register = .xmm0 },
-    .{ .opcode_prefix = "\x8b\x05", .byte_width = 4 },
-    .{ .opcode_prefix = "\x0f\xb7\x05", .byte_width = 2 },
-    .{ .opcode_prefix = "\x0f\xb6\x05", .byte_width = 1 },
+    .{ .opcode_prefix = x86.MOVUPS_XMM0_RIP_PREFIX, .byte_width = 16, .vector_register = .xmm0 },
+    .{ .opcode_prefix = x86.MOVUPS_XMM1_RIP_PREFIX, .byte_width = 16, .vector_register = .xmm1 },
+    .{ .opcode_prefix = x86.MOV_ECX_RIP_PREFIX, .byte_width = 4 },
+    .{ .opcode_prefix = x86.MOVAPS_XMM0_RIP_PREFIX, .byte_width = 16, .vector_register = .xmm0 },
+    .{ .opcode_prefix = x86.MOVAPS_XMM1_RIP_PREFIX, .byte_width = 16, .vector_register = .xmm1 },
+    .{ .opcode_prefix = x86.MOVSD_XMM0_RIP_PREFIX, .byte_width = 8, .vector_register = .xmm0 },
+    .{ .opcode_prefix = x86.MOV_EAX_RIP_PREFIX, .byte_width = 4 },
+    .{ .opcode_prefix = x86.MOVZX_EAX_WORD_RIP_PREFIX, .byte_width = 2 },
+    .{ .opcode_prefix = x86.MOVZX_EAX_BYTE_RIP_PREFIX, .byte_width = 1 },
 };
 
 pub const Candidate = struct {
@@ -78,13 +70,13 @@ fn readObject(
     address: u64,
     strings: layout.Section,
 ) !?Object {
-    const call_offset = ALLOCATION.len + @sizeOf(u32);
+    const call_offset = x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32);
     const saved = call_offset + CALL_SIZE;
-    const pointer_offset = saved + SAVE_ALLOCATED_POINTER.len;
-    if (code.len <= pointer_offset or !std.mem.startsWith(u8, code, ALLOCATION)) return null;
-    const render = std.mem.startsWith(u8, code[saved..], SAVE_RENDER_BUFFER);
-    if (!render and !std.mem.startsWith(u8, code[saved..], SAVE_ALLOCATED_POINTER)) return null;
-    const allocation = std.mem.readInt(u32, code[ALLOCATION.len..][0..4], .little);
+    const pointer_offset = saved + x86.MOV_RCX_RAX.len;
+    if (code.len <= pointer_offset or !std.mem.startsWith(u8, code, x86.MOV_ECX_IMM32_PREFIX)) return null;
+    const render = std.mem.startsWith(u8, code[saved..], x86.MOV_RDX_RAX);
+    if (!render and !std.mem.startsWith(u8, code[saved..], x86.MOV_RCX_RAX)) return null;
+    const allocation = std.mem.readInt(u32, code[x86.MOV_ECX_IMM32_PREFIX.len..][0..4], .little);
     if (allocation < 32 or allocation > MAX_LENGTH or allocation % 16 != 0) return null;
     const call = decoder.decode(code[call_offset..], address + call_offset) catch return null;
     if (call.flow != .call or call.length != CALL_SIZE or
@@ -150,7 +142,7 @@ fn readRenderObject(
     strings: layout.Section,
     fields: Object,
 ) ?Object {
-    if (!std.mem.startsWith(u8, code, LOAD_FIELDS)) return null;
+    if (!std.mem.startsWith(u8, code, x86.MOVDQA_XMM0_RIP_PREFIX)) return null;
     const load = decoder.decode(code, address) catch return null;
     const target = load.rip_relative_address orelse return null;
     if (target < strings.address or target - strings.address > strings.size or
@@ -160,7 +152,7 @@ fn readRenderObject(
     const capacity = std.mem.readInt(u64, executable[source + 8 ..][0..8], .little);
     if (capacity != fields.capacity or length < 16 or length > capacity) return null;
     const tail = code[load.length..];
-    if (!std.mem.startsWith(u8, tail, SAVE_FIELDS_PREFIX)) return null;
+    if (!std.mem.startsWith(u8, tail, x86.MOVDQU_STORE_PREFIX)) return null;
     const store = decoder.decode(tail, address + load.length) catch return null;
     if (store.effects.memory_base != Gpr.rbp.slot() or store.effects.memory_width != 16 or
         store.effects.displacement != fields.slot + 16 or store.vector.store_register != Xmm.xmm0.slot()) return null;
@@ -176,7 +168,7 @@ fn reachesAppend(executable: []const u8, code: []const u8, address: u64, slot: i
     if (code.len <= object or !std.mem.startsWith(u8, code, pe.R8D_LOAD_PREFIX) or
         !std.mem.startsWith(u8, code[pe.R8D_LOAD_SIZE..], x86.LEA_RDX_RIP_PREFIX)) return false;
     const lea = decoder.decode(code[object..], address + object) catch return false;
-    if (!std.mem.startsWith(u8, code[object..], "\x48\x8d") or
+    if (!std.mem.startsWith(u8, code[object..], x86.LEA_QWORD_PREFIX) or
         lea.effects.registers_written != Gpr.rcx.mask() or lea.effects.registers_read != Gpr.rbp.mask()) return false;
     const modrm = code[object + 2];
     const displacement: i64 = switch (modrm) {
@@ -226,10 +218,10 @@ fn match(
                     if (width == 16) {
                         if (store.vector.store_register != register.slot()) return null;
                         vectors += 1;
-                    } else if (!std.mem.startsWith(u8, code[cursor..], "\xf2\x0f\x11") or
+                    } else if (!std.mem.startsWith(u8, code[cursor..], x86.MOVSD_STORE_PREFIX) or
                         code[cursor + 3] & 0x38 != 0) return null;
                 } else {
-                    const source_register: Gpr = if (std.mem.eql(u8, shape.opcode_prefix, LOAD_ECX_RIP_PREFIX))
+                    const source_register: Gpr = if (std.mem.eql(u8, shape.opcode_prefix, x86.MOV_ECX_RIP_PREFIX))
                         .rcx
                     else
                         .rax;
@@ -269,7 +261,7 @@ fn match(
         .address = address + object.copy,
         .span = cursor - object.copy,
         .file_offset = file_offset + object.copy,
-        .allocation = file_offset + ALLOCATION.len,
+        .allocation = file_offset + x86.MOV_ECX_IMM32_PREFIX.len,
         .size = file_offset + object.size_operand,
         .capacity = file_offset + object.capacity_operand,
         .original_capacity = object.capacity,
@@ -291,8 +283,8 @@ pub fn find(
     var candidates: std.ArrayList(Candidate) = .empty;
     errdefer candidates.deinit(allocator);
     var cursor: usize = 0;
-    while (std.mem.indexOfPos(u8, code, cursor, ALLOCATION)) |start| {
-        cursor = start + ALLOCATION.len;
+    while (std.mem.indexOfPos(u8, code, cursor, x86.MOV_ECX_IMM32_PREFIX)) |start| {
+        cursor = start + x86.MOV_ECX_IMM32_PREFIX.len;
         const candidate = (try match(
             executable,
             code[start..],
@@ -333,15 +325,15 @@ pub fn write(
         return error.InvalidStringReference;
     std.mem.writeInt(i32, lea[x86.LEA_RSI_RIP_PREFIX.len..][0..4], displacement, .little);
     const count = COPY_SETUP.len + lea.len;
-    @memcpy(code[count..][0..COPY_COUNT.len], COPY_COUNT);
-    std.mem.writeInt(u32, code[count + COPY_COUNT.len ..][0..4], length + 1, .little);
-    const copy = count + COPY_COUNT.len + @sizeOf(u32);
+    @memcpy(code[count..][0..x86.MOV_ECX_IMM32_PREFIX.len], x86.MOV_ECX_IMM32_PREFIX);
+    std.mem.writeInt(u32, code[count + x86.MOV_ECX_IMM32_PREFIX.len ..][0..4], length + 1, .little);
+    const copy = count + x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32);
     @memcpy(code[copy..][0..COPY_AND_RESTORE.len], COPY_AND_RESTORE);
     var jump = copy + COPY_AND_RESTORE.len;
     if (candidate.render_slot) |slot| {
         const field = code[jump..][0..WRITE_LENGTH_SIZE];
-        @memcpy(field[0..WRITE_LENGTH_PREFIX.len], WRITE_LENGTH_PREFIX);
-        std.mem.writeInt(i32, field[WRITE_LENGTH_PREFIX.len..][0..4], slot, .little);
+        @memcpy(field[0..x86.MOV_QWORD_RBP_DISP32_IMM32_PREFIX.len], x86.MOV_QWORD_RBP_DISP32_IMM32_PREFIX);
+        std.mem.writeInt(i32, field[x86.MOV_QWORD_RBP_DISP32_IMM32_PREFIX.len..][0..4], slot, .little);
         std.mem.writeInt(u32, field[WRITE_LENGTH_SIZE - 4 ..][0..4], length, .little);
         jump += field.len;
     }
@@ -349,7 +341,7 @@ pub fn write(
 
     const original = bytes[candidate.file_offset..][0..candidate.span];
     try writeJump(original[0..JMP_REL32_SIZE], candidate.address, stub.address);
-    @memset(original[JMP_REL32_SIZE..], 0x90);
+    @memset(original[JMP_REL32_SIZE..], x86.NOP_OPCODE);
     if (candidate.render_slot == null) {
         std.mem.writeInt(u32, bytes[candidate.allocation..][0..4], capacity + 1, .little);
         std.mem.writeInt(u32, bytes[candidate.size..][0..4], length, .little);
@@ -361,7 +353,7 @@ pub fn write(
 fn writeJump(code: *[JMP_REL32_SIZE]u8, address: u64, target: u64) !void {
     const offset = std.math.cast(i32, @as(i128, target) - address - JMP_REL32_SIZE) orelse
         return error.InvalidStringReference;
-    code[0] = 0xe9;
+    code[0] = x86.JMP_REL32_OPCODE;
     std.mem.writeInt(i32, code[1..5], offset, .little);
 }
 
@@ -419,7 +411,7 @@ test "pe_heap_copy: resizes the allocation and copies the terminated translation
     const lea = try decoder.decode(body[COPY_SETUP.len..], stub.address + COPY_SETUP.len);
     try std.testing.expectEqual(@as(?u64, 0x3000), lea.rip_relative_address);
     try std.testing.expectEqual(@as(u32, 181), std.mem.readInt(u32, body[COPY_SETUP.len +
-        decoder.RIP_LEA_SIZE + COPY_COUNT.len ..][0..4], .little));
+        decoder.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len ..][0..4], .little));
     const jump = try decoder.decode(body[body.len - JMP_REL32_SIZE ..], stub.address + body.len - JMP_REL32_SIZE);
     try std.testing.expectEqual(@as(?u64, candidate.address + candidate.span), jump.branch_target);
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const x86_constants = @import("../x86/x86_constants.zig");
 const executable_layout = @import("../common/executable_layout.zig");
 const spec = @import("pe_constants.zig");
 const x86_decoder = @import("../x86/x86_decoder.zig");
@@ -132,7 +133,7 @@ pub fn buildPaddingCandidate(bytes: []u8, consumer: []const u8, shared: bool) !u
     text.size_of_raw_data = text.virtual_size;
     executable_layout.writeFixture(coff.SectionHeader, bytes, text_entry_offset, text);
     const code = bytes[text.pointer_to_raw_data..][0..text.size_of_raw_data];
-    @memset(code[0..second_reference.len], 0x90);
+    @memset(code[0..second_reference.len], x86_constants.NOP_OPCODE);
     if (shared) @memcpy(code[0..second_reference.len], second_reference);
     @memcpy(code[second_reference.len..][0..call_site.len], call_site);
     @memcpy(code[second_reference.len + call_site.len ..], consumer);
@@ -202,12 +203,12 @@ pub fn buildDirectStringCall(bytes: []u8, consumer: []const u8, before: bool, by
     const target = try buildPaddingCandidate(bytes, consumer, false);
 
     // Turn the tail jump into a call at the same address and keep its displacement.
-    bytes[target - 5] = 0xe8;
+    bytes[target - 5] = x86_constants.CALL_REL32_OPCODE;
     if (before) {
         // Move the length load before the LEA while preserving both existing addresses.
         const length = bytes[target - 11 ..][0..6].*;
         @memcpy(bytes[target - 24 ..][0..6], &length);
-        @memset(bytes[target - 11 ..][0..6], 0x90);
+        @memset(bytes[target - 11 ..][0..6], x86_constants.NOP_OPCODE);
     }
     if (bypass) {
         // A separate edge enters the LEA without passing through the length load.
@@ -249,7 +250,7 @@ pub fn buildSeparatedLengthCall(bytes: []u8, consumer: []const u8, before: bool,
         const setup = source - length_size - rcx_setup.len;
         @memcpy(bytes[setup..][0..length_size], &movement);
         @memcpy(bytes[source - rcx_setup.len ..][0..rcx_setup.len], rcx_setup);
-        @memset(bytes[length..][0..length_size], 0x90);
+        @memset(bytes[length..][0..length_size], x86_constants.NOP_OPCODE);
         if (bypass) @memcpy(bytes[setup - 2 ..][0..2], "\xeb\x06");
         return setup + 2;
     }
@@ -266,7 +267,7 @@ pub fn buildSeparatedLengthCall(bytes: []u8, consumer: []const u8, before: bool,
     executable_layout.writeFixture(coff.SectionHeader, bytes, text_offset, text);
     if (bypass) {
         const jump = source - 2;
-        bytes[jump] = 0xeb;
+        bytes[jump] = x86_constants.JMP_REL8_OPCODE;
         bytes[jump + 1] = @intCast(lea_size + rcx_setup.len);
     }
     return length + rcx_setup.len + 2;

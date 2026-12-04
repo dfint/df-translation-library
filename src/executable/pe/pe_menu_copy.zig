@@ -1,6 +1,6 @@
 //! Replaces split C-string copies into a verified shared PE menu buffer.
 
-const x86_constants = @import("../x86/x86_constants.zig");
+const x86 = @import("../x86/x86_constants.zig");
 const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
@@ -8,14 +8,9 @@ const inline_copy = @import("pe_inline_copy.zig");
 const pe = @import("pe.zig");
 const executable_layout = @import("../common/executable_layout.zig");
 
-const MULTIBYTE_NOP_PREFIX = "\x0f\x1f";
-
 const DISPATCH = "\x4a\x63\x0c\x28\x83\xf9";
-const TABLE_BASE_LEA_PREFIX = "\x4c\x8d\x0d";
-const TABLE_LOAD = "\x41\x8b\x8c\x89";
 const TABLE_JUMP = "\x49\x03\xc9\xff\xe1";
-const BUFFER_LEA_PREFIX = "\x49\x8d\x98";
-const BUFFER_LEA_SIZE = BUFFER_LEA_PREFIX.len + @sizeOf(i32);
+const BUFFER_LEA_SIZE = x86.LEA_RBX_R8_DISP32_PREFIX.len + @sizeOf(i32);
 const DISPATCH_LIMIT = 16;
 const ARM_WINDOW = 2048;
 const MAX_ORIGINAL = 33;
@@ -28,16 +23,16 @@ const DRAW = "\x90\x45\x33\xc9\x41\xb0\x01\x48\x8d\x55\xd0";
 
 const Chunk = struct { load: []const u8, store: []const u8, width: usize, offset: usize };
 const chunks = [_]Chunk{
-    .{ .load = "\x0f\x10\x05", .store = "\x0f\x11\x03", .width = 16, .offset = 0 },
-    .{ .load = "\x0f\x10\x0d", .store = "\x0f\x11\x4b\x10", .width = 16, .offset = 16 },
-    .{ .load = "\xf2\x0f\x10\x05", .store = "\xf2\x0f\x11\x03", .width = 8, .offset = 0 },
-    .{ .load = "\x8b\x05", .store = "\x89\x03", .width = 4, .offset = 0 },
-    .{ .load = "\x8b\x05", .store = "\x89\x43\x10", .width = 4, .offset = 16 },
-    .{ .load = "\x0f\xb6\x05", .store = "\x88\x43\x04", .width = 1, .offset = 4 },
-    .{ .load = "\x0f\xb6\x05", .store = "\x88\x43\x08", .width = 1, .offset = 8 },
-    .{ .load = "\x0f\xb6\x05", .store = "\x88\x43\x10", .width = 1, .offset = 16 },
-    .{ .load = "\x0f\xb6\x05", .store = "\x88\x43\x14", .width = 1, .offset = 20 },
-    .{ .load = "\x0f\xb6\x05", .store = "\x88\x43\x20", .width = 1, .offset = 32 },
+    .{ .load = x86.MOVUPS_XMM0_RIP_PREFIX, .store = "\x0f\x11\x03", .width = 16, .offset = 0 },
+    .{ .load = x86.MOVUPS_XMM1_RIP_PREFIX, .store = "\x0f\x11\x4b\x10", .width = 16, .offset = 16 },
+    .{ .load = x86.MOVSD_XMM0_RIP_PREFIX, .store = "\xf2\x0f\x11\x03", .width = 8, .offset = 0 },
+    .{ .load = x86.MOV_EAX_RIP_PREFIX, .store = "\x89\x03", .width = 4, .offset = 0 },
+    .{ .load = x86.MOV_EAX_RIP_PREFIX, .store = "\x89\x43\x10", .width = 4, .offset = 16 },
+    .{ .load = x86.MOVZX_EAX_BYTE_RIP_PREFIX, .store = "\x88\x43\x04", .width = 1, .offset = 4 },
+    .{ .load = x86.MOVZX_EAX_BYTE_RIP_PREFIX, .store = "\x88\x43\x08", .width = 1, .offset = 8 },
+    .{ .load = x86.MOVZX_EAX_BYTE_RIP_PREFIX, .store = "\x88\x43\x10", .width = 1, .offset = 16 },
+    .{ .load = x86.MOVZX_EAX_BYTE_RIP_PREFIX, .store = "\x88\x43\x14", .width = 1, .offset = 20 },
+    .{ .load = x86.MOVZX_EAX_BYTE_RIP_PREFIX, .store = "\x88\x43\x20", .width = 1, .offset = 32 },
 };
 
 pub const Candidate = struct {
@@ -80,8 +75,8 @@ pub fn find(
             const target = std.mem.readInt(u32, table[i * 4 ..][0..4], .little);
             if (target <= address or target - address > ARM_WINDOW) break;
             const case = (try pe.codeAt(executable, target)) orelse break;
-            if (case.len < BUFFER_LEA_SIZE or !std.mem.startsWith(u8, case, BUFFER_LEA_PREFIX)) break;
-            const displacement = std.mem.readInt(i32, case[BUFFER_LEA_PREFIX.len..][0..4], .little);
+            if (case.len < BUFFER_LEA_SIZE or !std.mem.startsWith(u8, case, x86.LEA_RBX_R8_DISP32_PREFIX)) break;
+            const displacement = std.mem.readInt(i32, case[x86.LEA_RBX_R8_DISP32_PREFIX.len..][0..4], .little);
             if (field != null and field != displacement) break;
             field = displacement;
             const start = case[BUFFER_LEA_SIZE..];
@@ -115,15 +110,16 @@ fn findTable(executable: []const u8, code: []const u8, address: u64) !?[]const u
     const branch_offset = limit_offset + 1;
     const base_offset = branch_offset + 6;
     const table_offset = base_offset + decoder.RIP_LEA_SIZE;
-    const jump_offset = table_offset + TABLE_LOAD.len + @sizeOf(u32);
+    const jump_offset = table_offset + x86.MOV_ECX_R9_RCX_SCALE4_DISP32_PREFIX.len + @sizeOf(u32);
     if (code.len < jump_offset + TABLE_JUMP.len or code[limit_offset] >= DISPATCH_LIMIT or
-        !std.mem.startsWith(u8, code[branch_offset..], x86_constants.JA_REL32_PREFIX) or
-        !std.mem.startsWith(u8, code[base_offset..], TABLE_BASE_LEA_PREFIX) or
-        !std.mem.startsWith(u8, code[table_offset..], TABLE_LOAD) or
+        !std.mem.startsWith(u8, code[branch_offset..], x86.JA_REL32_PREFIX) or
+        !std.mem.startsWith(u8, code[base_offset..], x86.LEA_R9_RIP_PREFIX) or
+        !std.mem.startsWith(u8, code[table_offset..], x86.MOV_ECX_R9_RCX_SCALE4_DISP32_PREFIX) or
         !std.mem.startsWith(u8, code[jump_offset..], TABLE_JUMP)) return null;
     const base = decoder.decode(code[base_offset..], address + base_offset) catch return null;
     if (base.rip_relative_address != 0) return null;
-    const table_rva = std.mem.readInt(u32, code[table_offset + TABLE_LOAD.len ..][0..4], .little);
+    const table_operand = table_offset + x86.MOV_ECX_R9_RCX_SCALE4_DISP32_PREFIX.len;
+    const table_rva = std.mem.readInt(u32, code[table_operand..][0..4], .little);
     const table = (try pe.codeAt(executable, table_rva)) orelse return null;
     const size = (@as(usize, code[limit_offset]) + 1) * @sizeOf(u32);
     return if (table.len >= size) table[0..size] else null;
@@ -177,16 +173,17 @@ fn verifyTail(executable: []const u8, code: []const u8, address: u64) !bool {
     if (!std.mem.startsWith(u8, code, NUL_SCAN)) return false;
     var cursor: usize = NUL_SCAN.len;
     const padding = decoder.decode(code[cursor..], address + cursor) catch return false;
-    if (code[cursor] == 0x90 or std.mem.startsWith(u8, code[cursor..], MULTIBYTE_NOP_PREFIX)) cursor += padding.length;
+    if (code[cursor] == x86.NOP_OPCODE or std.mem.startsWith(u8, code[cursor..], x86.MULTIBYTE_NOP_PREFIX))
+        cursor += padding.length;
     if (!std.mem.startsWith(u8, code[cursor..], NUL_SCAN_LOOP ++ CENTER_LABEL_CODE ++
-        x86_constants.LEA_RCX_RIP_PREFIX)) return false;
+        x86.LEA_RCX_RIP_PREFIX)) return false;
     cursor += NUL_SCAN_LOOP.len + CENTER_LABEL_CODE.len + decoder.RIP_LEA_SIZE + CALL_SIZE;
     if (cursor >= code.len or !std.mem.startsWith(u8, code[cursor..], CONSTRUCT)) return false;
     cursor += CONSTRUCT.len;
     const constructor = (try callCode(executable, code, address, cursor)) orelse return false;
     if (!pe.isCStringConstructor(constructor)) return false;
     cursor += CALL_SIZE;
-    if (!std.mem.startsWith(u8, code[cursor..], DRAW ++ x86_constants.LEA_RCX_RIP_PREFIX)) return false;
+    if (!std.mem.startsWith(u8, code[cursor..], DRAW ++ x86.LEA_RCX_RIP_PREFIX)) return false;
     cursor += DRAW.len + decoder.RIP_LEA_SIZE;
     const consumer = (try callCode(executable, code, address, cursor)) orelse return false;
     return inline_copy.isTextConsumer(consumer);
@@ -194,7 +191,7 @@ fn verifyTail(executable: []const u8, code: []const u8, address: u64) !bool {
 
 /// Resolves a direct call in the menu rendering sequence.
 fn callCode(executable: []const u8, code: []const u8, address: u64, offset: usize) !?[]const u8 {
-    if (offset >= code.len or code[offset] != 0xe8) return null;
+    if (offset >= code.len or code[offset] != x86.CALL_REL32_OPCODE) return null;
     const call = decoder.decode(code[offset..], address + offset) catch return null;
     return pe.codeAt(executable, call.branch_target orelse return null);
 }
@@ -215,12 +212,12 @@ pub fn payloadWidth(candidate: Candidate, length: usize) ?usize {
 /// Emits straight-line loads from the translation and preserves the original NUL scan.
 pub fn write(executable: []u8, candidate: Candidate, target: u64, width: usize) !void {
     const code = executable[candidate.file_offset..][0..candidate.span];
-    @memset(code, 0x90);
+    @memset(code, x86.NOP_OPCODE);
     try writeLoad(
         code,
         candidate.address,
         target,
-        "\x0f\x10\x05",
+        x86.MOVUPS_XMM0_RIP_PREFIX,
         "\x0f\x11\x03",
     );
     switch (width) {
@@ -229,14 +226,14 @@ pub fn write(executable: []u8, candidate: Candidate, target: u64, width: usize) 
             code[10..],
             candidate.address + 10,
             target + 16,
-            "\x8b\x05",
+            x86.MOV_EAX_RIP_PREFIX,
             "\x89\x43\x10",
         ),
         32 => try writeLoad(
             code[10..],
             candidate.address + 10,
             target + 16,
-            "\x0f\x10\x05",
+            x86.MOVUPS_XMM0_RIP_PREFIX,
             "\x0f\x11\x43\x10",
         ),
         else => return error.InvalidStringReference,

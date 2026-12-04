@@ -188,7 +188,7 @@ pub fn findImmediateStrings(allocator: std.mem.Allocator, bytes: []const u8) ![]
         if (!isCode(entry)) continue;
         const code = try codeBytes(bytes, entry);
         var start: usize = 0;
-        while (std.mem.indexOfPos(u8, code, start, immediate_strings.prefix)) |offset| {
+        while (std.mem.indexOfPos(u8, code, start, x86_constants.MOV_ECX_IMM32_PREFIX)) |offset| {
             start = offset + 1;
             const match = immediate_strings.matchAt(code[offset..], entry.addr +
                 offset, @as(usize, @intCast(entry.offset)) + offset) orelse continue;
@@ -353,8 +353,6 @@ pub fn findImportSlot(bytes: []const u8, name: []const u8) !?u64 {
     return null;
 }
 
-const BND_PREFIX = "\xf2";
-
 /// Checks that a direct target is a PLT jump through the expected GOT slot.
 pub fn isImportThunk(bytes: []const u8, address: u64, slot: u64) !bool {
     var code = (try codeAt(bytes, address)) orelse return false;
@@ -362,7 +360,7 @@ pub fn isImportThunk(bytes: []const u8, address: u64, slot: u64) !bool {
     const skip = if (std.mem.startsWith(u8, code, endbr)) endbr.len else 0;
     code = code[skip..];
     if (!std.mem.startsWith(u8, code, x86_constants.JMP_INDIRECT_RIP_PREFIX) and
-        !std.mem.startsWith(u8, code, BND_PREFIX ++ x86_constants.JMP_INDIRECT_RIP_PREFIX)) return false;
+        !std.mem.startsWith(u8, code, x86_constants.BND_PREFIX ++ x86_constants.JMP_INDIRECT_RIP_PREFIX)) return false;
     const jump = decoder.decode(code, address + skip) catch return false;
     return jump.flow == .jump and jump.rip_relative_address == slot;
 }

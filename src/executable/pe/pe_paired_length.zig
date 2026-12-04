@@ -8,8 +8,6 @@ const pe = @import("pe.zig");
 const executable_layout = @import("../common/executable_layout.zig");
 
 const JUMP_OVER_SECOND_LEA = "\xeb\x07";
-const TEST_AL_AL = "\x84\xc0";
-const TEST_EAX_EAX = "\x85\xc0";
 
 const TEST_SIZE = 2;
 const SHORT_BRANCH_SIZE = 2;
@@ -53,7 +51,8 @@ pub fn alternate(executable: []const u8, first: padding.Reference) ?struct { sou
         !std.mem.startsWith(u8, code[length_offset..], pe.R8D_LOAD_PREFIX)) return null;
     if (!direct) {
         const test_bytes = code[RIP_LEA_SIZE..][0..TEST_SIZE];
-        if (!std.mem.eql(u8, test_bytes, TEST_AL_AL) and !std.mem.eql(u8, test_bytes, TEST_EAX_EAX)) return null;
+        if (!std.mem.eql(u8, test_bytes, x86_constants.TEST_AL_AL) and
+            !std.mem.eql(u8, test_bytes, x86_constants.TEST_EAX_EAX)) return null;
         const jump = decoder.decode(code[CONDITIONAL_BRANCH_OFFSET..], first.source +
             CONDITIONAL_BRANCH_OFFSET) catch return null;
         if (jump.flow != .conditional or jump.length != SHORT_BRANCH_SIZE or
@@ -106,7 +105,7 @@ pub fn writeStub(
         code[TEST_SIZE + 1] = STUB_ARM_SIZE;
         first_entry = stub.address;
     } else {
-        @memset(code[0 .. TEST_SIZE + SHORT_BRANCH_SIZE], 0x90);
+        @memset(code[0 .. TEST_SIZE + SHORT_BRANCH_SIZE], x86_constants.NOP_OPCODE);
     }
     const continuation = candidate.first.source + setup.len;
     // The taken branch uses the first pointer. Fallthrough uses the second.
@@ -124,7 +123,7 @@ pub fn writeStub(
             STUB_ARM_SIZE - NEAR_JUMP_SIZE, continuation);
     }
     try writeJump(setup[0..NEAR_JUMP_SIZE], candidate.first.source, first_entry);
-    @memset(setup[NEAR_JUMP_SIZE..], 0x90);
+    @memset(setup[NEAR_JUMP_SIZE..], x86_constants.NOP_OPCODE);
     // Other branches may enter the second pointer directly, without executing the test.
     try writeJump(setup[alternate_offset..][0..NEAR_JUMP_SIZE], candidate.second.source, second_arm);
 }
@@ -133,6 +132,6 @@ pub fn writeStub(
 fn writeJump(code: *[NEAR_JUMP_SIZE]u8, address: u64, target: u64) !void {
     const displacement = std.math.cast(i32, @as(i128, target) - address - NEAR_JUMP_SIZE) orelse
         return error.InvalidStringReference;
-    code[0] = 0xe9;
+    code[0] = x86_constants.JMP_REL32_OPCODE;
     std.mem.writeInt(i32, code[1..][0..4], displacement, .little);
 }

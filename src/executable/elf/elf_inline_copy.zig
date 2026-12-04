@@ -1,6 +1,7 @@
 //! Recognizes bounded copies into the shared ELF menu-label buffer.
 
-const x86_constants = @import("../x86/x86_constants.zig");
+const elf_constants = @import("elf_constants.zig");
+const x86 = @import("../x86/x86_constants.zig");
 const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
 const elf = @import("elf.zig");
@@ -10,14 +11,11 @@ const executable_layout = @import("../common/executable_layout.zig");
 
 const BUFFER_LOAD = "\x48\x8b\xb5\xe8\xfc\xff\xff";
 const BUFFER_ORIGIN = "\x48\x8b\x85\xf8\xfc\xff\xff\x48\x05\xb8\x04\x00\x00\x48\x89\x85\xe8\xfc\xff\xff";
-const CONSTRUCTOR = "\x41\x55\x4c\x8d\x6f\x10\x41\x54\x55\x53\x48\x83\xec\x08\x4c\x89\x2f\x48\x85\xf6" ++
-    "\x74\x72\x48\x89\xfd\x48\x89\xf7\x49\x89\xf4\xe8";
 const DRAW_ARGUMENTS = "\x31\xc9\xba\x01\x00\x00\x00\x4c\x89\xf6\x4c\x89\xff\xe8";
 const WINDOW = 64;
 const FAMILY_RADIUS = 1024;
 const ORIGIN_LOOKBACK = 2048;
 const MAX_TEXT = 32;
-const SUB_EAX_IMM8_PREFIX = "\x83\xe8";
 
 const Op = enum {
     eax,
@@ -109,19 +107,19 @@ const Parse = struct {
             .xmm7 => try self.take("\x66\x0f\x6e\xbd\x08\xfd\xff\xff", 0),
             .rdi => try self.take("\x4c\x89\xf7", 0),
             .sub => blk: {
-                const instruction = try self.take(SUB_EAX_IMM8_PREFIX, 1);
-                if (keep_instruction) self.center_operand = self.keep_len + SUB_EAX_IMM8_PREFIX.len;
+                const instruction = try self.take(x86.SUB_EAX_IMM8_PREFIX, 1);
+                if (keep_instruction) self.center_operand = self.keep_len + x86.SUB_EAX_IMM8_PREFIX.len;
                 break :blk instruction;
             },
             else => {
                 switch (op) {
-                    .imm4 => @memcpy(self.string[0..4], (try self.take("\xc7\x06", 4))[2..]),
+                    .imm4 => @memcpy(self.string[0..4], (try self.take(x86.MOV_DWORD_AT_RSI_IMM32_PREFIX, 4))[2..]),
                     .imm8 => {
-                        @memcpy(self.string[0..8], (try self.take(x86_constants.MOV_RAX_IMM64_PREFIX, 8))[2..]);
+                        @memcpy(self.string[0..8], (try self.take(x86.MOV_RAX_IMM64_PREFIX, 8))[2..]);
                         _ = try self.take("\x48\x89\x06", 0);
                     },
                     .simd => {
-                        const instruction = try self.take("\x66\x0f\x6f\x05", 4);
+                        const instruction = try self.take(x86.MOVDQA_XMM0_RIP_PREFIX, 4);
                         const target = @as(i128, self.address) + self.cursor +
                             std.mem.readInt(i32, instruction[4..][0..4], .little);
                         if (target < data_address or target - data_address +
@@ -137,7 +135,10 @@ const Parse = struct {
                         _ = try self.take("\x0f\x11\x46\x10", 0);
                         @memcpy(self.string[16..32], &self.vector);
                     },
-                    .tail4 => @memcpy(self.string[16..20], (try self.take("\xc7\x46\x10", 4))[3..]),
+                    .tail4 => {
+                        const instruction = try self.take(x86.MOV_DWORD_RSI_PLUS_16_IMM32_PREFIX, 4);
+                        @memcpy(self.string[16..20], instruction[x86.MOV_DWORD_RSI_PLUS_16_IMM32_PREFIX.len..]);
+                    },
                     .end4 => _ = try self.take("\xc6\x46\x04\x00", 0),
                     .end8 => _ = try self.take("\xc6\x46\x08\x00", 0),
                     .end16 => _ = try self.take("\xc6\x46\x10\x00", 0),
@@ -164,7 +165,7 @@ fn findConstructor(executable: []const u8, code: []const u8, source: u64) !?u64 
             if (!std.mem.startsWith(u8, code[cursor..], DRAW_ARGUMENTS)) return null;
             const target = instruction.branch_target orelse return null;
             const body = (try elf.codeAt(executable, target)) orelse return null;
-            return if (std.mem.startsWith(u8, body, CONSTRUCTOR)) target else null;
+            return if (std.mem.startsWith(u8, body, elf_constants.C_STRING_CONSTRUCTOR_PREFIX)) target else null;
         }
         if (instruction.flow != .next or instruction.effects.registers_accessed & argument_mask != 0) return null;
     }
@@ -280,7 +281,7 @@ pub fn stubSize(candidate: Candidate, width: usize) usize {
 /// Emits an inline copy and restores the original non-string instructions.
 pub fn write(executable: []u8, candidate: Candidate, target: u64, width: usize) !void {
     const code = executable[candidate.file_offset..][0..candidate.span];
-    @memset(code, 0x90);
+    @memset(code, x86.NOP_OPCODE);
     try writeCopy(
         code,
         candidate.address,
@@ -309,7 +310,7 @@ pub fn writeStub(
     );
     try writeJump(code[instruction_size..], stub.address + instruction_size, candidate.address + candidate.span);
     const original = executable[candidate.file_offset..][0..candidate.span];
-    @memset(original, 0x90);
+    @memset(original, x86.NOP_OPCODE);
     try writeJump(original, candidate.address, stub.address);
 }
 
@@ -321,7 +322,7 @@ fn writeCopy(
     target: u64,
     width: usize,
 ) !void {
-    const load = if (width == 8) "\x48\x8b\x15" else "\x0f\x10\x05";
+    const load = if (width == 8) "\x48\x8b\x15" else x86.MOVUPS_XMM0_RIP_PREFIX;
     try writeLoad(code, load, source, target);
     const store = switch (candidate.destination) {
         .rsi => if (width == 8) "\x48\x89\x16" else "\x0f\x11\x06",
@@ -342,7 +343,7 @@ fn writeCopy(
 fn writeJump(code: []u8, source: u64, target: u64) !void {
     const displacement = std.math.cast(i32, @as(i128, target) - @as(i128, source) - JUMP_SIZE) orelse
         return error.StringReferenceOutOfRange;
-    code[0] = 0xe9;
+    code[0] = x86.JMP_REL32_OPCODE;
     std.mem.writeInt(i32, code[1..5], displacement, .little);
 }
 
@@ -355,7 +356,7 @@ fn writeLoad(code: []u8, opcode: []const u8, source: u64, target: u64) !void {
 
 test "elf_inline_copy: centers the translated label and fits only complete inline copies" {
     const original = BUFFER_LOAD ++ "\x8b\x85\xf0\xfc\xff\xff\x4c\x8b\xb5\x00\xfd\xff\xff" ++
-        "\xc7\x06" ++ "Quit" ++ "\x83\xe8\x01\xc6\x46\x04\x00";
+        x86.MOV_DWORD_AT_RSI_IMM32_PREFIX ++ "Quit" ++ "\x83\xe8\x01\xc6\x46\x04\x00";
     var candidate = try parseCandidate(
         original,
         0x1000,
@@ -377,7 +378,7 @@ test "elf_inline_copy: centers the translated label and fits only complete inlin
 
 test "elf_inline_copy: a copy stub returns past the original instructions" {
     const original = BUFFER_LOAD ++ "\x8b\x85\xf0\xfc\xff\xff\x4c\x8b\xb5\x00\xfd\xff\xff" ++
-        "\xc7\x06" ++ "Quit" ++ "\x83\xe8\x01\xc6\x46\x04\x00";
+        x86.MOV_DWORD_AT_RSI_IMM32_PREFIX ++ "Quit" ++ "\x83\xe8\x01\xc6\x46\x04\x00";
     var candidate = try parseCandidate(
         original,
         0x1000,

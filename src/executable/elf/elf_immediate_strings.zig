@@ -19,7 +19,6 @@ pub const Match = struct {
 };
 
 // mov ecx, imm32 supplies the middle two bytes. The high bytes are zero.
-pub const prefix = "\xb9";
 const before_head = "\x00\x00" ++
     "\x48\x8d\x94\x24\x90\x00\x00\x00\xbe\x4d\x1d\x00\x00" ++
     "\x48\x89\x84\x24\xe0\x01\x00\x00\x31\xc0\x66\x89\x84\x24\xec\x01\x00\x00" ++
@@ -36,11 +35,11 @@ const suffix = "\x48\xc7\x84\x24\x98\x00\x00\x00\x0b\x00\x00\x00\xc6\x84\x24\xab
 
 /// Reconstructs a printable string when the full instruction sequence matches.
 pub fn matchAt(code: []const u8, address: u64, file_offset: usize) ?Match {
-    const middle = prefix.len;
+    const middle = x86_constants.MOV_ECX_IMM32_PREFIX.len;
     const head = middle + 2 + before_head.len;
     const tail = head + 8 + before_tail.len;
     const end = tail + 1 + suffix.len;
-    if (code.len < end or !std.mem.startsWith(u8, code, prefix)) return null;
+    if (code.len < end or !std.mem.startsWith(u8, code, x86_constants.MOV_ECX_IMM32_PREFIX)) return null;
     if (!std.mem.eql(u8, code[middle + 2 .. head], before_head) or
         !std.mem.eql(u8, code[head + 8 .. tail], before_tail) or
         !std.mem.eql(u8, code[tail + 1 .. end], suffix)) return null;
