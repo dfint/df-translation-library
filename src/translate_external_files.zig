@@ -39,6 +39,7 @@ const Operation = union(enum) {
         stats: ?*TranslationStats,
     },
     restore,
+    clean,
 };
 
 /// Translates the game's vanilla object files and Lua scripts in place.
@@ -72,6 +73,61 @@ pub fn translateExternalFiles(
 /// Keeps the backups and continues after individual restore failures.
 pub fn restoreExternalFiles(io: std.Io, allocator: std.mem.Allocator, game_path: []const u8) !void {
     try processGame(io, allocator, game_path, .restore);
+}
+
+/// Cleans managed files in the game root and both external translation trees.
+pub fn cleanGame(io: std.Io, allocator: std.mem.Allocator, game_path: []const u8) !void {
+    const game = try std.Io.Dir.cwd().openDir(io, game_path, .{ .iterate = true });
+    defer game.close(io);
+    var first_error: ?anyerror = null;
+    var entries = game.iterate();
+    while (try entries.next(io)) |entry| {
+        const target = identityTarget(entry.name) orelse continue;
+        cleanTarget(io, allocator, game, target) catch |err| {
+            std.debug.print("{s}/{s}: {s}\n", .{ game_path, target, @errorName(err) });
+            first_error = first_error orelse err;
+        };
+    }
+    const trees = [_][]const u8{ "data/vanilla", "data/init" };
+    for (trees, 0..) |tree, index| {
+        const dir = game.openDir(io, tree, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => {
+                std.debug.print("{s}: {s}\n", .{ tree, @errorName(err) });
+                first_error = first_error orelse err;
+                continue;
+            },
+        };
+        defer dir.close(io);
+        const failure = processTree(
+            io,
+            allocator,
+            dir,
+            tree,
+            index == 0,
+            .clean,
+        ) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ tree, @errorName(err) });
+            first_error = first_error orelse err;
+            continue;
+        };
+        if (failure) |err| first_error = first_error orelse err;
+    }
+    if (first_error) |err| return err;
+}
+
+/// Returns the filename associated with an adjacent translation identity.
+fn identityTarget(name: []const u8) ?[]const u8 {
+    const suffix = ".bak.patch-id";
+    if (name.len <= suffix.len or !std.mem.endsWith(u8, name, suffix)) return null;
+    return name[0 .. name.len - suffix.len];
+}
+
+/// Cleans one identified target relative to its containing directory.
+fn cleanTarget(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, target: []const u8) !void {
+    var manager = try BackupManager.initKeepingExtension(io, allocator, dir, target);
+    defer manager.deinit();
+    try manager.clean();
 }
 
 /// Opens the game directories and applies the operation to both trees.
@@ -110,8 +166,9 @@ fn processTree(
     defer walker.deinit();
     var first_error: ?anyerror = null;
     while (try walker.next(io)) |entry| {
-        if (entry.kind != .file) continue;
+        if (operation != .clean and entry.kind != .file) continue;
         const target = switch (operation) {
+            .clean => identityTarget(entry.basename) orelse continue,
             .translate => entry.basename,
             .restore => backupTarget(entry.basename) orelse continue,
         };
@@ -153,6 +210,7 @@ fn processFile(
     operation: Operation,
 ) !void {
     switch (operation) {
+        .clean => try cleanTarget(io, allocator, entry.dir, target),
         .restore => {
             var backup = try BackupManager.initKeepingExtension(io, allocator, entry.dir, target);
             defer backup.deinit();

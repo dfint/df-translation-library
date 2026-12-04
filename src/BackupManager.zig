@@ -154,6 +154,55 @@ pub fn restoreReplacing(self: Self) !void {
     try output.replace(self.io);
 }
 
+/// Restores a managed file and removes its backup and identity while holding the target lock.
+pub fn clean(self: Self) !void {
+    const held = try self.lock();
+    defer held.close(self.io);
+    const dir = self.backup_dir;
+    const path = try self.sidecar(".bak.patch-id");
+    defer self.allocator.free(path);
+    const recovery = try self.sidecar(".patch-recovery");
+    defer self.allocator.free(recovery);
+    try self.ensureNoRecovery(recovery);
+    const identity = readIdentity(self.io, dir, path) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    const current = fileDigest(self.io, dir, self.source_filename) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (current) |value| {
+        if (!matches(identity, value)) return error.ExecutableBackupMismatch;
+    }
+    const original = self.readBackup() catch |err| switch (err) {
+        error.FileNotFound => {
+            // A previous cleanup may have removed the backup after restoring the file.
+            if (current == null or !std.mem.eql(u8, &identity.original, &current.?)) return err;
+            return dir.deleteFile(self.io, path);
+        },
+        else => return err,
+    };
+    defer self.allocator.free(original);
+    if (!std.mem.eql(u8, &identity.original, &digest(original))) return error.ExecutableBackupMismatch;
+    const stat = try dir.statFile(self.io, self.backup_filename_buffer.items, .{ .follow_symlinks = false });
+    var output = try dir.createFileAtomic(self.io, self.source_filename, .{ .permissions = stat.permissions });
+    defer output.deinit(self.io);
+    try output.file.writeStreamingAll(self.io, original);
+    if (current) |expected| {
+        try publishFile(
+            self.io,
+            dir,
+            self.source_filename,
+            recovery,
+            expected,
+            &output,
+        );
+    } else try output.link(self.io);
+    try dir.deleteFile(self.io, self.backup_filename_buffer.items);
+    try dir.deleteFile(self.io, path);
+}
+
 /// Restore file from backup.
 pub fn restore(self: Self) !void {
     _ = try self.backup_dir.updateFile(
@@ -686,4 +735,30 @@ test "BackupManager: publishes only over the expected executable" {
     );
     try verifyUnchanged(io, temp.dir, source, digest("new patch"));
     try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, recovery, .{}));
+}
+
+test "BackupManager: cleanup preserves a conflict and finishes interrupted metadata removal" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var manager = try Self.initKeepingExtension(io, std.testing.allocator, temp.dir, "game");
+    defer manager.deinit();
+    try temp.dir.writeFile(io, .{ .sub_path = "game", .data = "original" });
+    try manager.backup();
+    const identity = try manager.identify("original");
+    var output = try temp.dir.createFileAtomic(io, "game", .{});
+    defer output.deinit(io);
+    try output.file.writeStreamingAll(io, "translated");
+    try manager.publish(identity, "translated", &output);
+    try temp.dir.writeFile(io, .{ .sub_path = "game", .data = "update" });
+    try std.testing.expectError(error.ExecutableBackupMismatch, manager.clean());
+    try verifyUnchanged(io, temp.dir, "game", digest("update"));
+    try verifyUnchanged(io, temp.dir, "game.bak", digest("original"));
+
+    try manager.restoreReplacing();
+    try temp.dir.deleteFile(io, "game.bak");
+    try manager.clean();
+    try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, "game.bak.patch-id", .{}));
+    try manager.clean();
+    try verifyUnchanged(io, temp.dir, "game", digest("original"));
 }

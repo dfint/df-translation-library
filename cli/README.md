@@ -35,6 +35,17 @@ Restore the original game files in place from the backups created by `translate_
 zig build run -- restore_external_files --game path/to/game
 ```
 
+## clean
+
+Run `zig build run -- clean --game path/to/game` to restore the installation and remove translation backups.
+The command finds managed executable backups in the game root and managed external files in the usual translation
+directories. It restores original permissions and recreates missing files. After each successful restore it removes
+the adjacent `.bak` and `.bak.patch-id`. The restore commands keep both files.
+
+If a game update or manual edit changed a file, its backup is damaged, or a recovery directory is present, cleanup
+reports the path, preserves the files and continues. It exits with an error if any file needs attention. Running
+cleanup again after success is safe. The persistent `.bak.lock` files allow concurrent commands to share one lock.
+
 ## patch_executable
 
 Patch strings in a Windows PE32+ or Linux ELF64 game executable. The dictionary has two columns, original and translation. If omitted, `--dictionary` defaults to `dfint_dictionary.csv` in the current directory.

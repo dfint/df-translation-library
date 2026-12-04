@@ -11,6 +11,7 @@ pub const patch_executable = @import("patch_executable.zig");
 pub const translate_external_file = @import("translate_external_file.zig");
 const batch = @import("translate_external_files.zig");
 pub const translateExternalFiles = batch.translateExternalFiles;
+pub const cleanGame = batch.cleanGame;
 pub const restoreExternalFiles = batch.restoreExternalFiles;
 pub const TranslationStats = batch.TranslationStats;
 

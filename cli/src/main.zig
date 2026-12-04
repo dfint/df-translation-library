@@ -25,6 +25,7 @@ const DevVerbs = union(enum) {
     restore_executable: struct {
         source: ?[]const u8 = null,
     },
+    clean: struct { game: ?[]const u8 = null },
     restore_external_files: struct {
         game: ?[]const u8 = null,
     },
@@ -54,6 +55,7 @@ const Verbs = if (dev) DevVerbs else union(enum) {
         output: ?[]const u8 = null,
     },
     restore_executable: @FieldType(DevVerbs, "restore_executable"),
+    clean: @FieldType(DevVerbs, "clean"),
     restore_external_files: @FieldType(DevVerbs, "restore_external_files"),
     translate_external_files: @FieldType(DevVerbs, "translate_external_files"),
     translate_external_file: @FieldType(DevVerbs, "translate_external_file"),
@@ -103,6 +105,7 @@ pub fn main(init: std.process.Init) !void {
                 defer lock.close(io);
                 try backup.restoreReplacing();
             },
+            .clean => |opts| try library.cleanGame(io, init.gpa, opts.game orelse return error.MissingGamePath),
             .restore_external_files => |opts| {
                 try library.restoreExternalFiles(io, init.gpa, opts.game orelse return error.MissingGamePath);
             },
