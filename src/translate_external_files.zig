@@ -170,13 +170,11 @@ fn translateFile(
     defer lock.close(io);
     if (entry.kind == .directory) {
         // The regular source entry handles this target when both names are present.
-        _ = entry.dir.statFile(io, target, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => {
-                try backup.ensureNoRecovery(entry.basename);
-                return null;
-            },
+        const stat: ?std.Io.File.Stat = entry.dir.statFile(io, target, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => null,
             else => return err,
         };
+        if (stat == null or stat.?.kind != .file) try backup.ensureNoRecovery(entry.basename);
         return null;
     }
     const recovery = try std.mem.concat(allocator, u8, &.{ target, ".patch-recovery" });
@@ -220,7 +218,7 @@ fn classifyObject(raw: []const u8) ?FileType {
     return .raw;
 }
 
-test "translate_external_files: reports pending recovery once with or without the source" {
+test "translate_external_files: reports pending recovery once for absent, regular, and nonregular sources" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var temp = std.testing.tmpDir(.{ .iterate = true });
@@ -229,8 +227,12 @@ test "translate_external_files: reports pending recovery once with or without th
     var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "", .context_free);
     defer dictionary.deinit();
     const dictionaries: Dictionaries = .{ .raw = &dictionary, .text_set = &dictionary, .lua = &dictionary };
-    for (0..2) |iteration| {
+    for (0..3) |iteration| {
         if (iteration == 1) try temp.dir.writeFile(io, .{ .sub_path = "dialog.lua", .data = "" });
+        if (iteration == 2) {
+            try temp.dir.deleteFile(io, "dialog.lua");
+            try temp.dir.createDir(io, "dialog.lua", .default_dir);
+        }
         var stats: TranslationStats = .{};
         const failure = try processTree(
             io,
