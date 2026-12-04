@@ -516,6 +516,8 @@ fn matches(saved: PatchIdentity, current: Digest) bool {
 
 /// Reads exactly one identity record from a regular metadata file.
 fn readIdentity(io: std.Io, dir: std.Io.Dir, path: []const u8) !PatchIdentity {
+    const stat = try dir.statFile(io, path, .{ .follow_symlinks = false });
+    if (stat.kind != .file) return error.InvalidBackupFile;
     var bytes: [@sizeOf(PatchIdentity) + 1]u8 = undefined;
     const file = try dir.openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false });
     defer file.close(io);
