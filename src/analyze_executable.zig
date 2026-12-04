@@ -21,6 +21,7 @@ const Status = enum {
     immediate_patch_not_supported,
     shared_code,
     pointer_table,
+    protected_interior,
 };
 
 const Input = struct {
@@ -409,6 +410,8 @@ fn reportLiteral(
         .unaligned
     else if (context.counts.get(text).? > 1)
         .ambiguous
+    else if (input.is_elf and padding_patch.hasInteriorReference(literal.references, address, text.len))
+        .protected_interior
     else if (translation.?.len <= text.len)
         .patchable
     else if (translation.?.len - text.len <= padding)
@@ -578,6 +581,7 @@ fn reportSummary(writer: *std.Io.Writer, totals: Totals, missing: usize, overlap
         .dictionary_entries_found_by_assembly = totals.dictionary_entries_found_by_assembly,
         .shared_code = totals.statuses.get(.shared_code),
         .pointer_table = totals.statuses.get(.pointer_table),
+        .protected_interior = totals.statuses.get(.protected_interior),
         .trace_intersections = overlap_count,
         .interior_strings = totals.interior_strings,
         .shorter_c_strings = totals.shorter_c_strings,
@@ -706,4 +710,28 @@ test "analyze_executable: rejects a truncated image before writing report record
         &output.writer,
     ));
     try std.testing.expectEqual(@as(usize, 0), output.written().len);
+}
+
+test "analyze_executable: ELF interior references protect equal-length replacements" {
+    const fixture = @import("executable/elf/elf_fixture.zig");
+    const allocator = std.testing.allocator;
+    const csv = "Hello,World";
+    for ([_]bool{ false, true }) |interior| {
+        var bytes: [1024]u8 = undefined;
+        try fixture.buildCStringCandidate(&bytes, "", interior, false);
+        var output: std.Io.Writer.Allocating = .init(allocator);
+        defer output.deinit();
+        try analyzeExecutable(
+            allocator,
+            &bytes,
+            csv,
+            true,
+            &output.writer,
+        );
+        const stats = try patch.patch(allocator, &bytes, csv);
+        const status = if (interior) "\"status\":\"protected_interior\"" else "\"status\":\"patchable\"";
+        try std.testing.expect(std.mem.indexOf(u8, output.written(), status) != null);
+        try std.testing.expectEqual(@intFromBool(interior), stats.protected_interior);
+        try std.testing.expectEqual(@intFromBool(!interior), stats.patched);
+    }
 }

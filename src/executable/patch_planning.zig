@@ -1044,9 +1044,7 @@ fn markInteriorReferences(
         if (item.key_ptr.len < 2) continue;
         const entry = item.value_ptr;
         const address = section.address + entry.offset;
-        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address + 1, compareTarget);
-        const interior = padding_patch.referencesFor(refs, &cursor, address + 1, item.key_ptr.len - 1);
-        entry.protected_interior = interior.len != 0;
+        entry.protected_interior = padding_patch.hasInteriorReference(refs, address, item.key_ptr.len);
     }
 }
 
