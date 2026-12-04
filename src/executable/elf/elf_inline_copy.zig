@@ -6,7 +6,9 @@ const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
 const elf = @import("elf.zig");
 const decoder = @import("../x86/x86_decoder.zig");
-const Gpr = decoder.Gpr;
+const registers = @import("../x86/x86_registers.zig");
+const encoder = @import("../x86/x86_encoder.zig");
+const Gpr = registers.Gpr;
 const executable_layout = @import("../common/executable_layout.zig");
 
 const BUFFER_LOAD_PREFIX = x86.MOV_RSI_RBP_DISP32_PREFIX;
@@ -379,7 +381,7 @@ fn writeJump(code: []u8, source: u64, target: u64) !void {
 
 /// Emits a seven-byte load with a checked RIP-relative displacement.
 fn writeLoad(code: []u8, opcode: []const u8, source: u64, target: u64) !void {
-    const displacement = decoder.ripLeaDisplacement(source, target) orelse return error.StringReferenceOutOfRange;
+    const displacement = encoder.ripLeaDisplacement(source, target) orelse return error.StringReferenceOutOfRange;
     @memcpy(code[0..3], opcode);
     std.mem.writeInt(i32, code[3..7], displacement, .little);
 }

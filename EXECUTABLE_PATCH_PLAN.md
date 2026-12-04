@@ -74,8 +74,11 @@ before replacing the installed game binary.
 - [relocation_patch.zig](src/executable/common/relocation_patch.zig) plans relocations for both platforms.
   Full relocation requires checking every reference found. For shared literals, the patcher can redirect verified
   references and update their associated lengths while preserving the original bytes for other consumers.
-  [x86_decoder.zig](src/executable/x86/x86_decoder.zig) contains the shared RIP-relative `lea` check and signed
-  `rel32` calculation.
+  [x86_encoding_common.zig](src/executable/x86/x86_encoding_common.zig) defines the shared instruction layouts and signed
+  `rel32` arithmetic. [x86_decoder.zig](src/executable/x86/x86_decoder.zig) decodes instructions and operands.
+  [x86_encoder.zig](src/executable/x86/x86_encoder.zig) redirects verified RIP-relative `lea` instructions
+  and writes near jumps. [x86_registers.zig](src/executable/x86/x86_registers.zig) defines register
+  encodings and masks shared by the decoder and patch writers.
 - [x86_trace.zig](src/executable/x86/x86_trace.zig) performs a bounded local traversal of direct jumps and
   conditional branches. A standard trace ends at a `call`, a `ret`, a loop, an out-of-range target, or an
   unsupported branch. [trace_intersections.zig](src/executable/common/trace_intersections.zig) identifies

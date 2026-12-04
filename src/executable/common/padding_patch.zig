@@ -4,7 +4,9 @@ const x86_constants = @import("../x86/x86_constants.zig");
 const BranchIndex = @import("branch_index.zig");
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
-const Gpr = decoder.Gpr;
+const registers = @import("../x86/x86_registers.zig");
+const encoding = @import("../x86/x86_encoding_common.zig");
+const Gpr = registers.Gpr;
 const elf = @import("../elf/elf.zig");
 const pe = @import("../pe/pe.zig");
 const executable_layout = @import("executable_layout.zig");
@@ -247,7 +249,7 @@ pub fn isPeLengthConsumer(body: []const u8) bool {
 
 /// Finds an R8D immediate load whose value reaches a recognized Win64 consumer.
 pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?Edit {
-    const lea_size = decoder.RIP_LEA_SIZE;
+    const lea_size = encoding.RIP_LEA_SIZE;
     if (ref.code_remaining < lea_size) return null;
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX)) return null;
@@ -372,7 +374,7 @@ fn peForwardedLength(code: []const u8, offset: usize, address: u64, original: us
         load.effects.destination_register == 0) return null;
     const immediate = load.immediates[0] orelse return null;
     if (immediate.bit_size != 32 or immediate.value != original) return null;
-    const register = decoder.registerBit(load.effects.destination_register);
+    const register = registers.registerBit(load.effects.destination_register);
     if (register & WIN64_ARGUMENT_AND_STACK_MASK != 0) return null;
     const transfer = decoder.decode(code[load.length..], address + load.length) catch return null;
     const effects = transfer.effects;

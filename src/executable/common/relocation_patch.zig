@@ -4,6 +4,8 @@ const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
 const Dictionary = @import("../../Dictionary.zig");
 const decoder = @import("../x86/x86_decoder.zig");
+const encoding = @import("../x86/x86_encoding_common.zig");
+const encoder = @import("../x86/x86_encoder.zig");
 const elf = @import("../elf/elf.zig");
 const inline_copy = @import("../elf/elf_inline_copy.zig");
 const allocated_copy = @import("../elf/elf_allocated_copy.zig");
@@ -368,15 +370,15 @@ pub const Plan = struct {
         selection: ReferenceSelection,
     ) !?padding.RelocationLengths {
         if (ref.target != address or ref.kind != .rip_relative or
-            ref.instruction_length != decoder.RIP_LEA_SIZE or ref.code_remaining < decoder.RIP_LEA_SIZE)
+            ref.instruction_length != encoding.RIP_LEA_SIZE or ref.code_remaining < encoding.RIP_LEA_SIZE)
             return null;
-        if (index.touchesOtherOwner(ref.source, decoder.RIP_LEA_SIZE, owner)) return null;
+        if (index.touchesOtherOwner(ref.source, encoding.RIP_LEA_SIZE, owner)) return null;
         const code = executable[ref.file_offset..][0..ref.code_remaining];
-        if (!decoder.isRipLea(code)) return null;
+        if (!encoding.isRipLea(code)) return null;
 
         if (self.pe_layout) |layout| {
             const target = try std.math.add(u64, layout.address, offset);
-            if (decoder.ripLeaDisplacement(ref.source, target) == null) return null;
+            if (encoder.ripLeaDisplacement(ref.source, target) == null) return null;
             const assessment = try assessPeTarget(
                 executable,
                 ref,
@@ -390,7 +392,7 @@ pub const Plan = struct {
                 // For a shared literal, change a length only when the full-string LEA
                 // precedes it on the guarded path. A preceding load may serve other entries.
                 if (assessment.supported.argument) |argument| {
-                    if (argument < ref.file_offset + decoder.RIP_LEA_SIZE) return null;
+                    if (argument < ref.file_offset + encoding.RIP_LEA_SIZE) return null;
                 }
             }
             return assessment.supported;
@@ -398,13 +400,13 @@ pub const Plan = struct {
         if (self.elf_payload) |payload| {
             const data_only = std.math.add(u64, payload.data_only, offset) catch return null;
             const with_code = std.math.add(u64, payload.with_code, offset) catch return null;
-            if (decoder.ripLeaDisplacement(ref.source, data_only) == null or
-                decoder.ripLeaDisplacement(ref.source, with_code) == null) return null;
+            if (encoder.ripLeaDisplacement(ref.source, data_only) == null or
+                encoder.ripLeaDisplacement(ref.source, with_code) == null) return null;
         }
         if (address > owner and (selection == .elf_replace_suffix or selection == .all)) {
             if (try padding.elfReplaceLengthOperand(executable, ref, old_length)) |operand| {
                 const start = operand.address - x86_constants.MOV_R8D_IMM32_PREFIX.len;
-                const call_end = ref.source + decoder.RIP_LEA_SIZE + 5;
+                const call_end = ref.source + encoding.RIP_LEA_SIZE + 5;
                 if (branch_index.hasInteriorEntry(self.elf_branches, start, call_end) or
                     index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
                 return if (new_length == old_length) .{} else .{ .argument = operand.file_offset };
@@ -497,7 +499,7 @@ pub const Plan = struct {
             std.mem.indexOfScalar(u8, translation, 0) != null or
             (needs_stub and (!layout.has_code_header or
                 !try self.canRecordPeStub(candidate.ref.source - candidate.prefix_size, null))) or
-            (!needs_stub and decoder.ripLeaDisplacement(candidate.ref.source +
+            (!needs_stub and encoder.ripLeaDisplacement(candidate.ref.source +
                 3, layout.address + self.payload.items.len) == null)) return false;
         const code_size = if (needs_stub)
             try std.math.add(usize, self.inline_code_size, candidate.sharedStubSize())
@@ -551,8 +553,8 @@ pub const Plan = struct {
         const first_offset = self.payload.items.len;
         const second_offset = first_offset + first.len + 1;
         if (first.len != second.len) return self.recordPePairStub(.{ .branch = candidate }, first, second);
-        if (decoder.ripLeaDisplacement(candidate.first.source, @as(u64, layout.address) + first_offset) == null or
-            decoder.ripLeaDisplacement(candidate.second.source, @as(u64, layout.address) +
+        if (encoder.ripLeaDisplacement(candidate.first.source, @as(u64, layout.address) + first_offset) == null or
+            encoder.ripLeaDisplacement(candidate.second.source, @as(u64, layout.address) +
                 second_offset) == null) return false;
         const first_edits = try self.allocator.dupe(ReferenceEdit, &.{.{
             .reference = candidate.first,
@@ -736,7 +738,7 @@ pub const Plan = struct {
         if (candidate.blocked or translation.len == 0 or translation.len >= pe_inline.PAYLOAD_SIZE or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         const offset = self.payload.items.len;
-        if (decoder.ripLeaDisplacement(candidate.address, @as(u64, layout.address) + offset) == null) return false;
+        if (encoder.ripLeaDisplacement(candidate.address, @as(u64, layout.address) + offset) == null) return false;
         try self.payload.ensureUnusedCapacity(self.allocator, pe_inline.PAYLOAD_SIZE);
         try self.pe_inline_copies.ensureUnusedCapacity(self.allocator, 1);
         self.payload.appendSliceAssumeCapacity(translation);
@@ -854,7 +856,7 @@ pub const Plan = struct {
             for (replacement.edits) |edit| {
                 const ref = edit.reference;
                 const mapped = (try codeAt(image.bytes, ref.source)) orelse return error.InvalidStringReference;
-                try decoder.redirectRipLea(
+                try encoder.redirectRipLea(
                     image.bytes,
                     mapped,
                     ref.source,
@@ -1062,11 +1064,11 @@ fn assessPeTarget(
     if (ref.pointer_table) return .pointer_table;
     if (ref.kind != .rip_relative) return .absolute_pointer;
     if (ref.target != target) return .interior_reference;
-    if (ref.instruction_length != decoder.RIP_LEA_SIZE or
-        ref.code_remaining < decoder.RIP_LEA_SIZE) return .unsupported_pointer;
+    if (ref.instruction_length != encoding.RIP_LEA_SIZE or
+        ref.code_remaining < encoding.RIP_LEA_SIZE) return .unsupported_pointer;
     const code = executable[ref.file_offset..][0..ref.code_remaining];
-    if (!decoder.isRipLea(code)) return .unsupported_pointer;
-    if (index.touchesOtherOwner(ref.source, decoder.RIP_LEA_SIZE, owner)) return .shared_pointer_instruction;
+    if (!encoding.isRipLea(code)) return .unsupported_pointer;
+    if (index.touchesOtherOwner(ref.source, encoding.RIP_LEA_SIZE, owner)) return .shared_pointer_instruction;
     if (try padding.peLengthOperand(executable, ref, old_length)) |operand| {
         if (index.touchesOtherOwner(operand.address, 4, owner)) return .shared_length_operand;
         return .{ .supported = .{ .argument = operand.file_offset } };

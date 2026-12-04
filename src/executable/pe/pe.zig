@@ -5,7 +5,9 @@ const branch_index = @import("../common/branch_index.zig");
 const std = @import("std");
 const executable_layout = @import("../common/executable_layout.zig");
 const decoder = @import("../x86/x86_decoder.zig");
-const Gpr = decoder.Gpr;
+const registers = @import("../x86/x86_registers.zig");
+const encoding = @import("../x86/x86_encoding_common.zig");
+const Gpr = registers.Gpr;
 const spec = @import("pe_constants.zig");
 
 const coff = std.coff;
@@ -174,7 +176,7 @@ pub fn findCrossReferencesAndBranches(
             try scanInstructions(&search, entry, bytes);
     }
     for (search.references.items) |*ref| {
-        if (ref.instruction_length != decoder.RIP_LEA_SIZE or
+        if (ref.instruction_length != encoding.RIP_LEA_SIZE or
             !std.mem.startsWith(u8, bytes[ref.source_file_offset..], x86_constants.LEA_RDX_RIP_PREFIX)) continue;
         search.guardLengthSetup(ref);
     }
@@ -912,12 +914,12 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
 
 /// Follows the surviving arm when a branch skips a second, complete RDX load.
 fn cStringChoiceJoin(code: []const u8, source: u64) ?usize {
-    const branch_start = decoder.RIP_LEA_SIZE;
+    const branch_start = encoding.RIP_LEA_SIZE;
     if (code.len <= branch_start) return null;
     const branch = decoder.decode(code[branch_start..], source + branch_start) catch return null;
     if (branch.flow != .conditional) return null;
     const alternative = branch_start + branch.length;
-    const join = alternative + decoder.RIP_LEA_SIZE;
+    const join = alternative + encoding.RIP_LEA_SIZE;
     if (join >= code.len or branch.branch_target != source + join or
         !std.mem.startsWith(u8, code[alternative..], x86_constants.LEA_RDX_RIP_PREFIX)) return null;
     return join;
@@ -930,10 +932,10 @@ test "pe: a conditional choice skips exactly one alternative RDX load" {
     try std.testing.expectEqual(@as(?usize, 16), cStringChoiceJoin(code, 0x1000));
 
     var invalid = code.*;
-    invalid[decoder.RIP_LEA_SIZE + 1] -= 1;
+    invalid[encoding.RIP_LEA_SIZE + 1] -= 1;
     try std.testing.expectEqual(@as(?usize, null), cStringChoiceJoin(&invalid, 0x1000));
     invalid = code.*;
-    invalid[decoder.RIP_LEA_SIZE + conditional_skip.len + 2] = 0x0d;
+    invalid[encoding.RIP_LEA_SIZE + conditional_skip.len + 2] = 0x0d;
     try std.testing.expectEqual(@as(?usize, null), cStringChoiceJoin(&invalid, 0x1000));
 }
 
@@ -1670,7 +1672,7 @@ test "pe: R8 C-string wrapper must receive the pointer and call append" {
     const code = bytes[lea_offset .. wrapper + body.len];
     @memcpy(code[0..x86_constants.LEA_R8_RIP_PREFIX.len], x86_constants.LEA_R8_RIP_PREFIX);
     try std.testing.expectEqual(CStringPath.r8_access, try classifyCStringPath(&bytes, lea_rva, code));
-    @memset(code[decoder.RIP_LEA_SIZE..][0..R8D_LOAD_SIZE], x86_constants.NOP_OPCODE);
+    @memset(code[encoding.RIP_LEA_SIZE..][0..R8D_LOAD_SIZE], x86_constants.NOP_OPCODE);
     try std.testing.expectEqual(CStringPath.recognized, try classifyCStringPath(&bytes, lea_rva, code));
     @memcpy(code[0..x86_constants.LEA_RDX_RIP_PREFIX.len], x86_constants.LEA_RDX_RIP_PREFIX);
     try std.testing.expectEqual(CStringPath.unsupported_consumer, try classifyCStringPath(&bytes, lea_rva, code));
@@ -1820,7 +1822,7 @@ test "pe: relocates the UI label passed through a saved R8 argument" {
     ), .little);
     const lea_offset = 652;
     @memcpy(bytes[lea_offset..][0..x86_constants.LEA_R8_RIP_PREFIX.len], x86_constants.LEA_R8_RIP_PREFIX);
-    @memset(bytes[lea_offset + decoder.RIP_LEA_SIZE ..][0..R8D_LOAD_SIZE], x86_constants.NOP_OPCODE);
+    @memset(bytes[lea_offset + encoding.RIP_LEA_SIZE ..][0..R8D_LOAD_SIZE], x86_constants.NOP_OPCODE);
 
     const translation = "A longer interface label";
     const result = try patch_executable.patchWithRelocation(std.testing.allocator, &bytes, "Hello," ++ translation);

@@ -3,6 +3,8 @@
 const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
+const encoding = @import("../x86/x86_encoding_common.zig");
+const encoder = @import("../x86/x86_encoder.zig");
 const padding = @import("../common/padding_patch.zig");
 const pe = @import("pe.zig");
 const executable_layout = @import("../common/executable_layout.zig");
@@ -11,11 +13,11 @@ const JUMP_OVER_SECOND_LEA = "\xeb\x07";
 
 const TEST_SIZE = 2;
 const SHORT_BRANCH_SIZE = 2;
-const RIP_LEA_SIZE = decoder.RIP_LEA_SIZE;
+const RIP_LEA_SIZE = encoding.RIP_LEA_SIZE;
 const CONDITIONAL_BRANCH_OFFSET = RIP_LEA_SIZE + TEST_SIZE;
 const CONDITIONAL_SECOND_LEA_OFFSET = CONDITIONAL_BRANCH_OFFSET + SHORT_BRANCH_SIZE;
 const DIRECT_SECOND_LEA_OFFSET = RIP_LEA_SIZE + SHORT_BRANCH_SIZE;
-const NEAR_JUMP_SIZE = decoder.NEAR_JUMP_SIZE;
+const NEAR_JUMP_SIZE = encoding.NEAR_JUMP_SIZE;
 const STUB_ARM_SIZE = RIP_LEA_SIZE + pe.R8D_LOAD_SIZE + NEAR_JUMP_SIZE;
 pub const STUB_SIZE = TEST_SIZE + SHORT_BRANCH_SIZE + 2 * STUB_ARM_SIZE;
 
@@ -114,16 +116,16 @@ pub fn writeStub(
         const path = code[start..][0..STUB_ARM_SIZE];
         const address = stub.address + start;
         @memcpy(path[0..x86_constants.LEA_RDX_RIP_PREFIX.len], x86_constants.LEA_RDX_RIP_PREFIX);
-        const displacement = decoder.ripLeaDisplacement(address, targets[arm]) orelse
+        const displacement = encoder.ripLeaDisplacement(address, targets[arm]) orelse
             return error.InvalidStringReference;
         std.mem.writeInt(i32, path[x86_constants.LEA_RDX_RIP_PREFIX.len..][0..4], displacement, .little);
         @memcpy(path[RIP_LEA_SIZE..][0..pe.R8D_LOAD_PREFIX.len], pe.R8D_LOAD_PREFIX);
         std.mem.writeInt(u32, path[RIP_LEA_SIZE + pe.R8D_LOAD_PREFIX.len ..][0..4], lengths[arm], .little);
-        try decoder.writeNearJump(path[STUB_ARM_SIZE - NEAR_JUMP_SIZE ..][0..NEAR_JUMP_SIZE], address +
+        try encoder.writeNearJump(path[STUB_ARM_SIZE - NEAR_JUMP_SIZE ..][0..NEAR_JUMP_SIZE], address +
             STUB_ARM_SIZE - NEAR_JUMP_SIZE, continuation);
     }
-    try decoder.writeNearJump(setup[0..NEAR_JUMP_SIZE], candidate.first.source, first_entry);
+    try encoder.writeNearJump(setup[0..NEAR_JUMP_SIZE], candidate.first.source, first_entry);
     @memset(setup[NEAR_JUMP_SIZE..], x86_constants.NOP_OPCODE);
     // Other branches may enter the second pointer directly, without executing the test.
-    try decoder.writeNearJump(setup[alternate_offset..][0..NEAR_JUMP_SIZE], candidate.second.source, second_arm);
+    try encoder.writeNearJump(setup[alternate_offset..][0..NEAR_JUMP_SIZE], candidate.second.source, second_arm);
 }

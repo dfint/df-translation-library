@@ -2,66 +2,9 @@
 
 const std = @import("std");
 const c = @import("zydis_c");
-const x86 = @import("x86_constants.zig");
-const executable_layout = @import("../common/executable_layout.zig");
-
-/// General-purpose registers in x86 encoding order.
-pub const Gpr = enum(u8) {
-    rax,
-    rcx,
-    rdx,
-    rbx,
-    rsp,
-    rbp,
-    rsi,
-    rdi,
-    r8,
-    r9,
-    r10,
-    r11,
-    r12,
-    r13,
-    r14,
-    r15,
-
-    /// Returns the zero-based encoding, including the REX extension bit.
-    pub fn encoding(self: Gpr) u8 {
-        return @backingInt(self);
-    }
-
-    /// Returns the one-based slot used by the decoder. Zero represents no register.
-    pub fn slot(self: Gpr) u8 {
-        return self.encoding() + 1;
-    }
-
-    /// Returns the bit for this register in a decoder effects mask.
-    pub fn mask(self: Gpr) u16 {
-        return registerBit(self.slot());
-    }
-
-    /// Returns the combined decoder effects mask for the given registers.
-    pub fn maskOf(registers: []const Gpr) u16 {
-        var result: u16 = 0;
-        for (registers) |register| result |= register.mask();
-        return result;
-    }
-};
-
-/// One-based slots for the XMM registers used by the copy recognizers.
-pub const Xmm = enum(u8) {
-    xmm0 = 1,
-    xmm1 = 2,
-
-    /// Returns the vector slot used by the decoder.
-    pub fn slot(self: Xmm) u8 {
-        return @backingInt(self);
-    }
-
-    /// Returns the bit for this register in a vector effects mask.
-    pub fn mask(self: Xmm) u32 {
-        return @as(u32, 1) << @intCast(self.slot() - 1);
-    }
-};
+const registers = @import("x86_registers.zig");
+const Gpr = registers.Gpr;
+const Xmm = registers.Xmm;
 
 pub const Immediate = struct {
     value: u64,
@@ -206,25 +149,20 @@ pub fn decode(bytes: []const u8, address: u64) error{InvalidInstruction}!Instruc
     return result;
 }
 
-/// Returns the mask bit for a one-based general-purpose register slot.
-pub fn registerBit(slot: u8) u16 {
-    return if (slot == 0) 0 else @as(u16, 1) << @intCast(slot - 1);
-}
-
 /// Interprets explicit and hidden operands for the stack-value tracer.
 fn decodeEffects(decoded: *const c.DfDecodedInstruction) Effects {
     var effects: Effects = .{};
     for (decoded.operands[0..decoded.operand_count]) |operand| {
-        const address_registers = registerBit(operand.memory_base) | registerBit(operand.memory_index);
-        effects.registers_accessed |= registerBit(operand.register_slot) | address_registers;
+        const address_registers = registers.registerBit(operand.memory_base) | registers.registerBit(operand.memory_index);
+        effects.registers_accessed |= registers.registerBit(operand.register_slot) | address_registers;
         effects.registers_read |= address_registers;
-        if (operand.reads) effects.registers_read |= registerBit(operand.register_slot);
+        if (operand.reads) effects.registers_read |= registers.registerBit(operand.register_slot);
         if (!operand.writes) continue;
         switch (operand.kind) {
             c.DF_OPERAND_REGISTER => {
-                effects.registers_written |= registerBit(operand.register_slot);
+                effects.registers_written |= registers.registerBit(operand.register_slot);
                 if (operand.unconditional_write and operand.bit_size >= 32)
-                    effects.registers_fully_written |= registerBit(operand.register_slot);
+                    effects.registers_fully_written |= registers.registerBit(operand.register_slot);
             },
             c.DF_OPERAND_MEMORY => {
                 if (!effects.writes_memory and !operand.has_index and operand.flat_segment and
@@ -300,113 +238,4 @@ test "x86_decoder: decodes the ELF engraving length and reference" {
     try std.testing.expectEqual(@as(?u64, 0x20f23c8), reference.rip_relative_address);
     try std.testing.expectError(error.InvalidInstruction, decode(code[reference_offset..][0..3], address +
         reference_offset));
-}
-
-pub const RIP_LEA_SIZE = 7;
-
-/// Recognizes the encoding of a 64-bit LEA with a 32-bit RIP displacement.
-pub fn isRipLea(code: []const u8) bool {
-    return code.len >= RIP_LEA_SIZE and code[0] & 0xf8 == 0x48 and
-        code[1] == 0x8d and code[2] & 0xc7 == 0x05;
-}
-
-pub const NEAR_JUMP_SIZE = 5;
-
-/// Encodes a near jump after verifying that the destination fits in a signed rel32.
-pub fn writeNearJump(code: *[NEAR_JUMP_SIZE]u8, address: u64, target: u64) !void {
-    const displacement = std.math.cast(i32, @as(i128, target) - address - NEAR_JUMP_SIZE) orelse
-        return error.InvalidStringReference;
-    code[0] = x86.JMP_REL32_OPCODE;
-    std.mem.writeInt(i32, code[1..], displacement, .little);
-}
-
-/// Returns the signed displacement between addresses in the same coordinate system.
-pub fn ripLeaDisplacement(source: u64, target: u64) ?i32 {
-    return std.math.cast(i32, @as(i128, target) - @as(i128, source) - RIP_LEA_SIZE);
-}
-
-/// Checks the mapping and original target before changing the LEA displacement.
-pub fn redirectRipLea(
-    bytes: []u8,
-    mapped: []const u8,
-    source: u64,
-    offset: usize,
-    original_target: u64,
-    target: u64,
-) !void {
-    const instruction = try executable_layout.region(bytes, offset, RIP_LEA_SIZE);
-    if (mapped.len < RIP_LEA_SIZE or mapped.ptr != instruction.ptr) return error.InvalidStringReference;
-    if (!isRipLea(instruction)) return error.UnsupportedStringReference;
-    const decoded = try decode(instruction, source);
-    if (decoded.length != RIP_LEA_SIZE or decoded.rip_relative_address != original_target)
-        return error.InvalidStringReference;
-
-    const displacement = ripLeaDisplacement(source, target) orelse return error.StringReferenceOutOfRange;
-    std.mem.writeInt(i32, bytes[offset + 3 ..][0..4], displacement, .little);
-}
-
-test "x86_decoder: redirects RIP-relative LEA at both signed displacement limits" {
-    const lea = "\x48\x8d\x15\x00\x00\x00\x00"; // lea rdx, [rip]
-    const source: u64 = 0x100000000;
-    const original_target = source + RIP_LEA_SIZE;
-    const limits = [_]i32{ std.math.minInt(i32), std.math.maxInt(i32) };
-    for (limits) |limit| {
-        const target: u64 = @intCast(@as(i64, original_target) + limit);
-        var bytes = lea.*;
-        try redirectRipLea(&bytes, &bytes, source, 0, original_target, target);
-        try std.testing.expectEqual(limit, std.mem.readInt(i32, bytes[3..7], .little));
-        try std.testing.expectEqual(@as(?u64, target), (try decode(&bytes, source)).rip_relative_address);
-    }
-}
-
-test "x86_decoder: rejects unsafe RIP-relative LEA redirects without changing bytes" {
-    const lea = "\x48\x8d\x15\x00\x00\x00\x00"; // lea rdx, [rip]
-    const source: u64 = 0x100000000;
-    const original_target = source + RIP_LEA_SIZE;
-    var bytes = (lea ++ lea).*;
-    const saved = bytes;
-    try std.testing.expectError(
-        error.InvalidStringReference,
-        redirectRipLea(&bytes, bytes[RIP_LEA_SIZE..], source, 0, original_target, original_target + 1),
-    );
-    try std.testing.expectEqualSlices(u8, &saved, &bytes);
-    try std.testing.expectError(
-        error.InvalidStringReference,
-        redirectRipLea(&bytes, &bytes, source, 0, original_target + 1, original_target + 2),
-    );
-    try std.testing.expectEqualSlices(u8, &saved, &bytes);
-
-    const out_of_range = [_]u64{
-        original_target - (@as(u64, std.math.maxInt(i32)) + 2),
-        original_target + (@as(u64, std.math.maxInt(i32)) + 1),
-    };
-    for (out_of_range) |target| {
-        try std.testing.expectError(
-            error.StringReferenceOutOfRange,
-            redirectRipLea(&bytes, &bytes, source, 0, original_target, target),
-        );
-        try std.testing.expectEqualSlices(u8, &saved, &bytes);
-    }
-}
-
-test "x86_decoder: writes near jumps only within signed rel32 limits" {
-    const source: u64 = 0x100000000;
-    const next = source + NEAR_JUMP_SIZE;
-    const limits = [_]i32{ std.math.minInt(i32), std.math.maxInt(i32) };
-    for (limits) |limit| {
-        const target: u64 = @intCast(@as(i64, next) + limit);
-        var code: [NEAR_JUMP_SIZE]u8 = @splat(x86.NOP_OPCODE);
-        try writeNearJump(&code, source, target);
-        try std.testing.expectEqual(@as(?u64, target), (try decode(&code, source)).branch_target);
-    }
-    var code: [NEAR_JUMP_SIZE]u8 = @splat(x86.NOP_OPCODE);
-    const saved = code;
-    const out_of_range = [_]u64{
-        next - (@as(u64, std.math.maxInt(i32)) + 2),
-        next + (@as(u64, std.math.maxInt(i32)) + 1),
-    };
-    for (out_of_range) |target| {
-        try std.testing.expectError(error.InvalidStringReference, writeNearJump(&code, source, target));
-        try std.testing.expectEqualSlices(u8, &saved, &code);
-    }
 }

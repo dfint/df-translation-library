@@ -5,8 +5,11 @@ const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
 const elf = @import("elf.zig");
 const decoder = @import("../x86/x86_decoder.zig");
-const Gpr = decoder.Gpr;
-const Xmm = decoder.Xmm;
+const registers = @import("../x86/x86_registers.zig");
+const encoding = @import("../x86/x86_encoding_common.zig");
+const encoder = @import("../x86/x86_encoder.zig");
+const Gpr = registers.Gpr;
+const Xmm = registers.Xmm;
 const assembled = @import("elf_assembled_strings.zig");
 const Dictionary = @import("../../Dictionary.zig");
 const executable_layout = @import("../common/executable_layout.zig");
@@ -285,7 +288,7 @@ fn sizedDeleteTargetWithInlineBuffer(
     if (compare.len < COMPARE_RDI_SIZE or (compare[0] != 0x48 and compare[0] != 0x4c) or
         compare[1] != x86.CMP_REG_TO_RM_OPCODE or compare[2] & 0xc7 != 0xc7) return null;
     const inline_slot = ((compare[2] >> 3) & 7) + @as(u8, if (compare[0] == 0x4c) 8 else 0) + 1;
-    if (inline_buffers & decoder.registerBit(inline_slot) == 0) return null;
+    if (inline_buffers & registers.registerBit(inline_slot) == 0) return null;
     const skip = pointer.size + COMPARE_RDI_SIZE;
     if (code.len < skip + 2 or code[skip] != x86.JE_REL8_OPCODE) return null;
     const capacity_start = skip + 2;
@@ -339,7 +342,7 @@ const PARAGRAPH_ARGUMENT_SETUP_PREFIX =
 const REP_COUNT_LOAD_OFFSET = LOAD_OFFSET;
 const PARAGRAPH_FLAGS_LOAD_OFFSET = REP_COUNT_LOAD_OFFSET + 1 + FIELD_SIZE;
 const REP_SOURCE_LEA_OFFSET = PARAGRAPH_FLAGS_LOAD_OFFSET + 1 + FIELD_SIZE;
-const COPY_DESTINATION_SETUP_OFFSET = REP_SOURCE_LEA_OFFSET + decoder.RIP_LEA_SIZE;
+const COPY_DESTINATION_SETUP_OFFSET = REP_SOURCE_LEA_OFFSET + encoding.RIP_LEA_SIZE;
 const REP_PREFIX_OFFSET = COPY_DESTINATION_SETUP_OFFSET + SET_COPY_DESTINATION_AND_SAVE_POINTER.len;
 const REP_OPCODE_OFFSET = REP_PREFIX_OFFSET + x86.REP_PREFIX.len;
 const REP_NUL_STORE_OFFSET = REP_OPCODE_OFFSET + 1;
@@ -410,7 +413,7 @@ const SSO_CLEANUP =
     "\x48\x8d\x70\x01"; // lea rsi, [rax+0x1]
 const SSO_FLAGS = SSO_COPY_COUNT.len + FIELD_SIZE + SSO_COPY_ARGUMENTS.len;
 const SSO_LOAD = SSO_FLAGS + FIELD_SIZE;
-const SSO_DRAW = SSO_LOAD + decoder.RIP_LEA_SIZE + x86.REP_MOVSB.len;
+const SSO_DRAW = SSO_LOAD + encoding.RIP_LEA_SIZE + x86.REP_MOVSB.len;
 const SSO_LENGTH_STORE = SSO_DRAW + PARAGRAPH_ARGUMENT_SETUP_PREFIX.len + FIELD_SIZE;
 const SSO_LENGTH = SSO_LENGTH_STORE + x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX.len;
 const SSO_NUL = SSO_LENGTH + FIELD_SIZE;
@@ -751,7 +754,7 @@ fn notificationObjectArgument(
                 field.displacement == slot
             else
                 effects.move_width == 8 and effects.source_size == 8 and source != 0 and
-                    intact & decoder.registerBit(source) != 0 and
+                    intact & registers.registerBit(source) != 0 and
                     stack_addresses[source - 1] == slot;
         }
         intact &= ~effects.registers_written;
@@ -1561,7 +1564,7 @@ fn isConsumer(executable: []const u8, target: u64, slots: []const ?u64) !bool {
 pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32) !void {
     if (candidate.sso_allocator != null) {
         const start = candidate.load_file_offset - SSO_LOAD;
-        const displacement = decoder.ripLeaDisplacement(candidate.address + SSO_LOAD, target) orelse
+        const displacement = encoder.ripLeaDisplacement(candidate.address + SSO_LOAD, target) orelse
             return error.InvalidStringReference;
         std.mem.writeInt(u32, executable[start + SSO_COPY_COUNT.len ..][0..4], length + 1, .little);
         std.mem.writeInt(i32, executable[candidate.load_file_offset +
@@ -1572,7 +1575,7 @@ pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32) !
     }
     if (candidate.rep_copy) {
         const start = candidate.load_file_offset - REP_SOURCE_LEA_OFFSET;
-        const displacement = decoder.ripLeaDisplacement(candidate.address +
+        const displacement = encoder.ripLeaDisplacement(candidate.address +
             REP_SOURCE_LEA_OFFSET, target) orelse return error.InvalidStringReference;
         std.mem.writeInt(u32, executable[start + 1 ..][0..4], length + 1, .little);
         std.mem.writeInt(u32, executable[start + REP_COUNT_LOAD_OFFSET + 1 ..][0..4], length + 1, .little);

@@ -2,7 +2,7 @@ const std = @import("std");
 const x86_constants = @import("../x86/x86_constants.zig");
 const executable_layout = @import("../common/executable_layout.zig");
 const spec = @import("pe_constants.zig");
-const x86_decoder = @import("../x86/x86_decoder.zig");
+const encoding = @import("../x86/x86_encoding_common.zig");
 const pe = @import("pe.zig");
 
 const coff = std.coff;
@@ -252,7 +252,7 @@ pub fn buildJoinedStringCalls(bytes: []u8, consumer: []const u8) !void {
 pub fn buildSeparatedLengthCall(bytes: []u8, consumer: []const u8, before: bool, bypass: bool) !usize {
     const rcx_setup = "\x48\x8b\xcb";
     const target = try buildPaddingCandidate(bytes, consumer, false);
-    const lea_size = x86_decoder.RIP_LEA_SIZE;
+    const lea_size = encoding.RIP_LEA_SIZE;
     const length_size = pe.R8D_LOAD_SIZE;
     const length = target - 5 - length_size;
     const source = length - lea_size;
@@ -439,7 +439,7 @@ pub fn buildForwardedLengthCall(bytes: []u8, consumer: []const u8, reads_tempora
     var body = (caller ++ spare ++ epilogue).*;
     @memcpy(body[caller.len..][0..restore.len], restore);
     try writeTestText(bytes, &body, consumer);
-    return 640 + x86_decoder.RIP_LEA_SIZE + 2;
+    return 640 + encoding.RIP_LEA_SIZE + 2;
 }
 
 /// Points a regular explicit-length call at the interior of a longer literal.

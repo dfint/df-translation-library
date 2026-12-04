@@ -4,7 +4,10 @@ const x86 = @import("../x86/x86_constants.zig");
 const std = @import("std");
 const elf = @import("elf.zig");
 const decoder = @import("../x86/x86_decoder.zig");
-const Gpr = decoder.Gpr;
+const registers = @import("../x86/x86_registers.zig");
+const encoding = @import("../x86/x86_encoding_common.zig");
+const encoder = @import("../x86/x86_encoder.zig");
+const Gpr = registers.Gpr;
 const copied = @import("elf_allocated_copy.zig");
 const assembled = @import("elf_assembled_strings.zig");
 const padding = @import("../common/padding_patch.zig");
@@ -195,7 +198,7 @@ pub fn find(
 ) !?Candidate {
     if (original.len > 127 or translation.len == 0 or translation.len > 127 or
         std.mem.indexOfScalar(u8, translation, 0) != null or ref.kind != .rip_relative or
-        ref.instruction_length != decoder.RIP_LEA_SIZE or ref.source < SLOW_SIZE or ref.file_offset < SLOW_SIZE)
+        ref.instruction_length != encoding.RIP_LEA_SIZE or ref.source < SLOW_SIZE or ref.file_offset < SLOW_SIZE)
         return null;
 
     if (try findFrameMutation(
@@ -219,11 +222,11 @@ pub fn find(
     const slow = ref.source - slow_size;
     const code = (try elf.codeAt(executable, slow)) orelse return null;
     if (code.ptr != executable[ref.file_offset - slow_size ..].ptr or code.len < slow_size +
-        decoder.RIP_LEA_SIZE + CALL_SIZE + 2 or
+        encoding.RIP_LEA_SIZE + CALL_SIZE + 2 or
         !std.mem.startsWith(u8, code, x86.MOV_R8D_IMM32_PREFIX) or
         std.mem.readInt(u32, code[x86.MOV_R8D_IMM32_PREFIX.len..][0..4], .little) != original.len or
         !std.mem.startsWith(u8, code[x86.MOV_R8D_IMM32_PREFIX.len + 4 ..], arguments)) return null;
-    const call_offset = slow_size + decoder.RIP_LEA_SIZE;
+    const call_offset = slow_size + encoding.RIP_LEA_SIZE;
     const call = decoder.decode(code[call_offset..], slow + call_offset) catch return null;
     if (call.flow != .call or call.length != CALL_SIZE) return null;
     const body = (try elf.codeAt(executable, call.branch_target orelse return null)) orelse return null;
@@ -343,7 +346,7 @@ fn findFrameMutation(
     const slow = ref.source - FRAME_SLOW_PREFIX;
     const offset = ref.file_offset - FRAME_SLOW_PREFIX;
     const code = executable[offset..];
-    const call_offset = FRAME_SLOW_PREFIX + decoder.RIP_LEA_SIZE + x86.MOV_RDI_R13.len;
+    const call_offset = FRAME_SLOW_PREFIX + encoding.RIP_LEA_SIZE + x86.MOV_RDI_R13.len;
     const exit_offset = call_offset + CALL_SIZE;
     if (code.len < exit_offset + JUMP_SIZE or !std.mem.startsWith(u8, code, x86.LEA_R13_RBP_DISP8_PREFIX) or
         !std.mem.startsWith(u8, code[FRAME_SLOW_LENGTH_LOAD..], x86.MOV_R8D_IMM32_PREFIX)) return null;
@@ -352,7 +355,7 @@ fn findFrameMutation(
     const argument = FRAME_SLOW_LENGTH_LOAD + x86.MOV_R8D_IMM32_PREFIX.len;
     if (std.mem.readInt(u32, code[argument..][0..4], .little) != original.len or
         !std.mem.startsWith(u8, code[argument + 4 ..], FRAME_SLOW_ARGUMENTS ++ x86.LEA_RCX_RIP_PREFIX) or
-        !std.mem.startsWith(u8, code[FRAME_SLOW_PREFIX + decoder.RIP_LEA_SIZE ..], x86.MOV_RDI_R13)) return null;
+        !std.mem.startsWith(u8, code[FRAME_SLOW_PREFIX + encoding.RIP_LEA_SIZE ..], x86.MOV_RDI_R13)) return null;
     const call = decoder.decode(code[call_offset..], slow + call_offset) catch return null;
     if (call.flow != .call or call.length != CALL_SIZE) return null;
     const consumer = (try elf.codeAt(executable, call.branch_target orelse return null)) orelse return null;
@@ -592,7 +595,7 @@ pub fn write(
     };
     std.mem.writeInt(u32, executable[operand..][0..4], length, .little);
     const ref = candidate.ref;
-    try decoder.redirectRipLea(
+    try encoder.redirectRipLea(
         executable,
         executable[ref.file_offset..][0..ref.code_remaining],
         ref.source,

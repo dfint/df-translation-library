@@ -4,7 +4,10 @@ const x86_constants = @import("../x86/x86_constants.zig");
 const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
-const Gpr = decoder.Gpr;
+const registers = @import("../x86/x86_registers.zig");
+const encoding = @import("../x86/x86_encoding_common.zig");
+const encoder = @import("../x86/x86_encoder.zig");
+const Gpr = registers.Gpr;
 const pe = @import("pe.zig");
 const executable_layout = @import("../common/executable_layout.zig");
 const Dictionary = @import("../../Dictionary.zig");
@@ -37,7 +40,7 @@ const MAX_SPAN = 512;
 const CALL_SIZE = 5;
 const FRAGMENT_BUFFER_SIZE = 14;
 const MAX_FRAGMENT_CODE_SIZE = 32;
-const JUMP_SIZE = decoder.NEAR_JUMP_SIZE;
+const JUMP_SIZE = encoding.NEAR_JUMP_SIZE;
 
 const Load = struct { prefix: []const u8, width: usize };
 const loads = [_]Load{
@@ -503,8 +506,8 @@ pub fn writeStub(bytes: []u8, edit: Edit, stub: executable_layout.Section) !void
     const original = bytes[edit.offset..][0..edit.span];
     const code = bytes[stub.offset..][0..stub.size];
     @memcpy(code[0..edit.code_size], edit.code[0..edit.code_size]);
-    try decoder.writeNearJump(code[edit.code_size..][0..JUMP_SIZE], stub.address + edit.code_size, edit.address + edit.span);
-    try decoder.writeNearJump(original[0..JUMP_SIZE], edit.address, stub.address);
+    try encoder.writeNearJump(code[edit.code_size..][0..JUMP_SIZE], stub.address + edit.code_size, edit.address + edit.span);
+    try encoder.writeNearJump(original[0..JUMP_SIZE], edit.address, stub.address);
     @memset(original[JUMP_SIZE..], x86_constants.NOP_OPCODE);
 }
 

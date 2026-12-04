@@ -5,8 +5,11 @@ const branches = @import("../common/branch_index.zig");
 const layout = @import("../common/executable_layout.zig");
 const padding = @import("../common/padding_patch.zig");
 const decoder = @import("../x86/x86_decoder.zig");
-const Gpr = decoder.Gpr;
-const Xmm = decoder.Xmm;
+const registers = @import("../x86/x86_registers.zig");
+const encoding = @import("../x86/x86_encoding_common.zig");
+const encoder = @import("../x86/x86_encoder.zig");
+const Gpr = registers.Gpr;
+const Xmm = registers.Xmm;
 const x86 = @import("../x86/x86_constants.zig");
 const pe = @import("pe.zig");
 const inline_copy = @import("pe_inline_copy.zig");
@@ -20,8 +23,8 @@ const COPY_TAIL =
     "\x44\x88\x5c\x08\xff" ++ // mov BYTE PTR [rax+rcx-1], r11b
     "\xe2\xf4" ++ // loop rel8 -12
     x86.MOV_RCX_RAX; // mov rcx, rax
-const JMP_REL32_SIZE = decoder.NEAR_JUMP_SIZE;
-const STUB_SIZE = decoder.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32) +
+const JMP_REL32_SIZE = encoding.NEAR_JUMP_SIZE;
+const STUB_SIZE = encoding.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32) +
     COPY_TAIL.len + JMP_REL32_SIZE;
 
 const LoadShape = struct {
@@ -181,7 +184,7 @@ fn readRenderObject(
 
 /// Confirms the next call appends to the same local string object.
 fn reachesAppend(executable: []const u8, code: []const u8, address: u64, slot: i64) !bool {
-    const object = pe.R8D_LOAD_SIZE + decoder.RIP_LEA_SIZE;
+    const object = pe.R8D_LOAD_SIZE + encoding.RIP_LEA_SIZE;
     if (code.len <= object or !std.mem.startsWith(u8, code, pe.R8D_LOAD_PREFIX) or
         !std.mem.startsWith(u8, code[pe.R8D_LOAD_SIZE..], x86.LEA_RDX_RIP_PREFIX)) return false;
     const lea = decoder.decode(code[object..], address + object) catch return false;
@@ -334,9 +337,9 @@ pub fn write(
     if (candidate.render_slot != null and length > candidate.original_capacity) return error.InvalidStringReference;
     const capacity = @max(length | 15, candidate.original_capacity);
     const code = bytes[stub.offset..][0..stub.size];
-    const lea = code[0..decoder.RIP_LEA_SIZE];
+    const lea = code[0..encoding.RIP_LEA_SIZE];
     @memcpy(lea[0..x86.LEA_R10_RIP_PREFIX.len], x86.LEA_R10_RIP_PREFIX);
-    const displacement = decoder.ripLeaDisplacement(stub.address, target) orelse
+    const displacement = encoder.ripLeaDisplacement(stub.address, target) orelse
         return error.InvalidStringReference;
     std.mem.writeInt(i32, lea[x86.LEA_R10_RIP_PREFIX.len..][0..4], displacement, .little);
     const count = lea.len;
@@ -352,10 +355,10 @@ pub fn write(
         std.mem.writeInt(u32, field[WRITE_LENGTH_SIZE - 4 ..][0..4], length, .little);
         jump += field.len;
     }
-    try decoder.writeNearJump(code[jump..][0..JMP_REL32_SIZE], stub.address + jump, candidate.address + candidate.span);
+    try encoder.writeNearJump(code[jump..][0..JMP_REL32_SIZE], stub.address + jump, candidate.address + candidate.span);
 
     const original = bytes[candidate.file_offset..][0..candidate.span];
-    try decoder.writeNearJump(original[0..JMP_REL32_SIZE], candidate.address, stub.address);
+    try encoder.writeNearJump(original[0..JMP_REL32_SIZE], candidate.address, stub.address);
     @memset(original[JMP_REL32_SIZE..], x86.NOP_OPCODE);
     if (candidate.render_slot == null) {
         std.mem.writeInt(u32, bytes[candidate.allocation..][0..4], capacity + 1, .little);
@@ -417,7 +420,7 @@ test "pe_heap_copy: resizes the allocation and copies the terminated translation
     const body = bytes[stub.offset..][0..stub.size];
     const lea = try decoder.decode(body, stub.address);
     try std.testing.expectEqual(@as(?u64, 0x3000), lea.rip_relative_address);
-    try std.testing.expectEqual(@as(u32, 181), std.mem.readInt(u32, body[decoder.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len ..][0..4], .little));
+    try std.testing.expectEqual(@as(u32, 181), std.mem.readInt(u32, body[encoding.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len ..][0..4], .little));
     const jump = try decoder.decode(body[body.len - JMP_REL32_SIZE ..], stub.address + body.len - JMP_REL32_SIZE);
     try std.testing.expectEqual(@as(?u64, candidate.address + candidate.span), jump.branch_target);
 }

@@ -4,6 +4,7 @@ const x86_constants = @import("../x86/x86_constants.zig");
 const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
+const encoder = @import("../x86/x86_encoder.zig");
 const pe = @import("pe.zig");
 
 pub const PAYLOAD_SIZE = 16;
@@ -183,7 +184,7 @@ pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []
 
 /// Replaces the original stores with a full-width load and an updated SSO length field.
 pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32) !void {
-    const displacement = decoder.ripLeaDisplacement(candidate.address, target) orelse
+    const displacement = encoder.ripLeaDisplacement(candidate.address, target) orelse
         return error.StringReferenceOutOfRange;
     const code = executable[candidate.file_offset..][0..candidate.span];
     @memset(code, x86_constants.NOP_OPCODE);

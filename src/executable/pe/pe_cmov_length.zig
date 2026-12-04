@@ -2,20 +2,23 @@
 
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
-const Gpr = decoder.Gpr;
+const registers = @import("../x86/x86_registers.zig");
+const encoding = @import("../x86/x86_encoding_common.zig");
+const encoder = @import("../x86/x86_encoder.zig");
+const Gpr = registers.Gpr;
 const x86 = @import("../x86/x86_constants.zig");
 const padding = @import("../common/padding_patch.zig");
 const layout = @import("../common/executable_layout.zig");
 const pe = @import("pe.zig");
 
 const CMOV_SIZE = 4;
-const TEST_OFFSET = decoder.RIP_LEA_SIZE;
+const TEST_OFFSET = encoding.RIP_LEA_SIZE;
 const ALTERNATE_LENGTH = TEST_OFFSET + x86.TEST_EAX_EAX.len;
 const SELECT_LENGTH = ALTERNATE_LENGTH + x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32);
 const ALTERNATE_POINTER = SELECT_LENGTH + CMOV_SIZE;
-const SELECT_POINTER = ALTERNATE_POINTER + decoder.RIP_LEA_SIZE;
+const SELECT_POINTER = ALTERNATE_POINTER + encoding.RIP_LEA_SIZE;
 const SELECTION_SIZE = SELECT_POINTER + CMOV_SIZE;
-const NEAR_JUMP_SIZE = decoder.NEAR_JUMP_SIZE;
+const NEAR_JUMP_SIZE = encoding.NEAR_JUMP_SIZE;
 pub const STUB_SIZE = pe.R8D_LOAD_SIZE + SELECTION_SIZE + NEAR_JUMP_SIZE;
 
 const COMPARE_OFFSET = pe.R8D_LOAD_SIZE;
@@ -24,9 +27,9 @@ const TEST_VALUE_OFFSET = GUARD_OFFSET + 2;
 const GUARDED_PRELUDE_SIZE = TEST_VALUE_OFFSET + x86.MOV_EAX_R15_DISP32_PREFIX.len + @sizeOf(i32);
 const ARGUMENT_RCX_MASK = Gpr.rcx.mask();
 
-const SETCC_VALUE = decoder.RIP_LEA_SIZE + x86.MOV_EAX_RSP_DISP8_PREFIX.len + 1;
+const SETCC_VALUE = encoding.RIP_LEA_SIZE + x86.MOV_EAX_RSP_DISP8_PREFIX.len + 1;
 const SETCC_ALT_POINTER = SETCC_VALUE + x86.TEST_AL_AL.len;
-const SETCC_POINTER = SETCC_ALT_POINTER + decoder.RIP_LEA_SIZE;
+const SETCC_POINTER = SETCC_ALT_POINTER + encoding.RIP_LEA_SIZE;
 const SETCC_ARITHMETIC = SETCC_POINTER + x86.CMOVE_RDX_RCX.len;
 const ORIGINAL_SETCC_LENGTH_PREFIX =
     "\x45\x33\xc0" ++ // xor r8d, r8d
@@ -133,7 +136,7 @@ fn reachesConsumer(executable: []const u8, original: []const u8, source: u64, se
 
 /// Recognizes two same-condition CMOVs selecting a pointer and its byte count.
 pub fn recognize(executable: []const u8, ref: padding.Reference, original_length: usize) !?Candidate {
-    if (ref.code_remaining < SELECTION_SIZE or ref.instruction_length != decoder.RIP_LEA_SIZE) return null;
+    if (ref.code_remaining < SELECTION_SIZE or ref.instruction_length != encoding.RIP_LEA_SIZE) return null;
     const code = executable[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, x86.LEA_RDX_RIP_PREFIX) or
         !(std.mem.startsWith(u8, code[TEST_OFFSET..], x86.TEST_EAX_EAX) or
@@ -160,10 +163,10 @@ pub fn recognize(executable: []const u8, ref: padding.Reference, original_length
 
 /// Recognizes CMOVE selecting the pointer and SETNE plus an immediate selecting its length.
 pub fn recognizeSetcc(executable: []const u8, ref: padding.Reference) !?Candidate {
-    if (ref.code_remaining < SETCC_SPAN or ref.instruction_length != decoder.RIP_LEA_SIZE) return null;
+    if (ref.code_remaining < SETCC_SPAN or ref.instruction_length != encoding.RIP_LEA_SIZE) return null;
     const code = executable[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, x86.LEA_RDX_RIP_PREFIX) or
-        !std.mem.startsWith(u8, code[decoder.RIP_LEA_SIZE..], x86.MOV_EAX_RSP_DISP8_PREFIX) or
+        !std.mem.startsWith(u8, code[encoding.RIP_LEA_SIZE..], x86.MOV_EAX_RSP_DISP8_PREFIX) or
         !std.mem.startsWith(u8, code[SETCC_VALUE..], x86.TEST_AL_AL) or
         !std.mem.startsWith(u8, code[SETCC_ALT_POINTER..], x86.LEA_RCX_RIP_PREFIX) or
         !std.mem.startsWith(u8, code[SETCC_POINTER..], x86.CMOVE_RDX_RCX) or
@@ -194,7 +197,7 @@ fn writeSetccStub(
     const block = bytes[stub.offset..][0..SETCC_STUB_SIZE];
     @memcpy(block[0..SETCC_ARITHMETIC], original[0..SETCC_ARITHMETIC]);
     for ([_]usize{ 0, SETCC_ALT_POINTER }, targets) |offset, target| {
-        const displacement = decoder.ripLeaDisplacement(stub.address + offset, target) orelse
+        const displacement = encoder.ripLeaDisplacement(stub.address + offset, target) orelse
             return error.InvalidStringReference;
         std.mem.writeInt(i32, block[offset + x86.LEA_RDX_RIP_PREFIX.len ..][0..4], displacement, .little);
     }
@@ -213,8 +216,8 @@ fn writeSetccStub(
     const transfer = arithmetic + original_arithmetic.len;
     @memcpy(block[transfer..][0..x86.MOV_R8D_ECX.len], x86.MOV_R8D_ECX);
     const exit = transfer + x86.MOV_R8D_ECX.len;
-    try decoder.writeNearJump(block[exit..][0..NEAR_JUMP_SIZE], stub.address + exit, candidate.first.source + SETCC_SPAN);
-    try decoder.writeNearJump(original[0..NEAR_JUMP_SIZE], candidate.first.source, stub.address);
+    try encoder.writeNearJump(block[exit..][0..NEAR_JUMP_SIZE], stub.address + exit, candidate.first.source + SETCC_SPAN);
+    try encoder.writeNearJump(original[0..NEAR_JUMP_SIZE], candidate.first.source, stub.address);
     @memset(original[NEAR_JUMP_SIZE..], x86.NOP_OPCODE);
 }
 
@@ -241,13 +244,13 @@ pub fn writeStub(
     @memcpy(body[0..SELECTION_SIZE], original);
     std.mem.writeInt(u32, body[SELECT_LENGTH - @sizeOf(u32) ..][0..4], lengths[1], .little);
     for ([_]usize{ 0, ALTERNATE_POINTER }, targets) |offset, target| {
-        const displacement = decoder.ripLeaDisplacement(stub.address + pe.R8D_LOAD_SIZE +
+        const displacement = encoder.ripLeaDisplacement(stub.address + pe.R8D_LOAD_SIZE +
             offset, target) orelse return error.InvalidStringReference;
         std.mem.writeInt(i32, body[offset + x86.LEA_RDX_RIP_PREFIX.len ..][0..4], displacement, .little);
     }
-    try decoder.writeNearJump(block[STUB_SIZE - NEAR_JUMP_SIZE ..][0..NEAR_JUMP_SIZE], stub.address +
+    try encoder.writeNearJump(block[STUB_SIZE - NEAR_JUMP_SIZE ..][0..NEAR_JUMP_SIZE], stub.address +
         STUB_SIZE - NEAR_JUMP_SIZE, candidate.first.source + SELECTION_SIZE);
-    try decoder.writeNearJump(original[0..NEAR_JUMP_SIZE], candidate.first.source, stub.address);
+    try encoder.writeNearJump(original[0..NEAR_JUMP_SIZE], candidate.first.source, stub.address);
     @memset(original[NEAR_JUMP_SIZE..], x86.NOP_OPCODE);
 }
 
