@@ -794,6 +794,7 @@ fn planShortening(
     for (refs) |ref| {
         if (!isFullLiteralReference(ref, address)) return false;
         if (is_elf) {
+            if (try elf_relocation.usesWideCStringAssign(executable, ref, imports, branches)) continue;
             if (try elf_relocation.mutationLengths(
                 executable,
                 ref,

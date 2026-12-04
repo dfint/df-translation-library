@@ -166,17 +166,6 @@ pub fn heapMutationLengths(
 }
 
 // libstdc++ C-string consumers and the GCC C-string constructor.
-const assign_prefix =
-    x86.ENDBR64 ++ // endbr64
-    "\x41\x56" ++ // push r14
-    "\x41\x55" ++ // push r13
-    "\x49\x89\xf5" ++ // mov r13, rsi
-    "\x41\x54" ++ // push r12
-    "\x49\x89\xfc" ++ // mov r12, rdi
-    "\x48\x89\xf7" ++ // mov rdi, rsi
-    "\x55" ++ // push rbp
-    "\x53" ++ // push rbx
-    x86.CALL_REL32_PREFIX; // call rel32
 const append_prefix =
     x86.ENDBR64 ++ // endbr64
     "\x41\x55" ++ // push r13
@@ -582,11 +571,6 @@ fn measuresCString(
     from_rdx: bool,
 ) !bool {
     const patterns = [_]CStringMeasurePattern{
-        .{
-            .before_call = assign_prefix[x86.ENDBR64.len .. assign_prefix.len - x86.CALL_REL32_PREFIX.len],
-            .after_call = "",
-            .from_rdx = false,
-        },
         .{
             .before_call = append_prefix[x86.ENDBR64.len .. append_prefix.len - x86.CALL_REL32_PREFIX.len],
             .after_call = append_after_strlen,
@@ -1104,13 +1088,25 @@ pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Refere
     return false;
 }
 
+const unverified_assign_prefix =
+    x86.ENDBR64 ++ // endbr64
+    "\x41\x56" ++ // push r14
+    "\x41\x55" ++ // push r13
+    "\x49\x89\xf5" ++ // mov r13, rsi
+    "\x41\x54" ++ // push r12
+    "\x49\x89\xfc" ++ // mov r12, rdi
+    "\x48\x89\xf7" ++ // mov rdi, rsi
+    "\x55" ++ // push rbp
+    "\x53" ++ // push rbx
+    x86.CALL_REL32_PREFIX; // call rel32
+
 test "elf_relocation_patch: preserves original width for assignment with an unverified measurement call" {
     const patch_executable = @import("../../patch_executable.zig");
     const elf_fixture = @import("elf_fixture.zig");
     for ([_]bool{ false, true }) |tail_jump| {
         for ([_]bool{ false, true }) |interior| {
             var bytes: [768]u8 = undefined;
-            const body = assign_prefix ++ "\x12\x34\x56\x78";
+            const body = unverified_assign_prefix ++ "\x12\x34\x56\x78";
             try elf_fixture.buildCStringCandidate(&bytes, body, interior, tail_jump);
 
             const original_code = bytes;
@@ -1163,11 +1159,7 @@ test "elf_relocation_patch: shortens the literal and finalizes its stack mutatio
 test "elf_relocation_patch: assignment, append and concat must call the strlen import" {
     const elf_fixture = @import("elf_fixture.zig");
     const patterns = [_]CStringMeasurePattern{
-        .{
-            .before_call = assign_prefix[0 .. assign_prefix.len - x86.CALL_REL32_PREFIX.len],
-            .after_call = "",
-            .from_rdx = false,
-        },
+        .{ .before_call = compact_assign_prefix, .after_call = compact_assign_suffix, .from_rdx = false },
         .{
             .before_call = append_prefix[0 .. append_prefix.len - x86.CALL_REL32_PREFIX.len],
             .after_call = append_after_strlen,
@@ -1765,4 +1757,52 @@ test "elf_relocation_patch: heap object mutation requires a straight-line finali
     try std.testing.expectEqual(@as(usize, 544 + prefix.len + middle.len + 8), fields.finalization.?.size);
     const edge: branch_index.DirectBranch = .{ .source = 0x1300, .target = ref.source };
     try std.testing.expect((try heapMutationLengths(&bytes, ref, &index, 5, 20, &.{edge})) == null);
+}
+
+test "elf_relocation_patch: rejects assignment that calls strlen but copies a fixed count" {
+    const fixture = @import("elf_fixture.zig");
+    const fixed_copy =
+        x86.MOV_EDX_IMM32_PREFIX ++ "\x05\x00\x00\x00" ++ // mov edx, 5
+        "\x4c\x89\xee" ++ // mov rsi, r13
+        "\x49\x8b\x3c\x24" ++ // mov rdi, [r12]
+        x86.CALL_REL32_PREFIX ++ "\x06\x00\x00\x00"; // call memcpy thunk
+    const thunk = x86.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00";
+    const prologue = unverified_assign_prefix[x86.ENDBR64.len..];
+    const body = prologue ++ "\x00\x00\x00\x00" ++ fixed_copy ++ thunk ++ thunk;
+    var bytes: [768]u8 = undefined;
+    try fixture.buildCStringCandidate(&bytes, body, false, false);
+
+    const body_offset = 564;
+    const body_address = 0x1014;
+    const first_thunk_offset = body_offset + body.len - 2 * thunk.len;
+    const first_thunk_address = body_address + body.len - 2 * thunk.len;
+    const strlen_slot = 0x3000;
+    const memcpy_slot = 0x3008;
+    std.mem.writeInt(i32, bytes[body_offset + prologue.len ..][0..4], fixed_copy.len, .little);
+    const strlen_displacement = strlen_slot - first_thunk_address - thunk.len;
+    std.mem.writeInt(i32, bytes[first_thunk_offset + 2 ..][0..4], strlen_displacement, .little);
+    const second_thunk_offset = first_thunk_offset + thunk.len;
+    const second_thunk_address = first_thunk_address + thunk.len;
+    std.mem.writeInt(
+        i32,
+        bytes[second_thunk_offset + 2 ..][0..4],
+        memcpy_slot - second_thunk_address - thunk.len,
+        .little,
+    );
+    const ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 544,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = 20,
+    };
+    const imports: CStringImports = .{ .strlen = strlen_slot, .memcpy = memcpy_slot };
+    const code = bytes[body_offset..][0..body.len];
+    const strlen_call = directTarget(code, body_address, prologue.len - 1, .call).?;
+    const memcpy_call = directTarget(code, body_address, prologue.len + 4 + fixed_copy.len - 5, .call).?;
+    try std.testing.expect(try elf.isImportThunk(&bytes, strlen_call, strlen_slot));
+    try std.testing.expect(try elf.isImportThunk(&bytes, memcpy_call, memcpy_slot));
+    try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, imports));
+    try std.testing.expect(!try usesWideCStringAssign(&bytes, ref, imports, &.{}));
 }
