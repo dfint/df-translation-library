@@ -124,6 +124,15 @@ fn openRegularBackup(self: Self) !std.Io.File {
     return file;
 }
 
+/// Restores a target from its adjacent .bak under the same lock used by in-place translation.
+pub fn restoreAdjacent(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, target: []const u8) !void {
+    var manager = try Self.initKeepingExtension(io, allocator, dir, target);
+    defer manager.deinit();
+    const held = try manager.lock();
+    defer held.close(io);
+    try manager.restoreReplacing();
+}
+
 /// Atomically restores the original contents and permissions from an opened regular backup.
 pub fn restoreReplacing(self: Self) !void {
     const file = try self.openRegularBackup();
@@ -339,7 +348,7 @@ test "BackupManager: restoreReplacing copies an adjacent backup and keeps it for
 
     for (0..2) |iteration| {
         if (iteration != 0) try temp.dir.deleteFile(io, target);
-        try manager.restoreReplacing();
+        try restoreAdjacent(io, allocator, temp.dir, target);
         const restored = try temp.dir.readFileAlloc(io, target, allocator, .unlimited);
         defer allocator.free(restored);
         try std.testing.expectEqualStrings(original, restored);

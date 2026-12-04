@@ -136,13 +136,7 @@ fn processFile(
     operation: Operation,
 ) !void {
     switch (operation) {
-        .restore => {
-            var backup = try BackupManager.initKeepingExtension(io, allocator, entry.dir, target);
-            defer backup.deinit();
-            const lock = try backup.lock();
-            defer lock.close(io);
-            try backup.restoreReplacing();
-        },
+        .restore => try BackupManager.restoreAdjacent(io, allocator, entry.dir, target),
         .translate => |translation| {
             const file_type = try translateFile(io, allocator, entry, translation.dictionaries) orelse return;
             if (translation.stats) |counts| {

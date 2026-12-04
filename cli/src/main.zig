@@ -75,19 +75,11 @@ pub fn main(init: std.process.Init) !void {
                 if (dev) opts.timings else false,
                 if (dev) opts.coverage else null,
             ),
-            .restore_executable => |opts| {
-                const source = opts.source orelse return error.MissingExecutablePath;
-                var backup = try library.BackupManager.initKeepingExtension(
-                    io,
-                    init.gpa,
-                    .cwd(),
-                    source,
-                );
-                defer backup.deinit();
-                const lock = try backup.lock();
-                defer lock.close(io);
-                try backup.restoreReplacing();
-            },
+            .restore_executable => |opts| try library.restoreExecutable(
+                io,
+                init.gpa,
+                opts.source orelse return error.MissingExecutablePath,
+            ),
             .clean => |opts| try library.cleanGame(io, init.gpa, opts.game orelse return error.MissingGamePath),
             .restore_external_files => |opts| {
                 try library.restoreExternalFiles(io, init.gpa, opts.game orelse return error.MissingGamePath);
