@@ -294,10 +294,13 @@ fn stableBufferSlot(
 /// Checks whether an instruction can overwrite the saved frame slot.
 fn writesBufferSlot(step: decoder.Instruction, slot: i32) bool {
     const effects = step.effects;
+    if (!effects.writes_memory) return false;
+    if (effects.memory_base != Gpr.rbp.slot()) {
+        // An arbitrary register (or an indexed address) may point back into the frame.
+        return step.rip_relative_address == null or effects.memory_width == 0;
+    }
     const location = effects.displacement;
-    return effects.writes_memory and (effects.memory_base == 0 or
-        (effects.memory_base == Gpr.rbp.slot() and location < @as(i64, slot) + @sizeOf(u64) and
-            location + effects.memory_width > slot));
+    return location < @as(i64, slot) + @sizeOf(u64) and location + effects.memory_width > slot;
 }
 
 /// Finds menu labels sharing the verified buffer and blocks direct entries into the edits.
@@ -567,4 +570,20 @@ test "elf_inline_copy: ignores a call on a path that exits before the other load
     try std.testing.expect(stableBufferSlot(origin ++ choose ++ arm ++ load, 0, first, second, -0x220));
     const falling_through = arm[0 .. arm.len - 1] ++ [_]u8{x86.NOP_OPCODE}; // nop
     try std.testing.expect(!stableBufferSlot(origin ++ choose ++ falling_through ++ load, 0, first, second, -0x220));
+}
+
+test "elf_inline_copy: rejects an indirect write through a frame slot alias" {
+    const origin: [BUFFER_ORIGIN_SIZE]u8 = @splat(x86.NOP_OPCODE);
+    const load = BUFFER_LOAD_PREFIX ++ "\xe0\xfd\xff\xff"; // mov rsi, [rbp-0x220]
+    const overwrite =
+        "\x48\x8d\x8d\xe0\xfd\xff\xff" ++ // lea rcx, [rbp-0x220]
+        "\x48\x89\x01"; // mov [rcx], rax
+    const code = origin ++ load ++ overwrite ++ load;
+    try std.testing.expect(!stableBufferSlot(
+        code,
+        0,
+        origin.len,
+        code.len - load.len,
+        -0x220,
+    ));
 }
