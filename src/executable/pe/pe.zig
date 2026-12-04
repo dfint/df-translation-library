@@ -155,7 +155,8 @@ pub fn findCrossReferencesAndBranches(
 ) ![]CrossReference {
     const image = try readImage(bytes);
     if (string_size == 0) return allocator.alloc(CrossReference, 0);
-    _ = try rvaToOffset(image, string_rva, string_size);
+    const string_offset = try rvaToOffset(image, string_rva, string_size);
+    _ = try executable_layout.region(bytes, string_offset, string_size);
     var search: ReferenceSearch = .{
         .allocator = allocator,
         .image_base = image.optional.image_base,
