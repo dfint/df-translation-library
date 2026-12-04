@@ -22,9 +22,9 @@ pub fn build(b: *std.Build) void {
         .link_libc = false,
     });
     const zydis_module = translate_zydis.createModule();
-    zydis_module.addIncludePath(zydis.path("amalgamated-dist"));
+    zydis_module.addIncludePath(zydis.path("."));
     zydis_module.addCSourceFile(.{ .file = b.path("src/executable/x86/zydis_bridge.c"), .flags = zydis_flags });
-    zydis_module.addCSourceFile(.{ .file = zydis.path("amalgamated-dist/Zydis.c"), .flags = zydis_flags });
+    zydis_module.addCSourceFile(.{ .file = zydis.path("Zydis.c"), .flags = zydis_flags });
     lib_mod.addImport("zydis_c", zydis_module);
 
     const lib = b.addLibrary(.{
