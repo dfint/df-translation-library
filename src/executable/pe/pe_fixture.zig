@@ -78,9 +78,10 @@ pub fn buildWithReferences(bytes: []u8) !void {
     executable_layout.writeFixture(u64, bytes, 528, optional.image_base + 0x2002);
 
     // Three LEAs point to the first byte, an interior byte, and the terminator.
-    const code = "\x48\x8d\x05\xf9\x0f\x00\x00" ++
-        "\x48\x8d\x05\xf5\x0f\x00\x00" ++
-        "\x48\x8d\x05\xf0\x0f\x00\x00";
+    const code =
+        "H\x8d\x05\xf9\x0f\x00\x00" ++ // lea    rax,[rip+0xff9]
+        "H\x8d\x05\xf5\x0f\x00\x00" ++ // lea    rax,[rip+0xff5]
+        "H\x8d\x05\xf0\x0f\x00\x00"; // lea    rax,[rip+0xff0]
     var text = std.mem.zeroes(coff.SectionHeader);
     text.name = ".text\x00\x00\x00".*;
     text.virtual_address = 0x1000;
@@ -124,8 +125,13 @@ pub fn buildPaddingCandidate(bytes: []u8, consumer: []const u8, shared: bool) !u
     @memcpy(bytes[524..][0..6], "Other\x00");
 
     // The optional second reference jumps forward to the first literal's mov r8d.
-    const second_reference = "\x48\x8d\x15\x05\x10\x00\x00\xe9\x07\x00\x00\x00";
-    const call_site = "\x48\x8d\x15\xed\x0f\x00\x00\x41\xb8\x05\x00\x00\x00\xe9\x00\x00\x00\x00";
+    const second_reference =
+        "H\x8d\x15\x05\x10\x00\x00" ++ // lea    rdx,[rip+0x1005]
+        "\xe9\x07\x00\x00\x00"; // jmp    0x13
+    const call_site =
+        "H\x8d\x15\xed\x0f\x00\x00" ++ // lea    rdx,[rip+0xfed]
+        "A\xb8\x05\x00\x00\x00" ++ // mov    r8d,0x5
+        "\xe9\x00\x00\x00\x00"; // jmp    0x12
     const text_entry_offset = directory_offset + 6 * @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
     var text = try executable_layout.read(coff.SectionHeader, bytes, text_entry_offset);
     text.pointer_to_raw_data = 640;
@@ -222,8 +228,13 @@ pub fn buildJoinedStringCalls(bytes: []u8, consumer: []const u8) !void {
     try setImageAlignments(bytes);
 
     // Both paths jump or fall through to the call after setting their own arguments.
-    const callers = "\x48\x8d\x15\x05\x10\x00\x00\x41\xb8\x05\x00\x00\x00\xeb\x0d" ++
-        "\x48\x8d\x15\xea\x0f\x00\x00\x41\xb8\x05\x00\x00\x00\xe8\x00\x00\x00\x00";
+    const callers =
+        "H\x8d\x15\x05\x10\x00\x00" ++ // lea    rdx,[rip+0x1005]
+        "A\xb8\x05\x00\x00\x00" ++ // mov    r8d,0x5
+        "\xeb\x0d" ++ // jmp    0x1c
+        "H\x8d\x15\xea\x0f\x00\x00" ++ // lea    rdx,[rip+0xfea]
+        "A\xb8\x05\x00\x00\x00" ++ // mov    r8d,0x5
+        "\xe8\x00\x00\x00\x00"; // call   0x21
     @memcpy(bytes[640..][0..callers.len], callers);
     @memcpy(bytes[640 + callers.len ..][0..consumer.len], consumer);
 
@@ -278,8 +289,13 @@ pub fn buildPairedLengthCall(bytes: []u8, consumer: []const u8) !void {
     _ = try buildPaddingCandidate(bytes, consumer, false);
     try setImageAlignments(bytes);
     // TEST AL,AL chooses either Hello or Other. Both originals contain five bytes.
-    const caller = "\x48\x8d\x15\xf9\x0f\x00\x00\x84\xc0\x74\x07" ++
-        "\x48\x8d\x15\xfa\x0f\x00\x00\x41\xb8\x05\x00\x00\x00\xe8\x00\x00\x00\x00";
+    const caller =
+        "H\x8d\x15\xf9\x0f\x00\x00" ++ // lea    rdx,[rip+0xff9]
+        "\x84\xc0" ++ // test   al,al
+        "t\x07" ++ // je     0x12
+        "H\x8d\x15\xfa\x0f\x00\x00" ++ // lea    rdx,[rip+0xffa]
+        "A\xb8\x05\x00\x00\x00" ++ // mov    r8d,0x5
+        "\xe8\x00\x00\x00\x00"; // call   0x1d
     try writeTestText(bytes, caller, consumer);
 }
 
@@ -288,10 +304,19 @@ pub fn buildCmovLengthCall(bytes: []u8, consumer: []const u8) !void {
     _ = try buildPaddingCandidate(bytes, consumer, false);
     try setImageAlignments(bytes);
     @memcpy(bytes[524..529], "Else\x00");
-    const caller = "\x41\xb8\x05\x00\x00\x00\x41\x39\xaf\xb8\x00\x00\x00\x75\x24" ++
-        "\x41\x8b\x87\xbc\x00\x00\x00\x48\x8d\x15\xe3\x0f\x00\x00\x85\xc0" ++
-        "\xb9\x04\x00\x00\x00\x44\x0f\x4e\xc1\x48\x8d\x0d\xdd\x0f\x00\x00\x48\x0f\x4e\xd1" ++
-        "\x49\x8b\xce\xe8\x00\x00\x00\x00";
+    const caller =
+        "A\xb8\x05\x00\x00\x00" ++ // mov    r8d,0x5
+        "A9\xaf\xb8\x00\x00\x00" ++ // cmp    DWORD PTR [r15+0xb8],ebp
+        "u$" ++ // jne    0x33
+        "A\x8b\x87\xbc\x00\x00\x00" ++ // mov    eax,DWORD PTR [r15+0xbc]
+        "H\x8d\x15\xe3\x0f\x00\x00" ++ // lea    rdx,[rip+0xfe3]
+        "\x85\xc0" ++ // test   eax,eax
+        "\xb9\x04\x00\x00\x00" ++ // mov    ecx,0x4
+        "D\x0fN\xc1" ++ // cmovle r8d,ecx
+        "H\x8d\x0d\xdd\x0f\x00\x00" ++ // lea    rcx,[rip+0xfdd]
+        "H\x0fN\xd1" ++ // cmovle rdx,rcx
+        "I\x8b\xce" ++ // mov    rcx,r14
+        "\xe8\x00\x00\x00\x00"; // call   0x3b
     try writeTestText(bytes, caller, consumer);
 }
 
@@ -300,10 +325,18 @@ pub fn buildSetccLengthCall(bytes: []u8, consumer: []const u8) !void {
     _ = try buildPaddingCandidate(bytes, consumer, false);
     try setImageAlignments(bytes);
     @memcpy(bytes[524..529], "Else\x00");
-    const caller = "\x48\x8d\x15\xf9\x0f\x00\x00\x8b\x44\x24\x78\x84\xc0" ++
-        "\x48\x8d\x0d\xf8\x0f\x00\x00\x48\x0f\x44\xd1" ++
-        "\x45\x33\xc0\x84\xc0\x41\x0f\x95\xc0\x49\x83\xc0\x04" ++
-        "\x48\x8b\xce\xe8\x00\x00\x00\x00";
+    const caller =
+        "H\x8d\x15\xf9\x0f\x00\x00" ++ // lea    rdx,[rip+0xff9]
+        "\x8bD$x" ++ // mov    eax,DWORD PTR [rsp+0x78]
+        "\x84\xc0" ++ // test   al,al
+        "H\x8d\x0d\xf8\x0f\x00\x00" ++ // lea    rcx,[rip+0xff8]
+        "H\x0fD\xd1" ++ // cmove  rdx,rcx
+        "E3\xc0" ++ // xor    r8d,r8d
+        "\x84\xc0" ++ // test   al,al
+        "A\x0f\x95\xc0" ++ // setne  r8b
+        "I\x83\xc0\x04" ++ // add    r8,0x4
+        "H\x8b\xce" ++ // mov    rcx,rsi
+        "\xe8\x00\x00\x00\x00"; // call   0x2d
     try writeTestText(bytes, caller, consumer);
 }
 
@@ -311,12 +344,20 @@ pub fn buildSetccLengthCall(bytes: []u8, consumer: []const u8) !void {
 pub fn buildSharedR15LengthArms(bytes: []u8, consumer: []const u8, object_move_at_join: bool) !void {
     _ = try buildPaddingCandidate(bytes, consumer, false);
     try setImageAlignments(bytes);
-    const arms = "\x84\xc0\x74\x0f" ++
-        "\x48\x8d\x15\xf5\x0f\x00\x00\x41\xbf\x05\x00\x00\x00\xeb\x0d" ++
-        "\x48\x8d\x15\xf2\x0f\x00\x00\x41\xbf\x05\x00\x00\x00";
-    const transfer = "\x4d\x8b\xc7\xe8\x00\x00\x00\x00";
+    const arms =
+        "\x84\xc0" ++ // test   al,al
+        "t\x0f" ++ // je     0x13
+        "H\x8d\x15\xf5\x0f\x00\x00" ++ // lea    rdx,[rip+0xff5]
+        "A\xbf\x05\x00\x00\x00" ++ // mov    r15d,0x5
+        "\xeb\x0d" ++ // jmp    0x20
+        "H\x8d\x15\xf2\x0f\x00\x00" ++ // lea    rdx,[rip+0xff2]
+        "A\xbf\x05\x00\x00\x00"; // mov    r15d,0x5
+    const transfer =
+        "M\x8b\xc7" ++ // mov    r8,r15
+        "\xe8\x00\x00\x00\x00"; // call   0x8
+    const object_move = "\x48\x8b\xce"; // mov rcx, rsi
     const caller: []const u8 = if (object_move_at_join)
-        arms ++ "\x48\x8b\xce" ++ transfer
+        arms ++ object_move ++ transfer
     else
         arms ++ transfer;
     try writeTestText(bytes, caller, consumer);
@@ -326,10 +367,18 @@ pub fn buildSharedR15LengthArms(bytes: []u8, consumer: []const u8, object_move_a
 pub fn buildSharedR13LengthArms(bytes: []u8, consumer: []const u8) !void {
     _ = try buildPaddingCandidate(bytes, consumer, false);
     try setImageAlignments(bytes);
-    const caller = "\x84\xc0\x74\x0f" ++
-        "\x48\x8d\x15\xf5\x0f\x00\x00\x41\xbd\x05\x00\x00\x00\xeb\x0d" ++
-        "\x48\x8d\x15\xf2\x0f\x00\x00\x41\xbd\x05\x00\x00\x00" ++
-        "\x41\xbc\x12\x00\x00\x00\x48\x8b\xce\x4d\x8b\xc5\xe8\x00\x00\x00\x00";
+    const caller =
+        "\x84\xc0" ++ // test   al,al
+        "t\x0f" ++ // je     0x13
+        "H\x8d\x15\xf5\x0f\x00\x00" ++ // lea    rdx,[rip+0xff5]
+        "A\xbd\x05\x00\x00\x00" ++ // mov    r13d,0x5
+        "\xeb\x0d" ++ // jmp    0x20
+        "H\x8d\x15\xf2\x0f\x00\x00" ++ // lea    rdx,[rip+0xff2]
+        "A\xbd\x05\x00\x00\x00" ++ // mov    r13d,0x5
+        "A\xbc\x12\x00\x00\x00" ++ // mov    r12d,0x12
+        "H\x8b\xce" ++ // mov    rcx,rsi
+        "M\x8b\xc5" ++ // mov    r8,r13
+        "\xe8\x00\x00\x00\x00"; // call   0x31
     try writeTestText(bytes, caller, consumer);
 }
 
@@ -337,14 +386,19 @@ pub fn buildSharedR13LengthArms(bytes: []u8, consumer: []const u8) !void {
 pub fn buildSharedImmediateLengthArms(bytes: []u8, consumer: []const u8, other_reference: bool) !void {
     _ = try buildPaddingCandidate(bytes, consumer, false);
     try setImageAlignments(bytes);
-    const arms = "\x84\xc0\x74\x09" ++
-        "\x48\x8d\x15\xf5\x0f\x00\x00\xeb\x07" ++
-        "\x48\x8d\x15\xf8\x0f\x00\x00" ++
-        "\x41\xb8\x05\x00\x00\x00";
-    const caller: []const u8 = if (other_reference)
-        arms ++ "\xe8\x08\x00\x00\x00\x48\x8d\x35\xda\x0f\x00\x00\xc3"
-    else
-        arms ++ "\xe8\x00\x00\x00\x00";
+    const arms =
+        "\x84\xc0" ++ // test   al,al
+        "t\x09" ++ // je     0xd
+        "H\x8d\x15\xf5\x0f\x00\x00" ++ // lea    rdx,[rip+0xff5]
+        "\xeb\x07" ++ // jmp    0x14
+        "H\x8d\x15\xf8\x0f\x00\x00" ++ // lea    rdx,[rip+0xff8]
+        "A\xb8\x05\x00\x00\x00"; // mov    r8d,0x5
+    const additional_reference =
+        "\xe8\x08\x00\x00\x00" ++ // call rel32 +8
+        "\x48\x8d\x35\xda\x0f\x00\x00" ++ // lea rsi, [rip+0xfda]
+        "\xc3"; // ret
+    const direct_call = "\xe8\x00\x00\x00\x00"; // call rel32 +0
+    const caller: []const u8 = if (other_reference) arms ++ additional_reference else arms ++ direct_call;
     try writeTestText(bytes, caller, consumer);
 }
 
@@ -352,20 +406,37 @@ pub fn buildSharedImmediateLengthArms(bytes: []u8, consumer: []const u8, other_r
 pub fn buildJoinedRaxLengthCall(bytes: []u8, consumer: []const u8) !void {
     _ = try buildPaddingCandidate(bytes, consumer, false);
     try setImageAlignments(bytes);
-    const caller = "\x84\xc0\x74\x0e" ++
-        "\x48\x8d\x15\xf5\x0f\x00\x00\xb8\x05\x00\x00\x00\xeb\x0c" ++
-        "\x48\x8d\x15\xf3\x0f\x00\x00\xb8\x05\x00\x00\x00" ++
-        "\x4c\x8b\xc0\xe8\x00\x00\x00\x00";
+    const caller =
+        "\x84\xc0" ++ // test   al,al
+        "t\x0e" ++ // je     0x12
+        "H\x8d\x15\xf5\x0f\x00\x00" ++ // lea    rdx,[rip+0xff5]
+        "\xb8\x05\x00\x00\x00" ++ // mov    eax,0x5
+        "\xeb\x0c" ++ // jmp    0x1e
+        "H\x8d\x15\xf3\x0f\x00\x00" ++ // lea    rdx,[rip+0xff3]
+        "\xb8\x05\x00\x00\x00" ++ // mov    eax,0x5
+        "L\x8b\xc0" ++ // mov    r8,rax
+        "\xe8\x00\x00\x00\x00"; // call   0x26
     try writeTestText(bytes, caller, consumer);
 }
 
 /// Sets R8D via R15D and optionally reads the temporary after the string call.
 pub fn buildForwardedLengthCall(bytes: []u8, consumer: []const u8, reads_temporary: bool) !usize {
     _ = try buildPaddingCandidate(bytes, consumer, false);
-    const caller = "\x48\x8d\x15\xf9\x0f\x00\x00\x41\xbf\x05\x00\x00\x00" ++
-        "\x45\x8b\xc7\xe8\x06\x00\x00\x00";
-    const restore = if (reads_temporary) "\x45\x85\xff" else "\x90\x90\x90";
-    var body = (caller ++ "\x90\x90\x90\x41\x5f\xc3").*;
+    const caller =
+        "H\x8d\x15\xf9\x0f\x00\x00" ++ // lea    rdx,[rip+0xff9]
+        "A\xbf\x05\x00\x00\x00" ++ // mov    r15d,0x5
+        "E\x8b\xc7" ++ // mov    r8d,r15d
+        "\xe8\x06\x00\x00\x00"; // call   0x1b
+    const test_temporary = "\x45\x85\xff"; // test r15d, r15d
+    const spare =
+        "\x90" ++ // nop
+        "\x90" ++ // nop
+        "\x90"; // nop
+    const epilogue =
+        "\x41\x5f" ++ // pop r15
+        "\xc3"; // ret
+    const restore = if (reads_temporary) test_temporary else spare;
+    var body = (caller ++ spare ++ epilogue).*;
     @memcpy(body[caller.len..][0..restore.len], restore);
     try writeTestText(bytes, &body, consumer);
     return 640 + x86_decoder.RIP_LEA_SIZE + 2;
