@@ -1100,7 +1100,7 @@ fn isCStringLengthWrapper(bytes: []const u8, address: u64, body: []const u8) !bo
 /// Verifies that the stream write is reachable with the pointer and length from the NUL scan.
 fn isCStringStream(body: []const u8, address: u64) bool {
     if (!std.mem.startsWith(u8, body, C_STRING_STREAM_PREFIX)) return false;
-    const window = 512;
+    const window = 2048;
     const code = body[0..@min(body.len, window)];
     var pending: std.StaticBitSet(2 * window) = .empty;
     var visited: std.StaticBitSet(2 * window) = .empty;
@@ -1124,15 +1124,17 @@ fn isCStringStream(body: []const u8, address: u64) bool {
         const step = decoder.decode(rest, address + offset) catch return false;
         const state_base: usize = if (clobbered or step.effects.registers_written & measured != 0) window else 0;
         switch (step.flow) {
-            .conditional, .jump => if (step.branch_target) |target| {
-                if (target >= address + C_STRING_STREAM_PREFIX.len and target - address < code.len)
-                    pending.set(state_base + @as(usize, @intCast(target - address)));
+            .conditional, .jump => {
+                const target = step.branch_target orelse return false;
+                if (target < address + C_STRING_STREAM_PREFIX.len or target - address >= code.len) return false;
+                pending.set(state_base + @as(usize, @intCast(target - address)));
             },
             else => {},
         }
         if (step.flow == .next or step.flow == .conditional or step.flow == .call) {
             const next = offset + step.length;
-            if (next < code.len) pending.set(state_base + next);
+            if (next >= code.len) return false;
+            pending.set(state_base + next);
         }
     }
     return found_write;
@@ -1437,6 +1439,7 @@ test "pe: relocates C strings on independent paths to a single consumer" {
 }
 
 test "pe: stream consumer must pass the measured length to its write" {
+    const encoder = @import("../x86/x86_encoder.zig");
     const pe_fixture = @import("pe_fixture.zig");
     const patch_executable = @import("../../patch_executable.zig");
     const write_offset = 0x10d;
@@ -1452,6 +1455,15 @@ test "pe: stream consumer must pass the measured length to its write" {
     const clear_length = "\x45\x31\xf6"; // xor r14d, r14d
     @memcpy(overwritten[C_STRING_STREAM_PREFIX.len..][0..clear_length.len], clear_length);
     try std.testing.expect(!isCStringStream(&overwritten, 0x1000));
+    var detour: [640]u8 = @splat(x86_constants.NOP_OPCODE);
+    @memcpy(detour[0..body.len], &body);
+    const split = C_STRING_STREAM_PREFIX.len;
+    @memcpy(detour[split..][0..x86_constants.JE_REL32_PREFIX.len], x86_constants.JE_REL32_PREFIX);
+    std.mem.writeInt(i32, detour[split + 2 ..][0..4], 576 - (split + 6), .little);
+    @memcpy(detour[576..][0..clear_length.len], clear_length);
+    try encoder.writeNearJump(detour[579..][0..5], 0x1000 + 579, 0x1000 + write_offset);
+    try std.testing.expect(!isCStringStream(&detour, 0x1000));
+    try std.testing.expect(!isCStringStream(detour[0..512], 0x1000));
     for ([_]bool{ true, false }) |matches| {
         var bytes: [1024]u8 = undefined;
         _ = try pe_fixture.buildPaddingCandidate(&bytes, &body, false);
