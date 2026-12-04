@@ -1528,7 +1528,9 @@ pub fn supportsStubFrame(bytes: []const u8, origin: u64, second_entry: ?u64) !bo
     const unwind = try unwindHeader(bytes, image, original);
     const start = std.mem.readInt(u32, original[0..4], .little);
     const prologue_end = @as(u64, start) + unwind[1];
-    return unwind[0] & 7 == 1 and origin >= prologue_end and
+    // A chained frame does not remap handler scopes to the stub RIP.
+    // Reject handlers and pre-existing chains whose primary record could carry a handler.
+    return unwind[0] == 1 and origin >= prologue_end and
         (second_entry orelse origin) >= prologue_end;
 }
 
@@ -1868,6 +1870,14 @@ test "pe: assigns out-of-line code the runtime function's unwind record" {
     });
     const runtime = record.*;
     try std.testing.expect(!try supportsStubFrame(&original, 0x1000, null));
+    try std.testing.expect(try supportsStubFrame(&original, 0x1008, null));
+    const unwind_flags = &original[table_offset + RUNTIME_FUNCTION_SIZE];
+    const flags = [_]u8{ 0x09, 0x11, 0x21 };
+    for (flags) |flag| {
+        unwind_flags.* = flag;
+        try std.testing.expect(!try supportsStubFrame(&original, 0x1008, null));
+    }
+    unwind_flags.* = 1;
     const layout = (try translationLayout(&original)).?;
     const stubs = [_]StubRange{.{ .origin = 0x1008, .offset = 0, .size = 8 }};
     const result = try addTranslationSectionsWithUnwind(allocator, &original, layout, "new", 8, &stubs);
