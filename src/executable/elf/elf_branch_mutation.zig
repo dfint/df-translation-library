@@ -208,6 +208,7 @@ pub fn find(
         strings,
         ref,
         original,
+        translation.len,
         dictionary,
         index,
     )) |candidate| return candidate;
@@ -283,6 +284,7 @@ pub fn find(
                     fast,
                     rejoin,
                     ref,
+                    translation.len,
                     false,
                 )) continue;
             var matches: std.ArrayList(assembled.Match) = .empty;
@@ -348,6 +350,7 @@ fn findFrameMutation(
     strings: executable_layout.Section,
     ref: padding.Reference,
     original: []const u8,
+    translation_len: usize,
     dictionary: *const Dictionary,
     index: *const intersections.Index,
 ) !?Candidate {
@@ -405,6 +408,7 @@ fn findFrameMutation(
                 copy,
                 rejoin,
                 ref,
+                translation_len,
                 true,
             )) continue;
         if (index.touchesOtherOwner(address, @intCast(fast), ref.target) or
@@ -576,11 +580,12 @@ fn fastCopyWritesAreDead(
     fast: []const u8,
     rejoin: u64,
     ref: padding.Reference,
+    translation_len: usize,
     frame: bool,
 ) !bool {
-    // The copy stub uses RCX for small payloads or XMM0 for larger ones.
-    var general = Gpr.rcx.mask();
-    var vector = registers.Xmm.xmm0.mask();
+    const scalar = translation_len + 1 < copied.PAYLOAD_SIZE;
+    var general: u16 = if (scalar) Gpr.rcx.mask() else 0;
+    var vector: u32 = if (scalar) 0 else registers.Xmm.xmm0.mask();
     if (frame) general |= Gpr.rax.mask();
     var offset: usize = 0;
     while (offset < fast.len) {
