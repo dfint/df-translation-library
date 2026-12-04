@@ -56,6 +56,61 @@ fn verifyUnchanged(io: std.Io, directory: std.Io.Dir, source_path: []const u8, e
     if (!std.mem.eql(u8, &actual, &expected)) return error.ExecutableChangedDuringPatch;
 }
 
+/// Publishes into a vacant path and retains the displaced executable if it cannot safely be restored.
+fn publishExecutable(
+    io: std.Io,
+    directory: std.Io.Dir,
+    source: []const u8,
+    displaced: []const u8,
+    expected: Digest,
+    output: *std.Io.File.Atomic,
+) !void {
+    directory.createDir(io, displaced, .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => return error.ExecutableRecoveryPending,
+        else => return err,
+    };
+    defer directory.deleteDir(io, displaced) catch |err| switch (err) {
+        error.DirNotEmpty => {},
+        else => std.log.warn("Could not remove recovery directory {s}: {s}", .{ displaced, @errorName(err) }),
+    };
+    const recovery = try directory.openDir(io, displaced, .{});
+    defer recovery.close(io);
+    const saved = "executable";
+    // The recovery directory is newly created. A regular rename moves the source in one operation
+    // even on filesystems where a non-replacing rename falls back to hard-linking and unlinking.
+    directory.rename(source, recovery, saved, io) catch |err| switch (err) {
+        error.FileNotFound => return error.ExecutableChangedDuringPatch,
+        else => return err,
+    };
+    {
+        errdefer restoreDisplaced(io, directory, source, recovery, saved) catch |err| {
+            std.log.warn("Could not restore {s} from recovery directory {s}: {s}", .{
+                source,
+                displaced,
+                @errorName(err),
+            });
+        };
+        try verifyUnchanged(io, recovery, saved, expected);
+        output.link(io) catch |err| switch (err) {
+            error.PathAlreadyExists => return error.ExecutableChangedDuringPatch,
+            else => return err,
+        };
+    }
+    try recovery.deleteFile(io, saved);
+}
+
+/// Restores the displaced file only if the executable path still has no occupant.
+fn restoreDisplaced(
+    io: std.Io,
+    directory: std.Io.Dir,
+    source: []const u8,
+    recovery: std.Io.Dir,
+    saved: []const u8,
+) !void {
+    try recovery.hardLink(saved, directory, source, io, .{ .follow_symlinks = false });
+    try recovery.deleteFile(io, saved);
+}
+
 /// Accepts the original image or a patched image recorded for this exact backup.
 fn verifyCurrent(
     io: std.Io,
@@ -154,10 +209,7 @@ pub fn patchExecutable(
         try library.patch_executable.patchWithRelocation(allocator, executable, csv);
     defer if (result.expanded_image) |image| allocator.free(image);
     const stats = result.stats;
-    var output = try cwd.createFileAtomic(io, output_path orelse source_path, .{
-        .permissions = stat.permissions,
-        .replace = in_place,
-    });
+    var output = try cwd.createFileAtomic(io, output_path orelse source_path, .{ .permissions = stat.permissions });
     defer output.deinit(io);
     const patched = result.expanded_image orelse executable;
     try output.file.writeStreamingAll(io, patched);
@@ -168,9 +220,18 @@ pub fn patchExecutable(
         var state = try cwd.createFileAtomic(io, path, .{ .replace = true });
         defer state.deinit(io);
         try state.file.writeStreamingAll(io, std.mem.asBytes(&identity));
+        const displaced = try std.fmt.allocPrint(allocator, "{s}.patch-recovery", .{source_path});
+        defer allocator.free(displaced);
         try verifyUnchanged(io, cwd, source_path, identity.previous);
         try state.replace(io);
-        try output.replace(io);
+        try publishExecutable(
+            io,
+            cwd,
+            source_path,
+            displaced,
+            identity.previous,
+            &output,
+        );
     } else try output.link(io);
     if (coverage) |*file| file.link(io) catch |err| {
         var stderr = std.Io.File.stderr().writer(io, &.{});
@@ -340,4 +401,43 @@ test "patch_executable: rejects changed or missing executables before publishing
         error.ExecutableChangedDuringPatch,
         verifyUnchanged(io, temp.dir, path, digest(before)),
     );
+}
+
+test "patch_executable: publishes only over the expected executable" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+
+    const source = "dwarfort";
+    const recovery = "dwarfort.patch-recovery";
+    try temp.dir.writeFile(io, .{ .sub_path = source, .data = "new build" });
+    {
+        var output = try temp.dir.createFileAtomic(io, source, .{});
+        defer output.deinit(io);
+        try output.file.writeStreamingAll(io, "old patch");
+        try std.testing.expectError(error.ExecutableChangedDuringPatch, publishExecutable(
+            io,
+            temp.dir,
+            source,
+            recovery,
+            digest("old build"),
+            &output,
+        ));
+    }
+    try verifyUnchanged(io, temp.dir, source, digest("new build"));
+    try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, recovery, .{}));
+
+    var output = try temp.dir.createFileAtomic(io, source, .{});
+    defer output.deinit(io);
+    try output.file.writeStreamingAll(io, "new patch");
+    try publishExecutable(
+        io,
+        temp.dir,
+        source,
+        recovery,
+        digest("new build"),
+        &output,
+    );
+    try verifyUnchanged(io, temp.dir, source, digest("new patch"));
+    try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, recovery, .{}));
 }

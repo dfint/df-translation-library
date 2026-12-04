@@ -44,9 +44,12 @@ backup behind, move it aside before patching the new build. An executable patche
 an identity file can be patched again after restoring the backup for that same build.
 
 In-place patching and `restore_executable` share an adjacent `.bak.lock` file. Keep it in place while either
-command may be running. Before publishing a patch, the CLI checks the executable's hash again and aborts if
-it changed during planning. Game updaters do not share this lock, so an update concurrent with the final
-replacement can still race with the CLI.
+command may be running. To publish a patch, the CLI moves the current executable into an adjacent
+`.patch-recovery` directory, verifies it, and installs the patched copy only if the original path is vacant.
+If a game updater installs a new file during publication, the CLI preserves it. If patching is interrupted
+or recovery fails, inspect the executable and the `executable` file inside `.patch-recovery` before patching again.
+Move the recovery file back if the executable is missing, or move it aside after identifying the build
+that should remain installed. Remove the empty recovery directory before retrying.
 
 ```shell
 zig build run -- patch_executable --source "path/to/Dwarf Fortress.exe" \
