@@ -42,13 +42,16 @@ pub const Candidate = struct {
     relay: i8,
     continuation: ?u64 = null,
     shared_arm_size: u8 = 0,
+    prefix_size: u8 = 0,
     preserved_length: ?PreservedLength = null,
     blocked: bool = false,
 
     /// Rejects bypasses of the length initialization or entries inside the rewritten arm.
     pub fn blocksBranch(self: Candidate, source: u64, target: u64) bool {
-        if (self.continuation != null)
-            return target > self.ref.source and target - self.ref.source < self.shared_arm_size;
+        if (self.continuation != null) {
+            const start = self.ref.source - self.prefix_size;
+            return target > start and target - start < self.shared_arm_size;
+        }
         if (target > self.init and target < self.dispatch_end and (source < self.init or
             source >= self.dispatch_end)) return true;
         const arm = self.ref.source - 3;
@@ -95,8 +98,8 @@ pub const Candidate = struct {
         const jump_offset = code.len - NEAR_JUMP_SIZE;
         try writeNearJump(code[jump_offset..][0..NEAR_JUMP_SIZE], stub.address + jump_offset, continuation);
 
-        const arm = bytes[self.ref.file_offset..][0..self.shared_arm_size];
-        try writeNearJump(arm[0..NEAR_JUMP_SIZE], self.ref.source, stub.address);
+        const arm = bytes[self.ref.file_offset - self.prefix_size ..][0..self.shared_arm_size];
+        try writeNearJump(arm[0..NEAR_JUMP_SIZE], self.ref.source - self.prefix_size, stub.address);
         @memset(arm[NEAR_JUMP_SIZE..], 0x90);
     }
 
@@ -161,6 +164,38 @@ pub fn recognizeFallthroughSharedLength(bytes: []const u8, ref: padding.Referenc
         .relay = 0,
         .continuation = continuation,
         .shared_arm_size = span,
+    };
+}
+
+/// Separates a preceding length load from shared append paths without editing the common code.
+pub fn recognizeBeforeLength(bytes: []const u8, ref: padding.Reference, length: usize) !?Candidate {
+    const prefix = pe.R8D_LOAD_SIZE;
+    if (ref.preceding_r8d_distance != prefix or ref.file_offset < prefix or ref.source < prefix or
+        ref.code_remaining <= decoder.RIP_LEA_SIZE) return null;
+    const load = bytes[ref.file_offset - prefix .. ref.file_offset];
+    if (!std.mem.startsWith(u8, load, pe.R8D_LOAD_PREFIX) or
+        std.mem.readInt(u32, load[pe.R8D_LOAD_PREFIX.len..][0..4], .little) != length) return null;
+    const code = bytes[ref.file_offset..][0..ref.code_remaining];
+    if (!std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX)) return null;
+
+    const continuation = ref.source + decoder.RIP_LEA_SIZE;
+    const tail = code[decoder.RIP_LEA_SIZE..];
+    const next = decoder.decode(tail, continuation) catch return null;
+    const reaches_consumer = if (next.flow == .jump) blk: {
+        const join = next.branch_target orelse return null;
+        if (join <= continuation) return null;
+        const shared = (try pe.codeAt(bytes, join)) orelse return null;
+        break :blk try reachesStringConsumer(bytes, shared, join, 0);
+    } else try reachesStringConsumer(bytes, tail, continuation, 0);
+    if (!reaches_consumer) return null;
+    return .{
+        .ref = ref,
+        .init = 0,
+        .dispatch_end = 0,
+        .relay = 0,
+        .continuation = continuation,
+        .shared_arm_size = prefix + decoder.RIP_LEA_SIZE,
+        .prefix_size = prefix,
     };
 }
 
@@ -459,4 +494,28 @@ test "pe_switch_length: shared R15 transfer keeps the existing RCX argument" {
     try std.testing.expectEqualSlices(u8, "\x41\xbf\x05\x00\x00\x00", stub[13..19]);
     const continuation = try decoder.decode(stub[19..], address + 19);
     try std.testing.expectEqual(@as(?u64, 0x1023), continuation.branch_target);
+}
+
+test "pe_switch_length: preceding length patch guards entries that bypass the load" {
+    const fixture = @import("pe_fixture.zig");
+    var bytes: [768]u8 = undefined;
+    try fixture.buildDirectStringCall(&bytes, pe.STRING_APPEND_PREFIX, true, false);
+    // One multibyte NOP keeps the call within the bounded instruction scan.
+    const nop = "\x66\x0f\x1f\x44\x00\x00";
+    @memcpy(bytes[659..][0..nop.len], nop);
+    const ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = 0x100c,
+        .file_offset = 652,
+        .target = 0x2000,
+        .instruction_length = decoder.RIP_LEA_SIZE,
+        .code_remaining = 30,
+        .preceding_r8d_distance = pe.R8D_LOAD_SIZE,
+    };
+    const candidate = (try recognizeBeforeLength(&bytes, ref, 5)).?;
+    try std.testing.expectEqual(@as(?u64, 0x1013), candidate.continuation);
+    try std.testing.expect(!candidate.blocksBranch(0x1200, 0x1006));
+    try std.testing.expect(candidate.blocksBranch(0x1200, 0x100c));
+    try std.testing.expect(!candidate.blocksBranch(0x1200, 0x1013));
+    try std.testing.expect((try recognizeBeforeLength(&bytes, ref, 6)) == null);
 }

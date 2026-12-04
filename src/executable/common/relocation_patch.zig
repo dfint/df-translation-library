@@ -477,7 +477,7 @@ pub const Plan = struct {
         const offset = self.payload.items.len;
         try self.switch_arms.ensureUnusedCapacity(self.allocator, 1);
         const address = candidate.ref.target;
-        if (!try self.recordReferences(
+        const recorded = try self.recordReferences(
             executable,
             refs,
             index,
@@ -487,8 +487,23 @@ pub const Plan = struct {
             translation,
             .all,
             candidate.ref.source,
-        ))
-            return false;
+        );
+        if (!recorded) {
+            if (candidate.prefix_size == 0) return false;
+            // The verified arm gets its own arguments. Other users retain the source bytes.
+            if (!try self.recordReferences(
+                executable,
+                (&candidate.ref)[0..1],
+                index,
+                address,
+                address,
+                old_length,
+                translation,
+                .all,
+                candidate.ref.source,
+            )) return false;
+        }
+
         self.switch_arms.appendAssumeCapacity(.{
             .candidate = candidate,
             .offset = offset,

@@ -502,12 +502,12 @@ fn planSwitchArms(
             }
             const shared_candidate = try switch_length.recognizeSharedLength(executable, ref, length) orelse
                 try switch_length.recognizeFallthroughSharedLength(executable, ref, length) orelse
-                try switch_length.recognizeTemporaryLength(executable, ref, length);
+                try switch_length.recognizeTemporaryLength(executable, ref, length) orelse
+                try switch_length.recognizeBeforeLength(executable, ref, length);
             if (shared_candidate) |candidate| {
-                if (!index.touchesOtherOwner(ref.source, candidate.shared_arm_size, address)) try candidates.append(
-                    allocator,
-                    candidate,
-                );
+                const start = ref.source - candidate.prefix_size;
+                if (!index.touchesOtherOwner(start, candidate.shared_arm_size, address))
+                    try candidates.append(allocator, candidate);
             }
         }
     }

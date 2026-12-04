@@ -229,6 +229,12 @@ def was_patched(original, patched, sections, literal, refs):
             target = cmov_payload(original, patched, sections, ref, length)
         if target is None and shape in ("lea rdx", "lea r8"):
             target = redirected_payload(patched, sections, ref["source_address"], ref["source_file_offset"], length)
+        if target is None and shape == "lea rdx":
+            start = ref["source_file_offset"] - MOV_R8D_SIZE
+            if (start >= 0 and original[start:start + 2] == MOV_R8D_PREFIX
+                    and struct.unpack_from("<I", original, start + 2)[0] == literal["original_bytes"]
+                    and patched[ref["source_file_offset"]] == 0x90 and patched[start] == 0xE9):
+                target = redirected_payload(patched, sections, ref["source_address"] - MOV_R8D_SIZE, start, length)
         if target is not None:
             payload = section_bytes(patched, sections[b".dftr"], target, length + 1)
             if payload is not None and payload.endswith(b"\0") and b"\0" not in payload[:-1]:
