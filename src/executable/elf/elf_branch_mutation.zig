@@ -32,9 +32,49 @@ const RBX_CHECK_CAPACITY = "\x48\x8b\x53\x10\x48\x39\xd5";
 const RBX_FAST_DESTINATION = "\x48\x01\xf0";
 const RBX_FINALIZE = "\x48\x8b\x03\x48\x89\x6b\x08\xc6\x44\x30";
 const RBX_CHECK_LIMIT = "\x48\x83\xf9";
-const RBX_LIMIT_FAILURE_BRANCH = "\x0f\x86";
-const RBX_LIMIT_SIZE = RBX_CHECK_LIMIT.len + 1 + RBX_LIMIT_FAILURE_BRANCH.len + 4;
+const LENGTH_LIMIT_FAILURE_BRANCH = "\x0f\x86";
 const MOV_RDI_IMM64_PREFIX = "\x48\xbf";
+
+const RBP_CACHED_CHECK_HEAD = "\x48\x8b\x45\x00\x4c\x8d\x63";
+const RBP_CACHED_CHECK_SSO = "\x49\x39\xc6\x0f\x84";
+const RBP_CACHED_LIMIT = "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x8b\x5d\x08" ++
+    "\x48\x29\xd8\x48\x83\xf8";
+
+const GuardShape = enum {
+    legacy,
+    rbx,
+    rbp_cached,
+
+    /// Returns the opcode prefix before the new-length operand.
+    fn head(self: GuardShape) []const u8 {
+        return switch (self) {
+            .legacy => CHECK_HEAD,
+            .rbx => RBX_CHECK_HEAD,
+            .rbp_cached => RBP_CACHED_CHECK_HEAD,
+        };
+    }
+
+    /// Returns the compare and branch that select inline capacity.
+    fn ssoCheck(self: GuardShape) []const u8 {
+        return if (self == .rbp_cached) RBP_CACHED_CHECK_SSO else CHECK_SSO;
+    }
+
+    /// Returns the limit check before the capacity calculation, when present.
+    fn limit(self: GuardShape) []const u8 {
+        return switch (self) {
+            .legacy => "",
+            .rbx => RBX_CHECK_LIMIT,
+            .rbp_cached => RBP_CACHED_LIMIT,
+        };
+    }
+
+    /// Returns the size of the original overflow guard.
+    fn limitSize(self: GuardShape) usize {
+        const prefix = self.limit();
+        if (prefix.len == 0) return 0;
+        return prefix.len + 1 + LENGTH_LIMIT_FAILURE_BRANCH.len + @sizeOf(i32);
+    }
+};
 
 const FRAME_SLOW_RECEIVER = "\x4c\x8d\x6d";
 const FRAME_SLOW_ARGUMENTS = "\x31\xd2\x48\x89\xde";
@@ -82,7 +122,7 @@ pub const Candidate = struct {
     rejoin: u64,
     blocked: bool = false,
     frame: ?FrameEdits = null,
-    rbx: bool = false,
+    shape: GuardShape = .legacy,
 
     /// Rejects entries that would skip the length calculation or enter a replaced path.
     pub fn blocksBranch(self: Candidate, source: u64, target: u64) bool {
@@ -93,10 +133,10 @@ pub const Candidate = struct {
                 return target != self.slow or source != self.branch;
             return false;
         }
-        const head = if (self.rbx) RBX_CHECK_HEAD else CHECK_HEAD;
-        const final = if (self.rbx) RBX_FINALIZE else FINALIZE;
-        const guard_start = if (self.rbx) self.guard - RBX_LIMIT_SIZE else self.guard;
-        const compare_offset = head.len + 1 + CHECK_SSO.len + 4 + 4;
+        const head = self.shape.head();
+        const final = if (self.shape == .rbx) RBX_FINALIZE else FINALIZE;
+        const guard_start = self.guard - self.shape.limitSize();
+        const compare_offset = head.len + 1 + self.shape.ssoCheck().len + 4 + 4;
         const sso_entry = self.sso_exit - LOAD_SSO_CAPACITY.len;
         if (target >= sso_entry and target <= self.sso_exit)
             return target != sso_entry or source != self.guard + head.len + 1 + 3;
@@ -144,8 +184,6 @@ pub fn find(
     const rbx_slow_size = x86_constants.MOV_R8D_IMM32_PREFIX.len + 4 + RBX_SLOW_SETUP.len;
     const rbx = ref.file_offset >= rbx_slow_size and ref.source >= rbx_slow_size and
         std.mem.startsWith(u8, executable[ref.file_offset - RBX_SLOW_SETUP.len ..], RBX_SLOW_SETUP);
-    if (!unique and !rbx) return null;
-    if (!rbx and !unique) return null;
     const slow_size = if (rbx) rbx_slow_size else SLOW_SIZE;
     const arguments = if (rbx)
         RBX_SLOW_SETUP ++ x86_constants.LEA_RCX_RIP_PREFIX
@@ -179,59 +217,63 @@ pub fn find(
     const start_address = rejoin - ENCODING_WINDOW;
     const window = (try elf.codeAt(executable, start_address)) orelse return null;
     if (window.len < ENCODING_WINDOW) return null;
-    const head = if (rbx) RBX_CHECK_HEAD else CHECK_HEAD;
-    var next: usize = if (rbx) RBX_LIMIT_SIZE else 0;
-    while (std.mem.indexOfPos(u8, window[0..ENCODING_WINDOW], next, head)) |position| {
-        next = position + 1;
-        const guard = start_address + position;
-        const limit_size: usize = if (rbx) RBX_LIMIT_SIZE else 0;
-        if (rbx and !hasRbxLimit(window[position - limit_size .. position], original.len)) continue;
-        const candidate = (try matchGuard(
-            executable,
-            window[position..ENCODING_WINDOW],
-            guard,
-            slow,
-            original.len,
-            rbx,
-        )) orelse continue;
-        // RIP-relative fragment loads own traces from the fast copy into finalization.
-        // Check the guard and slow call here, and use direct entries to protect the shared tail.
-        if (index.touchesOtherOwner(
-            guard - limit_size,
-            @intCast(candidate.assembly_offset + limit_size),
-            ref.target,
-        ) or
-            index.touchesOtherOwner(slow, @intCast(exit_offset + exit.length), ref.target)) continue;
-        const fast = window[position + candidate.copy_offset .. ENCODING_WINDOW];
-        const assembly = window[position + candidate.assembly_offset .. ENCODING_WINDOW];
-        if (!validFastInstructions(fast, guard + candidate.copy_offset, original.len)) continue;
-        var matches: std.ArrayList(assembled.Match) = .empty;
-        defer matches.deinit(allocator);
-        try assembled.scanCode(
-            allocator,
-            assembly,
-            guard + candidate.assembly_offset,
-            executable[strings.offset..][0..strings.size],
-            strings.address,
-            dictionary,
-            &matches,
-        );
-        for (matches.items) |match| {
-            if (match.base_register_slot != 1 or match.displacement != 0 or
-                !std.mem.eql(u8, match.text, original)) continue;
-            return .{
-                .ref = ref,
-                .slow = slow,
-                .slow_end = slow + exit_offset + exit.length,
-                .guard = guard,
-                .guard_file_offset = @intFromPtr(window.ptr) - @intFromPtr(executable.ptr) + position,
-                .branch = candidate.branch,
-                .sso_exit = candidate.sso_exit,
-                .slow_exit = slow + exit_offset,
-                .fast_copy = guard + candidate.copy_offset,
-                .rejoin = rejoin,
-                .rbx = rbx,
-            };
+    for ([_]GuardShape{ .legacy, .rbx, .rbp_cached }) |shape| {
+        if ((shape == .rbx) != rbx or (shape == .legacy and !unique)) continue;
+        const head = shape.head();
+        const limit_size = shape.limitSize();
+        var next: usize = limit_size;
+        while (std.mem.indexOfPos(u8, window[0..ENCODING_WINDOW], next, head)) |position| {
+            next = position + 1;
+            const guard = start_address + position;
+            if (limit_size != 0 and !hasLimit(window[position - limit_size .. position], original.len, shape))
+                continue;
+            const candidate = (try matchGuard(
+                executable,
+                window[position..ENCODING_WINDOW],
+                guard,
+                slow,
+                original.len,
+                shape,
+            )) orelse continue;
+            // RIP-relative fragment loads own traces from the fast copy into finalization.
+            // Check the guard and slow call here, and use direct entries to protect the shared tail.
+            if (index.touchesOtherOwner(
+                guard - limit_size,
+                @intCast(candidate.assembly_offset + limit_size),
+                ref.target,
+            ) or
+                index.touchesOtherOwner(slow, @intCast(exit_offset + exit.length), ref.target)) continue;
+            const fast = window[position + candidate.copy_offset .. ENCODING_WINDOW];
+            const assembly = window[position + candidate.assembly_offset .. ENCODING_WINDOW];
+            if (!validFastInstructions(fast, guard + candidate.copy_offset, original.len)) continue;
+            var matches: std.ArrayList(assembled.Match) = .empty;
+            defer matches.deinit(allocator);
+            try assembled.scanCode(
+                allocator,
+                assembly,
+                guard + candidate.assembly_offset,
+                executable[strings.offset..][0..strings.size],
+                strings.address,
+                dictionary,
+                &matches,
+            );
+            for (matches.items) |match| {
+                if (match.base_register_slot != 1 or match.displacement != 0 or
+                    !std.mem.eql(u8, match.text, original)) continue;
+                return .{
+                    .ref = ref,
+                    .slow = slow,
+                    .slow_end = slow + exit_offset + exit.length,
+                    .guard = guard,
+                    .guard_file_offset = @intFromPtr(window.ptr) - @intFromPtr(executable.ptr) + position,
+                    .branch = candidate.branch,
+                    .sso_exit = candidate.sso_exit,
+                    .slow_exit = slow + exit_offset,
+                    .fast_copy = guard + candidate.copy_offset,
+                    .rejoin = rejoin,
+                    .shape = shape,
+                };
+            }
         }
     }
     return null;
@@ -355,10 +397,11 @@ const Guard = struct { assembly_offset: usize, copy_offset: usize, sso_exit: u64
 const LOAD_SSO_CAPACITY = "\xba\x0f\x00\x00\x00";
 
 /// Verifies the length-limit comparison that precedes this register-based append.
-fn hasRbxLimit(code: []const u8, length: usize) bool {
-    return length != 0 and std.mem.startsWith(u8, code, RBX_CHECK_LIMIT) and
-        code[RBX_CHECK_LIMIT.len] == length - 1 and
-        std.mem.startsWith(u8, code[RBX_CHECK_LIMIT.len + 1 ..], RBX_LIMIT_FAILURE_BRANCH);
+fn hasLimit(code: []const u8, length: usize, shape: GuardShape) bool {
+    const prefix = shape.limit();
+    return code.len == shape.limitSize() and prefix.len != 0 and length != 0 and
+        std.mem.startsWith(u8, code, prefix) and code[prefix.len] == length - 1 and
+        std.mem.startsWith(u8, code[prefix.len + 1 ..], LENGTH_LIMIT_FAILURE_BRANCH);
 }
 
 /// Verifies the heap/SSO capacity join and the branch to the matching slow block.
@@ -368,16 +411,17 @@ fn matchGuard(
     address: u64,
     slow: u64,
     length: usize,
-    rbx: bool,
+    shape: GuardShape,
 ) !?Guard {
-    const head = if (rbx) RBX_CHECK_HEAD else CHECK_HEAD;
-    const capacity = if (rbx) RBX_CHECK_CAPACITY else CHECK_CAPACITY;
-    const destination = if (rbx) RBX_FAST_DESTINATION else FAST_DESTINATION;
+    const head = shape.head();
+    const sso_compare = shape.ssoCheck();
+    const capacity = if (shape == .rbx) RBX_CHECK_CAPACITY else CHECK_CAPACITY;
+    const destination = if (shape == .rbx) RBX_FAST_DESTINATION else FAST_DESTINATION;
     const sso_check = head.len + 1;
-    const compare_offset = sso_check + CHECK_SSO.len + 4 + 4;
+    const compare_offset = sso_check + sso_compare.len + 4 + 4;
     const branch_offset = compare_offset + 3;
     if (code.len < branch_offset + 2 + destination.len + JUMP_SIZE or
-        code[head.len] != length or !std.mem.startsWith(u8, code[sso_check..], CHECK_SSO) or
+        code[head.len] != length or !std.mem.startsWith(u8, code[sso_check..], sso_compare) or
         !std.mem.startsWith(u8, code[compare_offset - 4 ..], capacity)) return null;
     const sso_jump = decoder.decode(code[sso_check + 3 ..], address + sso_check + 3) catch return null;
     const sso = sso_jump.branch_target orelse return null;
@@ -508,13 +552,15 @@ pub fn write(
         executable[rejoin_offset + FRAME_FINAL_SIZE - 2] = @intCast(length);
         break :blk frame.argument_file_offset;
     } else blk: {
-        if (candidate.rbx) {
-            executable[offset - RBX_LIMIT_SIZE + RBX_CHECK_LIMIT.len] = @intCast(length - 1);
+        const limit_size = candidate.shape.limitSize();
+        if (limit_size != 0)
+            executable[offset - limit_size + candidate.shape.limit().len] = @intCast(length - 1);
+        if (candidate.shape == .rbx) {
             executable[offset + RBX_CHECK_HEAD.len] = @intCast(length);
             executable[rejoin_offset + RBX_FINALIZE.len] = @intCast(length);
             break :blk candidate.ref.file_offset - RBX_SLOW_SETUP.len - @sizeOf(u32);
         }
-        executable[offset + CHECK_HEAD.len] = @intCast(length);
+        executable[offset + candidate.shape.head().len] = @intCast(length);
         executable[rejoin_offset + FINALIZE.len] = @intCast(length);
         break :blk candidate.ref.file_offset - SLOW_SIZE + x86_constants.MOV_R8D_IMM32_PREFIX.len;
     };
@@ -560,6 +606,14 @@ test "elf_branch_mutation: fast copy rejects modifications outside the destinati
     try std.testing.expect(!validFastInstructions(store, 0, 19));
     try std.testing.expect(!validFastInstructions("\x48\x89\xd0" ++ store, 0, 20));
     try std.testing.expect(!validFastInstructions("\xb8\x00\x00\x00\x00" ++ store, 0, 20));
+}
+
+test "elf_branch_mutation: cached RBP guard checks the original length limit" {
+    const code = RBP_CACHED_LIMIT ++ "\x06" ++ LENGTH_LIMIT_FAILURE_BRANCH ++ "\x00\x00\x00\x00";
+    try std.testing.expect(hasLimit(code, 7, .rbp_cached));
+    try std.testing.expect(!hasLimit(code, 8, .rbp_cached));
+    try std.testing.expect(!hasLimit(code[1..], 7, .rbp_cached));
+    try std.testing.expect(!hasLimit(code, 7, .rbx));
 }
 
 test "elf_branch_mutation: frame guard checks the size and all object offsets" {
