@@ -9,10 +9,21 @@ pub fn patchExecutable(
     source_path: []const u8,
     dictionary_path: []const u8,
     output_path: ?[]const u8,
+    untranslated_path: ?[]const u8,
     show_timings: bool,
     coverage_path: ?[]const u8,
 ) !void {
     const cwd = std.Io.Dir.cwd();
+    if (untranslated_path) |path| {
+        try checkUntranslatedPath(
+            io,
+            allocator,
+            path,
+            source_path,
+            output_path,
+            coverage_path,
+        );
+    }
     const in_place = output_path == null;
     var backup = try library.BackupManager.initKeepingExtension(io, allocator, cwd, source_path);
     defer backup.deinit();
@@ -38,18 +49,19 @@ pub fn patchExecutable(
     defer if (coverage) |*file| file.deinit(io);
     var buffer: [4096]u8 = undefined;
     var report = if (coverage) |*file| file.file.writer(io, &buffer) else null;
-    const result = if (report) |*writer|
-        try library.patch_executable.patchWithCoverage(
-            allocator,
-            executable,
-            csv,
-            if (show_timings) &timings else null,
-            &writer.interface,
-        )
-    else if (show_timings)
-        try library.patch_executable.patchWithRelocationTimed(allocator, executable, csv, &timings)
-    else
-        try library.patch_executable.patchWithRelocation(allocator, executable, csv);
+    var untranslated = if (untranslated_path) |path| try cwd.createFileAtomic(io, path, .{}) else null;
+    defer if (untranslated) |*file| file.deinit(io);
+    var csv_buffer: [4096]u8 = undefined;
+    var csv_report = if (untranslated) |*file| file.file.writer(io, &csv_buffer) else null;
+    const csv_writer: ?library.CsvRowWriter = if (csv_report) |*writer| .{ .output = &writer.interface } else null;
+    const result = try library.patch_executable.patchWithReports(
+        allocator,
+        executable,
+        csv,
+        if (show_timings) &timings else null,
+        if (report) |*writer| &writer.interface else null,
+        csv_writer,
+    );
     defer if (result.expanded_image) |image| allocator.free(image);
     const stats = result.stats;
     var output = try cwd.createFileAtomic(io, output_path orelse source_path, .{ .permissions = stat.permissions });
@@ -58,15 +70,23 @@ pub fn patchExecutable(
     try output.file.writeStreamingAll(io, patched);
     try output.file.setPermissions(io, stat.permissions);
     if (report) |*writer| try writer.interface.flush();
+    if (csv_report) |*writer| try writer.interface.flush();
     if (identity) |before| try backup.publish(before, patched, &output) else try output.link(io);
-    if (coverage) |*file| file.link(io) catch |err| {
-        var stderr = std.Io.File.stderr().writer(io, &.{});
-        try stderr.interface.print(
-            "Executable written to {s}, but coverage report {s} could not be published: {s}\n",
-            .{ output_path orelse source_path, coverage_path.?, @errorName(err) },
-        );
-        return err;
+    const reports = .{
+        .{ .file = &coverage, .path = coverage_path },
+        .{ .file = &untranslated, .path = untranslated_path },
     };
+    inline for (reports) |entry| {
+        if (entry.file.*) |*atomic| {
+            atomic.link(io) catch |err| {
+                var stderr = std.Io.File.stderr().writer(io, &.{});
+                try stderr.interface.print("Executable written to {s}, but report {s} could not be published: {s}\n", .{
+                    output_path orelse source_path, entry.path.?, @errorName(err),
+                });
+                return err;
+            };
+        }
+    }
 
     var stdout = std.Io.File.stdout().writer(io, &.{});
     try stdout.interface.print(
@@ -104,6 +124,104 @@ pub fn patchExecutable(
     );
 }
 
+/// Rejects occupied report paths and paths shared with another output before publishing the patch.
+fn checkUntranslatedPath(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    source_path: []const u8,
+    output_path: ?[]const u8,
+    coverage_path: ?[]const u8,
+) !void {
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.statFile(io, path, .{ .follow_symlinks = false })) |_| {
+        return error.PathAlreadyExists;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    const parent = try cwd.realPathFileAlloc(io, std.fs.path.dirname(path) orelse ".", allocator);
+    defer allocator.free(parent);
+    for ([_]?[]const u8{ output_path, coverage_path }) |other_path| {
+        const other = other_path orelse continue;
+        if (!std.mem.eql(u8, std.fs.path.basename(path), std.fs.path.basename(other))) continue;
+        const other_parent = try cwd.realPathFileAlloc(io, std.fs.path.dirname(other) orelse ".", allocator);
+        defer allocator.free(other_parent);
+        if (std.mem.eql(u8, parent, other_parent)) return error.ConflictingReportPath;
+    }
+
+    if (output_path == null) {
+        const basename = std.fs.path.basename(path);
+        const source_name = std.fs.path.basename(source_path);
+        if (std.mem.startsWith(u8, basename, source_name)) {
+            const suffix = basename[source_name.len..];
+            const sidecar_suffixes = [_][]const u8{ ".bak", ".bak.lock", ".bak.patch-id", ".patch-recovery" };
+            for (sidecar_suffixes) |reserved| {
+                if (!std.mem.eql(u8, suffix, reserved)) continue;
+                const source_dir = std.fs.path.dirname(source_path) orelse ".";
+                const source_parent = try cwd.realPathFileAlloc(io, source_dir, allocator);
+                defer allocator.free(source_parent);
+                if (std.mem.eql(u8, parent, source_parent)) return error.ConflictingReportPath;
+                break;
+            }
+        }
+    }
+}
+
+test "patch_executable: rejects occupied and aliased untranslated paths before creating a backup" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(io, .{ .sub_path = "game", .data = "original" });
+    const source = try temp.dir.realPathFileAlloc(io, "game", allocator);
+    defer allocator.free(source);
+    const parent = std.fs.path.dirname(source).?;
+    const report = try std.fs.path.join(allocator, &.{ parent, "report.csv" });
+    defer allocator.free(report);
+    const alias = try std.fs.path.join(allocator, &.{ parent, ".", "report.csv" });
+    defer allocator.free(alias);
+
+    try std.testing.expectError(error.PathAlreadyExists, patchExecutable(
+        io,
+        allocator,
+        source,
+        "unused.csv",
+        null,
+        source,
+        false,
+        null,
+    ));
+    try std.testing.expectError(error.ConflictingReportPath, patchExecutable(
+        io,
+        allocator,
+        source,
+        "unused.csv",
+        report,
+        alias,
+        false,
+        null,
+    ));
+    const reserved_names = [_][]const u8{ "game.bak", "game.bak.lock", "game.bak.patch-id", "game.patch-recovery" };
+    for (reserved_names) |name| {
+        const sidecar = try std.fs.path.join(allocator, &.{ parent, ".", name });
+        defer allocator.free(sidecar);
+        try std.testing.expectError(error.ConflictingReportPath, patchExecutable(
+            io,
+            allocator,
+            source,
+            "unused.csv",
+            null,
+            sidecar,
+            false,
+            null,
+        ));
+        try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, name, .{}));
+    }
+    try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, "game.bak", .{}));
+    try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, "report.csv", .{}));
+}
+
 test "patch_executable: clean restores the original after the first patch fails" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -121,6 +239,7 @@ test "patch_executable: clean restores the original after the first patch fails"
         allocator,
         source,
         dictionary,
+        null,
         null,
         false,
         null,

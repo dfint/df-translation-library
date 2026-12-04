@@ -18,6 +18,7 @@ const DevVerbs = union(enum) {
     patch_executable: struct {
         source: ?[]const u8 = null,
         dictionary: ?[]const u8 = null,
+        untranslated: ?[]const u8 = null,
         output: ?[]const u8 = null,
         timings: bool = false,
         coverage: ?[]const u8 = null,
@@ -36,6 +37,7 @@ const Verbs = if (dev) DevVerbs else union(enum) {
     patch_executable: struct {
         source: ?[]const u8 = null,
         dictionary: ?[]const u8 = null,
+        untranslated: ?[]const u8 = null,
         output: ?[]const u8 = null,
     },
     restore_executable: @FieldType(DevVerbs, "restore_executable"),
@@ -61,6 +63,7 @@ pub fn main(init: std.process.Init) !void {
             .patch_executable => |opts| .{ .patch_executable = .{
                 .source = opts.source,
                 .dictionary = opts.dictionary,
+                .untranslated = opts.untranslated,
                 .output = opts.output,
             } },
             inline else => |opts, tag| @unionInit(DevVerbs, @tagName(tag), opts),
@@ -72,6 +75,7 @@ pub fn main(init: std.process.Init) !void {
                 opts.source orelse return error.MissingExecutablePath,
                 opts.dictionary orelse "dfint_dictionary.csv",
                 opts.output,
+                opts.untranslated,
                 if (dev) opts.timings else false,
                 if (dev) opts.coverage else null,
             ),

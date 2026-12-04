@@ -42,10 +42,11 @@ pub fn patch(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !S
         false,
         null,
         null,
+        null,
     )).stats;
 }
 
-pub const PatchResult = struct {
+const PatchResult = struct {
     stats: Stats,
     expanded_image: ?[]u8 = null,
 };
@@ -59,34 +60,18 @@ pub fn patchWithRelocation(allocator: std.mem.Allocator, executable: []u8, csv: 
         true,
         null,
         null,
-    );
-}
-
-/// Applies relocations and optionally measures the reference and trace passes.
-pub fn patchWithRelocationTimed(
-    allocator: std.mem.Allocator,
-    executable: []u8,
-    csv: []const u8,
-    timings: *Timings,
-) !PatchResult {
-    timings.* = .{ .io = timings.io };
-    return patchImage(
-        allocator,
-        executable,
-        csv,
-        true,
-        timings,
         null,
     );
 }
 
-/// Applies relocations and writes a JSON Lines report of dictionary key coverage.
-pub fn patchWithCoverage(
+/// Applies relocations and writes the requested reports from the final plan.
+pub fn patchWithReports(
     allocator: std.mem.Allocator,
     executable: []u8,
     csv: []const u8,
     timings: ?*Timings,
-    writer: *std.Io.Writer,
+    coverage_writer: ?*std.Io.Writer,
+    untranslated_writer: anytype,
 ) !PatchResult {
     if (timings) |profile| profile.* = .{ .io = profile.io };
     return patchImage(
@@ -95,7 +80,8 @@ pub fn patchWithCoverage(
         csv,
         true,
         timings,
-        writer,
+        coverage_writer,
+        untranslated_writer,
     );
 }
 
@@ -129,6 +115,7 @@ fn patchImage(
     allow_relocation: bool,
     timings: ?*Timings,
     coverage_writer: ?*std.Io.Writer,
+    untranslated_writer: anytype,
 ) !PatchResult {
     const section = try stringSection(executable);
     var dictionary = try load_csv_dictionary.loadFromBytes(allocator, csv, .context_free);
@@ -147,12 +134,14 @@ fn patchImage(
     defer prepared.deinit();
     const plan = &prepared.relocation_plan;
     const edits = prepared.edits;
-    if (coverage_writer != null) {
+    if (coverage_writer != null or untranslated_writer != null) {
         var iterator = prepared.entries.iterator();
         while (iterator.next()) |item| {
             switch (item.value_ptr.decision(item.key_ptr.len)) {
                 .relocated, .resized, .in_place => try plan.recordKey(item.key_ptr.*),
-                .ambiguous, .protected_interior, .pointer_table, .too_long => {},
+                else => if (untranslated_writer) |writer| {
+                    try writer.writeRow(&.{ item.key_ptr.*, item.value_ptr.translation });
+                },
             }
         }
     }
@@ -285,6 +274,7 @@ test "patch_executable: coverage counts original keys with identical translation
         false,
         null,
         &report,
+        null,
     );
     defer if (result.expanded_image) |image| allocator.free(image);
     try std.testing.expectEqual(@as(usize, 2), result.stats.patched);
@@ -292,4 +282,48 @@ test "patch_executable: coverage counts original keys with identical translation
     try std.testing.expect(std.mem.indexOf(u8, json, "\"covered_keys\":2") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"original\":\"Dup\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"original\":\"Missing\"") != null);
+}
+
+test "patch_executable: passes skipped originals and translations once on ELF and PE" {
+    const elf_fixture = @import("executable/elf/elf_fixture.zig");
+    const pe_fixture = @import("executable/pe/pe_fixture.zig");
+    const MockRowWriter = @import("testing_utils.zig").MockRowWriter;
+    const originals = "A,\"\x00A,\"\x00Yes\x00";
+    const csv = "\"A,\"\"\",\"line\n\"\"quoted\"\"\"\nYes,Oui\nAbsent,Ignored";
+    for ([_]bool{ true, false }) |is_elf| {
+        var bytes: [384]u8 = undefined;
+        if (is_elf) elf_fixture.build(&bytes, 288, originals) else pe_fixture.build(&bytes, 288, originals);
+        var writer = MockRowWriter{ .expected = &.{&.{ "A,\"", "line\n\"quoted\"" }} };
+        const result = try patchWithReports(
+            std.testing.allocator,
+            &bytes,
+            csv,
+            null,
+            null,
+            @as(?*MockRowWriter, &writer),
+        );
+        defer if (result.expanded_image) |image| std.testing.allocator.free(image);
+        try std.testing.expectEqual(2, result.stats.ambiguous);
+        try writer.expectComplete();
+    }
+}
+
+test "patch_executable: reports a skipped literal even when its SETcc use is relocated" {
+    const pe_fixture = @import("executable/pe/pe_fixture.zig");
+    const MockRowWriter = @import("testing_utils.zig").MockRowWriter;
+    var bytes: [768]u8 = undefined;
+    try pe_fixture.buildSetccLengthCall(&bytes, pe.STRING_APPEND_PREFIX);
+    var writer = MockRowWriter{ .expected = &.{&.{ "Hello", "Good morning" }} };
+    const allocator = std.testing.allocator;
+    const result = try patchWithReports(
+        allocator,
+        &bytes,
+        "Hello,Good morning",
+        null,
+        null,
+        @as(?*MockRowWriter, &writer),
+    );
+    defer if (result.expanded_image) |image| allocator.free(image);
+    try std.testing.expectEqual(1, result.stats.relocated);
+    try writer.expectComplete();
 }
