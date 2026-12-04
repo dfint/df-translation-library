@@ -96,6 +96,8 @@ pub fn backup(self: Self) !void {
 
 /// Atomically creates the first backup from the open source.
 fn copySourceToBackup(self: Self) !void {
+    const stat = try self.backup_dir.statFile(self.io, self.source_filename, .{ .follow_symlinks = false });
+    if (stat.kind != .file) return error.InvalidBackupFile;
     const file = try self.backup_dir.openFile(self.io, self.source_filename, .{ .follow_symlinks = false });
     defer file.close(self.io);
     if ((try file.stat(self.io)).kind != .file) return error.InvalidBackupFile;
@@ -139,6 +141,7 @@ pub fn readBackup(self: Self) ![]u8 {
 
 /// Opens the backup without following symlinks and checks the opened file before use.
 fn openRegularBackup(self: Self) !std.Io.File {
+    if (!try self.hasBackup()) return error.FileNotFound;
     const file = self.backup_dir.openFile(self.io, self.backup_filename_buffer.items, .{
         .follow_symlinks = false,
         .allow_directory = false,
@@ -468,6 +471,8 @@ fn lockFile(
 
 /// Streams the current executable into a digest without allocating a second executable buffer.
 fn fileDigest(io: std.Io, directory: std.Io.Dir, source_path: []const u8) !Digest {
+    const stat = try directory.statFile(io, source_path, .{ .follow_symlinks = false });
+    if (stat.kind != .file) return error.InvalidExecutableFile;
     const file = try directory.openFile(io, source_path, .{ .follow_symlinks = false, .allow_directory = false });
     defer file.close(io);
     if ((try file.stat(io)).kind != .file) return error.InvalidExecutableFile;
