@@ -8,14 +8,12 @@ from pathlib import Path
 import struct
 
 from coverage_keys import load_uncovered_keys
+from x86_rip_lea import RIP_LEA_SIZE, decode_rip_lea
 
 
 POINTER_SIZE = 8
-RIP_LEA_SIZE = 7
 MOV_R8D_PREFIX = b"\x41\xb8"
 MOV_R8D_SIZE = 6
-REGISTERS = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
-             "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
 
 
 def read_report(report):
@@ -73,11 +71,10 @@ def pointer_runs(literals, references):
 def reference_shape(image, ref):
     """Describe the common RIP-relative LEA forms by destination register."""
     offset = ref["source_file_offset"]
-    code = image[offset:offset + RIP_LEA_SIZE]
-    if ref["instruction_length"] == RIP_LEA_SIZE and len(code) == RIP_LEA_SIZE:
-        if code[0] & 0xF8 == 0x48 and code[1] == 0x8D and code[2] & 0xC7 == 5:
-            register = ((code[2] >> 3) & 7) + (8 if code[0] & 4 else 0)
-            return "lea " + REGISTERS[register]
+    if ref["instruction_length"] == RIP_LEA_SIZE:
+        decoded = decode_rip_lea(image[offset:offset + RIP_LEA_SIZE])
+        if decoded is not None:
+            return "lea " + decoded[0]
     return f"instruction size {ref['instruction_length']}"
 
 

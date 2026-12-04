@@ -9,12 +9,12 @@ import struct
 import subprocess
 from pathlib import Path
 
+from x86_rip_lea import RIP_LEA_SIZE, decode_rip_lea
+
 
 SECTION = re.compile(r"^\s*\d+\s+(\S+)\s+(\w+)\s+(\w+)\s+\w+\s+(\w+)", re.M)
 SYMBOL = re.compile(r"^([0-9a-f]+)\s+\w\s+(.+)$", re.M)
 PLT_LABEL = re.compile(r"^([0-9a-f]+) <([^>]+)>:$", re.M)
-REGISTERS = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
-             "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
 
 
 def tool_output(*command):
@@ -70,21 +70,22 @@ def load_report(report):
 def lea_target(image, reference):
     """Returns the destination of a seven-byte RIP-relative LEA, if present."""
     offset = reference["source_file_offset"]
-    code = image[offset:offset + 7]
-    if reference["instruction_length"] != 7 or len(code) != 7:
+    if reference["instruction_length"] != RIP_LEA_SIZE:
         return None
-    if code[0] & 0xF8 != 0x48 or code[1] != 0x8D or code[2] & 0xC7 != 5:
+    decoded = decode_rip_lea(image[offset:offset + RIP_LEA_SIZE])
+    if decoded is None:
         return None
-    return reference["source_address"] + 7 + struct.unpack_from("<i", code, 3)[0]
+    _, displacement = decoded
+    return reference["source_address"] + RIP_LEA_SIZE + displacement
 
 
 def reference_shape(original, reference):
     """Describes how the referring instruction loads or addresses the literal."""
     source = reference["source_file_offset"]
     code = original[source:source + reference["instruction_length"]]
-    if lea_target(original, reference) is not None:
-        register = ((code[2] >> 3) & 7) + (8 if code[0] & 4 else 0)
-        return "lea " + REGISTERS[register]
+    decoded = decode_rip_lea(code)
+    if decoded is not None:
+        return "lea " + decoded[0]
     return "bytes " + code.hex(" ")
 
 
