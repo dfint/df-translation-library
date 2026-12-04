@@ -25,6 +25,10 @@ const TEMPORARY_LENGTH_LOAD_SIZE = MOV_R15D_IMM32_PREFIX.len + @sizeOf(u32);
 const MOV_R8_R15 = "\x4d\x8b\xc7";
 const MOV_R8_R13 = "\x4d\x8b\xc5";
 const OBJECT_MOVE_SIZE = 3;
+const CMP_EDX_IMM8_PREFIX = "\x83\xfa";
+const CMP_EDX_IMM8_SIZE = CMP_EDX_IMM8_PREFIX.len + 1;
+const NEAR_CONDITIONAL_SIZE = 6;
+const CHOICE_PRELUDE_SIZE = pe.R8D_LOAD_SIZE + CMP_EDX_IMM8_SIZE + decoder.RIP_LEA_SIZE + NEAR_CONDITIONAL_SIZE;
 const PreservedLength = struct {
     length_load: [TEMPORARY_LENGTH_LOAD_SIZE]u8,
     join_load: ?[TEMPORARY_LENGTH_LOAD_SIZE]u8,
@@ -32,6 +36,8 @@ const PreservedLength = struct {
 };
 
 pub const SHARED_LENGTH_STUB_SIZE = decoder.RIP_LEA_SIZE + pe.R8D_LOAD_SIZE + NEAR_JUMP_SIZE;
+
+const ChoiceGuard = struct { start: u64, overwritten_owner: u64 };
 
 pub const Candidate = struct {
     ref: padding.Reference,
@@ -42,11 +48,14 @@ pub const Candidate = struct {
     shared_arm_size: u8 = 0,
     prefix_size: u8 = 0,
     preserved_length: ?PreservedLength = null,
+    choice_guard: ?ChoiceGuard = null,
     blocked: bool = false,
 
     /// Rejects bypasses of the length initialization or entries inside the rewritten arm.
     pub fn blocksBranch(self: Candidate, source: u64, target: u64) bool {
         if (self.continuation != null) {
+            if (self.choice_guard) |guard|
+                return target > guard.start and target < self.ref.source + self.shared_arm_size;
             const start = self.ref.source - self.prefix_size;
             return target > start and target - start < self.shared_arm_size;
         }
@@ -215,6 +224,51 @@ pub fn recognizeAfterLength(bytes: []const u8, ref: padding.Reference, length: u
         .continuation = ref.source + span,
         .shared_arm_size = span,
     };
+}
+
+/// Finds a fallthrough literal in a conditional choice that inherits one immediate length.
+pub fn recognizeChoiceFallthrough(bytes: []const u8, ref: padding.Reference, length: usize) !?Candidate {
+    const join_jump = decoder.RIP_LEA_SIZE;
+    if (ref.source < CHOICE_PRELUDE_SIZE or ref.file_offset < CHOICE_PRELUDE_SIZE or
+        ref.code_remaining < join_jump + NEAR_JUMP_SIZE) return null;
+    const start = ref.source - CHOICE_PRELUDE_SIZE;
+    const mapped = (try pe.codeAt(bytes, start)) orelse return null;
+    const position = ref.file_offset - CHOICE_PRELUDE_SIZE;
+    if (mapped.len < CHOICE_PRELUDE_SIZE or mapped.ptr != bytes[position..].ptr) return null;
+    const code = mapped[0..CHOICE_PRELUDE_SIZE];
+    if (!hasChoicePrelude(code, length)) return null;
+    const branch_offset = CHOICE_PRELUDE_SIZE - NEAR_CONDITIONAL_SIZE;
+    const first_offset = branch_offset - decoder.RIP_LEA_SIZE;
+    const first = decoder.decode(code[first_offset..], start + first_offset) catch return null;
+    const overwritten_owner = first.rip_relative_address orelse return null;
+    if (overwritten_owner == ref.target) return null;
+    const branch = decoder.decode(code[branch_offset..], start + branch_offset) catch return null;
+    const tail = bytes[ref.file_offset..][0..ref.code_remaining];
+    if (branch.flow != .conditional or branch.length != NEAR_CONDITIONAL_SIZE or
+        !std.mem.startsWith(u8, tail, x86_constants.LEA_RDX_RIP_PREFIX)) return null;
+    const jump = decoder.decode(tail[join_jump..], ref.source + join_jump) catch return null;
+    const join = jump.branch_target orelse return null;
+    if (jump.flow != .jump or jump.length != NEAR_JUMP_SIZE or branch.branch_target != join or
+        join < ref.source + join_jump + jump.length) return null;
+    const continuation = (try pe.codeAt(bytes, join)) orelse return null;
+    if (!try reachesStringConsumer(bytes, continuation, join, 0)) return null;
+    return .{
+        .ref = ref,
+        .init = 0,
+        .dispatch_end = 0,
+        .relay = 0,
+        .continuation = join,
+        .shared_arm_size = decoder.RIP_LEA_SIZE,
+        .choice_guard = .{ .start = start, .overwritten_owner = overwritten_owner },
+    };
+}
+
+/// Checks the shared length and the first literal's load before the conditional branch.
+fn hasChoicePrelude(code: []const u8, length: usize) bool {
+    return std.mem.startsWith(u8, code, pe.R8D_LOAD_PREFIX) and
+        std.mem.readInt(u32, code[pe.R8D_LOAD_PREFIX.len..][0..4], .little) == length and
+        std.mem.startsWith(u8, code[pe.R8D_LOAD_SIZE..], CMP_EDX_IMM8_PREFIX) and
+        std.mem.startsWith(u8, code[pe.R8D_LOAD_SIZE + CMP_EDX_IMM8_SIZE ..], x86_constants.LEA_RDX_RIP_PREFIX);
 }
 
 /// Recognizes branches that preserve their original length register while overriding the outgoing R8 length.
@@ -571,4 +625,38 @@ test "pe_switch_length: a following length load stays in the same guarded block"
     try std.testing.expect(candidate.blocksBranch(0x1200, ref.source + decoder.RIP_LEA_SIZE));
     try std.testing.expect(!candidate.blocksBranch(0x1200, candidate.continuation.?));
     try std.testing.expect((try recognizeAfterLength(&bytes, ref, 6)) == null);
+}
+
+test "pe_switch_length: fallthrough choice preserves the taken path and guards entries" {
+    const fixture = @import("pe_fixture.zig");
+    const gap: [48]u8 = @splat(0x90);
+    const consumer = gap ++ pe.STRING_APPEND_PREFIX;
+    var bytes: [896]u8 = undefined;
+    const consumer_offset = try fixture.buildPaddingCandidate(&bytes, consumer, false);
+    const start = 640;
+    const address = 0x1000;
+    const block = "\x41\xb8\x05\x00\x00\x00\x83\xfa\x19" ++
+        "\x48\x8d\x15\xfc\x0f\x00\x00\x0f\x8d\x0e\x00\x00\x00" ++
+        "\x48\x8d\x15\xe3\x0f\x00\x00\xe9\x02\x00\x00\x00";
+    @memcpy(bytes[start..][0..block.len], block);
+    const join_offset = 36;
+    const call = start + join_offset;
+    bytes[call] = 0xe8;
+    std.mem.writeInt(i32, bytes[call + 1 ..][0..4], @intCast(consumer_offset + 48 - call - 5), .little);
+    const ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = address + CHOICE_PRELUDE_SIZE,
+        .file_offset = start + CHOICE_PRELUDE_SIZE,
+        .target = 0x2000,
+        .instruction_length = decoder.RIP_LEA_SIZE,
+        .code_remaining = 28,
+    };
+    const candidate = (try recognizeChoiceFallthrough(&bytes, ref, 5)).?;
+    try std.testing.expectEqual(@as(?u64, address + join_offset), candidate.continuation);
+    try std.testing.expect(!candidate.blocksBranch(0x1200, address));
+    try std.testing.expect(candidate.blocksBranch(0x1200, ref.source));
+    try std.testing.expect(!candidate.blocksBranch(0x1200, address + join_offset));
+    try std.testing.expect((try recognizeChoiceFallthrough(&bytes, ref, 6)) == null);
+    bytes[start + CHOICE_PRELUDE_SIZE - 4] += 1;
+    try std.testing.expect((try recognizeChoiceFallthrough(&bytes, ref, 5)) == null);
 }

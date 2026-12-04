@@ -84,13 +84,26 @@ pub const Index = struct {
 
     /// After sorting with intersections, checks whether a proposed edit touches instructions traced for another string.
     pub fn touchesOtherOwner(self: *const Index, start: u64, size: u8, address: u64) bool {
+        return self.touchesOtherOwnerExcept(start, size, address, null);
+    }
+
+    /// Allows one other traced owner at the exact instruction that replaces its pointer.
+    pub fn touchesOtherOwnerExcept(
+        self: *const Index,
+        start: u64,
+        size: u8,
+        address: u64,
+        overwritten_owner: ?u64,
+    ) bool {
         const end = start + size;
         // Earlier instructions cannot reach the proposed edit, even at maximum length.
         const earliest = start -| (self.max_span_length -| 1);
         const first = std.sort.lowerBound(Span, self.spans.items, earliest, compareSpanStart);
         for (self.spans.items[first..]) |span| {
             if (span.start >= end) break;
-            if (span.end > start and span.owner.address != address) return true;
+            if (span.end <= start or span.owner.address == address) continue;
+            if (span.start == start and span.end == end and span.owner.address == overwritten_owner) continue;
+            return true;
         }
         return false;
     }
@@ -212,4 +225,7 @@ test "trace_intersections: queries instruction ranges beginning before an edit" 
     try std.testing.expect(!index.touchesOtherOwner(114, 1, 1));
     try std.testing.expect(!index.touchesOtherOwner(115, 5, 2));
     try std.testing.expect(index.touchesOtherOwner(115, 6, 2));
+    try std.testing.expect(!index.touchesOtherOwnerExcept(120, 4, 2, 3));
+    try std.testing.expect(index.touchesOtherOwnerExcept(121, 3, 2, 3));
+    try std.testing.expect(index.touchesOtherOwnerExcept(120, 4, 2, 1));
 }

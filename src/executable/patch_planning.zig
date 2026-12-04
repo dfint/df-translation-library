@@ -505,10 +505,12 @@ fn planSwitchArms(
                 try switch_length.recognizeFallthroughSharedLength(executable, ref, length) orelse
                 try switch_length.recognizeTemporaryLength(executable, ref, length) orelse
                 try switch_length.recognizeBeforeLength(executable, ref, length) orelse
-                try switch_length.recognizeAfterLength(executable, ref, length);
+                try switch_length.recognizeAfterLength(executable, ref, length) orelse
+                try switch_length.recognizeChoiceFallthrough(executable, ref, length);
             if (shared_candidate) |candidate| {
                 const start = ref.source - candidate.prefix_size;
-                if (!index.touchesOtherOwner(start, candidate.shared_arm_size, address))
+                const overwritten_owner = if (candidate.choice_guard) |guard| guard.overwritten_owner else null;
+                if (!index.touchesOtherOwnerExcept(start, candidate.shared_arm_size, address, overwritten_owner))
                     try candidates.append(allocator, candidate);
             }
         }
