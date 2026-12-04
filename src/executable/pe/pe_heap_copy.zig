@@ -20,7 +20,7 @@ const COPY_TAIL =
     "\x44\x88\x5c\x08\xff" ++ // mov BYTE PTR [rax+rcx-1], r11b
     "\xe2\xf4" ++ // loop rel8 -12
     x86.MOV_RCX_RAX; // mov rcx, rax
-const JMP_REL32_SIZE = 5;
+const JMP_REL32_SIZE = decoder.NEAR_JUMP_SIZE;
 const STUB_SIZE = decoder.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32) +
     COPY_TAIL.len + JMP_REL32_SIZE;
 
@@ -352,24 +352,16 @@ pub fn write(
         std.mem.writeInt(u32, field[WRITE_LENGTH_SIZE - 4 ..][0..4], length, .little);
         jump += field.len;
     }
-    try writeJump(code[jump..][0..JMP_REL32_SIZE], stub.address + jump, candidate.address + candidate.span);
+    try decoder.writeNearJump(code[jump..][0..JMP_REL32_SIZE], stub.address + jump, candidate.address + candidate.span);
 
     const original = bytes[candidate.file_offset..][0..candidate.span];
-    try writeJump(original[0..JMP_REL32_SIZE], candidate.address, stub.address);
+    try decoder.writeNearJump(original[0..JMP_REL32_SIZE], candidate.address, stub.address);
     @memset(original[JMP_REL32_SIZE..], x86.NOP_OPCODE);
     if (candidate.render_slot == null) {
         std.mem.writeInt(u32, bytes[candidate.allocation..][0..4], capacity + 1, .little);
         std.mem.writeInt(u32, bytes[candidate.size..][0..4], length, .little);
         std.mem.writeInt(u32, bytes[candidate.capacity..][0..4], capacity, .little);
     }
-}
-
-/// Encodes a near jump to the translated copy or original continuation.
-fn writeJump(code: *[JMP_REL32_SIZE]u8, address: u64, target: u64) !void {
-    const offset = std.math.cast(i32, @as(i128, target) - address - JMP_REL32_SIZE) orelse
-        return error.InvalidStringReference;
-    code[0] = x86.JMP_REL32_OPCODE;
-    std.mem.writeInt(i32, code[1..5], offset, .little);
 }
 
 test "pe_heap_copy: render copy changes only the length of the heap object" {

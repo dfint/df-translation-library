@@ -15,7 +15,7 @@ const SELECT_LENGTH = ALTERNATE_LENGTH + x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(
 const ALTERNATE_POINTER = SELECT_LENGTH + CMOV_SIZE;
 const SELECT_POINTER = ALTERNATE_POINTER + decoder.RIP_LEA_SIZE;
 const SELECTION_SIZE = SELECT_POINTER + CMOV_SIZE;
-const NEAR_JUMP_SIZE = 5;
+const NEAR_JUMP_SIZE = decoder.NEAR_JUMP_SIZE;
 pub const STUB_SIZE = pe.R8D_LOAD_SIZE + SELECTION_SIZE + NEAR_JUMP_SIZE;
 
 const COMPARE_OFFSET = pe.R8D_LOAD_SIZE;
@@ -213,8 +213,8 @@ fn writeSetccStub(
     const transfer = arithmetic + original_arithmetic.len;
     @memcpy(block[transfer..][0..x86.MOV_R8D_ECX.len], x86.MOV_R8D_ECX);
     const exit = transfer + x86.MOV_R8D_ECX.len;
-    try writeJump(block[exit..][0..NEAR_JUMP_SIZE], stub.address + exit, candidate.first.source + SETCC_SPAN);
-    try writeJump(original[0..NEAR_JUMP_SIZE], candidate.first.source, stub.address);
+    try decoder.writeNearJump(block[exit..][0..NEAR_JUMP_SIZE], stub.address + exit, candidate.first.source + SETCC_SPAN);
+    try decoder.writeNearJump(original[0..NEAR_JUMP_SIZE], candidate.first.source, stub.address);
     @memset(original[NEAR_JUMP_SIZE..], x86.NOP_OPCODE);
 }
 
@@ -245,18 +245,10 @@ pub fn writeStub(
             offset, target) orelse return error.InvalidStringReference;
         std.mem.writeInt(i32, body[offset + x86.LEA_RDX_RIP_PREFIX.len ..][0..4], displacement, .little);
     }
-    try writeJump(block[STUB_SIZE - NEAR_JUMP_SIZE ..][0..NEAR_JUMP_SIZE], stub.address +
+    try decoder.writeNearJump(block[STUB_SIZE - NEAR_JUMP_SIZE ..][0..NEAR_JUMP_SIZE], stub.address +
         STUB_SIZE - NEAR_JUMP_SIZE, candidate.first.source + SELECTION_SIZE);
-    try writeJump(original[0..NEAR_JUMP_SIZE], candidate.first.source, stub.address);
+    try decoder.writeNearJump(original[0..NEAR_JUMP_SIZE], candidate.first.source, stub.address);
     @memset(original[NEAR_JUMP_SIZE..], x86.NOP_OPCODE);
-}
-
-/// Writes a direct jump between the original code and its translation block.
-fn writeJump(code: *[NEAR_JUMP_SIZE]u8, address: u64, target: u64) !void {
-    const displacement = std.math.cast(i32, @as(i128, target) - address - NEAR_JUMP_SIZE) orelse
-        return error.InvalidStringReference;
-    code[0] = x86.JMP_REL32_OPCODE;
-    std.mem.writeInt(i32, code[1..5], displacement, .little);
 }
 
 test "pe_cmov_length: preserves the shared default and translates both selected arguments" {

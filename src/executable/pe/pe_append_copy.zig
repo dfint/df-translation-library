@@ -37,7 +37,7 @@ const MAX_SPAN = 512;
 const CALL_SIZE = 5;
 const FRAGMENT_BUFFER_SIZE = 14;
 const MAX_FRAGMENT_CODE_SIZE = 32;
-const JUMP_SIZE = 5;
+const JUMP_SIZE = decoder.NEAR_JUMP_SIZE;
 
 const Load = struct { prefix: []const u8, width: usize };
 const loads = [_]Load{
@@ -503,17 +503,9 @@ pub fn writeStub(bytes: []u8, edit: Edit, stub: executable_layout.Section) !void
     const original = bytes[edit.offset..][0..edit.span];
     const code = bytes[stub.offset..][0..stub.size];
     @memcpy(code[0..edit.code_size], edit.code[0..edit.code_size]);
-    try writeJump(code[edit.code_size..][0..JUMP_SIZE], stub.address + edit.code_size, edit.address + edit.span);
-    try writeJump(original[0..JUMP_SIZE], edit.address, stub.address);
+    try decoder.writeNearJump(code[edit.code_size..][0..JUMP_SIZE], stub.address + edit.code_size, edit.address + edit.span);
+    try decoder.writeNearJump(original[0..JUMP_SIZE], edit.address, stub.address);
     @memset(original[JUMP_SIZE..], x86_constants.NOP_OPCODE);
-}
-
-/// Emits a direct jump without changing any general-purpose registers or flags.
-fn writeJump(code: *[JUMP_SIZE]u8, address: u64, target: u64) !void {
-    const displacement = std.math.cast(i32, @as(i128, target) - address - JUMP_SIZE) orelse
-        return error.InvalidStringReference;
-    code[0] = x86_constants.JMP_REL32_OPCODE;
-    std.mem.writeInt(i32, code[1..][0..4], displacement, .little);
 }
 
 test "pe_append_copy: a shorter prefix can pay for growth on that same path" {

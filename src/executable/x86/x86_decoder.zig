@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const c = @import("zydis_c");
+const x86 = @import("x86_constants.zig");
 const executable_layout = @import("../common/executable_layout.zig");
 
 /// General-purpose registers in x86 encoding order.
@@ -309,6 +310,16 @@ pub fn isRipLea(code: []const u8) bool {
         code[1] == 0x8d and code[2] & 0xc7 == 0x05;
 }
 
+pub const NEAR_JUMP_SIZE = 5;
+
+/// Encodes a near jump after verifying that the destination fits in a signed rel32.
+pub fn writeNearJump(code: *[NEAR_JUMP_SIZE]u8, address: u64, target: u64) !void {
+    const displacement = std.math.cast(i32, @as(i128, target) - address - NEAR_JUMP_SIZE) orelse
+        return error.InvalidStringReference;
+    code[0] = x86.JMP_REL32_OPCODE;
+    std.mem.writeInt(i32, code[1..], displacement, .little);
+}
+
 /// Returns the signed displacement between addresses in the same coordinate system.
 pub fn ripLeaDisplacement(source: u64, target: u64) ?i32 {
     return std.math.cast(i32, @as(i128, target) - @as(i128, source) - RIP_LEA_SIZE);
@@ -375,5 +386,27 @@ test "x86_decoder: rejects unsafe RIP-relative LEA redirects without changing by
             redirectRipLea(&bytes, &bytes, source, 0, original_target, target),
         );
         try std.testing.expectEqualSlices(u8, &saved, &bytes);
+    }
+}
+
+test "x86_decoder: writes near jumps only within signed rel32 limits" {
+    const source: u64 = 0x100000000;
+    const next = source + NEAR_JUMP_SIZE;
+    const limits = [_]i32{ std.math.minInt(i32), std.math.maxInt(i32) };
+    for (limits) |limit| {
+        const target: u64 = @intCast(@as(i64, next) + limit);
+        var code: [NEAR_JUMP_SIZE]u8 = @splat(x86.NOP_OPCODE);
+        try writeNearJump(&code, source, target);
+        try std.testing.expectEqual(@as(?u64, target), (try decode(&code, source)).branch_target);
+    }
+    var code: [NEAR_JUMP_SIZE]u8 = @splat(x86.NOP_OPCODE);
+    const saved = code;
+    const out_of_range = [_]u64{
+        next - (@as(u64, std.math.maxInt(i32)) + 2),
+        next + (@as(u64, std.math.maxInt(i32)) + 1),
+    };
+    for (out_of_range) |target| {
+        try std.testing.expectError(error.InvalidStringReference, writeNearJump(&code, source, target));
+        try std.testing.expectEqualSlices(u8, &saved, &code);
     }
 }

@@ -21,7 +21,7 @@ const dispatch_end =
     "\x48\x03\xc1" ++ // add rax, rcx
     "\xff\xe0"; // jmp rax
 const arm_size = 15;
-const NEAR_JUMP_SIZE = 5;
+const NEAR_JUMP_SIZE = decoder.NEAR_JUMP_SIZE;
 const SHORT_JUMP_SIZE = 2;
 const TEMPORARY_LENGTH_LOAD_SIZE = x86_constants.MOV_R15D_IMM32_PREFIX.len + @sizeOf(u32);
 const OBJECT_MOVE_SIZE = 3;
@@ -102,10 +102,10 @@ pub const Candidate = struct {
                 @memcpy(code[cursor..][0..OBJECT_MOVE_SIZE], &move);
         }
         const jump_offset = code.len - NEAR_JUMP_SIZE;
-        try writeNearJump(code[jump_offset..][0..NEAR_JUMP_SIZE], stub.address + jump_offset, continuation);
+        try decoder.writeNearJump(code[jump_offset..][0..NEAR_JUMP_SIZE], stub.address + jump_offset, continuation);
 
         const arm = bytes[self.ref.file_offset - self.prefix_size ..][0..self.shared_arm_size];
-        try writeNearJump(arm[0..NEAR_JUMP_SIZE], self.ref.source - self.prefix_size, stub.address);
+        try decoder.writeNearJump(arm[0..NEAR_JUMP_SIZE], self.ref.source - self.prefix_size, stub.address);
         @memset(arm[NEAR_JUMP_SIZE..], x86_constants.NOP_OPCODE);
     }
 
@@ -122,14 +122,6 @@ pub const Candidate = struct {
         code[14] = @bitCast(self.relay);
     }
 };
-
-/// Emits a rel32 jump while preserving argument registers and flags.
-fn writeNearJump(code: *[NEAR_JUMP_SIZE]u8, address: u64, target: u64) !void {
-    const rel = std.math.cast(i32, @as(i128, target) - address - NEAR_JUMP_SIZE) orelse
-        return error.InvalidStringReference;
-    code[0] = x86_constants.JMP_REL32_OPCODE;
-    std.mem.writeInt(i32, code[1..5], rel, .little);
-}
 
 /// Recognizes an arm that loads its pointer and jumps to a shared immediate length.
 pub fn recognizeSharedLength(bytes: []const u8, ref: padding.Reference, length: usize) !?Candidate {
