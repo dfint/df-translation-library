@@ -669,14 +669,14 @@ pub const Plan = struct {
             i32,
         ) else translation.len > candidate.original.len) or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
-        const out_of_line = candidate.inline_object != null or (!candidate.rep_copy and candidate.menu == null and
-            translation.len >= allocated_copy.PAYLOAD_SIZE);
+        const out_of_line = candidate.inline_object != null or candidate.inline_paragraph != null or
+            (!candidate.rep_copy and candidate.menu == null and translation.len >= allocated_copy.PAYLOAD_SIZE);
         const minimum_width: usize = if (candidate.rep_copy) 0 else allocated_copy.PAYLOAD_SIZE;
         const width = @max(translation.len + 1, minimum_width);
         if (out_of_line and !self.allowsElfCode()) return false;
         const code_size = if (out_of_line)
             try std.math.add(usize, self.inline_code_size, if (candidate.sso_allocator != null)
-                allocated_copy.paragraphStubSize(translation.len)
+                allocated_copy.paragraphStubSize(candidate, translation.len)
             else
                 allocated_copy.stubSize(candidate, translation.len))
         else
@@ -937,7 +937,7 @@ pub const Plan = struct {
                         .{
                             .address = code.address + offset,
                             .offset = code.offset + offset,
-                            .size = allocated_copy.paragraphStubSize(copy.length),
+                            .size = allocated_copy.paragraphStubSize(copy.candidate, copy.length),
                         },
                     );
                 } else {
