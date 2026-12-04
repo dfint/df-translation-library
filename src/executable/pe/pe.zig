@@ -1280,8 +1280,10 @@ pub const TranslationLayout = struct {
 pub fn translationLayout(bytes: []const u8) !?TranslationLayout {
     const image = try readImage(bytes);
     const optional = image.optional;
-    if (optional.file_alignment == 0 or optional.section_alignment == 0 or
-        !std.math.isPowerOfTwo(optional.file_alignment) or !std.math.isPowerOfTwo(optional.section_alignment) or
+    if (optional.file_alignment == 0 or
+        optional.section_alignment == 0 or
+        !std.math.isPowerOfTwo(optional.file_alignment) or
+        !std.math.isPowerOfTwo(optional.section_alignment) or
         optional.section_alignment < spec.MIN_SECTION_ALIGNMENT or
         optional.section_alignment < optional.file_alignment) return null;
 

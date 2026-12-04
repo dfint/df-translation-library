@@ -59,6 +59,8 @@ This repository is a Zig library and CLI for processing Dwarf Fortress translati
 
 ## Style guide
 - Avoid lines longer than 120 characters.
+- In multiline boolean conditions, put each top-level operand on its own line, with the connecting
+  `and` or `or` at the end of the preceding line.
 - When a function declaration has more than four parameters, a function call passes more than four arguments,
   or a struct has more than four fields, add a trailing comma and run `zig fmt` so each parameter, argument,
   or field appears on its own line.
