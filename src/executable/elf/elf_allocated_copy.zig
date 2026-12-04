@@ -84,11 +84,13 @@ pub const Candidate = struct {
     menu: ?MenuShape = null,
     sso_allocator: ?u64 = null,
     sso_immediate: bool = false,
+    inline_object: ?i32 = null,
     blocked: bool = false,
 };
 
 /// Returns the size of a stub that copies the translation including its NUL.
 pub fn stubSize(candidate: Candidate, length: usize) usize {
+    if (candidate.inline_object != null) return INLINE_SSO_STUB_SIZE;
     const capacity_size = if (candidate.capacity_store) |store|
         store.size
     else
@@ -918,6 +920,122 @@ pub fn writeImmediateSso(executable: []u8, candidate: Candidate, translation: []
     std.mem.writeInt(u32, length, @intCast(translation.len), .little);
 }
 
+const STACK_SSO_LENGTH = x86.MOV_QWORD_RSP_DISP32_IMM32_PREFIX.len + 2 * FIELD_SIZE;
+const STACK_SSO_NUL = x86.MOV_BYTE_RSP_DISP32_IMM8_PREFIX.len + FIELD_SIZE + 1;
+const STACK_SSO_SPAN = STACK_SSO_LENGTH + STACK_SSO_NUL;
+const STACK_SSO_LOOKBACK = 96;
+const INLINE_ADDRESS_SIZE = x86.LEA_R11_RSP_DISP32_PREFIX.len + FIELD_SIZE;
+const INLINE_POINTER_CHECK_SIZE = x86.CMP_RSP_DISP32_R11_PREFIX.len + FIELD_SIZE;
+const INLINE_VECTOR_LOAD_SIZE = x86.MOVDQU_XMM0_RIP_PREFIX.len + FIELD_SIZE;
+const INLINE_VECTOR_STORE_SIZE = x86.MOVUPS_RSP_DISP32_XMM0_PREFIX.len + FIELD_SIZE;
+const INLINE_SSO_FALLBACK = 2 * INLINE_ADDRESS_SIZE + INLINE_POINTER_CHECK_SIZE + x86.CMP_RSI_R11.len +
+    4 + INLINE_VECTOR_LOAD_SIZE + INLINE_VECTOR_STORE_SIZE + STACK_SSO_LENGTH + JUMP_SIZE;
+const INLINE_SSO_STUB_SIZE = INLINE_SSO_FALLBACK + STACK_SSO_SPAN + JUMP_SIZE;
+
+const InlineSso = struct { object: i32, length: usize };
+const RecoveredSso = struct { block: u64, original: []const u8 };
+
+/// Locates adjacent stack stores of a short string's length and terminator.
+fn inlineSsoFields(code: []const u8) ?InlineSso {
+    if (code.len < STACK_SSO_SPAN + CALL_SIZE or
+        !std.mem.startsWith(u8, code, x86.MOV_QWORD_RSP_DISP32_IMM32_PREFIX) or
+        !std.mem.startsWith(u8, code[STACK_SSO_LENGTH..], x86.MOV_BYTE_RSP_DISP32_IMM8_PREFIX) or
+        code[STACK_SSO_SPAN - 1] != 0 or code[STACK_SSO_SPAN] != x86.CALL_REL32_OPCODE) return null;
+    const field = std.mem.readInt(i32, code[x86.MOV_QWORD_RSP_DISP32_IMM32_PREFIX.len..][0..FIELD_SIZE], .little);
+    const length = std.mem.readInt(u32, code[STACK_SSO_LENGTH - FIELD_SIZE ..][0..FIELD_SIZE], .little);
+    if (field < 8 or length == 0 or length >= PAYLOAD_SIZE) return null;
+    const object = field - 8;
+    const nul_offset = STACK_SSO_LENGTH + x86.MOV_BYTE_RSP_DISP32_IMM8_PREFIX.len;
+    const terminator = std.mem.readInt(i32, code[nul_offset..][0..FIELD_SIZE], .little);
+    if (@as(i64, object) + PAYLOAD_SIZE + length != terminator) return null;
+    return .{ .object = object, .length = length };
+}
+
+/// Confirms the write sequence does not change RSP or branch before its length store.
+fn straightLineToSsoLength(code: []const u8, address: u64) bool {
+    var cursor: usize = 0;
+    while (cursor < code.len) {
+        const instruction = decoder.decode(code[cursor..], address + cursor) catch return false;
+        if (instruction.flow != .next or instruction.effects.registers_written & Gpr.rsp.mask() != 0) return false;
+        cursor += instruction.length;
+    }
+    return true;
+}
+
+/// Recovers a dictionary key assembled immediately before the verified short string fields.
+fn recoverSplitSso(
+    code: []const u8,
+    field: usize,
+    address: u64,
+    fields: InlineSso,
+    dictionary: *const Dictionary,
+    recovered: *std.ArrayList(assembled.Match),
+    allocator: std.mem.Allocator,
+) !?RecoveredSso {
+    var start = field;
+    while (start > field -| STACK_SSO_LOOKBACK) {
+        start -= 1;
+        const setup = code[start..field];
+        if (setup[0] != x86.MOV_EDX_IMM32_OPCODE and
+            !std.mem.startsWith(u8, setup, x86.MOV_RAX_IMM64_PREFIX)) continue;
+        const block = address - (field - start);
+        if (!straightLineToSsoLength(setup, block)) continue;
+        recovered.clearRetainingCapacity();
+        try assembled.scanCode(
+            allocator,
+            code[start .. field + STACK_SSO_SPAN],
+            block,
+            "",
+            0,
+            dictionary,
+            recovered,
+        );
+        for (recovered.items) |match| {
+            if (match.terminated and match.text.len == fields.length and
+                match.base_register_slot == Gpr.rsp.slot() and match.displacement == @as(i64, fields.object) + 16 and
+                match.translation_bytes < PAYLOAD_SIZE) return .{ .block = block, .original = match.text };
+        }
+    }
+    return null;
+}
+
+/// Finds split short string constructions passed to graphicst::addst.
+fn collectSplitSso(
+    executable: []const u8,
+    text: executable_layout.Section,
+    dictionary: *const Dictionary,
+    render_slot: u64,
+    recovered: *std.ArrayList(assembled.Match),
+    candidates: *std.ArrayList(Candidate),
+    allocator: std.mem.Allocator,
+) !void {
+    const code = executable[text.offset..][0..text.size];
+    const existing = candidates.items.len;
+    var cursor: usize = 0;
+    while (std.mem.indexOfPos(u8, code, cursor, x86.MOV_QWORD_RSP_DISP32_IMM32_PREFIX)) |field| {
+        cursor = field + 1;
+        const fields = inlineSsoFields(code[field..]) orelse continue;
+        const address = text.address + field;
+        const call = decoder.decode(code[field + STACK_SSO_SPAN ..], address + STACK_SSO_SPAN) catch continue;
+        if (!try elf.isImportThunk(executable, call.branch_target orelse continue, render_slot)) continue;
+        for (candidates.items[0..existing]) |candidate| {
+            if (candidate.sso_immediate and candidate.address + candidate.span == address + STACK_SSO_SPAN) break;
+        } else {
+            const match = (try recoverSplitSso(code, field, address, fields, dictionary, recovered, allocator)) orelse
+                continue;
+            try candidates.append(allocator, .{
+                .block = match.block,
+                .address = address,
+                .span = STACK_SSO_SPAN,
+                .load_file_offset = text.offset + field,
+                .length_file_offset = text.offset + field + STACK_SSO_LENGTH - FIELD_SIZE,
+                .original = match.original,
+                .inline_object = fields.object,
+            });
+        }
+    }
+}
+
 /// Finds verified heap-backed constructions containing a dictionary original.
 pub fn find(
     allocator: std.mem.Allocator,
@@ -1102,6 +1220,16 @@ pub fn find(
         );
     }
 
+    if (slots[1]) |render_slot| try collectSplitSso(
+        executable,
+        code_section,
+        dictionary,
+        render_slot,
+        &recovered,
+        &candidates,
+        allocator,
+    );
+
     if (candidates.items.len != 0)
         try branches.markInlineBranchEntries(allocator, executable, Candidate, candidates.items);
     return candidates.toOwnedSlice(allocator);
@@ -1232,6 +1360,9 @@ pub fn writeStub(
     length: u32,
     stub: executable_layout.Section,
 ) !void {
+    if (candidate.inline_object) |object| {
+        return writeSplitSso(executable, candidate, target, length, stub, object);
+    }
     const store = candidate.capacity_store orelse CapacityStore{
         .offset = candidate.span - x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX.len -
             x86.MOV_QWORD_RSP_PLUS_16_IMM32_PREFIX.len - 2 * FIELD_SIZE,
@@ -1274,6 +1405,58 @@ pub fn writeStub(
     try writeJump(capacity[0..JUMP_SIZE], address, copy_address);
     @memset(capacity[JUMP_SIZE..], x86.NOP_OPCODE);
     std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..FIELD_SIZE], length, .little);
+}
+
+/// Emits an instruction prefix and its 32-bit displacement.
+fn writeDisplacement(code: []u8, prefix: []const u8, offset: i32) usize {
+    @memcpy(code[0..prefix.len], prefix);
+    std.mem.writeInt(i32, code[prefix.len..][0..FIELD_SIZE], offset, .little);
+    return prefix.len + FIELD_SIZE;
+}
+
+/// Replays the original fields if the renderer's argument or inline pointer differs.
+fn writeSplitSso(
+    executable: []u8,
+    candidate: Candidate,
+    target: u64,
+    length: u32,
+    stub: executable_layout.Section,
+    object: i32,
+) !void {
+    if (length >= PAYLOAD_SIZE or object > std.math.maxInt(i32) - PAYLOAD_SIZE)
+        return error.InvalidStringReference;
+    const original = executable[candidate.load_file_offset..][0..STACK_SSO_SPAN];
+    const code = executable[stub.offset..][0..INLINE_SSO_STUB_SIZE];
+    const buffer = object + PAYLOAD_SIZE;
+    const continuation = candidate.address + STACK_SSO_SPAN;
+    // lea r11, [rsp + buffer]; cmp [rsp + object], r11; jne fallback
+    var cursor = writeDisplacement(code, x86.LEA_R11_RSP_DISP32_PREFIX, buffer);
+    cursor += writeDisplacement(code[cursor..], x86.CMP_RSP_DISP32_R11_PREFIX, object);
+    code[cursor] = x86.JNZ_REL8_OPCODE;
+    code[cursor + 1] = @intCast(INLINE_SSO_FALLBACK - cursor - 2);
+    cursor += 2;
+    // lea r11, [rsp + object]; cmp rsi, r11; jne fallback
+    cursor += writeDisplacement(code[cursor..], x86.LEA_R11_RSP_DISP32_PREFIX, object);
+    @memcpy(code[cursor..][0..x86.CMP_RSI_R11.len], x86.CMP_RSI_R11);
+    cursor += x86.CMP_RSI_R11.len;
+    code[cursor] = x86.JNZ_REL8_OPCODE;
+    code[cursor + 1] = @intCast(INLINE_SSO_FALLBACK - cursor - 2);
+    cursor += 2;
+    // movdqu xmm0, [rip + translation]; movups [rsp + buffer], xmm0
+    const displacement = std.math.cast(i32, @as(i128, target) - stub.address - cursor - INLINE_VECTOR_LOAD_SIZE) orelse
+        return error.InvalidStringReference;
+    cursor += writeDisplacement(code[cursor..], x86.MOVDQU_XMM0_RIP_PREFIX, displacement);
+    cursor += writeDisplacement(code[cursor..], x86.MOVUPS_RSP_DISP32_XMM0_PREFIX, buffer);
+    // mov QWORD PTR [rsp + object + 8], length; jmp continuation
+    @memcpy(code[cursor..][0..STACK_SSO_LENGTH], original[0..STACK_SSO_LENGTH]);
+    std.mem.writeInt(u32, code[cursor + STACK_SSO_LENGTH - FIELD_SIZE ..][0..FIELD_SIZE], length, .little);
+    cursor += STACK_SSO_LENGTH;
+    try writeJump(code[cursor..][0..JUMP_SIZE], stub.address + cursor, continuation);
+    @memcpy(code[INLINE_SSO_FALLBACK..][0..STACK_SSO_SPAN], original);
+    const fallback_exit = INLINE_SSO_FALLBACK + STACK_SSO_SPAN;
+    try writeJump(code[fallback_exit..], stub.address + fallback_exit, continuation);
+    try writeJump(original[0..JUMP_SIZE], candidate.address, stub.address);
+    @memset(original[JUMP_SIZE..], x86.NOP_OPCODE);
 }
 
 /// Overrides the allocation size on the selected path and tail-jumps to the original allocator.
@@ -1364,6 +1547,40 @@ pub fn writeJump(code: []u8, address: u64, target: u64) !void {
         return error.InvalidStringReference;
     code[0] = x86.JMP_REL32_OPCODE;
     std.mem.writeInt(i32, code[1..][0..FIELD_SIZE], displacement, .little);
+}
+
+test "elf_allocated_copy: guards the split inline copy and retains the original fallback" {
+    const length = x86.MOV_QWORD_RSP_DISP32_IMM32_PREFIX ++ "\xa8\x00\x00\x00\x0b\x00\x00\x00";
+    const nul = x86.MOV_BYTE_RSP_DISP32_IMM8_PREFIX ++ "\xbb\x00\x00\x00\x00";
+    const call = x86.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
+    const original = length ++ nul ++ call;
+    const fields = inlineSsoFields(original).?;
+    try std.testing.expectEqual(@as(i32, 0xa0), fields.object);
+    try std.testing.expectEqual(@as(usize, 11), fields.length);
+
+    const candidate: Candidate = .{
+        .block = 0x1000,
+        .address = 0x1000,
+        .span = STACK_SSO_SPAN,
+        .load_file_offset = 0,
+        .length_file_offset = STACK_SSO_LENGTH - FIELD_SIZE,
+        .original = " Until dawn",
+        .inline_object = fields.object,
+    };
+    var bytes: [192]u8 = @splat(0);
+    @memcpy(bytes[0..original.len], original);
+    const stub: executable_layout.Section = .{ .offset = 64, .address = 0x2000, .size = INLINE_SSO_STUB_SIZE };
+    try writeSplitSso(&bytes, candidate, 0x3000, 12, stub, fields.object);
+    const code = bytes[stub.offset..][0..stub.size];
+    const branch_offset = INLINE_ADDRESS_SIZE + INLINE_POINTER_CHECK_SIZE;
+    const branch = try decoder.decode(code[branch_offset..], stub.address + branch_offset);
+    try std.testing.expectEqual(@as(?u64, stub.address + INLINE_SSO_FALLBACK), branch.branch_target);
+    try std.testing.expectEqualSlices(
+        u8,
+        original[0..STACK_SSO_SPAN],
+        code[INLINE_SSO_FALLBACK..][0..STACK_SSO_SPAN],
+    );
+    try std.testing.expectEqualSlices(u8, call, bytes[STACK_SSO_SPAN..][0..CALL_SIZE]);
 }
 
 test "elf_allocated_copy: notifications receive the stack string in RSI" {

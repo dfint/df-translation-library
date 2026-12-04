@@ -635,13 +635,15 @@ pub const Plan = struct {
     /// Records an ELF translation with a bounded copy or a verified allocation resize.
     pub fn recordAllocatedCopy(self: *Plan, candidate: allocated_copy.Candidate, raw_translation: []const u8) !bool {
         const translation = if (candidate.menu != null) trimLegacyCenterPadding(raw_translation) else raw_translation;
-        if (candidate.blocked or translation.len == 0 or (if (candidate.rep_copy or
+        if (candidate.blocked or translation.len == 0 or (if (candidate.inline_object != null)
+            translation.len >= allocated_copy.PAYLOAD_SIZE
+        else if (candidate.rep_copy or
             candidate.sso_allocator != null or candidate.growable) translation.len >= std.math.maxInt(
             i32,
         ) else translation.len > candidate.original.len) or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
-        const out_of_line = !candidate.rep_copy and candidate.menu == null and
-            translation.len >= allocated_copy.PAYLOAD_SIZE;
+        const out_of_line = candidate.inline_object != null or (!candidate.rep_copy and candidate.menu == null and
+            translation.len >= allocated_copy.PAYLOAD_SIZE);
         const minimum_width: usize = if (candidate.rep_copy) 0 else allocated_copy.PAYLOAD_SIZE;
         const width = @max(translation.len + 1, minimum_width);
         const code_size = if (out_of_line)

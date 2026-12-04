@@ -148,3 +148,8 @@ pub const MOV_DWORD_AT_RSI_IMM32_PREFIX = "\xc7\x06";
 pub const MOV_DWORD_RSI_PLUS_16_IMM32_PREFIX = "\xc7\x46\x10";
 pub const RET_NEAR_OPCODE: u8 = 0xc3;
 pub const MOV_RDI_RAX = "\x48\x89\xc7";
+
+pub const LEA_R11_RSP_DISP32_PREFIX = "\x4c\x8d\x9c\x24";
+pub const CMP_RSP_DISP32_R11_PREFIX = "\x4c\x39\x9c\x24";
+pub const CMP_RSI_R11 = "\x4c\x39\xde";
+pub const MOVUPS_RSP_DISP32_XMM0_PREFIX = "\x0f\x11\x84\x24";
