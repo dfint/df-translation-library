@@ -235,7 +235,9 @@ fn bufferOrigin(code: []const u8, slot: i32) ?usize {
     return origin;
 }
 
-/// Proves that neither load can be preceded by another write to the saved buffer slot.
+const BufferOffsets = std.StaticBitSet(BUFFER_CHECK_WINDOW);
+
+/// Proves that both loads are reachable and retain the saved buffer on every local path.
 fn stableBufferSlot(
     code: []const u8,
     base: u64,
@@ -245,32 +247,57 @@ fn stableBufferSlot(
 ) bool {
     if (BUFFER_ORIGIN_SIZE > first or first > second or second >= code.len or second >= BUFFER_CHECK_WINDOW)
         return false;
+
+    var boundaries: BufferOffsets = .empty;
     var offset = BUFFER_ORIGIN_SIZE;
-    var boundaries: std.StaticBitSet(BUFFER_CHECK_WINDOW) = .empty;
-    var targets: std.StaticBitSet(BUFFER_CHECK_WINDOW) = .empty;
     while (offset < second) {
         boundaries.set(offset);
         const step = decoder.decode(code[offset..], base + offset) catch return false;
-        if (step.flow == .call or (step.flow == .jump and step.branch_target == null) or
-            step.effects.registers_written & Gpr.rbp.mask() != 0) return false;
-        if (step.branch_target) |target| {
-            if (target >= base and target - base <= second) {
-                const destination: usize = @intCast(target - base);
-                if (destination < BUFFER_ORIGIN_SIZE) return false;
-                targets.set(destination);
-            }
-        }
-        if (step.effects.writes_memory) {
-            const location = step.effects.displacement;
-            if (step.effects.memory_base == 0 or
-                (step.effects.memory_base == Gpr.rbp.slot() and
-                    location < @as(i64, slot) + @sizeOf(u64) and
-                    location + step.effects.memory_width > slot)) return false;
-        }
         offset += step.length;
     }
+    if (offset != second) return false;
     boundaries.set(second);
-    return offset == second and boundaries.isSet(first) and targets.subsetOf(boundaries);
+    if (!boundaries.isSet(first)) return false;
+
+    var pending = [2]BufferOffsets{ .empty, .empty };
+    var visited = [2]BufferOffsets{ .empty, .empty };
+    pending[0].set(BUFFER_ORIGIN_SIZE);
+    while (true) {
+        const state: usize = if (pending[0].count() != 0) 0 else 1;
+        const current = pending[state].findFirstSet() orelse break;
+        pending[state].unset(current);
+        if (visited[state].isSet(current)) continue;
+        visited[state].set(current);
+        if (state != 0 and (current == first or current == second)) return false;
+        if (current == second) continue;
+
+        const step = decoder.decode(code[current..], base + current) catch return false;
+        const dirty = state != 0 or step.flow == .call or
+            step.effects.registers_written & Gpr.rbp.mask() != 0 or writesBufferSlot(step, slot);
+        const next = &pending[@intFromBool(dirty)];
+        if (step.flow == .jump or step.flow == .conditional) {
+            const target = step.branch_target orelse return false;
+            if (target >= base and target - base <= second) {
+                const destination: usize = @intCast(target - base);
+                if (!boundaries.isSet(destination)) return false;
+                next.set(destination);
+            }
+        }
+        switch (step.flow) {
+            .next, .conditional, .call => next.set(current + step.length),
+            .jump, .ret, .stop => {},
+        }
+    }
+    return visited[0].isSet(first) and visited[0].isSet(second);
+}
+
+/// Checks whether an instruction can overwrite the saved frame slot.
+fn writesBufferSlot(step: decoder.Instruction, slot: i32) bool {
+    const effects = step.effects;
+    const location = effects.displacement;
+    return effects.writes_memory and (effects.memory_base == 0 or
+        (effects.memory_base == Gpr.rbp.slot() and location < @as(i64, slot) + @sizeOf(u64) and
+            location + effects.memory_width > slot));
 }
 
 /// Finds menu labels sharing the verified buffer and blocks direct entries into the edits.
@@ -526,4 +553,18 @@ test "elf_inline_copy: matches a relocated saved buffer slot" {
         overwritten.len - load.len,
         -0x220,
     ));
+}
+
+test "elf_inline_copy: ignores a call on a path that exits before the other load" {
+    const origin: [BUFFER_ORIGIN_SIZE]u8 = @splat(x86.NOP_OPCODE);
+    const load = BUFFER_LOAD_PREFIX ++ "\xe0\xfd\xff\xff"; // mov rsi, [rbp-0x220]
+    const choose = [_]u8{ x86.JE_REL8_OPCODE, load.len + 6 }; // je second_load
+    const arm = load ++
+        x86.CALL_REL32_PREFIX ++ "\x40\x00\x00\x00" ++ // call constructor
+        [_]u8{x86.RET_NEAR_OPCODE}; // ret
+    const first = origin.len + choose.len;
+    const second = first + arm.len;
+    try std.testing.expect(stableBufferSlot(origin ++ choose ++ arm ++ load, 0, first, second, -0x220));
+    const falling_through = arm[0 .. arm.len - 1] ++ [_]u8{x86.NOP_OPCODE}; // nop
+    try std.testing.expect(!stableBufferSlot(origin ++ choose ++ falling_through ++ load, 0, first, second, -0x220));
 }
