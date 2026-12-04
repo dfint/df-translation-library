@@ -14,6 +14,9 @@ pub fn patchExecutable(
     coverage_path: ?[]const u8,
 ) !void {
     const cwd = std.Io.Dir.cwd();
+    if (untranslated_path) |path| {
+        try checkUntranslatedPath(io, allocator, path, output_path, coverage_path);
+    }
     const in_place = output_path == null;
     var backup = try library.BackupManager.initKeepingExtension(io, allocator, cwd, source_path);
     defer backup.deinit();
@@ -112,6 +115,70 @@ pub fn patchExecutable(
             timings.planning.toMilliseconds(),
         },
     );
+}
+
+/// Rejects occupied report paths and paths shared with another output before publishing the patch.
+fn checkUntranslatedPath(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    output_path: ?[]const u8,
+    coverage_path: ?[]const u8,
+) !void {
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.statFile(io, path, .{ .follow_symlinks = false })) |_| {
+        return error.PathAlreadyExists;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    const parent = try cwd.realPathFileAlloc(io, std.fs.path.dirname(path) orelse ".", allocator);
+    defer allocator.free(parent);
+    for ([_]?[]const u8{ output_path, coverage_path }) |other_path| {
+        const other = other_path orelse continue;
+        if (!std.mem.eql(u8, std.fs.path.basename(path), std.fs.path.basename(other))) continue;
+        const other_parent = try cwd.realPathFileAlloc(io, std.fs.path.dirname(other) orelse ".", allocator);
+        defer allocator.free(other_parent);
+        if (std.mem.eql(u8, parent, other_parent)) return error.ConflictingReportPath;
+    }
+}
+
+test "patch_executable: rejects occupied and aliased untranslated paths before creating a backup" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(io, .{ .sub_path = "game", .data = "original" });
+    const source = try temp.dir.realPathFileAlloc(io, "game", allocator);
+    defer allocator.free(source);
+    const parent = std.fs.path.dirname(source).?;
+    const report = try std.fs.path.join(allocator, &.{ parent, "report.csv" });
+    defer allocator.free(report);
+    const alias = try std.fs.path.join(allocator, &.{ parent, ".", "report.csv" });
+    defer allocator.free(alias);
+
+    try std.testing.expectError(error.PathAlreadyExists, patchExecutable(
+        io,
+        allocator,
+        source,
+        "unused.csv",
+        null,
+        source,
+        false,
+        null,
+    ));
+    try std.testing.expectError(error.ConflictingReportPath, patchExecutable(
+        io,
+        allocator,
+        source,
+        "unused.csv",
+        report,
+        alias,
+        false,
+        null,
+    ));
+    try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, "game.bak", .{}));
+    try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, "report.csv", .{}));
 }
 
 test "patch_executable: clean restores the original after the first patch fails" {
