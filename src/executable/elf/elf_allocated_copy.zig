@@ -35,6 +35,7 @@ const STORE_RAX_TO_STACK_OPCODE = 0x89;
 const STORE_IMM32_TO_STACK_OPCODE = 0xc7;
 const LOAD_FROM_STACK_OPCODE = 0x8b;
 const RAX_MODRM_REGISTER = 0;
+const RBX_MODRM_REGISTER = 3;
 const RDI_MODRM_REGISTER = 7;
 const COMPARE_RDI_WITH_RBX = "\x48\x39\xdf";
 const LEA_RSI_RAX_PLUS_ONE = "\x48\x8d\x70\x01";
@@ -570,6 +571,16 @@ fn collectMenuLabels(
     }
 }
 
+/// Locates a call after the size load and an optional stack initialization.
+fn allocationCallOffset(body: []const u8) ?usize {
+    if (body.len < DIRECT_ALLOCATION_END) return null;
+    if (body[CALL_SIZE] == DIRECT_CALL_OPCODE) return CALL_SIZE;
+    const store = stackOperand(body[CALL_SIZE..], STORE_RAX_TO_STACK_OPCODE, RBX_MODRM_REGISTER) orelse return null;
+    const call_offset = CALL_SIZE + store.size;
+    if (body.len < call_offset + CALL_SIZE or body[call_offset] != DIRECT_CALL_OPCODE) return null;
+    return call_offset;
+}
+
 /// Finds verified heap-backed constructions containing a dictionary original.
 pub fn find(
     allocator: std.mem.Allocator,
@@ -597,17 +608,16 @@ pub fn find(
         const body = code[start..][0..@min(MAX_BODY_SIZE, code.len - start)];
         const address = code_section.address + start;
         if (body.len < LOAD_OFFSET + SIMD_LOAD_INSTRUCTION_SIZE) continue;
-        const direct = body[CALL_SIZE] == DIRECT_CALL_OPCODE;
-        if (!direct and !std.mem.startsWith(u8, body[CALL_SIZE..], ALLOCATION)) continue;
-        const allocation_end: usize = if (direct) DIRECT_ALLOCATION_END else LOAD_OFFSET;
+        const call_offset = allocationCallOffset(body) orelse continue;
+        const allocation_end = call_offset + CALL_SIZE;
+        const legacy = std.mem.startsWith(u8, body[CALL_SIZE..], ALLOCATION);
         const capacity = std.mem.readInt(u32, body[1..][0..FIELD_SIZE], .little);
         if (capacity <= PAYLOAD_SIZE or capacity > MAX_BODY_SIZE) continue;
         const original_length = capacity - 1;
-        const call_offset = allocation_end - CALL_SIZE;
         const allocation = decoder.decode(body[call_offset..], address + call_offset) catch continue;
         if (!try elf.isImportThunk(executable, allocation.branch_target orelse continue, new_slot)) continue;
 
-        const rep_candidate = if (direct) null else matchRepCopy(
+        const rep_candidate = if (!legacy) null else matchRepCopy(
             body,
             address,
             code_section.offset + start,
@@ -630,7 +640,13 @@ pub fn find(
         const shape = matchBody(body, address, original_length, load_offset) orelse continue;
         if (!try isConsumer(executable, shape.consumer, &slots)) continue;
         const sets_object = setsObjectArgument(body[allocation_end..shape.end], address + allocation_end);
-        if (direct and !sets_object) continue;
+        if (!legacy) {
+            if (!sets_object) continue;
+            if (call_offset != CALL_SIZE) {
+                const init = stackOperand(body[CALL_SIZE..], STORE_RAX_TO_STACK_OPCODE, RBX_MODRM_REGISTER).?;
+                if (init.displacement != shape.object_displacement) continue;
+            }
+        }
         const cleanup = shape.length_offset + FIELD_SIZE + CALL_SIZE;
         const growable = if (sets_object and delete_import != null)
             if (sizedDeleteTarget(body[cleanup..], address + cleanup, shape.object_displacement)) |target|
@@ -1175,4 +1191,12 @@ test "elf_allocated_copy: sized delete must use the capacity of the same object"
     var wrong_capacity = code.*;
     wrong_capacity[14] = 0x58;
     try std.testing.expect(sizedDeleteTarget(&wrong_capacity, 0x1000, 0x50) == null);
+}
+
+test "elf_allocated_copy: allocation call follows a displaced stack initialization" {
+    const code = "\xbf\x12\x00\x00\x00\x48\x89\x5c\x24\x60\xe8\x00\x00\x00\x00";
+    try std.testing.expectEqual(@as(?usize, 10), allocationCallOffset(code));
+    var invalid = code.*;
+    invalid[8] = 0x20;
+    try std.testing.expect(allocationCallOffset(&invalid) == null);
 }
