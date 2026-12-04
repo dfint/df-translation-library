@@ -217,7 +217,8 @@ test "elf: finds references to the start and interior of a string" {
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
     try elf_fixture.buildWithReferences(&bytes);
-    const refs = try findCrossReferences(allocator, &bytes, 0x2000, 5);
+    const section = try stringSection(&bytes);
+    const refs = try findCrossReferences(allocator, &bytes, section.address, section.size - 1);
     defer allocator.free(refs);
     try std.testing.expectEqualSlices(CrossReference, &.{
         .{

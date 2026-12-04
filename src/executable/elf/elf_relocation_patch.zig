@@ -1726,7 +1726,7 @@ test "elf_relocation_patch: fragment append verifies allocation and copies on bo
 test "elf_relocation_patch: heap object mutation requires a straight-line finalization" {
     const fixture = @import("elf_fixture.zig");
     var bytes: [768]u8 = undefined;
-    try fixture.buildWithReferences(&bytes);
+    try fixture.buildReferenceImage(&bytes, 0);
     const prefix = HEAP_OBJECT_SETUP ++ x86.MOV_R8D_IMM32_PREFIX ++ "\x05\x00\x00\x00" ++
         x86.XOR_EDX_EDX ++ STORE_HEAP_OBJECT_POINTER;
     const middle = x86.LEA_RCX_RIP_PREFIX ++ "\xe6\xef\xff\xff" ++ x86.XOR_ESI_ESI ++

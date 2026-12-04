@@ -56,7 +56,16 @@ pub fn build(bytes: []u8, offset: usize, strings: []const u8) void {
 
 /// Builds an ELF image with direct references and a stack-constructed string.
 pub fn buildWithReferences(bytes: []u8) !void {
+    try buildReferenceImage(bytes, 0x2000);
+}
+
+/// Builds the shared ELF fixture with the selected string section address.
+pub fn buildReferenceImage(bytes: []u8, string_address: u64) !void {
     build(bytes, 512, "Hello\x00");
+    const strings_offset = @sizeOf(Header) + 2 * @sizeOf(SectionHeader);
+    var strings = try executable_layout.read(SectionHeader, bytes, strings_offset);
+    strings.addr = string_address;
+    executable_layout.writeFixture(SectionHeader, bytes, strings_offset, strings);
     var header = try executable_layout.read(Header, bytes, 0);
     header.shnum += 1;
     executable_layout.writeFixture(Header, bytes, 0, header);
@@ -88,13 +97,19 @@ pub fn buildWithReferences(bytes: []u8) !void {
     text.size = code.len;
     executable_layout.writeFixture(SectionHeader, bytes, @sizeOf(Header) + 3 * @sizeOf(SectionHeader), text);
     @memcpy(bytes[544..][0..code.len], code);
+    const targets = [_]u64{ 0, 3, 5 };
+    for (targets, 0..) |target, index| {
+        const next = (index + 1) * 7;
+        const delta = @as(i64, @intCast(string_address + target)) - @as(i64, @intCast(text.addr + next));
+        std.mem.writeInt(i32, bytes[544 + next - 4 ..][0..4], @intCast(delta), .little);
+    }
 }
 
 const C_STRING_CALLER = "\x48\x8d\x35\xf9\xef\xff\xff\xe8\x08\x00\x00\x00\xc3";
 
 /// Builds a caller that passes Hello to the supplied C-string consumer.
 pub fn buildCStringCandidate(bytes: []u8, body: []const u8, interior: bool, tail_jump: bool) !void {
-    try buildWithReferences(bytes);
+    try buildReferenceImage(bytes, 0);
 
     // Replace the reference fixture's code with a direct call or jump and an optional suffix reference.
     @memset(bytes[544..], x86_constants.NOP_OPCODE);
@@ -113,7 +128,7 @@ pub fn buildCStringCandidate(bytes: []u8, body: []const u8, interior: bool, tail
 
 /// Builds a stack-based _M_mutate call with the matching size and terminator stores.
 pub fn buildStackMutation(bytes: []u8, consumer: []const u8) !void {
-    try buildWithReferences(bytes);
+    try buildReferenceImage(bytes, 0);
 
     // Load the stack object, pass the literal and call the supplied consumer.
     const caller = "\x48\x8d\xbc\x24\x00\x01\x00\x00\x41\xb8\x05\x00\x00\x00" ++
