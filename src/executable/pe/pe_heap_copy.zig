@@ -364,11 +364,13 @@ pub fn writeInline(bytes: []u8, candidate: Candidate, target: u64, length: u32) 
     const render = candidate.inline_render.?;
     const slot = candidate.render_slot.?;
     const capacity = @max(length | 15, candidate.original_capacity);
+    const copy_address = render.address + 2 * WRITE_LENGTH_SIZE;
+    const displacement = encoder.ripLeaDisplacement(copy_address, target) orelse return error.InvalidStringReference;
     const code = bytes[render.file_offset..][0..render.span];
     @memset(code, x86.NOP_OPCODE);
     writeRenderField(code, slot, length);
     writeRenderField(code[WRITE_LENGTH_SIZE..], slot + 8, capacity);
-    _ = try writeCopy(code[2 * WRITE_LENGTH_SIZE ..], render.address + 2 * WRITE_LENGTH_SIZE, target, length);
+    _ = writeCopy(code[2 * WRITE_LENGTH_SIZE ..], displacement, length);
     std.mem.writeInt(u32, bytes[candidate.allocation..][0..4], capacity + 1, .little);
 }
 
@@ -390,8 +392,9 @@ pub fn write(
 ) !void {
     if (candidate.render_slot != null and length > candidate.original_capacity) return error.InvalidStringReference;
     const capacity = @max(length | 15, candidate.original_capacity);
+    const displacement = encoder.ripLeaDisplacement(stub.address, target) orelse return error.InvalidStringReference;
     const code = bytes[stub.offset..][0..stub.size];
-    var jump = try writeCopy(code, stub.address, target, length);
+    var jump = writeCopy(code, displacement, length);
     if (candidate.render_slot) |slot| {
         writeRenderField(code[jump..], slot, length);
         jump += WRITE_LENGTH_SIZE;
@@ -409,11 +412,9 @@ pub fn write(
 }
 
 /// Emits the same stack-neutral copy for in-place and out-of-line render patches.
-fn writeCopy(code: []u8, address: u64, target: u64, length: u32) !usize {
+fn writeCopy(code: []u8, displacement: i32, length: u32) usize {
     const lea = code[0..encoding.RIP_LEA_SIZE];
     @memcpy(lea[0..x86.LEA_R10_RIP_PREFIX.len], x86.LEA_R10_RIP_PREFIX);
-    const displacement = encoder.ripLeaDisplacement(address, target) orelse
-        return error.InvalidStringReference;
     std.mem.writeInt(i32, lea[x86.LEA_R10_RIP_PREFIX.len..][0..4], displacement, .little);
     const count = lea.len;
     @memcpy(code[count..][0..x86.MOV_ECX_IMM32_PREFIX.len], x86.MOV_ECX_IMM32_PREFIX);
@@ -513,6 +514,8 @@ test "pe_heap_copy: inline rendering grows only with verified cleanup" {
     try std.testing.expectError(error.InvalidStringReference, writeInline(&bytes, candidate, 0x2000, 45));
     try std.testing.expectEqual(original, bytes);
     candidate.inline_render.?.can_grow = true;
+    try std.testing.expectError(error.InvalidStringReference, writeInline(&bytes, candidate, 0x100000000, 45));
+    try std.testing.expectEqual(original, bytes);
     try writeInline(&bytes, candidate, 0x2000, 45);
     try std.testing.expectEqual(@as(u32, 48), std.mem.readInt(u32, bytes[1..5], .little));
     const size = try decoder.decode(bytes[32..], 0x1020);
