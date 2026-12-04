@@ -9,11 +9,10 @@ const decoder = @import("../x86/x86_decoder.zig");
 const Gpr = decoder.Gpr;
 const executable_layout = @import("../common/executable_layout.zig");
 
-const BUFFER_LOAD = "\x48\x8b\xb5\xe8\xfc\xff\xff";
-const BUFFER_ORIGIN =
-    "\x48\x8b\x85\xf8\xfc\xff\xff" ++ // mov rax, QWORD PTR [rbp-0x308]
-    "\x48\x05\xb8\x04\x00\x00" ++ // add rax, 0x4b8
-    "\x48\x89\x85\xe8\xfc\xff\xff"; // mov QWORD PTR [rbp-0x318], rax
+const BUFFER_LOAD_PREFIX = x86.MOV_RSI_RBP_DISP32_PREFIX;
+const BUFFER_LOAD_SIZE = BUFFER_LOAD_PREFIX.len + @sizeOf(i32);
+const BUFFER_ADD_PREFIX = x86.ADD_RAX_IMM32_PREFIX;
+
 const DRAW_ARGUMENTS =
     "\x31\xc9" ++ // xor ecx, ecx
     "\xba\x01\x00\x00\x00" ++ // mov edx, 0x1
@@ -189,7 +188,8 @@ fn parseCandidate(
     data_address: u64,
     shape: Shape,
 ) error{Mismatch}!Candidate {
-    var parser: Parse = .{ .code = code, .address = address, .cursor = BUFFER_LOAD.len };
+    if (code.len < BUFFER_LOAD_SIZE or !std.mem.startsWith(u8, code, BUFFER_LOAD_PREFIX)) return error.Mismatch;
+    var parser: Parse = .{ .code = code, .address = address, .cursor = BUFFER_LOAD_SIZE };
     for (shape.prefix) |op| try parser.step(op, data, data_address, false);
     const start = parser.cursor;
     for (shape.body) |op| try parser.step(op, data, data_address, true);
@@ -211,6 +211,24 @@ fn parseCandidate(
     };
 }
 
+/// Matches a saved buffer pointer derived from a frame object plus a displacement.
+fn hasBufferOrigin(code: []const u8, slot: i32) bool {
+    const load = x86.MOV_RAX_RBP_DISP32_PREFIX;
+    const store = x86.MOV_RBP_DISP32_RAX_PREFIX;
+    const add_offset = load.len + @sizeOf(i32);
+    const store_offset = add_offset + BUFFER_ADD_PREFIX.len + @sizeOf(i32);
+    const end = store_offset + store.len + @sizeOf(i32);
+    var cursor: usize = 0;
+    while (std.mem.indexOfPos(u8, code, cursor, load)) |offset| {
+        cursor = offset + load.len;
+        const body = code[offset..];
+        if (body.len >= end and std.mem.startsWith(u8, body[add_offset..], BUFFER_ADD_PREFIX) and
+            std.mem.startsWith(u8, body[store_offset..], store) and
+            std.mem.readInt(i32, body[store_offset + store.len ..][0..4], .little) == slot) return true;
+    }
+    return false;
+}
+
 /// Finds menu labels sharing the verified buffer and blocks direct entries into the edits.
 pub fn find(
     allocator: std.mem.Allocator,
@@ -224,8 +242,8 @@ pub fn find(
     var candidates: std.ArrayList(Candidate) = .empty;
     defer candidates.deinit(allocator);
     var cursor: usize = 0;
-    while (std.mem.indexOfPos(u8, code, cursor, BUFFER_LOAD)) |offset| {
-        cursor = offset + BUFFER_LOAD.len;
+    while (std.mem.indexOfPos(u8, code, cursor, BUFFER_LOAD_PREFIX)) |offset| {
+        cursor = offset + BUFFER_LOAD_PREFIX.len;
         const address = text.address + offset;
         for (shapes) |shape| {
             var candidate = parseCandidate(
@@ -252,7 +270,11 @@ pub fn find(
             if (anchor.original_len != MAX_TEXT or anchor.constructor != candidate.constructor or
                 delta > FAMILY_RADIUS) continue;
             const start: usize = @intCast(@min(anchor.block, candidate.block) - text.address);
-            if (std.mem.indexOf(u8, code[start -| ORIGIN_LOOKBACK..start], BUFFER_ORIGIN) == null) continue;
+            const left: usize = @intCast(candidate.block - text.address);
+            const right: usize = @intCast(anchor.block - text.address);
+            const slot = std.mem.readInt(i32, code[left + BUFFER_LOAD_PREFIX.len ..][0..4], .little);
+            if (std.mem.readInt(i32, code[right + BUFFER_LOAD_PREFIX.len ..][0..4], .little) != slot or
+                !hasBufferOrigin(code[start -| ORIGIN_LOOKBACK..start], slot)) continue;
             try verified.append(allocator, candidate);
             break;
         }
@@ -363,7 +385,7 @@ fn writeLoad(code: []u8, opcode: []const u8, source: u64, target: u64) !void {
 }
 
 test "elf_inline_copy: centers the translated label and fits only complete inline copies" {
-    const original = BUFFER_LOAD ++ "\x8b\x85\xf0\xfc\xff\xff\x4c\x8b\xb5\x00\xfd\xff\xff" ++
+    const original = BUFFER_LOAD_PREFIX ++ "\xe8\xfc\xff\xff" ++ "\x8b\x85\xf0\xfc\xff\xff\x4c\x8b\xb5\x00\xfd\xff\xff" ++
         x86.MOV_DWORD_AT_RSI_IMM32_PREFIX ++ "Quit" ++ "\x83\xe8\x01\xc6\x46\x04\x00";
     var candidate = try parseCandidate(
         original,
@@ -385,7 +407,7 @@ test "elf_inline_copy: centers the translated label and fits only complete inlin
 }
 
 test "elf_inline_copy: a copy stub returns past the original instructions" {
-    const original = BUFFER_LOAD ++ "\x8b\x85\xf0\xfc\xff\xff\x4c\x8b\xb5\x00\xfd\xff\xff" ++
+    const original = BUFFER_LOAD_PREFIX ++ "\xe8\xfc\xff\xff" ++ "\x8b\x85\xf0\xfc\xff\xff\x4c\x8b\xb5\x00\xfd\xff\xff" ++
         x86.MOV_DWORD_AT_RSI_IMM32_PREFIX ++ "Quit" ++ "\x83\xe8\x01\xc6\x46\x04\x00";
     var candidate = try parseCandidate(
         original,
@@ -415,4 +437,13 @@ test "elf_inline_copy: a copy stub returns past the original instructions" {
     try std.testing.expectEqual(@as(u8, 8), output[64 + return_offset - 1]);
     const return_jump = try decoder.decode(output[64 + return_offset ..], 0x3000 + return_offset);
     try std.testing.expectEqual(@as(?u64, candidate.address + candidate.span), return_jump.branch_target);
+}
+
+test "elf_inline_copy: matches a relocated saved buffer slot" {
+    const code =
+        x86.MOV_RAX_RBP_DISP32_PREFIX ++ "\xc0\xfd\xff\xff" ++ // mov rax, [rbp-0x240]
+        BUFFER_ADD_PREFIX ++ "\x50\x01\x00\x00" ++ // add rax, 0x150
+        x86.MOV_RBP_DISP32_RAX_PREFIX ++ "\xe0\xfd\xff\xff"; // mov [rbp-0x220], rax
+    try std.testing.expect(hasBufferOrigin(code, -0x220));
+    try std.testing.expect(!hasBufferOrigin(code, -0x318));
 }

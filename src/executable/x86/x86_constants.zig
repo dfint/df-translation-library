@@ -169,3 +169,7 @@ pub const CMP_RDI_RBP_DISP32_PREFIX = "\x48\x3b\xbd";
 pub const MOV_RBP_DISP32_RAX_PREFIX = "\x48\x89\x85";
 pub const MOV_R11_RAX = "\x49\x89\xc3";
 pub const MOV_RAX_R11 = "\x4c\x89\xd8";
+
+pub const MOV_RSI_RBP_DISP32_PREFIX = "\x48\x8b\xb5";
+
+pub const ADD_RAX_IMM32_PREFIX = "\x48\x05";
