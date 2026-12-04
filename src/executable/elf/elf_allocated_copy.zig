@@ -33,6 +33,12 @@ const RSI_SLOT = 7;
 const RSP_SIB = 0x24;
 const STORE_RAX_TO_STACK_OPCODE = 0x89;
 const STORE_IMM32_TO_STACK_OPCODE = 0xc7;
+const LOAD_FROM_STACK_OPCODE = 0x8b;
+const RAX_MODRM_REGISTER = 0;
+const RDI_MODRM_REGISTER = 7;
+const COMPARE_RDI_WITH_RBX = "\x48\x39\xdf";
+const LEA_RSI_RAX_PLUS_ONE = "\x48\x8d\x70\x01";
+const SHORT_JE_OPCODE = 0x74;
 const RAX_BIT = 1 << (RAX_SLOT - 1);
 const RSP_BIT = 1 << 4;
 const consumers = [_][]const u8{
@@ -53,6 +59,7 @@ pub const Candidate = struct {
     length_file_offset: usize,
     original: []const u8,
     capacity_store: ?CapacityStore = null,
+    growable: bool = false,
     rep_copy: bool = false,
     menu: ?MenuShape = null,
     sso_allocator: ?u64 = null,
@@ -79,6 +86,7 @@ const Assembly = struct {
     length_offset: usize,
     consumer: u64,
     capacity_store: CapacityStore,
+    object_displacement: i64,
 };
 
 /// Finds the first vector load after bounded tail stores or register setup.
@@ -109,7 +117,7 @@ fn matchBody(code: []const u8, address: u64, original_length: u32, load_offset: 
     var original_vector_live = true;
     while (cursor < code.len) {
         const tail = code[cursor..];
-        if (stackStore(tail, STORE_RAX_TO_STACK_OPCODE) != null) {
+        if (stackOperand(tail, STORE_RAX_TO_STACK_OPCODE, RAX_MODRM_REGISTER) != null) {
             if (stores_head) return matchObject(tail, address + cursor, cursor, original_length);
             return null;
         }
@@ -148,10 +156,11 @@ fn safeInstruction(instruction: decoder.Instruction, code: []const u8, original_
 
 const StackStore = struct { displacement: i64, size: usize };
 
-/// Decodes the memory operand of a 64-bit store to a constant RSP offset.
-fn stackStore(code: []const u8, opcode: u8) ?StackStore {
+/// Decodes a 64-bit stack operand with no index and the expected ModRM register.
+fn stackOperand(code: []const u8, opcode: u8, register: u8) ?StackStore {
     if (code.len < 4 or code[0] != 0x48 or code[1] != opcode or code[3] != RSP_SIB) return null;
-    const displacement_size: usize = switch (code[2]) {
+    if ((code[2] >> 3) & 7 != register) return null;
+    const displacement_size: usize = switch (code[2] & 0xc7) {
         0x04 => 0,
         0x44 => 1,
         0x84 => 4,
@@ -169,14 +178,14 @@ fn stackStore(code: []const u8, opcode: u8) ?StackStore {
 
 /// Checks the stored pointer, capacity, length, and following direct call.
 fn matchObject(code: []const u8, address: u64, start: usize, original_length: u32) ?Assembly {
-    const pointer = stackStore(code, STORE_RAX_TO_STACK_OPCODE) orelse return null;
+    const pointer = stackOperand(code, STORE_RAX_TO_STACK_OPCODE, RAX_MODRM_REGISTER) orelse return null;
     if (pointer.displacement < 0) return null;
-    const capacity = stackStore(code[pointer.size..], STORE_IMM32_TO_STACK_OPCODE) orelse return null;
+    const capacity = stackOperand(code[pointer.size..], STORE_IMM32_TO_STACK_OPCODE, 0) orelse return null;
     const capacity_operand = pointer.size + capacity.size;
     const length_start = capacity_operand + FIELD_SIZE;
     if (capacity.displacement != pointer.displacement + 16 or code.len < length_start or
         std.mem.readInt(u32, code[capacity_operand..][0..FIELD_SIZE], .little) != original_length) return null;
-    const length = stackStore(code[length_start..], STORE_IMM32_TO_STACK_OPCODE) orelse return null;
+    const length = stackOperand(code[length_start..], STORE_IMM32_TO_STACK_OPCODE, 0) orelse return null;
     const length_operand = length_start + length.size;
     const call = length_operand + FIELD_SIZE;
     if (length.displacement != pointer.displacement + 8 or code.len < call + CALL_SIZE or
@@ -185,10 +194,32 @@ fn matchObject(code: []const u8, address: u64, start: usize, original_length: u3
     const consumer = decoder.decode(code[call..], address + call) catch return null;
     return .{
         .end = start,
+        .object_displacement = pointer.displacement,
         .length_offset = start + length_operand,
         .consumer = consumer.branch_target orelse return null,
         .capacity_store = .{ .offset = start + pointer.size, .size = capacity.size + FIELD_SIZE },
     };
+}
+
+/// Confirms that the sized delete reads the same pointer and computes its size from capacity.
+fn sizedDeleteTarget(code: []const u8, address: u64, object_displacement: i64) ?u64 {
+    const pointer = stackOperand(code, LOAD_FROM_STACK_OPCODE, RDI_MODRM_REGISTER) orelse return null;
+    if (pointer.displacement != object_displacement) return null;
+    const compare = code[pointer.size..];
+    if (!std.mem.startsWith(u8, compare, COMPARE_RDI_WITH_RBX)) return null;
+    const skip = pointer.size + COMPARE_RDI_WITH_RBX.len;
+    if (code.len < skip + 2 or code[skip] != SHORT_JE_OPCODE) return null;
+    const capacity_start = skip + 2;
+    const capacity = stackOperand(code[capacity_start..], LOAD_FROM_STACK_OPCODE, RAX_MODRM_REGISTER) orelse
+        return null;
+    if (capacity.displacement != object_displacement + 16) return null;
+    const size_setup = capacity_start + capacity.size;
+    if (!std.mem.startsWith(u8, code[size_setup..], LEA_RSI_RAX_PLUS_ONE)) return null;
+    const call = size_setup + LEA_RSI_RAX_PLUS_ONE.len;
+    if (code.len < call + CALL_SIZE or code[call] != DIRECT_CALL_OPCODE or
+        code[skip + 1] != call + CALL_SIZE - capacity_start) return null;
+    const instruction = decoder.decode(code[call..], address + call) catch return null;
+    return instruction.branch_target;
 }
 
 /// Rejects escapes of the allocation and requires register setup for the object argument.
@@ -548,6 +579,7 @@ pub fn find(
     dictionary: *const Dictionary,
 ) ![]Candidate {
     const new_slot = (try elf.findImportSlot(executable, "_Znwm")) orelse return allocator.alloc(Candidate, 0);
+    const delete_import = try elf.findImportSlot(executable, "_ZdlPvm");
     const code_section = (try elf.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
     var slots: [consumers.len]?u64 = undefined;
     for (consumers, &slots) |name, *slot| slot.* = try elf.findImportSlot(executable, name);
@@ -597,7 +629,16 @@ pub fn find(
         const load_offset = findHeadLoad(body, address, original_length, allocation_end) orelse continue;
         const shape = matchBody(body, address, original_length, load_offset) orelse continue;
         if (!try isConsumer(executable, shape.consumer, &slots)) continue;
-        if (direct and !setsObjectArgument(body[allocation_end..shape.end], address + allocation_end)) continue;
+        const sets_object = setsObjectArgument(body[allocation_end..shape.end], address + allocation_end);
+        if (direct and !sets_object) continue;
+        const cleanup = shape.length_offset + FIELD_SIZE + CALL_SIZE;
+        const growable = if (sets_object and delete_import != null)
+            if (sizedDeleteTarget(body[cleanup..], address + cleanup, shape.object_displacement)) |target|
+                try elf.isImportThunk(executable, target, delete_import.?)
+            else
+                false
+        else
+            false;
         recovered.clearRetainingCapacity();
         try assembled.scanCode(
             allocator,
@@ -619,12 +660,13 @@ pub fn find(
                 .length_file_offset = code_section.offset + start + shape.length_offset,
                 .original = match.text,
                 .capacity_store = shape.capacity_store,
+                .growable = growable,
             });
         }
     }
 
     if (slots[0]) |paragraph_slot| {
-        if (try elf.findImportSlot(executable, "_ZdlPvm")) |delete_slot| {
+        if (delete_import) |delete_slot| {
             if (try findAllocationThunk(executable, new_slot)) |allocator_thunk| {
                 cursor = 0;
                 while (std.mem.indexOfPos(u8, code, cursor, SSO_COPY_COUNT)) |start| {
@@ -796,11 +838,20 @@ pub fn writeStub(
     const offset = candidate.length_file_offset + FIELD_SIZE - candidate.span + store.offset;
     const address = candidate.address + store.offset;
     const capacity = executable[offset..][0..capacity_size];
-    const instruction = stackStore(capacity, STORE_IMM32_TO_STACK_OPCODE) orelse return error.InvalidStringReference;
+    const instruction = stackOperand(capacity, STORE_IMM32_TO_STACK_OPCODE, 0) orelse
+        return error.InvalidStringReference;
     if (instruction.size + FIELD_SIZE != capacity_size) return error.InvalidStringReference;
 
     const code = executable[stub.offset..][0..stub.size];
     @memcpy(code[0..capacity_size], capacity);
+    if (length > candidate.original.len) {
+        if (!candidate.growable or length >= std.math.maxInt(i32)) return error.InvalidStringReference;
+        const allocation_offset = candidate.length_file_offset + FIELD_SIZE - candidate.span;
+        if (executable[allocation_offset] != ALLOCATION_SIZE_LOAD_OPCODE) return error.InvalidStringReference;
+        const size_operand = executable[allocation_offset + 1 ..][0..FIELD_SIZE];
+        std.mem.writeInt(u32, size_operand, length + 1, .little);
+        std.mem.writeInt(u32, code[capacity_size - FIELD_SIZE ..][0..FIELD_SIZE], length, .little);
+    }
     // The following known consumer takes no vector arguments, so XMM0 is dead here.
     try writePayloadCopy(
         code[capacity_size..],
@@ -1056,7 +1107,7 @@ test "elf_allocated_copy: a longer paragraph copy installs heap fields and resum
     try std.testing.expectEqual(@as(?u64, candidate.address + SSO_DRAW), jump.branch_target);
 }
 
-test "elf_allocated_copy: direct allocations replay a displaced capacity store" {
+test "elf_allocated_copy: grows a direct allocation and replays a displaced capacity store" {
     const body = "\xbf\x17\x00\x00\x00\xe8\x00\x00\x00\x00" ++
         "\x4c\x89\xe6" ++ MOVDQA_XMM0_RIP_PREFIX ++ "\x00\x00\x00\x00" ++
         "\xc7\x40\x10ts..\xc6\x40\x16\x00" ++ RESULT_STORE ++
@@ -1081,8 +1132,9 @@ test "elf_allocated_copy: direct allocations replay a displaced capacity store" 
         .length_file_offset = shape.length_offset,
         .original = "  Offloading units... ",
         .capacity_store = shape.capacity_store,
+        .growable = true,
     };
-    const translated_length = 21;
+    const translated_length = 26;
     const code_size = stubSize(candidate, translated_length);
     var bytes: [body.len + 64]u8 = undefined;
     @memcpy(bytes[0..body.len], body);
@@ -1095,7 +1147,17 @@ test "elf_allocated_copy: direct allocations replay a displaced capacity store" 
         stub,
     );
     const store = shape.capacity_store;
-    try std.testing.expectEqualSlices(u8, body[store.offset..][0..store.size], bytes[stub.offset..][0..store.size]);
+    const capacity_operand = store.size - FIELD_SIZE;
+    try std.testing.expectEqualSlices(
+        u8,
+        body[store.offset..][0..capacity_operand],
+        bytes[stub.offset..][0..capacity_operand],
+    );
+    try std.testing.expectEqual(@as(u32, translated_length + 1), std.mem.readInt(u32, bytes[1..5], .little));
+    try std.testing.expectEqual(
+        @as(u32, translated_length),
+        std.mem.readInt(u32, bytes[stub.offset + capacity_operand ..][0..FIELD_SIZE], .little),
+    );
     const exit = code_size - JUMP_SIZE;
     const jump = try decoder.decode(bytes[stub.offset + exit ..], stub.address + exit);
     try std.testing.expectEqual(@as(?u64, address + store.offset + store.size), jump.branch_target);
@@ -1103,4 +1165,14 @@ test "elf_allocated_copy: direct allocations replay a displaced capacity store" 
         @as(u32, translated_length),
         std.mem.readInt(u32, bytes[shape.length_offset..][0..FIELD_SIZE], .little),
     );
+}
+
+test "elf_allocated_copy: sized delete must use the capacity of the same object" {
+    const code = "\x48\x8b\x7c\x24\x50" ++ COMPARE_RDI_WITH_RBX ++
+        "\x74\x0e\x48\x8b\x44\x24\x60" ++ LEA_RSI_RAX_PLUS_ONE ++
+        "\xe8\x00\x00\x00\x00";
+    try std.testing.expectEqual(@as(?u64, 0x1000 + code.len), sizedDeleteTarget(code, 0x1000, 0x50));
+    var wrong_capacity = code.*;
+    wrong_capacity[14] = 0x58;
+    try std.testing.expect(sizedDeleteTarget(&wrong_capacity, 0x1000, 0x50) == null);
 }

@@ -598,10 +598,10 @@ pub const Plan = struct {
         return true;
     }
 
-    /// Records an ELF translation whose text and NUL fit in the original allocation.
+    /// Records an ELF translation with a bounded copy or a verified allocation resize.
     pub fn recordAllocatedCopy(self: *Plan, candidate: allocated_copy.Candidate, translation: []const u8) !bool {
         if (candidate.blocked or translation.len == 0 or (if (candidate.rep_copy or
-            candidate.sso_allocator != null) translation.len >= std.math.maxInt(
+            candidate.sso_allocator != null or candidate.growable) translation.len >= std.math.maxInt(
             i32,
         ) else translation.len > candidate.original.len) or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
