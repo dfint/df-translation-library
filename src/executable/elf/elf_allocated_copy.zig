@@ -36,7 +36,9 @@ const RSP_SIB = 0x24;
 const STORE_RAX_TO_STACK_OPCODE = 0x89;
 const STORE_IMM32_TO_STACK_OPCODE = 0xc7;
 const LOAD_FROM_STACK_OPCODE = 0x8b;
-const COMPARE_RDI_WITH_RBX = "\x48\x39\xdf";
+const COMPARE_RDI_SIZE = 3;
+const COMPARE_REGISTER_TO_RM_OPCODE = 0x39;
+const NOP_OPCODE = 0x90;
 const LEA_RSI_RAX_PLUS_ONE = "\x48\x8d\x70\x01";
 const SHORT_JE_OPCODE = 0x74;
 const LEA_OPCODE = 0x8d;
@@ -257,11 +259,25 @@ fn matchObject(code: []const u8, address: u64, start: usize, original_length: u3
 
 /// Confirms that the sized delete reads the same pointer and computes its size from capacity.
 fn sizedDeleteTarget(code: []const u8, address: u64, object_displacement: i64) ?u64 {
+    return sizedDeleteTargetWithInlineBuffer(code, address, object_displacement, Gpr.rbx.mask(), false);
+}
+
+/// Verifies a sized delete with a proved inline-buffer register and optional join padding.
+fn sizedDeleteTargetWithInlineBuffer(
+    code: []const u8,
+    address: u64,
+    object_displacement: i64,
+    inline_buffers: u16,
+    allow_padding: bool,
+) ?u64 {
     const pointer = stackOperand(code, LOAD_FROM_STACK_OPCODE, Gpr.rdi.encoding()) orelse return null;
     if (pointer.displacement != object_displacement) return null;
     const compare = code[pointer.size..];
-    if (!std.mem.startsWith(u8, compare, COMPARE_RDI_WITH_RBX)) return null;
-    const skip = pointer.size + COMPARE_RDI_WITH_RBX.len;
+    if (compare.len < COMPARE_RDI_SIZE or (compare[0] != 0x48 and compare[0] != 0x4c) or
+        compare[1] != COMPARE_REGISTER_TO_RM_OPCODE or compare[2] & 0xc7 != 0xc7) return null;
+    const inline_slot = ((compare[2] >> 3) & 7) + @as(u8, if (compare[0] == 0x4c) 8 else 0) + 1;
+    if (inline_buffers & decoder.registerBit(inline_slot) == 0) return null;
+    const skip = pointer.size + COMPARE_RDI_SIZE;
     if (code.len < skip + 2 or code[skip] != SHORT_JE_OPCODE) return null;
     const capacity_start = skip + 2;
     const capacity = stackOperand(code[capacity_start..], LOAD_FROM_STACK_OPCODE, Gpr.rax.encoding()) orelse
@@ -270,8 +286,11 @@ fn sizedDeleteTarget(code: []const u8, address: u64, object_displacement: i64) ?
     const size_setup = capacity_start + capacity.size;
     if (!std.mem.startsWith(u8, code[size_setup..], LEA_RSI_RAX_PLUS_ONE)) return null;
     const call = size_setup + LEA_RSI_RAX_PLUS_ONE.len;
-    if (code.len < call + CALL_SIZE or code[call] != DIRECT_CALL_OPCODE or
-        code[skip + 1] != call + CALL_SIZE - capacity_start) return null;
+    const after_call = call + CALL_SIZE;
+    if (code.len < after_call or code[call] != DIRECT_CALL_OPCODE) return null;
+    const skip_target = capacity_start + @as(usize, code[skip + 1]);
+    if (skip_target != after_call and !(allow_padding and skip_target == after_call + 1 and
+        after_call < code.len and code[after_call] == NOP_OPCODE)) return null;
     const instruction = decoder.decode(code[call..], address + call) catch return null;
     return instruction.branch_target;
 }
@@ -721,6 +740,36 @@ fn notificationObjectArgument(
     return matches;
 }
 
+/// Finds the sized-delete import reached after notification rendering.
+fn notificationDeleteTarget(
+    executable: []const u8,
+    body: []const u8,
+    address: u64,
+    assembly: Assembly,
+    allocation: NotificationAllocation,
+) !?u64 {
+    var live_inline_buffers: u16 = 0;
+    for (SYSV_CALLEE_SAVED_GPRS) |register| {
+        if (allocation.stack_addresses[register.encoding()] == assembly.object_displacement + 16)
+            live_inline_buffers |= register.mask();
+    }
+    if (live_inline_buffers == 0) return null;
+    const consumer_call = assembly.length_offset + FIELD_SIZE;
+    var cursor = allocation.call + CALL_SIZE;
+    while (cursor < consumer_call) {
+        const instruction = decoder.decode(body[cursor..consumer_call], address + cursor) catch return null;
+        live_inline_buffers &= ~instruction.effects.registers_written;
+        cursor += instruction.length;
+    }
+    if (live_inline_buffers == 0) return null;
+    cursor = consumer_call + CALL_SIZE;
+    const cleanup = body[cursor..];
+    const step = decoder.decode(cleanup, address + cursor) catch return null;
+    const target = if (step.flow == .jump) step.branch_target orelse return null else address + cursor;
+    const code = if (step.flow == .jump) (try elf.codeAt(executable, target)) orelse return null else cleanup;
+    return sizedDeleteTargetWithInlineBuffer(code, target, assembly.object_displacement, live_inline_buffers, true);
+}
+
 /// Finds a guarded allocation with a stack string in RBP and its inline buffer in RBX.
 fn deferredAllocation(body: []const u8, address: u64) ?DeferredAllocation {
     var cursor: usize = CALL_SIZE;
@@ -944,11 +993,16 @@ pub fn find(
             }
         }
         const cleanup = shape.length_offset + FIELD_SIZE + CALL_SIZE;
-        const growable = if (!notification_call and sets_object and delete_import != null)
-            if (sizedDeleteTarget(body[cleanup..], address + cleanup, shape.object_displacement)) |target|
-                try elf.isImportThunk(executable, target, delete_import.?)
-            else
-                false
+        const delete_target = if (delete_import == null)
+            null
+        else if (notification) |site|
+            try notificationDeleteTarget(executable, body, address, shape, site)
+        else if (sets_object)
+            sizedDeleteTarget(body[cleanup..], address + cleanup, shape.object_displacement)
+        else
+            null;
+        const growable = if (delete_target) |target|
+            try elf.isImportThunk(executable, target, delete_import.?)
         else
             false;
         if (deferred) |site| {
@@ -1607,13 +1661,23 @@ test "elf_allocated_copy: grows a direct allocation and replays a displaced capa
 }
 
 test "elf_allocated_copy: sized delete must use the capacity of the same object" {
-    const code = "\x48\x8b\x7c\x24\x50" ++ COMPARE_RDI_WITH_RBX ++
+    const code = "\x48\x8b\x7c\x24\x50" ++ "\x48\x39\xdf" ++
         "\x74\x0e\x48\x8b\x44\x24\x60" ++ LEA_RSI_RAX_PLUS_ONE ++
         "\xe8\x00\x00\x00\x00";
     try std.testing.expectEqual(@as(?u64, 0x1000 + code.len), sizedDeleteTarget(code, 0x1000, 0x50));
     var wrong_capacity = code.*;
     wrong_capacity[14] = 0x58;
     try std.testing.expect(sizedDeleteTarget(&wrong_capacity, 0x1000, 0x50) == null);
+}
+
+test "elf_allocated_copy: notification delete accepts a proved R12 inline buffer and padding" {
+    const code = "\x48\x8b\x7c\x24\x50\x4c\x39\xe7" ++
+        "\x74\x0f\x48\x8b\x44\x24\x60" ++ LEA_RSI_RAX_PLUS_ONE ++
+        "\xe8\x00\x00\x00\x00\x90";
+    const target: ?u64 = 0x1000 + code.len - 1;
+    try std.testing.expectEqual(target, sizedDeleteTargetWithInlineBuffer(code, 0x1000, 0x50, Gpr.r12.mask(), true));
+    try std.testing.expect(sizedDeleteTargetWithInlineBuffer(code, 0x1000, 0x50, Gpr.rbx.mask(), true) == null);
+    try std.testing.expect(sizedDeleteTargetWithInlineBuffer(code, 0x1000, 0x50, Gpr.r12.mask(), false) == null);
 }
 
 test "elf_allocated_copy: allocation call follows a displaced stack initialization" {
