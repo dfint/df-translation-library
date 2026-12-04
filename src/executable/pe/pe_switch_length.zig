@@ -199,6 +199,26 @@ pub fn recognizeBeforeLength(bytes: []const u8, ref: padding.Reference, length: 
     };
 }
 
+/// Splits a local pointer and length pair from other references to the same literal.
+pub fn recognizeAfterLength(bytes: []const u8, ref: padding.Reference, length: usize) !?Candidate {
+    const span = decoder.RIP_LEA_SIZE + pe.R8D_LOAD_SIZE;
+    if (ref.code_remaining <= span) return null;
+    const code = bytes[ref.file_offset..][0..ref.code_remaining];
+    if (!std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX) or
+        !std.mem.startsWith(u8, code[decoder.RIP_LEA_SIZE..], pe.R8D_LOAD_PREFIX) or
+        std.mem.readInt(u32, code[decoder.RIP_LEA_SIZE + pe.R8D_LOAD_PREFIX.len ..][0..4], .little) != length)
+        return null;
+    if (!try reachesStringConsumer(bytes, code, ref.source, span)) return null;
+    return .{
+        .ref = ref,
+        .init = 0,
+        .dispatch_end = 0,
+        .relay = 0,
+        .continuation = ref.source + span,
+        .shared_arm_size = span,
+    };
+}
+
 /// Recognizes branches that preserve their original length register while overriding the outgoing R8 length.
 pub fn recognizeTemporaryLength(bytes: []const u8, ref: padding.Reference, length: usize) !?Candidate {
     const setup = decoder.RIP_LEA_SIZE + TEMPORARY_LENGTH_LOAD_SIZE;
@@ -533,4 +553,24 @@ test "pe_switch_length: translates a shared-length arm while preserving the othe
     try std.testing.expectEqualSlices(u8, "Hello\x00", patched[512..518]);
     try std.testing.expectEqualSlices(u8, bytes[671..679], patched[671..679]);
     try std.testing.expectEqual(@as(u8, NEAR_JUMP_OPCODE), patched[644]);
+}
+
+test "pe_switch_length: a following length load stays in the same guarded block" {
+    const fixture = @import("pe_fixture.zig");
+    var bytes: [768]u8 = undefined;
+    try fixture.buildDirectStringCall(&bytes, pe.STRING_APPEND_PREFIX, false, false);
+    const ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = 0x100c,
+        .file_offset = 652,
+        .target = 0x2000,
+        .instruction_length = decoder.RIP_LEA_SIZE,
+        .code_remaining = 30,
+    };
+    const candidate = (try recognizeAfterLength(&bytes, ref, 5)).?;
+    try std.testing.expectEqual(@as(?u64, 0x1019), candidate.continuation);
+    try std.testing.expect(!candidate.blocksBranch(0x1200, ref.source));
+    try std.testing.expect(candidate.blocksBranch(0x1200, ref.source + decoder.RIP_LEA_SIZE));
+    try std.testing.expect(!candidate.blocksBranch(0x1200, candidate.continuation.?));
+    try std.testing.expect((try recognizeAfterLength(&bytes, ref, 6)) == null);
 }

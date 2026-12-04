@@ -504,7 +504,8 @@ fn planSwitchArms(
             const shared_candidate = try switch_length.recognizeSharedLength(executable, ref, length) orelse
                 try switch_length.recognizeFallthroughSharedLength(executable, ref, length) orelse
                 try switch_length.recognizeTemporaryLength(executable, ref, length) orelse
-                try switch_length.recognizeBeforeLength(executable, ref, length);
+                try switch_length.recognizeBeforeLength(executable, ref, length) orelse
+                try switch_length.recognizeAfterLength(executable, ref, length);
             if (shared_candidate) |candidate| {
                 const start = ref.source - candidate.prefix_size;
                 if (!index.touchesOtherOwner(start, candidate.shared_arm_size, address))
