@@ -153,6 +153,16 @@ def paragraph_stub_patched(original, installed, patched_layout, ref, literal):
     return payload.endswith(b"\0") and b"\0" not in payload[:-1]
 
 
+def reference_relocated(original, installed, patched_layout, ref, literal):
+    """Check whether this reference now uses the translation section."""
+    if ref["offset_in_string"] != 0 or ".dftr" not in patched_layout:
+        return False
+    size, address, _ = patched_layout[".dftr"]
+    target = lea_target(installed, ref)
+    return ((target is not None and address <= target < address + size)
+            or paragraph_stub_patched(original, installed, patched_layout, ref, literal))
+
+
 def classify(original, installed, patched_layout, literal, refs):
     """Determines whether the full literal was replaced and why it may remain."""
     offset = literal["file_offset"]
@@ -162,20 +172,9 @@ def classify(original, installed, patched_layout, literal, refs):
     if original[offset:end] != text + b"\0":
         raise ValueError(f"report does not match original ELF at offset {offset:#x}")
 
-    size, address, _ = patched_layout[".dftr"]
-    if any(
-        ref["offset_in_string"] == 0
-        and (target := lea_target(installed, ref)) is not None
-        and address <= target < address + size
-        for ref in refs
-    ):
-        return "relocated"
-
-    if any(
-        ref["offset_in_string"] == 0 and paragraph_stub_patched(original, installed, patched_layout, ref, literal)
-        for ref in refs
-    ):
-        return "relocated"
+    relocated = [ref for ref in refs if reference_relocated(original, installed, patched_layout, ref, literal)]
+    if relocated:
+        return "relocated" if len(relocated) == len(refs) else "partially_relocated"
 
     if installed[offset:end] != original[offset:end]:
         return "padding"
@@ -200,7 +199,9 @@ def summarize(original, installed, original_layout, patched_layout, names, repor
         refs = references[address]
         reason = classify(original, installed, patched_layout, literal, refs)
         reasons[reason] += 1
-        if reason != "other_reference_shapes":
+        if reason == "partially_relocated":
+            refs = [ref for ref in refs if not reference_relocated(original, installed, patched_layout, ref, literal)]
+        elif reason != "other_reference_shapes":
             continue
 
         literal_buckets = set()
