@@ -65,6 +65,10 @@ zig build run -- patch_executable --source "path/to/Dwarf Fortress.exe" \
 
 Pass `--output path/to/copy` to write a separate copy. The copy mode requires a new output path and leaves the source untouched.
 
+Pass `--untranslated skipped.csv` to write a two-column dictionary (original, translation) without a header.
+Each original with a skipped literal appears once, even if another copy was patched. Keys absent from the executable
+are omitted. Use a new report path. An empty file means no matched literals were skipped.
+
 In a developer build, pass `--timings` to report the time spent finding references, collecting traces, identifying shared code and planning edits, in milliseconds.
 
 In a developer build, pass `--coverage path/to/coverage.jsonl` to write a dictionary coverage report. The first record

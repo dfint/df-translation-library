@@ -9,6 +9,7 @@ pub fn patchExecutable(
     source_path: []const u8,
     dictionary_path: []const u8,
     output_path: ?[]const u8,
+    untranslated_path: ?[]const u8,
     show_timings: bool,
     coverage_path: ?[]const u8,
 ) !void {
@@ -38,18 +39,19 @@ pub fn patchExecutable(
     defer if (coverage) |*file| file.deinit(io);
     var buffer: [4096]u8 = undefined;
     var report = if (coverage) |*file| file.file.writer(io, &buffer) else null;
-    const result = if (report) |*writer|
-        try library.patch_executable.patchWithCoverage(
-            allocator,
-            executable,
-            csv,
-            if (show_timings) &timings else null,
-            &writer.interface,
-        )
-    else if (show_timings)
-        try library.patch_executable.patchWithRelocationTimed(allocator, executable, csv, &timings)
-    else
-        try library.patch_executable.patchWithRelocation(allocator, executable, csv);
+    var untranslated = if (untranslated_path) |path| try cwd.createFileAtomic(io, path, .{}) else null;
+    defer if (untranslated) |*file| file.deinit(io);
+    var csv_buffer: [4096]u8 = undefined;
+    var csv_report = if (untranslated) |*file| file.file.writer(io, &csv_buffer) else null;
+    const csv_writer: ?library.CsvRowWriter = if (csv_report) |*writer| .{ .output = &writer.interface } else null;
+    const result = try library.patch_executable.patchWithReports(
+        allocator,
+        executable,
+        csv,
+        if (show_timings) &timings else null,
+        if (report) |*writer| &writer.interface else null,
+        csv_writer,
+    );
     defer if (result.expanded_image) |image| allocator.free(image);
     const stats = result.stats;
     var output = try cwd.createFileAtomic(io, output_path orelse source_path, .{ .permissions = stat.permissions });
@@ -58,15 +60,23 @@ pub fn patchExecutable(
     try output.file.writeStreamingAll(io, patched);
     try output.file.setPermissions(io, stat.permissions);
     if (report) |*writer| try writer.interface.flush();
+    if (csv_report) |*writer| try writer.interface.flush();
     if (identity) |before| try backup.publish(before, patched, &output) else try output.link(io);
-    if (coverage) |*file| file.link(io) catch |err| {
-        var stderr = std.Io.File.stderr().writer(io, &.{});
-        try stderr.interface.print(
-            "Executable written to {s}, but coverage report {s} could not be published: {s}\n",
-            .{ output_path orelse source_path, coverage_path.?, @errorName(err) },
-        );
-        return err;
+    const reports = .{
+        .{ .file = &coverage, .path = coverage_path },
+        .{ .file = &untranslated, .path = untranslated_path },
     };
+    inline for (reports) |entry| {
+        if (entry.file.*) |*atomic| {
+            atomic.link(io) catch |err| {
+                var stderr = std.Io.File.stderr().writer(io, &.{});
+                try stderr.interface.print("Executable written to {s}, but report {s} could not be published: {s}\n", .{
+                    output_path orelse source_path, entry.path.?, @errorName(err),
+                });
+                return err;
+            };
+        }
+    }
 
     var stdout = std.Io.File.stdout().writer(io, &.{});
     try stdout.interface.print(
@@ -121,6 +131,7 @@ test "patch_executable: clean restores the original after the first patch fails"
         allocator,
         source,
         dictionary,
+        null,
         null,
         false,
         null,

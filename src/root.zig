@@ -1,5 +1,6 @@
 const std = @import("std");
 
+pub const CsvRowWriter = @import("CsvRowWriter.zig");
 pub const BackupManager = @import("BackupManager.zig");
 pub const analyzeExecutable = @import("analyze_executable.zig").analyzeExecutable;
 pub const patch_executable = @import("patch_executable.zig");
@@ -42,6 +43,7 @@ pub export fn translate_external_files(
 }
 
 test {
+    _ = CsvRowWriter;
     _ = patch_executable;
     const analysis = @import("analyze_executable.zig");
     _ = analysis;
