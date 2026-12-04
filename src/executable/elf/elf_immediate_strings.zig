@@ -1,4 +1,4 @@
-//! Recognizes the GCC stack-string construction observed in DF 53.17.
+//! Recognizes a GCC stack-string construction with an inline buffer.
 
 const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
@@ -25,13 +25,29 @@ const before_head = "\x00\x00" ++
     "\x48\x8d\x84\x24\xa0\x00\x00\x00\x48\x89\x44\x24\x08\x48\x89\x84\x24\x90\x00\x00\x00" ++
     x86_constants.MOV_RAX_IMM64_PREFIX;
 
-// movabs supplied the first eight bytes. The stores target rsp+a0, rsp+a8 and rsp+aa.
+// movabs supplies the first eight bytes. The stores target three parts of the inline buffer.
 const before_tail = "\x48\x89\x84\x24\xa0\x00\x00\x00" ++
     "\x48\x8d\x84\x24\xf0\x01\x00\x00\x48\x89\xc7\x66\x89\x8c\x24\xa8\x00\x00\x00" ++
     "\xc7\x84\x24\xe8\x01\x00\x00\x4c\x1d\x00\x00\xc6\x84\x24\xaa\x00\x00\x00";
 
-// The object records length 11 and writes a terminator at rsp+ab.
+// The object records length 11 and writes a terminator after the final byte.
 const suffix = "\x48\xc7\x84\x24\x98\x00\x00\x00\x0b\x00\x00\x00\xc6\x84\x24\xab\x00\x00\x00\x00";
+
+// Displacement operands in each pattern, in instruction order.
+const before_head_slots = [_]usize{ 6, 19, 29, 37, 50 };
+const before_tail_slots = [_]usize{ 4, 12, 23, 30, 41 };
+const suffix_slots = [_]usize{ 4, 15 };
+
+/// Checks the instruction bytes while extracting their signed stack displacements.
+fn matchSlots(code: []const u8, pattern: []const u8, positions: []const usize, slots: []i64) bool {
+    var start: usize = 0;
+    for (positions, slots) |position, *slot| {
+        if (!std.mem.eql(u8, code[start..position], pattern[start..position])) return false;
+        slot.* = std.mem.readInt(i32, code[position..][0..4], .little);
+        start = position + @sizeOf(i32);
+    }
+    return std.mem.eql(u8, code[start..], pattern[start..]);
+}
 
 /// Reconstructs a printable string when the full instruction sequence matches.
 pub fn matchAt(code: []const u8, address: u64, file_offset: usize) ?Match {
@@ -40,9 +56,17 @@ pub fn matchAt(code: []const u8, address: u64, file_offset: usize) ?Match {
     const tail = head + 8 + before_tail.len;
     const end = tail + 1 + suffix.len;
     if (code.len < end or !std.mem.startsWith(u8, code, x86_constants.MOV_ECX_IMM32_PREFIX)) return null;
-    if (!std.mem.eql(u8, code[middle + 2 .. head], before_head) or
-        !std.mem.eql(u8, code[head + 8 .. tail], before_tail) or
-        !std.mem.eql(u8, code[tail + 1 .. end], suffix)) return null;
+    var setup: [before_head_slots.len]i64 = undefined;
+    var stores: [before_tail_slots.len]i64 = undefined;
+    var final: [suffix_slots.len]i64 = undefined;
+    if (!matchSlots(code[middle + 2 .. head], before_head, &before_head_slots, &setup) or
+        !matchSlots(code[head + 8 .. tail], before_tail, &before_tail_slots, &stores) or
+        !matchSlots(code[tail + 1 .. end], suffix, &suffix_slots, &final)) return null;
+    const object = setup[0];
+    const buffer = setup[3];
+    if (setup[4] != object or buffer != object + 16 or stores[0] != buffer or
+        stores[2] != buffer + 8 or stores[4] != buffer + 10 or final[0] != object + 8 or final[1] != buffer + 11 or
+        setup[2] != setup[1] + 12 or stores[1] != setup[1] + 16 or stores[3] != setup[1] + 8) return null;
 
     const text = code[head..][0..8].* ++ code[middle..][0..2].* ++ code[tail..][0..1].*;
     for (text) |byte| {
