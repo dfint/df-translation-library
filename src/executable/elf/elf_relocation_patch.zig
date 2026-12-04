@@ -847,11 +847,12 @@ test "elf_relocation_patch: shortens the literal and finalizes its stack mutatio
 
 test "elf_relocation_patch: compact append and concat must call the strlen import" {
     const elf_fixture = @import("elf_fixture.zig");
-    inline for (.{
+    const patterns = .{
         .{ compact_append_prefix, compact_append_suffix, false },
         .{ concat_prefix, concat_after_strlen, false },
         .{ concat_rhs_prefix, compact_append_suffix, true },
-    }) |pattern| {
+    };
+    inline for (patterns) |pattern| {
         const body = pattern[0] ++ "\xe8\x00\x00\x00\x00" ++ pattern[1];
         var bytes: [768]u8 = undefined;
         try elf_fixture.buildCStringCandidate(&bytes, body, false, false);
