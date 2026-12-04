@@ -804,7 +804,7 @@ fn planShortening(
             }
         }
         const operand = if (is_elf)
-            try padding_patch.elfReplaceLengthOperand(executable, ref, old_length)
+            try padding_patch.elfReplaceLengthOperand(executable, ref, old_length, branches)
         else
             try padding_patch.peLengthOperand(executable, ref, old_length);
         if (operand) |edit| {

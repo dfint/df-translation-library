@@ -29,15 +29,16 @@ pub fn relocationLengths(
     owner: u64,
     old_length: usize,
     new_length: usize,
-    mutation_branches: ?[]const branch_index.DirectBranch,
+    branches: []const branch_index.DirectBranch,
+    allow_mutation: bool,
     imports: CStringImports,
 ) !?padding.RelocationLengths {
-    const length = try padding.elfReplaceLengthOperand(executable, ref, old_length);
+    const length = try padding.elfReplaceLengthOperand(executable, ref, old_length, branches);
     if (length) |operand| {
         if (index.touchesOtherOwner(operand.address, 4, owner)) return null;
         return .{ .argument = operand.file_offset };
     }
-    if (mutation_branches) |branches| {
+    if (allow_mutation) {
         if (try mutationLengths(executable, ref, index, owner, old_length, new_length, branches)) |lengths|
             return lengths;
     }
@@ -1218,7 +1219,8 @@ test "elf_relocation_patch: assignment, append and concat must call the strlen i
                 ref.target,
                 5,
                 2,
-                null,
+                &.{},
+                false,
                 .{ .strlen = strlen_slot },
             ) != null,
         );
@@ -1229,7 +1231,8 @@ test "elf_relocation_patch: assignment, append and concat must call the strlen i
             ref.target,
             5,
             2,
-            null,
+            &.{},
+            false,
             .{
                 .strlen = strlen_slot + 8,
             },
@@ -1315,7 +1318,8 @@ test "elf_relocation_patch: growth through stream insertion requires the matchin
             0,
             5,
             2,
-            null,
+            &.{},
+            false,
             .{ .ostream_insert = slot },
         ) != null,
     );
@@ -1326,7 +1330,8 @@ test "elf_relocation_patch: growth through stream insertion requires the matchin
         0,
         5,
         2,
-        null,
+        &.{},
+        false,
         .{ .ostream_insert = slot +
             8 },
     ) == null);

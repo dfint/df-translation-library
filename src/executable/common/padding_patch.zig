@@ -1,7 +1,7 @@
 //! In-place resizing for recognized x86-64 string consumers.
 
 const x86_constants = @import("../x86/x86_constants.zig");
-const BranchIndex = @import("branch_index.zig");
+const branch_index = @import("branch_index.zig");
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
 const registers = @import("../x86/x86_registers.zig");
@@ -53,7 +53,7 @@ pub fn collectReferencesAndBranches(
     executable: []const u8,
     section: executable_layout.Section,
     is_elf: bool,
-    branches: ?*std.ArrayList(BranchIndex.DirectBranch),
+    branches: ?*std.ArrayList(branch_index.DirectBranch),
 ) ![]Reference {
     var refs: std.ArrayList(Reference) = .empty;
     errdefer refs.deinit(allocator);
@@ -195,8 +195,7 @@ pub fn lengthOperand(
     const ref = matching[0];
     if (ref.instruction_length != 7) return null;
 
-    if (!is_elf) return peLengthOperand(bytes, ref, old_length);
-    return if (new_length < old_length) try elfReplaceLengthOperand(bytes, ref, old_length) else null;
+    return if (is_elf) null else peLengthOperand(bytes, ref, old_length);
 }
 
 // The caller initializes both replaced range arguments to zero and passes the new length in R8D.
@@ -222,7 +221,12 @@ const replace_prefix =
     "\x49\x39\xc0"; // cmp r8, rax
 
 /// Matches the fixed-length basic_string replacement call with an empty replaced range.
-pub fn elfReplaceLengthOperand(executable: []const u8, ref: Reference, old_length: usize) !?Edit {
+pub fn elfReplaceLengthOperand(
+    executable: []const u8,
+    ref: Reference,
+    old_length: usize,
+    branches: []const branch_index.DirectBranch,
+) !?Edit {
     const prefix_size = 13;
     if (ref.file_offset < prefix_size or ref.source < prefix_size or ref.code_remaining < 12) return null;
     const start = ref.file_offset - prefix_size;
@@ -235,7 +239,11 @@ pub fn elfReplaceLengthOperand(executable: []const u8, ref: Reference, old_lengt
     const immediate = mov.immediates[0] orelse return null;
     if (mov.length != 6 or immediate.bit_size != 32 or immediate.value != old_length) return null;
     const branch = decoder.decode(code[prefix_size + 7 ..], ref.source + 7) catch return null;
-    if (branch.flow != .call) return null;
+    if (branch.flow != .call or branch_index.hasInteriorEntry(
+        branches,
+        address,
+        ref.source + 7 + branch.length,
+    )) return null;
     const target = branch.branch_target orelse return null;
     const body = (try elf.codeAt(executable, target)) orelse return null;
     if (!std.mem.startsWith(u8, body, replace_prefix)) return null;

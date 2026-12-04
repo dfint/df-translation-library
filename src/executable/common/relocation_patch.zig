@@ -404,11 +404,8 @@ pub const Plan = struct {
                 encoder.ripLeaDisplacement(ref.source, with_code) == null) return null;
         }
         if (address > owner and (selection == .elf_replace_suffix or selection == .all)) {
-            if (try padding.elfReplaceLengthOperand(executable, ref, old_length)) |operand| {
-                const start = operand.address - x86_constants.MOV_R8D_IMM32_PREFIX.len;
-                const call_end = ref.source + encoding.RIP_LEA_SIZE + 5;
-                if (branch_index.hasInteriorEntry(self.elf_branches, start, call_end) or
-                    index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
+            if (try padding.elfReplaceLengthOperand(executable, ref, old_length, self.elf_branches)) |operand| {
+                if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
                 return if (new_length == old_length) .{} else .{ .argument = operand.file_offset };
             }
             if (selection == .elf_replace_suffix) return null;
@@ -457,7 +454,8 @@ pub const Plan = struct {
             owner,
             old_length,
             new_length,
-            if (unique and owner == address) self.elf_branches else null,
+            self.elf_branches,
+            unique and owner == address,
             self.elf_relocation_imports,
         )) |lengths| {
             return lengths;
