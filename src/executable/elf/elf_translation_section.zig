@@ -55,6 +55,8 @@ pub fn addWithCode(allocator: std.mem.Allocator, bytes: []const u8, payload: []c
     const extra_names = executable_layout.TRANSLATION_SECTION_NAME.len + 1 +
         if (code != null) @as(usize, executable_layout.COPY_CODE_SECTION_NAME.len + 1) else 0;
     const names_size = try std.math.add(usize, tables.names.len, extra_names);
+    if (code != null and names_size - executable_layout.COPY_CODE_SECTION_NAME.len - 1 > std.math.maxInt(u32))
+        return error.UnsupportedExecutable;
     const section_offset = try alignUp(try std.math.add(usize, names_offset, names_size), @alignOf(Section));
     const total_size = try std.math.add(usize, section_offset, tables.sections.len + added_sections * @sizeOf(Section));
 
