@@ -39,7 +39,13 @@ fn readImage(bytes: []const u8) executable_layout.FormatError!Image {
         @sizeOf(SectionHeader));
     if (names_header.type != .STRTAB) return error.InvalidExecutable;
     const names = try executable_layout.region(bytes, names_header.offset, names_header.size);
-    if (names.len == 0 or names[0] != 0 or names[names.len - 1] != 0) return error.InvalidExecutable;
+    if (names.len != 0 and (names[0] != 0 or names[names.len - 1] != 0)) return error.InvalidExecutable;
+    if (names.len == 0) {
+        for (0..header.shnum) |index| {
+            const entry = try executable_layout.read(SectionHeader, table, index * @sizeOf(SectionHeader));
+            if (entry.name != 0) return error.InvalidExecutable;
+        }
+    }
 
     return .{ .sections = table, .names = names, .table_offset = header.shoff };
 }
@@ -52,6 +58,7 @@ pub fn stringSection(bytes: []const u8) executable_layout.FormatError!executable
     var found: ?executable_layout.Section = null;
     for (0..table.len / @sizeOf(SectionHeader)) |index| {
         const entry = try executable_layout.read(SectionHeader, table, @as(u64, index) * @sizeOf(SectionHeader));
+        if (entry.name == 0) continue;
         if (entry.name >= names.len) return error.InvalidExecutable;
         const name = std.mem.sliceTo(names[entry.name..], 0);
         if (!std.mem.eql(u8, name, spec.STRING_SECTION_NAME)) continue;
@@ -323,6 +330,7 @@ pub fn namedCodeSection(bytes: []const u8, name: []const u8) executable_layout.F
     for (0..image.sections.len / stride) |index| {
         const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
         if (!isCode(entry)) continue;
+        if (entry.name == 0) continue;
         if (entry.name >= image.names.len) return error.InvalidExecutable;
         if (!std.mem.eql(u8, std.mem.sliceTo(image.names[entry.name..], 0), name)) continue;
         const code = try codeBytes(bytes, entry);
@@ -385,4 +393,33 @@ pub fn collectBranches(
         const code = try codeBytes(bytes, entry);
         try branch_index.scan(allocator, branches, code, entry.addr);
     }
+}
+
+test "elf: scans executable sections with an empty name table" {
+    const fixture = @import("elf_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [768]u8 = undefined;
+    try fixture.buildWithReferences(&bytes);
+    const header = try executable_layout.read(Header, &bytes, 0);
+    const section_stride = @sizeOf(SectionHeader);
+    for (0..header.shnum) |index| {
+        const offset = header.shoff + index * section_stride;
+        var entry = try executable_layout.read(SectionHeader, &bytes, offset);
+        entry.name = 0;
+        if (index == header.shstrndx) entry.size = 0;
+        executable_layout.writeFixture(SectionHeader, &bytes, offset, entry);
+    }
+    // Put a direct jump at the start of the unnamed executable section.
+    @memcpy(bytes[544..549], "\xe9\x00\x00\x00\x00");
+    var branches: std.ArrayList(branch_index.DirectBranch) = .empty;
+    defer branches.deinit(allocator);
+    try collectBranches(allocator, &bytes, &branches);
+    try std.testing.expectEqual(@as(u64, 0x1005), branches.items[0].target);
+    try std.testing.expect((try namedCodeSection(&bytes, ".text")) == null);
+
+    const offset = header.shoff + 3 * section_stride;
+    var entry = try executable_layout.read(SectionHeader, &bytes, offset);
+    entry.name = 1;
+    executable_layout.writeFixture(SectionHeader, &bytes, offset, entry);
+    try std.testing.expectError(error.InvalidExecutable, collectBranches(allocator, &bytes, &branches));
 }
