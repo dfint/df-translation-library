@@ -23,6 +23,26 @@ const Tables = struct {
     memory_end: u64,
 };
 
+pub const PayloadAddresses = struct {
+    data_only: u64,
+    with_code: u64,
+
+    /// Calculates the translation payload address for the final number of added segments.
+    fn at(segment: u64, existing_programs: usize, added_programs: usize) !u64 {
+        return std.math.add(u64, segment, (existing_programs + added_programs) * @sizeOf(Program));
+    }
+};
+
+/// Computes both possible payload starts so reference planning can check signed rel32 reach.
+pub fn payloadAddresses(bytes: []const u8) !PayloadAddresses {
+    const tables = try readTables(bytes);
+    const segment = try alignUp(tables.memory_end, page_size);
+    return .{
+        .data_only = try PayloadAddresses.at(segment, tables.header.phnum, 1),
+        .with_code = try PayloadAddresses.at(segment, tables.header.phnum, 2),
+    };
+}
+
 /// Appends payload to a new read-only PT_LOAD in an AMD64 ELF image.
 /// The caller owns the resulting file bytes. Existing load segments stay in place.
 pub fn add(allocator: std.mem.Allocator, bytes: []const u8, payload: []const u8) !Result {
@@ -41,7 +61,7 @@ pub fn addWithCode(allocator: std.mem.Allocator, bytes: []const u8, payload: []c
     const segment_offset = try alignUp(bytes.len, page_size);
     const segment_address = try alignUp(tables.memory_end, page_size);
     const payload_offset = try std.math.add(usize, segment_offset, program_size);
-    const payload_address = try std.math.add(u64, segment_address, program_size);
+    const payload_address = try PayloadAddresses.at(segment_address, tables.header.phnum, added_sections);
     const data_end = try std.math.add(usize, payload_offset, payload.len);
     const segment_size = data_end - segment_offset;
     const memory_end = try std.math.add(u64, segment_address, segment_size);

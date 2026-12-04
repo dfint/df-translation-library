@@ -20,6 +20,7 @@ const pe_append = @import("../pe/pe_append_copy.zig");
 const padding = @import("padding_patch.zig");
 const branch_index = @import("branch_index.zig");
 const intersections = @import("trace_intersections.zig");
+const elf_translation_section = @import("../elf/elf_translation_section.zig");
 const executable_layout = @import("executable_layout.zig");
 
 const ReferenceSelection = union(enum) {
@@ -117,6 +118,7 @@ pub const Plan = struct {
     allocator: std.mem.Allocator,
     payload: std.ArrayList(u8) = .empty,
     elf_branches: []const branch_index.DirectBranch = &.{},
+    elf_payload: ?elf_translation_section.PayloadAddresses = null,
     elf_relocation_imports: elf_consumer.CStringImports = .{},
     pe_layout: ?pe.TranslationLayout = null,
     replacements: std.ArrayList(Replacement) = .empty,
@@ -290,6 +292,11 @@ pub const Plan = struct {
         );
     }
 
+    /// Captures both ELF payload addresses before planning any references.
+    pub fn setElfPayload(self: *Plan, bytes: []const u8) void {
+        self.elf_payload = elf_translation_section.payloadAddresses(bytes) catch null;
+    }
+
     /// Validates pointer and length edits before staging a replacement.
     fn recordReferences(
         self: *Plan,
@@ -386,6 +393,12 @@ pub const Plan = struct {
                 }
             }
             return assessment.supported;
+        }
+        if (self.elf_payload) |payload| {
+            const data_only = std.math.add(u64, payload.data_only, offset) catch return null;
+            const with_code = std.math.add(u64, payload.with_code, offset) catch return null;
+            if (decoder.ripLeaDisplacement(ref.source, data_only) == null or
+                decoder.ripLeaDisplacement(ref.source, with_code) == null) return null;
         }
         if (address > owner and (selection == .elf_replace_suffix or selection == .all)) {
             if (try padding.elfReplaceLengthOperand(executable, ref, old_length)) |operand| {

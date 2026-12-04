@@ -182,7 +182,9 @@ fn patchImage(
         .coverage = if (coverage_writer != null) &coverage else null,
     };
     defer plan.deinit();
-    if (allow_relocation and !is_elf) plan.pe_layout = try pe.translationLayout(executable);
+    if (allow_relocation) {
+        if (is_elf) plan.setElfPayload(executable) else plan.pe_layout = try pe.translationLayout(executable);
+    }
     var branches: branch_index.BranchIndex = .{ .collect = if (is_elf) elf.collectBranches else pe.collectBranches };
     defer branches.deinit(allocator);
     var short_edits: std.ArrayList(patch_planning.ShorteningEdit) = .empty;
