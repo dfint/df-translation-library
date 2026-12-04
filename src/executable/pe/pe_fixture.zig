@@ -412,7 +412,12 @@ pub fn addRuntimeImport(bytes: []u8, name: []const u8) !u32 {
     const lookup = descriptor_size;
     const iat = lookup + 2 * @sizeOf(u64);
     const hint_name = iat + 2 * @sizeOf(u64);
-    const dll = hint_name + 16;
+    const dll_name = "VCRUNTIME140.dll";
+    const name_offset = hint_name + @offsetOf(coff.ImportHintNameEntry, "name");
+    const dll = try std.math.add(u32, name_offset, try std.math.add(u32, std.math.cast(u32, name.len) orelse
+        return error.InvalidExecutable, 1));
+    if (dll > section.size_of_raw_data or dll_name.len + 1 > section.size_of_raw_data - dll)
+        return error.InvalidExecutable;
     const data = bytes[section.pointer_to_raw_data..][0..section.size_of_raw_data];
     @memset(data, 0);
     const rva = section.virtual_address;
@@ -430,8 +435,7 @@ pub fn addRuntimeImport(bytes: []u8, name: []const u8) !u32 {
     });
     executable_layout.writeFixture(u64, data, lookup, rva + hint_name);
     executable_layout.writeFixture(u64, data, iat, rva + hint_name);
-    const name_offset = hint_name + @offsetOf(coff.ImportHintNameEntry, "name");
     @memcpy(data[name_offset..][0..name.len], name);
-    @memcpy(data[dll..][0.."VCRUNTIME140.dll".len], "VCRUNTIME140.dll");
+    @memcpy(data[dll..][0..dll_name.len], dll_name);
     return rva + iat;
 }
