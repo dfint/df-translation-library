@@ -1459,6 +1459,38 @@ test "pe: stream consumer must pass the measured length to its write" {
     }
 }
 
+/// Resolves the start of the AMD64 runtime function containing an RVA.
+pub fn functionStart(bytes: []const u8, address: u64) !?u32 {
+    const image = try readImage(bytes);
+    const exception_index = 3;
+    const record_size = 3 * @sizeOf(u32);
+    if (image.optional.number_of_rva_and_sizes <= exception_index) return null;
+    const directory = try executable_layout.read(
+        coff.ImageDataDirectory,
+        image.directories,
+        exception_index * @sizeOf(coff.ImageDataDirectory),
+    );
+    if (directory.size == 0 or directory.size % record_size != 0) return null;
+    const offset = try rvaToOffset(image, directory.virtual_address, directory.size);
+    const records = try executable_layout.region(bytes, offset, directory.size);
+    var low: usize = 0;
+    var high = records.len / record_size;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        const record = records[mid * record_size ..][0..record_size];
+        const start = std.mem.readInt(u32, record[0..4], .little);
+        const end = std.mem.readInt(u32, record[4..8], .little);
+        if (address < start) {
+            high = mid;
+        } else if (address >= end) {
+            low = mid + 1;
+        } else {
+            return start;
+        }
+    }
+    return null;
+}
+
 /// Finds a named file-backed executable PE section.
 pub fn namedCodeSection(bytes: []const u8, name: []const u8) !?executable_layout.Section {
     const image = try readImage(bytes);

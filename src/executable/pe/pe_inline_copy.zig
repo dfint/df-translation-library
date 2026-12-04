@@ -141,6 +141,18 @@ pub fn isTextConsumer(code: []const u8) bool {
         std.mem.startsWith(u8, code[check_offset..], CONSUMER_STRING_USE);
 }
 
+/// Checks the candidate against decoded boundaries starting at a known function entry.
+fn startsAtInstruction(code: []const u8, address: u64, target: u64) bool {
+    const distance = target - address;
+    var offset: usize = 0;
+    while (offset < distance) {
+        if (offset >= code.len) return false;
+        const instruction = decoder.decode(code[offset..], address + offset) catch return false;
+        offset += instruction.length;
+    }
+    return offset == distance;
+}
+
 /// Finds recognized complete SSO initializers and checks their control-flow entries.
 pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []const u8) ![]Candidate {
     const text = (try pe.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
@@ -158,6 +170,9 @@ pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []
             candidate.address + candidate.span,
             storage.displacement,
         )) continue;
+        const entry = (try pe.functionStart(executable, candidate.address)) orelse continue;
+        const function = (try pe.codeAt(executable, entry)) orelse continue;
+        if (!startsAtInstruction(function, entry, candidate.address)) continue;
         try candidates.append(allocator, candidate);
         cursor = offset + candidate.span;
     }
@@ -197,4 +212,12 @@ test "pe_inline_copy: matches an inline object and checks its size and capacity 
     try std.testing.expectEqual(@as(?u64, 0x2000), load.rip_relative_address);
     try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, output[15..19], .little));
     try std.testing.expectEqual(@as(u32, 15), std.mem.readInt(u32, output[23..27], .little));
+}
+
+test "pe_inline_copy: rejects an initializer inside an instruction operand" {
+    const code =
+        "\xb8\x0f\x57\xc0\x00" ++ // mov eax, 0xc0570f
+        x86_constants.XORPS_XMM0_XMM0; // xorps xmm0, xmm0
+    try std.testing.expect(!startsAtInstruction(code, 0x1000, 0x1001));
+    try std.testing.expect(startsAtInstruction(code, 0x1000, 0x1005));
 }
