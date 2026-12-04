@@ -100,37 +100,58 @@ pub fn backup(self: Self) !void {
 
 /// Reads a regular backup file into a buffer owned by the caller.
 pub fn readBackup(self: Self) ![]u8 {
-    const path = try self.regularBackupPath();
-    return self.backup_dir.readFileAlloc(self.io, path, self.allocator, .unlimited);
+    const file = try self.openRegularBackup();
+    defer file.close(self.io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.reader(self.io, &buffer);
+    return reader.interface.allocRemaining(self.allocator, .unlimited) catch |err| switch (err) {
+        error.ReadFailed => return reader.err.?,
+        else => return err,
+    };
 }
 
-/// Returns the path of an existing regular backup file.
-fn regularBackupPath(self: Self) ![]const u8 {
-    const path = self.backup_filename_buffer.items;
-    const stat = try self.backup_dir.statFile(self.io, path, .{ .follow_symlinks = false });
-    if (stat.kind != .file) return error.InvalidBackupFile;
-    return path;
+/// Opens the backup without following symlinks and checks the opened file before use.
+fn openRegularBackup(self: Self) !std.Io.File {
+    const file = self.backup_dir.openFile(self.io, self.backup_filename_buffer.items, .{
+        .follow_symlinks = false,
+        .allow_directory = false,
+    }) catch |err| switch (err) {
+        error.SymLinkLoop, error.IsDir => return error.InvalidBackupFile,
+        else => return err,
+    };
+    errdefer file.close(self.io);
+    if ((try file.stat(self.io)).kind != .file) return error.InvalidBackupFile;
+    return file;
 }
 
-/// Atomically restores the original contents and permissions from a regular backup.
+/// Atomically restores the original contents and permissions from an opened regular backup.
 pub fn restoreReplacing(self: Self) !void {
-    const path = try self.regularBackupPath();
+    const file = try self.openRegularBackup();
+    defer file.close(self.io);
+    const stat = try file.stat(self.io);
     const existing = self.backup_dir.statFile(self.io, self.source_filename, .{
         .follow_symlinks = false,
     }) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
-    if (existing) |stat| {
-        if (stat.kind != .file) return error.InvalidRestoreTarget;
+    if (existing) |target| {
+        if (target.kind != .file) return error.InvalidRestoreTarget;
     }
-    try self.backup_dir.copyFile(
-        path,
-        self.backup_dir,
-        self.source_filename,
-        self.io,
-        .{ .replace = true },
-    );
+    var output = try self.backup_dir.createFileAtomic(self.io, self.source_filename, .{
+        .permissions = stat.permissions,
+        .replace = true,
+    });
+    defer output.deinit(self.io);
+    var reader = file.reader(self.io, &.{});
+    var buffer: [4096]u8 = undefined;
+    var writer = output.file.writer(self.io, &buffer);
+    _ = writer.interface.sendFileAll(&reader, .unlimited) catch |err| switch (err) {
+        error.ReadFailed => return reader.err.?,
+        error.WriteFailed => return writer.err.?,
+    };
+    try writer.interface.flush();
+    try output.replace(self.io);
 }
 
 /// Restore file from backup.
@@ -277,4 +298,25 @@ test "BackupManager: restoreReplacing copies an adjacent backup and keeps it for
     const saved = try manager.readBackup();
     defer allocator.free(saved);
     try std.testing.expectEqualStrings(original, saved);
+}
+
+test "BackupManager: executable restore rejects a backup symlink" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+
+    try temp.dir.writeFile(io, .{ .sub_path = "dwarfort", .data = "patched" });
+    try temp.dir.writeFile(io, .{ .sub_path = "other", .data = "unexpected" });
+    temp.dir.symLink(io, "other", "dwarfort.bak", .{}) catch |err| switch (err) {
+        error.AccessDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    var manager = try Self.initKeepingExtension(io, allocator, temp.dir, "dwarfort");
+    defer manager.deinit();
+
+    try std.testing.expectError(error.InvalidBackupFile, manager.restoreReplacing());
+    const contents = try temp.dir.readFileAlloc(io, "dwarfort", allocator, .unlimited);
+    defer allocator.free(contents);
+    try std.testing.expectEqualStrings("patched", contents);
 }
