@@ -37,6 +37,7 @@ fn readImage(bytes: []const u8) executable_layout.FormatError!Image {
         @sizeOf(SectionHeader));
     if (names_header.type != .STRTAB) return error.InvalidExecutable;
     const names = try executable_layout.region(bytes, names_header.offset, names_header.size);
+    if (names.len == 0 or names[0] != 0 or names[names.len - 1] != 0) return error.InvalidExecutable;
 
     return .{ .sections = table, .names = names, .table_offset = header.shoff };
 }
