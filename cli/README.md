@@ -1,18 +1,12 @@
 # CLI for df_translation_library
 
-Run commands from the cli directory.
-
-## translate_external_file
-
-Translate one RAW, TEXT_SET, or Lua file with a CSV dictionary. The CSV columns are `original`, `context`, and `translation`; the first row is data, not a header. Leave the context column empty for a context-free dictionary entry.
-
-```shell
-zig build run -- translate_external_file --raw path/to/input.txt --dictionary path/to/dictionary.csv --output path/to/output.txt
-```
+Run commands from the cli directory. Build the standard CLI with `zig build`. Use `zig build -Ddev=true`
+for developer diagnostics. Either build accepts the usual `-Doptimize` option.
 
 ## translate_external_files
 
 Translate a game installation in place using a separate CSV dictionary for each file type. Pass the game root as `--game`. The command searches `data/vanilla/vanilla_*/objects` for RAW and TEXT_SET files and searches `data/vanilla` and `data/init` for Lua scripts. It skips LANGUAGE objects and `language.lua`.
+The CSV columns are `original`, `context`, and `translation`, with no header row. Leave the context empty for a context-free entry.
 
 Each eligible file gets a backup beside it before translation, such as `creature.txt.bak`. Subsequent runs translate from the existing backups using the current dictionaries. Per-file errors are reported with the path, and the command continues through the remaining files before exiting with an error. The summary shows the total including failed files, the number of failures, and the number of successfully processed files of each type.
 
@@ -23,6 +17,9 @@ zig build run -- translate_external_files --game path/to/game \
   --lua_dictionary path/to/lua.csv
 ```
 
+The batch translator uses the same SHA-256 identity records and per-file locks as executable patching.
+It reports a conflict if the installed file has changed since translation and continues with the other files.
+
 ## restore_external_files
 
 Restore the original game files in place from the backups created by `translate_external_files`. The command atomically replaces existing files and recreates missing files. It keeps the backups and reports individual failures by path.
@@ -30,6 +27,17 @@ Restore the original game files in place from the backups created by `translate_
 ```shell
 zig build run -- restore_external_files --game path/to/game
 ```
+
+## clean
+
+Run `zig build run -- clean --game path/to/game` to restore the installation and remove translation backups.
+The command finds managed executable backups in the game root and managed external files in the usual translation
+directories. It restores original permissions and recreates missing files. After each successful restore it removes
+the adjacent `.bak` and `.bak.patch-id`. The restore commands keep both files.
+
+If a game update or manual edit changed a file, its backup is damaged, or a recovery directory is present, cleanup
+reports the path, preserves the files and continues. It exits with an error if any file needs attention. Running
+cleanup again after success is safe. The persistent `.bak.lock` files allow concurrent commands to share one lock.
 
 ## patch_executable
 
@@ -40,8 +48,7 @@ to run patched executables with relocated program headers. Stable and distributi
 
 Without `--output`, the command creates a backup next to the source before replacing it. For example, `Dwarf Fortress.exe` gets a backup named `Dwarf Fortress.exe.bak`. Subsequent runs read the original bytes from the existing backup and apply the current dictionary from scratch.
 An adjacent `.bak.patch-id` records the original and patched file identities. If a game update leaves an old
-backup behind, move it aside before patching the new build. An executable patched by an earlier CLI without
-an identity file can be patched again after restoring the backup for that same build.
+backup behind, move both the old `.bak` and its `.bak.patch-id` aside before patching the new build.
 
 In-place patching and `restore_executable` share an adjacent `.bak.lock` file. Keep it in place while either
 command may be running. To publish a patch, the CLI moves the current executable into an adjacent
@@ -58,9 +65,9 @@ zig build run -- patch_executable --source "path/to/Dwarf Fortress.exe" \
 
 Pass `--output path/to/copy` to write a separate copy. The copy mode requires a new output path and leaves the source untouched.
 
-Pass `--timings` to report the time spent finding references, collecting traces, identifying shared code and planning edits, in milliseconds.
+In a developer build, pass `--timings` to report the time spent finding references, collecting traces, identifying shared code and planning edits, in milliseconds.
 
-Pass `--coverage path/to/coverage.jsonl` to write a dictionary coverage report. The first record
+In a developer build, pass `--coverage path/to/coverage.jsonl` to write a dictionary coverage report. The first record
 contains the total number of distinct dictionary keys, the number with at least one applied replacement,
 and the percentage. Each following record gives an original without an applied replacement. Originals
 with non-UTF-8 bytes are encoded as JSON byte arrays. Use a new report path for each run.
@@ -77,23 +84,36 @@ zig build run -- restore_executable --source "path/to/Dwarf Fortress.exe"
 
 ## analyze_executable
 
-Inspect a PE32+ or ELF64 executable and write a JSON Lines report to standard output. Pass the exact file to inspect with `--source`. Use the original or its `.bak` to compare against the original strings in the dictionary.
+This developer-only command inspects a PE32+ or ELF64 executable and writes a JSON Lines report to standard output. Pass the exact file to inspect with `--source`. Use the original or its `.bak` to compare against the original strings in the dictionary.
 
 ```shell
-zig build run -Doptimize=ReleaseFast -- analyze_executable \
+zig build run -Ddev=true -Doptimize=ReleaseFast -- analyze_executable \
   --source "path/to/Dwarf Fortress.exe.bak" \
   --dictionary ../dfint_dictionary.csv > executable-analysis.jsonl
 ```
 
-The report lists dictionary matches and printable ASCII literals, with separate records for references, local traces and dictionary entries that were absent. The last record summarizes the results. `patchable` means the current patcher would accept the literal. `length_analysis_required` means the translation could fit in the observed zero bytes if reference and length checks succeed. Other reasons include `too_long`, `unaligned`, `ambiguous` and `no_translation`.
+The report lists dictionary matches and printable ASCII literals, with separate records for references, local
+traces and dictionary entries that were absent. The last record summarizes the results. Its `patch_stats` object
+uses the same plan and counters as `patch_executable`, including relocations of suffixes and instruction-level
+replacements. `patchable` means the current patcher would accept the literal. In `status_without_overlap`,
+`length_analysis_required` means the translation could fit in the observed zero bytes if reference and length
+checks succeed. Other reasons include `too_long`, `unaligned`, `ambiguous` and `no_translation`.
 
 Addresses are RVAs for PE and virtual addresses for ELF. Length candidates are immediate values found by a bounded forward trace. A match does not establish that the instruction controls copying. PE `DIR64` references have a `pointer_table` flag for runs of at least three adjacent aligned cells targeting string data. The patcher skips their target literals, and the report classifies eligible dictionary matches as `pointer_table`. ELF stack traces cover the currently recognized immediate-string pattern. The command opens the executable read-only.
 
 Pass `--skip_untranslated` to omit strings that have no translation in the dictionary, along with their references and traces. Trace records include the original text.
 
-A `trace_intersection` record lists the strings and reports the shared instruction bytes as a half-open range. The report marks otherwise eligible strings with shared code as `shared_code` and retains their previous classification in `status_without_overlap`. With `--skip_untranslated`, an untranslated string may still appear as a participant in an intersection that blocks a translated string. These classifications apply to the analysis report.
+A `trace_intersection` record lists the strings and reports the shared instruction bytes as a half-open range. The
+`shared_code` flag identifies literals that share code. The literal’s `status` reports the final patch decision.
+The diagnostic `status_without_overlap` records padding candidates that require a verified length edit. With
+`--skip_untranslated`, an untranslated string may still appear as a participant in an intersection that blocks a
+translated string. These classifications apply to the analysis report.
 
 `patchable_with_padding` identifies a string that can grow into padding at a recognized length-setting site. The analyzer checks references, the affected instruction range and the code that consumes the length. The patch summary counts these replacements under `using padding`.
+
+For ELF, `protected_interior` marks a parent literal whose bytes must be preserved because a reference targets
+its interior. If the patcher can redirect independent uses to a longer translation while preserving those bytes,
+the analyzer reports `relocated`. The summary counts the two outcomes separately.
 
 An `interior_string` record identifies a referenced suffix and its parent literal. It reports the suffix offset and length, whether it has a dictionary translation, and the number of references. A suffix with a translation appears even if `--skip_untranslated` hides its untranslated parent. For references and forward traces, `text` is the full literal and `target_text` starts at the referenced byte. A reference into a literal can also be a partial read.
 

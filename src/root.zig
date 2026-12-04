@@ -1,16 +1,11 @@
 const std = @import("std");
 
 pub const BackupManager = @import("BackupManager.zig");
-pub const load_csv_dictionary = @import("load_csv_dictionary.zig");
-pub const elf = @import("executable/elf/elf.zig");
-pub const pe = @import("executable/pe/pe.zig");
-pub const x86_trace = @import("executable/x86/x86_trace.zig");
-pub const trace_intersections = @import("executable/common/trace_intersections.zig");
-pub const x86_stack_values = @import("executable/x86/x86_stack_values.zig");
+pub const analyzeExecutable = @import("analyze_executable.zig").analyzeExecutable;
 pub const patch_executable = @import("patch_executable.zig");
-pub const translate_external_file = @import("translate_external_file.zig");
 const batch = @import("translate_external_files.zig");
 pub const translateExternalFiles = batch.translateExternalFiles;
+pub const cleanGame = @import("clean_game.zig").cleanGame;
 pub const restoreExternalFiles = batch.restoreExternalFiles;
 pub const TranslationStats = batch.TranslationStats;
 
@@ -48,5 +43,6 @@ pub export fn translate_external_files(
 
 test {
     _ = patch_executable;
-    _ = x86_stack_values;
+    const analysis = @import("analyze_executable.zig");
+    _ = analysis;
 }

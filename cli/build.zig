@@ -24,6 +24,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    const build_options = b.addOptions();
+    build_options.addOption(bool, "dev", b.option(bool, "dev", "Include developer diagnostics") orelse false);
+    exe.root_module.addOptions("build_options", build_options);
     b.installArtifact(exe);
 
     const tests = b.addTest(.{

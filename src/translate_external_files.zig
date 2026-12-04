@@ -1,5 +1,6 @@
 const std = @import("std");
 const BackupManager = @import("BackupManager.zig");
+const external = @import("external_file_paths.zig");
 const Dictionary = @import("Dictionary.zig");
 const load_csv_dictionary = @import("load_csv_dictionary.zig");
 const translate_external_file = @import("translate_external_file.zig");
@@ -106,17 +107,15 @@ fn processTree(
     includes_objects: bool,
     operation: Operation,
 ) !?anyerror {
-    var walker = try dir.walk(allocator);
-    defer walker.deinit();
+    var files = try external.Iterator.init(dir, allocator, includes_objects, switch (operation) {
+        .translate => .source,
+        .restore => .backup,
+    });
+    defer files.deinit();
     var first_error: ?anyerror = null;
-    while (try walker.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        const target = switch (operation) {
-            .translate => entry.basename,
-            .restore => backupTarget(entry.basename) orelse continue,
-        };
-        if (!isCandidate(target, entry.path, includes_objects)) continue;
-
+    while (try files.next(io)) |file| {
+        const entry = file.entry;
+        const target = file.target;
         processFile(io, allocator, entry, target, operation) catch |err| {
             if (operation == .translate) {
                 if (operation.translate.stats) |counts| counts.failed += 1;
@@ -128,22 +127,6 @@ fn processTree(
     return first_error;
 }
 
-/// Returns the original filename encoded in a batch backup name.
-fn backupTarget(basename: []const u8) ?[]const u8 {
-    const suffix = ".bak";
-    if (!std.mem.endsWith(u8, basename, suffix)) return null;
-    return basename[0 .. basename.len - suffix.len];
-}
-
-/// Checks whether a filename and its location are within the batch operation's scope.
-fn isCandidate(basename: []const u8, path: []const u8, includes_objects: bool) bool {
-    const extension = std.fs.path.extension(basename);
-    if (std.ascii.eqlIgnoreCase(extension, ".lua")) {
-        return !std.ascii.eqlIgnoreCase(basename, "language.lua");
-    }
-    return includes_objects and std.ascii.eqlIgnoreCase(extension, ".txt") and isVanillaObjectPath(path);
-}
-
 /// Restores a backup atomically or translates an input file and updates its counters.
 fn processFile(
     io: std.Io,
@@ -153,9 +136,15 @@ fn processFile(
     operation: Operation,
 ) !void {
     switch (operation) {
-        .restore => try entry.dir.copyFile(entry.basename, entry.dir, target, io, .{ .replace = true }),
+        .restore => try BackupManager.restoreAdjacent(io, allocator, entry.dir, target),
         .translate => |translation| {
-            const file_type = try translateFile(io, allocator, entry, translation.dictionaries) orelse return;
+            const file_type = try translateFile(
+                io,
+                allocator,
+                entry,
+                target,
+                translation.dictionaries,
+            ) orelse return;
             if (translation.stats) |counts| {
                 switch (file_type) {
                     .raw => counts.raw += 1,
@@ -167,56 +156,57 @@ fn processFile(
     }
 }
 
-/// Checks for a file inside a vanilla module's objects directory.
-fn isVanillaObjectPath(path: []const u8) bool {
-    var parts = std.mem.splitScalar(u8, path, std.fs.path.sep);
-    const module = parts.next().?;
-    const directory = parts.next() orelse return false;
-    return std.mem.startsWith(u8, module, "vanilla_") and std.mem.eql(u8, directory, "objects") and parts.next() != null;
-}
-
 /// Backs up and translates an eligible file, returning its type on success.
 fn translateFile(
     io: std.Io,
     allocator: std.mem.Allocator,
     entry: std.Io.Dir.Walker.Entry,
+    target: []const u8,
     dictionaries: Dictionaries,
 ) !?FileType {
-    const current = try entry.dir.readFileAlloc(io, entry.basename, allocator, .unlimited);
-    defer allocator.free(current);
-
-    var backup = try BackupManager.initKeepingExtension(io, allocator, entry.dir, entry.basename);
+    var backup = try BackupManager.initKeepingExtension(io, allocator, entry.dir, target);
     defer backup.deinit();
+    const lock = try backup.lock();
+    defer lock.close(io);
+    if (entry.kind == .directory) {
+        // The regular source entry handles this target when both names are present.
+        const stat: ?std.Io.File.Stat = entry.dir.statFile(io, target, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (stat == null or stat.?.kind != .file) try backup.ensureNoRecovery(entry.basename);
+        return null;
+    }
+    const recovery = try std.mem.concat(allocator, u8, &.{ target, ".patch-recovery" });
+    defer allocator.free(recovery);
+    try backup.ensureNoRecovery(recovery);
     const existing_original: ?[]u8 = backup.readBackup() catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
 
-    const is_lua = std.ascii.eqlIgnoreCase(std.fs.path.extension(entry.basename), ".lua");
+    const is_lua = std.ascii.eqlIgnoreCase(std.fs.path.extension(target), ".lua");
     const original = existing_original orelse first_run: {
-        if (!is_lua and classifyObject(current) == null) return null;
-        try backup.backup();
+        if (!is_lua) {
+            const current = try entry.dir.readFileAlloc(io, target, allocator, .unlimited);
+            defer allocator.free(current);
+            if (classifyObject(current) == null) return null;
+        }
+        try backup.createTranslationBackup();
         break :first_run try backup.readBackup();
     };
     defer allocator.free(original);
     const file_type: FileType = if (is_lua) .lua else classifyObject(original) orelse return null;
 
+    const identity = try backup.identify(original);
     const translated = switch (file_type) {
         .lua => try translate_lua.translateLuaFile(allocator, original, dictionaries.lua),
         .text_set => try translate_text_set.translateTextSet(allocator, original, dictionaries.text_set),
         .raw => try translate_raw.translateRawFile(allocator, original, dictionaries.raw),
     };
     defer allocator.free(translated);
-    if (std.mem.eql(u8, current, translated)) return file_type;
 
-    const stat = try entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false });
-    var output = try entry.dir.createFileAtomic(io, entry.basename, .{
-        .permissions = stat.permissions,
-        .replace = true,
-    });
-    defer output.deinit(io);
-    try output.file.writeStreamingAll(io, translated);
-    try output.replace(io);
+    try backup.publishTranslation(identity, translated);
     return file_type;
 }
 
@@ -226,4 +216,67 @@ fn classifyObject(raw: []const u8) ?FileType {
     if (std.mem.eql(u8, object_type, "LANGUAGE")) return null;
     if (std.mem.eql(u8, object_type, "TEXT_SET")) return .text_set;
     return .raw;
+}
+
+test "translate_external_files: reports pending recovery once for absent, regular, and nonregular sources" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{ .iterate = true });
+    defer temp.cleanup();
+    try temp.dir.createDir(io, "dialog.lua.patch-recovery", .default_dir);
+    var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "", .context_free);
+    defer dictionary.deinit();
+    const dictionaries: Dictionaries = .{ .raw = &dictionary, .text_set = &dictionary, .lua = &dictionary };
+    for (0..3) |iteration| {
+        if (iteration == 1) try temp.dir.writeFile(io, .{ .sub_path = "dialog.lua", .data = "" });
+        if (iteration == 2) {
+            try temp.dir.deleteFile(io, "dialog.lua");
+            try temp.dir.createDir(io, "dialog.lua", .default_dir);
+        }
+        var stats: TranslationStats = .{};
+        const failure = try processTree(
+            io,
+            allocator,
+            temp.dir,
+            "data/init",
+            false,
+            .{ .translate = .{ .dictionaries = dictionaries, .stats = &stats } },
+        );
+        try std.testing.expect(failure != null and failure.? == error.ExecutableRecoveryPending);
+        try std.testing.expectEqual(@as(usize, 1), stats.total());
+        try std.testing.expectEqual(@as(usize, 1), stats.failed);
+    }
+}
+
+test "translate_external_files: clean removes a managed backup after the first translation fails" {
+    const clean_game = @import("clean_game.zig");
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.createDirPath(io, "data/vanilla");
+    const tree = try temp.dir.openDir(io, "data/vanilla", .{ .iterate = true });
+    defer tree.close(io);
+    const original = "print(\"unfinished";
+    try tree.writeFile(io, .{ .sub_path = "broken.lua", .data = original });
+    var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "", .context_free);
+    defer dictionary.deinit();
+    const dictionaries: Dictionaries = .{ .raw = &dictionary, .text_set = &dictionary, .lua = &dictionary };
+    const failure = try processTree(
+        io,
+        allocator,
+        tree,
+        "data/vanilla",
+        true,
+        .{ .translate = .{ .dictionaries = dictionaries, .stats = null } },
+    );
+    try std.testing.expect(failure != null and failure.? == error.UnterminatedLuaLiteral);
+    const path = try temp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(path);
+    try clean_game.cleanGame(io, allocator, path);
+    const contents = try tree.readFileAlloc(io, "broken.lua", allocator, .unlimited);
+    defer allocator.free(contents);
+    try std.testing.expectEqualStrings(original, contents);
+    try std.testing.expectError(error.FileNotFound, tree.statFile(io, "broken.lua.bak", .{}));
+    try std.testing.expectError(error.FileNotFound, tree.statFile(io, "broken.lua.bak.patch-id", .{}));
 }

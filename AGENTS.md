@@ -47,6 +47,9 @@ This repository is a Zig library and CLI for processing Dwarf Fortress translati
 
 ## Executable patching
 
+- Keep the executable analyzer's patchability classifications and summary counts consistent with the patcher.
+  Share decision logic where practical. When patching rules change, update the analyzer in the same change and
+  test the reported outcome against the patcher on the same executable and dictionary.
 - Define individual x86 opcodes and instruction prefixes in `src/executable/x86/x86_constants.zig` and reuse them
   across formats. Sequences of multiple instructions may stay with their recognizers.
 - Write machine-code blocks with one instruction per line and comment each line with its assembly instruction.
@@ -56,6 +59,8 @@ This repository is a Zig library and CLI for processing Dwarf Fortress translati
 
 ## Style guide
 - Avoid lines longer than 120 characters.
+- In multiline boolean conditions, put each top-level operand on its own line, with the connecting
+  `and` or `or` at the end of the preceding line.
 - When a function declaration has more than four parameters, a function call passes more than four arguments,
   or a struct has more than four fields, add a trailing comma and run `zig fmt` so each parameter, argument,
   or field appears on its own line.

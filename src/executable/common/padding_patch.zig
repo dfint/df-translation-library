@@ -140,6 +140,12 @@ pub fn hasPointerTableReference(refs: []const Reference) bool {
     return false;
 }
 
+/// Checks sorted references for a target strictly inside the literal, excluding its terminator.
+pub fn hasInteriorReference(refs: []const Reference, address: u64, length: usize) bool {
+    const index = std.sort.upperBound(Reference, refs, address, targetOrder);
+    return index < refs.len and refs[index].target - address < length;
+}
+
 /// Advances the cursor over references into a null-delimited literal.
 pub fn referencesFor(refs: []const Reference, cursor: *usize, address: u64, length: usize) []const Reference {
     while (cursor.* < refs.len and refs[cursor.*].target < address) : (cursor.* += 1) {}
