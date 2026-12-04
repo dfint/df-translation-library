@@ -50,6 +50,14 @@ const RDI_BIT = 1 << 7;
 const RBP_MODRM_REGISTER = 5;
 const LEA_OPCODE = 0x8d;
 const MOVE_RSI_FROM_RBP = "\x48\x89\xee";
+const RDX_MODRM_REGISTER = 2;
+const RSI_MODRM_REGISTER = 6;
+const NOTIFICATION_PROLOGUE = "\xf3\x0f\x1e\xfa\x41\x57\x41\x56\x41\x55\x41\x54\x55\x53" ++
+    "\x48\x81\xec\xb8\x00\x00\x00\x44\x0f\xb6\x25";
+const NOTIFICATION_ARGUMENT_CHECKS = "\x64\x48\x8b\x04\x25\x28\x00\x00\x00" ++
+    "\x48\x89\x84\x24\xa8\x00\x00\x00\x31\xc0\x45\x84\xe4\x74";
+const NOTIFICATION_READS_EVENT_AND_LENGTH = "\x48\x0f\xbf\x02\x48\x89\xd5\x66\x3d\x63\x01\x77";
+const NOTIFICATION_STRING_LENGTH = "\x48\x83\x7e\x08\x00\x49\x89\xf7\x0f\x84";
 const consumers = [_][]const u8{
     "_ZN17curses_text_boxst13add_paragraphERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEi",
     "_ZN9graphicst5addstERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE13justificationi",
@@ -154,7 +162,13 @@ fn findHeadLoad(
 }
 
 /// Verifies the initial vector store and final heap string fields.
-fn matchBody(code: []const u8, address: u64, original_length: u32, load_offset: usize) ?Assembly {
+fn matchBody(
+    code: []const u8,
+    address: u64,
+    original_length: u32,
+    load_offset: usize,
+    notification: bool,
+) ?Assembly {
     var cursor = load_offset + SIMD_LOAD_INSTRUCTION_SIZE;
     var stores_head = false;
     var original_vector_live = true;
@@ -172,7 +186,9 @@ fn matchBody(code: []const u8, address: u64, original_length: u32, load_offset: 
             if (stores_head) return null;
             stores_head = true;
         } else {
-            if (!safeInstruction(instruction, tail, original_length)) return null;
+            if (!safeInstruction(instruction, tail, original_length) and
+                !(notification and (stackOperand(tail, LEA_OPCODE, RSI_MODRM_REGISTER) != null or
+                    stackOperand(tail, LEA_OPCODE, RDX_MODRM_REGISTER) != null))) return null;
             if (original_vector_live and instruction.vector.accessed & 1 != 0) {
                 // A subsequent independent load can reuse XMM0 once the head was written.
                 if (!stores_head or instruction.vector.load_register != 1) return null;
@@ -201,7 +217,12 @@ const StackStore = struct { displacement: i64, size: usize };
 
 /// Decodes a 64-bit stack operand with no index and the expected ModRM register.
 fn stackOperand(code: []const u8, opcode: u8, register: u8) ?StackStore {
-    if (code.len < 4 or code[0] != 0x48 or code[1] != opcode or code[3] != RSP_SIB) return null;
+    return stackOperandWithRex(code, 0x48, opcode, register);
+}
+
+/// Decodes an RSP-relative operand with the specified register extension.
+fn stackOperandWithRex(code: []const u8, rex: u8, opcode: u8, register: u8) ?StackStore {
+    if (code.len < 4 or code[0] != rex or code[1] != opcode or code[3] != RSP_SIB) return null;
     if ((code[2] >> 3) & 7 != register) return null;
     const displacement_size: usize = switch (code[2] & 0xc7) {
         0x04 => 0,
@@ -629,6 +650,84 @@ fn allocationCallOffset(body: []const u8) ?usize {
     return call_offset;
 }
 
+const NotificationAllocation = struct {
+    call: usize,
+    stack_addresses: [16]?i64,
+};
+
+/// Finds an allocator call after straight-line setup that cannot observe its size argument.
+fn notificationAllocation(body: []const u8, address: u64) ?NotificationAllocation {
+    var cursor: usize = CALL_SIZE;
+    var stack_addresses: [16]?i64 = @splat(null);
+    while (cursor < body.len) {
+        const tail = body[cursor..];
+        const instruction = decoder.decode(tail, address + cursor) catch return null;
+        if (instruction.flow == .call and tail[0] == DIRECT_CALL_OPCODE)
+            return .{ .call = cursor, .stack_addresses = stack_addresses };
+        const effects = instruction.effects;
+        if (instruction.flow != .next or effects.registers_accessed & RDI_BIT != 0 or
+            effects.registers_written & RSP_BIT != 0) return null;
+        // Only the callee-saved registers can carry a stack address across operator new.
+        for ([_]u8{ 3, 5, 12, 13, 14, 15 }) |register| {
+            if (effects.registers_written & (@as(u16, 1) << @as(u4, @intCast(register))) == 0) continue;
+            const operand = stackAddress(tail, register);
+            stack_addresses[register] = if (operand) |field| field.displacement else null;
+        }
+        cursor += instruction.length;
+    }
+    return null;
+}
+
+/// Decodes an RSP-relative LEA, including the REX.R extension for a high register.
+fn stackAddress(code: []const u8, register: u8) ?StackStore {
+    const rex: u8 = if (register < 8) 0x48 else 0x4c;
+    return stackOperandWithRex(code, rex, LEA_OPCODE, register & 7);
+}
+
+/// Verifies that the notification function reads the event and the string in its original argument slots.
+fn isNotificationConsumer(code: []const u8) bool {
+    if (!std.mem.startsWith(u8, code, NOTIFICATION_PROLOGUE)) return false;
+    const checks = NOTIFICATION_PROLOGUE.len + FIELD_SIZE;
+    if (checks >= code.len or !std.mem.startsWith(u8, code[checks..], NOTIFICATION_ARGUMENT_CHECKS)) return false;
+    const event = checks + NOTIFICATION_ARGUMENT_CHECKS.len + 1;
+    if (event >= code.len or !std.mem.startsWith(u8, code[event..], NOTIFICATION_READS_EVENT_AND_LENGTH)) return false;
+    const length = event + NOTIFICATION_READS_EVENT_AND_LENGTH.len + 1;
+    return length < code.len and std.mem.startsWith(u8, code[length..], NOTIFICATION_STRING_LENGTH);
+}
+
+/// Confirms that RSI contains the stack object that receives the allocated pointer.
+fn notificationObjectArgument(
+    code: []const u8,
+    address: u64,
+    slot: i64,
+    stack_addresses: [16]?i64,
+) bool {
+    var cursor: usize = 0;
+    var matches = false;
+    var intact: u16 = 0xffff;
+    while (cursor < code.len) {
+        const tail = code[cursor..];
+        const instruction = decoder.decode(tail, address + cursor) catch return false;
+        const effects = instruction.effects;
+        if (effects.registers_read & RAX_BIT != 0 and
+            (!effects.writes_memory or effects.memory_base != RAX_SLOT or effects.source_register == RAX_SLOT))
+            return false;
+        if (effects.registers_written & (1 << (RSI_SLOT - 1)) != 0) {
+            const object = stackAddress(tail, RSI_MODRM_REGISTER);
+            const source = effects.source_register;
+            matches = if (object) |field|
+                field.displacement == slot
+            else
+                effects.move_width == 8 and effects.source_size == 8 and source != 0 and
+                    intact & (@as(u16, 1) << @as(u4, @intCast(source - 1))) != 0 and
+                    stack_addresses[source - 1] == slot;
+        }
+        intact &= ~effects.registers_written;
+        cursor += instruction.length;
+    }
+    return matches;
+}
+
 /// Finds a guarded allocation with a stack string in RBP and its inline buffer in RBX.
 fn deferredAllocation(body: []const u8, address: u64) ?DeferredAllocation {
     var cursor: usize = CALL_SIZE;
@@ -793,7 +892,14 @@ pub fn find(
         const limit: usize = if (direct_call == null) MAX_GUARDED_BODY_SIZE else MAX_BODY_SIZE;
         const body = available[0..@min(limit, available.len)];
         var deferred = if (direct_call == null) deferredAllocation(body, address) else null;
-        const call_offset = direct_call orelse if (deferred) |site| site.call_offset else continue;
+        const notification = if (direct_call == null and deferred == null)
+            notificationAllocation(body, address)
+        else
+            null;
+        const notification_call = notification != null;
+        const call_offset = direct_call orelse if (deferred) |site|
+            site.call_offset
+        else if (notification) |site| site.call else continue;
         const allocation_end = call_offset + CALL_SIZE;
         const legacy = std.mem.startsWith(u8, body[CALL_SIZE..], ALLOCATION);
         const original_length = capacity - 1;
@@ -822,14 +928,22 @@ pub fn find(
             continue;
         }
         const load_offset = findHeadLoad(body, address, original_length, allocation_end) orelse continue;
-        const shape = matchBody(body, address, original_length, load_offset) orelse continue;
-        if (!try isConsumer(executable, shape.consumer, &slots)) continue;
+        const shape = matchBody(body, address, original_length, load_offset, notification_call) orelse continue;
+        if (notification_call) {
+            const target = (try elf.codeAt(executable, shape.consumer)) orelse continue;
+            if (!isNotificationConsumer(target) or !notificationObjectArgument(
+                body[allocation_end..shape.end],
+                address + allocation_end,
+                shape.object_displacement,
+                notification.?.stack_addresses,
+            )) continue;
+        } else if (!try isConsumer(executable, shape.consumer, &slots)) continue;
         const sets_object = setsObjectArgument(
             body[allocation_end..shape.end],
             address + allocation_end,
             deferred != null,
         );
-        if (!legacy) {
+        if (!legacy and !notification_call) {
             if (!sets_object) continue;
             if (deferred == null and call_offset != CALL_SIZE) {
                 const init = stackOperand(body[CALL_SIZE..], STORE_RAX_TO_STACK_OPCODE, RBX_MODRM_REGISTER).?;
@@ -837,7 +951,7 @@ pub fn find(
             }
         }
         const cleanup = shape.length_offset + FIELD_SIZE + CALL_SIZE;
-        const growable = if (sets_object and delete_import != null)
+        const growable = if (!notification_call and sets_object and delete_import != null)
             if (sizedDeleteTarget(body[cleanup..], address + cleanup, shape.object_displacement)) |target|
                 try elf.isImportThunk(executable, target, delete_import.?)
             else
@@ -1184,6 +1298,27 @@ pub fn writeJump(code: []u8, address: u64, target: u64) !void {
     std.mem.writeInt(i32, code[1..][0..FIELD_SIZE], displacement, .little);
 }
 
+test "elf_allocated_copy: notifications receive the stack string in RSI" {
+    const receiver = "\x48\x8d\x74\x24\x70";
+    try std.testing.expect(notificationObjectArgument(receiver, 0x1000, 0x70, @splat(null)));
+    try std.testing.expect(!notificationObjectArgument(receiver, 0x1000, 0x78, @splat(null)));
+    try std.testing.expect(!notificationObjectArgument(receiver ++ MOVE_RSI_FROM_RBP, 0x1000, 0x70, @splat(null)));
+    const saved = "\x4c\x8d\x6c\x24\x70";
+    const move_saved = "\x4c\x89\xee";
+    const call = "\xe8\x00\x00\x00\x00";
+    const site = notificationAllocation("\xbf\x15\x00\x00\x00" ++ saved ++ call, 0x1000).?;
+    try std.testing.expect(notificationObjectArgument(move_saved, 0x1000, 0x70, site.stack_addresses));
+    const clobber_saved = "\x45\x31\xed";
+    try std.testing.expect(!notificationObjectArgument(
+        clobber_saved ++ move_saved,
+        0x1000,
+        0x70,
+        site.stack_addresses,
+    ));
+    const escape = "\x48\x89\xc7";
+    try std.testing.expect(!notificationObjectArgument(receiver ++ escape, 0x1000, 0x70, @splat(null)));
+}
+
 test "elf_allocated_copy: guarded allocation ties the object to its inline buffer" {
     const allocation_size = "\xbf\x15\x00\x00\x00";
     const inline_buffer = "\x48\x8d\x5c\x24\x30";
@@ -1214,13 +1349,13 @@ test "elf_allocated_copy: verifies object bookkeeping after the vector and tail 
     const fields = STORE_OBJECT_POINTER ++ STORE_OBJECT_CAPACITY_PREFIX ++ "\x12\x00\x00\x00" ++
         STORE_OBJECT_LENGTH_PREFIX ++ "\x12\x00\x00\x00\xe8\x00\x00\x00\x00";
     const body = prefix ++ tail_stores ++ RESULT_STORE ++ fields;
-    const shape = matchBody(body, 0, 18, LOAD_OFFSET).?;
+    const shape = matchBody(body, 0, 18, LOAD_OFFSET, false).?;
     try std.testing.expectEqual(prefix.len + tail_stores.len + RESULT_STORE.len, shape.end);
     try std.testing.expectEqual(body.len - CALL_SIZE - FIELD_SIZE, shape.length_offset);
-    try std.testing.expect(matchBody(body, 0, 19, LOAD_OFFSET) == null);
+    try std.testing.expect(matchBody(body, 0, 19, LOAD_OFFSET, false) == null);
     // Reject a second use of the vector whose bytes are going to change.
     try std.testing.expect(matchBody(prefix ++ tail_stores ++ "\x0f\x11\x40\x10" ++
-        RESULT_STORE ++ fields, 0, 18, LOAD_OFFSET) == null);
+        RESULT_STORE ++ fields, 0, 18, LOAD_OFFSET, false) == null);
 }
 
 test "elf_allocated_copy: changes vector source and size while retaining heap capacity" {
@@ -1424,7 +1559,7 @@ test "elf_allocated_copy: grows a direct allocation and replays a displaced capa
         "\xe8\x00\x00\x00\x00";
     const address = 0x1000;
     const load = findHeadLoad(body, address, 22, DIRECT_ALLOCATION_END).?;
-    const shape = matchBody(body, address, 22, load).?;
+    const shape = matchBody(body, address, 22, load, false).?;
     try std.testing.expect(setsObjectArgument(
         body[DIRECT_ALLOCATION_END..shape.end],
         address + DIRECT_ALLOCATION_END,
@@ -1433,7 +1568,7 @@ test "elf_allocated_copy: grows a direct allocation and replays a displaced capa
     try std.testing.expectEqual(@as(usize, 12), shape.capacity_store.size);
     var invalid = body.*;
     invalid[shape.capacity_store.offset + 4] = 8;
-    try std.testing.expect(matchBody(&invalid, address, 22, load) == null);
+    try std.testing.expect(matchBody(&invalid, address, 22, load, false) == null);
 
     const candidate: Candidate = .{
         .block = address,
