@@ -24,6 +24,7 @@ const Image = struct {
 /// Reads the section table for a supported ELF64 image.
 fn readImage(bytes: []const u8) executable_layout.FormatError!Image {
     const header = try executable_layout.read(Header, bytes, 0);
+    if (!std.mem.eql(u8, &header.ident.magic, std.elf.MAGIC)) return error.InvalidExecutable;
     if (header.ident.class != .@"64" or header.ident.data != .@"2LSB" or header.ident.version != spec.IDENT_VERSION or
         (header.type != .EXEC and header.type != .DYN) or header.machine != .X86_64)
         return error.UnsupportedExecutable;
