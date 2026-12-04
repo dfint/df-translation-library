@@ -7,7 +7,9 @@ const translate_external_file = @import("translate_external_file.zig").translate
 
 const library = @import("df_translation_library");
 
-const Verbs = union(enum) {
+const dev = @import("build_options").dev;
+
+const DevVerbs = union(enum) {
     analyze_executable: struct {
         source: ?[]const u8 = null,
         dictionary: ?[]const u8 = null,
@@ -45,29 +47,48 @@ const Verbs = union(enum) {
     },
 };
 
+const Verbs = if (dev) DevVerbs else union(enum) {
+    patch_executable: struct {
+        source: ?[]const u8 = null,
+        dictionary: ?[]const u8 = null,
+        output: ?[]const u8 = null,
+    },
+    restore_executable: @FieldType(DevVerbs, "restore_executable"),
+    restore_external_files: @FieldType(DevVerbs, "restore_external_files"),
+    translate_external_files: @FieldType(DevVerbs, "translate_external_files"),
+    translate_external_file: @FieldType(DevVerbs, "translate_external_file"),
+};
+
+/// Reports an invalid command or option and stops before dispatch.
+fn invalidArgument(err: argsParser.Error) anyerror!void {
+    std.debug.print("{f}\n", .{err});
+    return error.InvalidArguments;
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
-    const options = try argsParser.parseWithVerbForCurrentProcess(struct {}, Verbs, init, .print);
+    const options = try argsParser.parseWithVerbForCurrentProcess(struct {}, Verbs, init, .{ .forward = invalidArgument });
     defer options.deinit();
 
-    if (options.verb) |verb| {
+    if (options.verb) |parsed| {
+        const verb: DevVerbs = if (dev) parsed else switch (parsed) {
+            .patch_executable => |opts| .{ .patch_executable = .{
+                .source = opts.source,
+                .dictionary = opts.dictionary,
+                .output = opts.output,
+            } },
+            inline else => |opts, tag| @unionInit(DevVerbs, @tagName(tag), opts),
+        };
         switch (verb) {
-            .analyze_executable => |opts| try analyzeExecutable(
-                io,
-                init.gpa,
-                opts.source orelse return error.MissingExecutablePath,
-                opts.dictionary orelse "dfint_dictionary.csv",
-                opts.skip_untranslated,
-            ),
             .patch_executable => |opts| try executable_patch.patchExecutable(
                 io,
                 init.gpa,
                 opts.source orelse return error.MissingExecutablePath,
                 opts.dictionary orelse "dfint_dictionary.csv",
                 opts.output,
-                opts.timings,
-                opts.coverage,
+                if (dev) opts.timings else false,
+                if (dev) opts.coverage else null,
             ),
             .restore_executable => |opts| {
                 const source = opts.source orelse return error.MissingExecutablePath;
@@ -118,6 +139,13 @@ pub fn main(init: std.process.Init) !void {
                     output_path,
                 );
             },
+            .analyze_executable => |opts| if (dev) try analyzeExecutable(
+                io,
+                init.gpa,
+                opts.source orelse return error.MissingExecutablePath,
+                opts.dictionary orelse "dfint_dictionary.csv",
+                opts.skip_untranslated,
+            ) else unreachable,
         }
     }
 }

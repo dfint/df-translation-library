@@ -1,6 +1,7 @@
 # CLI for df_translation_library
 
-Run commands from the cli directory.
+Run commands from the cli directory. Build the standard CLI with `zig build`. Use `zig build -Ddev=true`
+for developer diagnostics. Either build accepts the usual `-Doptimize` option.
 
 ## translate_external_file
 
@@ -58,9 +59,9 @@ zig build run -- patch_executable --source "path/to/Dwarf Fortress.exe" \
 
 Pass `--output path/to/copy` to write a separate copy. The copy mode requires a new output path and leaves the source untouched.
 
-Pass `--timings` to report the time spent finding references, collecting traces, identifying shared code and planning edits, in milliseconds.
+In a developer build, pass `--timings` to report the time spent finding references, collecting traces, identifying shared code and planning edits, in milliseconds.
 
-Pass `--coverage path/to/coverage.jsonl` to write a dictionary coverage report. The first record
+In a developer build, pass `--coverage path/to/coverage.jsonl` to write a dictionary coverage report. The first record
 contains the total number of distinct dictionary keys, the number with at least one applied replacement,
 and the percentage. Each following record gives an original without an applied replacement. Originals
 with non-UTF-8 bytes are encoded as JSON byte arrays. Use a new report path for each run.
@@ -77,10 +78,10 @@ zig build run -- restore_executable --source "path/to/Dwarf Fortress.exe"
 
 ## analyze_executable
 
-Inspect a PE32+ or ELF64 executable and write a JSON Lines report to standard output. Pass the exact file to inspect with `--source`. Use the original or its `.bak` to compare against the original strings in the dictionary.
+This developer-only command inspects a PE32+ or ELF64 executable and writes a JSON Lines report to standard output. Pass the exact file to inspect with `--source`. Use the original or its `.bak` to compare against the original strings in the dictionary.
 
 ```shell
-zig build run -Doptimize=ReleaseFast -- analyze_executable \
+zig build run -Ddev=true -Doptimize=ReleaseFast -- analyze_executable \
   --source "path/to/Dwarf Fortress.exe.bak" \
   --dictionary ../dfint_dictionary.csv > executable-analysis.jsonl
 ```
