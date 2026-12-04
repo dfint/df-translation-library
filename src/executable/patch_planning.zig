@@ -178,7 +178,13 @@ fn planPeInlineCopies(
     context: *const PatchPlanningContext,
     plan: *relocation.Plan,
 ) !void {
-    const candidates = try pe_inline.find(allocator, context.branches, context.executable);
+    const candidates = try pe_inline.find(
+        allocator,
+        context.branches,
+        context.executable,
+        context.section,
+        context.dictionary,
+    );
     defer allocator.free(candidates);
     for (candidates) |candidate| {
         const original = candidate.original[0..candidate.original_len];

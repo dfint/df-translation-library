@@ -14,6 +14,14 @@ pub fn writeNearJump(code: *[encoding.NEAR_JUMP_SIZE]u8, address: u64, target: u
     std.mem.writeInt(i32, code[1..], displacement, .little);
 }
 
+/// Encodes a direct near call after checking its signed displacement.
+pub fn writeNearCall(code: *[encoding.NEAR_JUMP_SIZE]u8, address: u64, target: u64) !void {
+    const displacement = encoding.rel32(address, target, encoding.NEAR_JUMP_SIZE) orelse
+        return error.InvalidStringReference;
+    code[0] = x86.CALL_REL32_OPCODE;
+    std.mem.writeInt(i32, code[1..], displacement, .little);
+}
+
 /// Returns the signed displacement between addresses in the same coordinate system.
 pub fn ripLeaDisplacement(source: u64, target: u64) ?i32 {
     return encoding.rel32(source, target, encoding.RIP_LEA_SIZE);

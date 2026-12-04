@@ -624,11 +624,8 @@ fn writeMenuCall(
     const code = executable[stub.offset..][0..stub.size];
     try writeLoad(code, x86.LEA_RSI_RIP_PREFIX, stub.address, target);
     try writeJump(code[RIP_LOAD_SIZE..], stub.address + RIP_LOAD_SIZE, candidate.constructor);
-    const call_address = candidate.address + call_offset;
-    const displacement = std.math.cast(i32, @as(i128, stub.address) - call_address - JUMP_SIZE) orelse
-        return error.StringReferenceOutOfRange;
     const bytes = executable[candidate.file_offset..];
-    std.mem.writeInt(i32, bytes[call_offset + x86.CALL_REL32_PREFIX.len ..][0..4], displacement, .little);
+    try encoder.writeNearCall(bytes[call_offset..][0..JUMP_SIZE], candidate.address + call_offset, stub.address);
     if (candidate.source_center_operand) |offset| bytes[offset] = candidate.kept[candidate.center_operand.?];
 }
 

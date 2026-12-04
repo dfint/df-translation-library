@@ -1,7 +1,8 @@
-//! Finds dictionary candidates in straight-line constant writes to an ELF buffer.
+//! Finds dictionary candidates in straight-line constant writes to a machine-code buffer.
 
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
+const x86 = @import("../x86/x86_constants.zig");
 const Dictionary = @import("../../Dictionary.zig");
 
 const REGISTER_COUNT = 16;
@@ -187,10 +188,31 @@ const Scan = struct {
         }
     }
 
+    /// Reads a supported RIP-relative scalar load from the same read-only section as vector fragments.
+    fn ripScalar(self: Scan, target: ?u64, code: []const u8) ?Scalar {
+        const address = target orelse return null;
+        const width: usize = if (std.mem.startsWith(u8, code, x86.MOV_EAX_RIP_PREFIX))
+            4
+        else if (std.mem.startsWith(u8, code, x86.MOVZX_EAX_WORD_RIP_PREFIX))
+            2
+        else if (std.mem.startsWith(u8, code, x86.MOVZX_EAX_BYTE_RIP_PREFIX))
+            1
+        else
+            return null;
+        if (address < self.data_address or address - self.data_address >= self.data.len) return null;
+        const offset: usize = @intCast(address - self.data_address);
+        if (width > self.data.len - offset) return null;
+        var bytes: Scalar = @splat(0);
+        for (self.data[offset..][0..width], bytes[0..width]) |byte, *slot| slot.* = byte;
+        return bytes;
+    }
+
     /// Applies decoded scalar and vector effects in instruction order.
-    fn step(self: *Scan, instruction: decoder.Instruction, address: u64) !void {
+    fn step(self: *Scan, instruction: decoder.Instruction, address: u64, code: []const u8) !void {
         const effects = instruction.effects;
-        const source = scalarSource(instruction, &self.scalar);
+        const load = self.ripScalar(instruction.rip_relative_address, code);
+        const source = load orelse scalarSource(instruction, &self.scalar);
+        const move_width = if (load != null) 4 else effects.move_width;
         const vector = instruction.vector;
         if (effects.writes_memory) {
             if (vector.store_register != 0) {
@@ -210,10 +232,10 @@ const Scan = struct {
             self.scalar[@ctz(written)] = unknown_scalar;
             written &= written - 1;
         }
-        if (effects.destination_register != 0 and knownWidth(source, effects.move_width) != 0) {
+        if (effects.destination_register != 0 and knownWidth(source, move_width) != 0) {
             const register = &self.scalar[effects.destination_register - 1];
             register.* = source;
-            if (effects.move_width == 4) @memset(register[4..], 0);
+            if (move_width == 4) @memset(register[4..], 0);
         }
         var vector_written = vector.written;
         while (vector_written != 0) {
@@ -299,7 +321,7 @@ pub fn scanCode(
         };
         offset += instruction.length;
         if (instruction.flow == .next) {
-            try scan.step(instruction, address);
+            try scan.step(instruction, address, code[offset - instruction.length .. offset]);
         } else {
             try scan.reset();
         }
@@ -307,7 +329,7 @@ pub fn scanCode(
     try scan.reset();
 }
 
-test "elf_assembled_strings: reconstructs scalar and RIP-relative SIMD buffers" {
+test "assembled_strings: reconstructs scalar and RIP-relative SIMD buffers" {
     const load_csv_dictionary = @import("../../load_csv_dictionary.zig");
     const allocator = std.testing.allocator;
     var dictionary = try load_csv_dictionary.loadFromBytes(
@@ -347,7 +369,7 @@ test "elf_assembled_strings: reconstructs scalar and RIP-relative SIMD buffers" 
     try std.testing.expect(matches.items[1].multiple_text_stores);
 }
 
-test "elf_assembled_strings: does not join writes across jumps or base changes" {
+test "assembled_strings: does not join writes across jumps or base changes" {
     const load_csv_dictionary = @import("../../load_csv_dictionary.zig");
     const allocator = std.testing.allocator;
     var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "ABC,translation\n", .context_free);

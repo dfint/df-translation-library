@@ -747,14 +747,16 @@ pub const Plan = struct {
     /// Records a PE copy whose translation fits in the original inline object.
     pub fn recordPeInlineCopy(self: *Plan, candidate: pe_inline.Candidate, translation: []const u8) !bool {
         const layout = self.pe_layout orelse return false;
-        if (candidate.blocked or translation.len == 0 or translation.len >= pe_inline.PAYLOAD_SIZE or
+        if (candidate.blocked or translation.len == 0 or translation.len >= 4096 or
+            (translation.len >= pe_inline.PAYLOAD_SIZE and candidate.heap_constructor == null) or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         const offset = self.payload.items.len;
         if (encoder.ripLeaDisplacement(candidate.address, @as(u64, layout.address) + offset) == null) return false;
-        try self.payload.ensureUnusedCapacity(self.allocator, pe_inline.PAYLOAD_SIZE);
+        const width = @max(pe_inline.PAYLOAD_SIZE, translation.len + 1);
+        try self.payload.ensureUnusedCapacity(self.allocator, width);
         try self.pe_inline_copies.ensureUnusedCapacity(self.allocator, 1);
         self.payload.appendSliceAssumeCapacity(translation);
-        self.payload.appendNTimesAssumeCapacity(0, pe_inline.PAYLOAD_SIZE - translation.len);
+        self.payload.appendNTimesAssumeCapacity(0, width - translation.len);
         self.pe_inline_copies.appendAssumeCapacity(.{
             .candidate = candidate,
             .payload_offset = offset,

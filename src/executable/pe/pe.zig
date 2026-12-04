@@ -713,6 +713,19 @@ pub fn isHeapStringAllocator(bytes: []const u8, address: u64) !bool {
         return false, LENGTH_CONSTRUCTOR_ALLOCATOR_PREFIX);
 }
 
+/// Locates the verified constructor by its instructions in the executable's code section.
+pub fn findLengthConstructor(bytes: []const u8, text: executable_layout.Section) !?u64 {
+    const code = bytes[text.offset..][0..text.size];
+    var cursor: usize = 0;
+    while (std.mem.indexOfPos(u8, code, cursor, LENGTH_CONSTRUCTOR_INLINE_SETUP)) |offset| {
+        const address = text.address + offset;
+        const entry = try functionStart(bytes, address);
+        if (entry != null and entry.? == address and try isLengthConstructor(bytes, address)) return address;
+        cursor = offset + 1;
+    }
+    return null;
+}
+
 /// Checks both storage paths of the explicit-length MSVC string constructor.
 fn isLengthConstructor(bytes: []const u8, target: u64) !bool {
     const constructor = (try codeAt(bytes, target)) orelse return false;
