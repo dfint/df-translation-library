@@ -854,6 +854,12 @@ pub const Plan = struct {
                         },
                     );
                 }
+            } else if (copy.candidate.sso_immediate) {
+                try allocated_copy.writeImmediateSso(
+                    image.bytes,
+                    copy.candidate,
+                    self.payload.items[copy.payload_offset..][0..copy.length],
+                );
             } else {
                 try allocated_copy.write(image.bytes, copy.candidate, address, copy.length);
                 allocated_copy.writeMenuOperands(

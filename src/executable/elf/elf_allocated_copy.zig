@@ -64,6 +64,7 @@ pub const Candidate = struct {
     rep_copy: bool = false,
     menu: ?MenuShape = null,
     sso_allocator: ?u64 = null,
+    sso_immediate: bool = false,
     blocked: bool = false,
 };
 
@@ -581,6 +582,94 @@ fn allocationCallOffset(body: []const u8) ?usize {
     return call_offset;
 }
 
+const SSO_IMMEDIATE_HEAD_SIZE = @sizeOf(u64);
+const SSO_IMMEDIATE_LENGTH = SSO_IMMEDIATE_HEAD_SIZE + 1;
+const SSO_STACK_BYTE_PREFIX = "\xc6\x84\x24";
+const SSO_TAIL_BYTE = x86_constants.MOV_RAX_IMM64_PREFIX.len + SSO_IMMEDIATE_HEAD_SIZE;
+const SSO_POINTER_STORE = SSO_TAIL_BYTE + SSO_STACK_BYTE_PREFIX.len + FIELD_SIZE + 1;
+const SSO_HEAD_STORE = SSO_POINTER_STORE + 8;
+const SSO_IMMEDIATE_LENGTH_STORE = SSO_HEAD_STORE + 8;
+const SSO_IMMEDIATE_LENGTH_OPERAND = SSO_IMMEDIATE_LENGTH_STORE + 8;
+const SSO_IMMEDIATE_NUL = SSO_IMMEDIATE_LENGTH_OPERAND + FIELD_SIZE;
+const SSO_IMMEDIATE_CALL = SSO_IMMEDIATE_NUL + SSO_STACK_BYTE_PREFIX.len + FIELD_SIZE + 1;
+
+/// Recovers a nine-byte inline string whose stores all address the same stack object.
+fn matchImmediateSso(code: []const u8) ?[SSO_IMMEDIATE_LENGTH]u8 {
+    if (code.len < SSO_IMMEDIATE_CALL + CALL_SIZE or
+        !std.mem.startsWith(u8, code, x86_constants.MOV_RAX_IMM64_PREFIX) or
+        !std.mem.startsWith(u8, code[SSO_TAIL_BYTE..], SSO_STACK_BYTE_PREFIX) or
+        !std.mem.startsWith(u8, code[SSO_IMMEDIATE_NUL..], SSO_STACK_BYTE_PREFIX) or
+        code[SSO_IMMEDIATE_CALL - 1] != 0 or code[SSO_IMMEDIATE_CALL] != DIRECT_CALL_OPCODE) return null;
+    const pointer = stackOperand(code[SSO_POINTER_STORE..], STORE_RAX_TO_STACK_OPCODE, RBX_MODRM_REGISTER) orelse
+        return null;
+    const head = stackOperand(code[SSO_HEAD_STORE..], STORE_RAX_TO_STACK_OPCODE, RAX_MODRM_REGISTER) orelse return null;
+    const length = stackOperand(code[SSO_IMMEDIATE_LENGTH_STORE..], STORE_IMM32_TO_STACK_OPCODE, 0) orelse return null;
+    const tail = std.mem.readInt(i32, code[SSO_TAIL_BYTE + SSO_STACK_BYTE_PREFIX.len ..][0..FIELD_SIZE], .little);
+    const nul = std.mem.readInt(i32, code[SSO_IMMEDIATE_NUL + SSO_STACK_BYTE_PREFIX.len ..][0..FIELD_SIZE], .little);
+    if (pointer.size != 8 or head.size != 8 or length.size != 8 or pointer.displacement < 0 or
+        head.displacement != pointer.displacement + 16 or length.displacement != pointer.displacement + 8 or
+        tail != pointer.displacement + 16 + SSO_IMMEDIATE_HEAD_SIZE or nul != tail + 1 or
+        std.mem.readInt(u32, code[SSO_IMMEDIATE_LENGTH_OPERAND..][0..FIELD_SIZE], .little) != SSO_IMMEDIATE_LENGTH)
+        return null;
+    var original: [SSO_IMMEDIATE_LENGTH]u8 = undefined;
+    const head_bytes = code[x86_constants.MOV_RAX_IMM64_PREFIX.len..][0..SSO_IMMEDIATE_HEAD_SIZE];
+    @memcpy(original[0..SSO_IMMEDIATE_HEAD_SIZE], head_bytes);
+    original[SSO_IMMEDIATE_HEAD_SIZE] = code[SSO_POINTER_STORE - 1];
+    if (std.mem.indexOfScalar(u8, &original, 0) != null) return null;
+    return original;
+}
+
+/// Finds verified inline strings consumed by graphicst::addst.
+fn collectImmediateSso(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    text: executable_layout.Section,
+    dictionary: *const Dictionary,
+    render_slot: u64,
+    delete_slot: u64,
+    candidates: *std.ArrayList(Candidate),
+) !void {
+    const code = executable[text.offset..][0..text.size];
+    var cursor: usize = 0;
+    while (std.mem.indexOfPos(u8, code, cursor, x86_constants.MOV_RAX_IMM64_PREFIX)) |start| {
+        cursor = start + x86_constants.MOV_RAX_IMM64_PREFIX.len;
+        const body = code[start..];
+        const original = matchImmediateSso(body) orelse continue;
+        const entry = dictionary.entries.getEntry(.{ .original_string = &original }) orelse continue;
+        if (entry.value_ptr.len > original.len) continue;
+        const address = text.address + start;
+        const call = decoder.decode(body[SSO_IMMEDIATE_CALL..], address + SSO_IMMEDIATE_CALL) catch continue;
+        if (!try elf.isImportThunk(executable, call.branch_target orelse continue, render_slot)) continue;
+        const pointer = stackOperand(body[SSO_POINTER_STORE..], STORE_RAX_TO_STACK_OPCODE, RBX_MODRM_REGISTER).?;
+        const cleanup = SSO_IMMEDIATE_CALL + CALL_SIZE;
+        const delete = sizedDeleteTarget(body[cleanup..], address + cleanup, pointer.displacement) orelse continue;
+        if (!try elf.isImportThunk(executable, delete, delete_slot)) continue;
+        try candidates.append(allocator, .{
+            .block = address,
+            .address = address,
+            .span = SSO_IMMEDIATE_CALL,
+            .load_file_offset = text.offset + start,
+            .length_file_offset = text.offset + start + SSO_IMMEDIATE_LENGTH_OPERAND,
+            .original = entry.key_ptr.original_string,
+            .sso_immediate = true,
+        });
+    }
+}
+
+/// Updates the immediate bytes and length while leaving the verified stack object inline.
+pub fn writeImmediateSso(executable: []u8, candidate: Candidate, translation: []const u8) !void {
+    const body = executable[candidate.load_file_offset..];
+    if (translation.len > SSO_IMMEDIATE_LENGTH or matchImmediateSso(body) == null)
+        return error.InvalidStringReference;
+    var content: [SSO_IMMEDIATE_LENGTH]u8 = @splat(0);
+    @memcpy(content[0..translation.len], translation);
+    const head = body[x86_constants.MOV_RAX_IMM64_PREFIX.len..][0..SSO_IMMEDIATE_HEAD_SIZE];
+    @memcpy(head, content[0..SSO_IMMEDIATE_HEAD_SIZE]);
+    body[SSO_POINTER_STORE - 1] = content[SSO_IMMEDIATE_HEAD_SIZE];
+    const length = executable[candidate.length_file_offset..][0..FIELD_SIZE];
+    std.mem.writeInt(u32, length, @intCast(translation.len), .little);
+}
+
 /// Finds verified heap-backed constructions containing a dictionary original.
 pub fn find(
     allocator: std.mem.Allocator,
@@ -717,6 +806,18 @@ pub fn find(
             render_slot,
             &candidates,
         );
+
+    if (slots[1]) |render_slot| {
+        if (delete_import) |delete_slot| try collectImmediateSso(
+            allocator,
+            executable,
+            code_section,
+            dictionary,
+            render_slot,
+            delete_slot,
+            &candidates,
+        );
+    }
 
     if (candidates.items.len != 0)
         try branches.markInlineBranchEntries(allocator, executable, Candidate, candidates.items);
@@ -1199,4 +1300,36 @@ test "elf_allocated_copy: allocation call follows a displaced stack initializati
     var invalid = code.*;
     invalid[8] = 0x20;
     try std.testing.expect(allocationCallOffset(&invalid) == null);
+}
+
+test "elf_allocated_copy: rewrites a verified inline string without changing its stack fields" {
+    const original = x86_constants.MOV_RAX_IMM64_PREFIX ++ " Go ahea" ++
+        "\xc6\x84\x24\xb8\x00\x00\x00d" ++
+        "\x48\x89\x9c\x24\xa0\x00\x00\x00\x48\x89\x84\x24\xb0\x00\x00\x00" ++
+        "\x48\xc7\x84\x24\xa8\x00\x00\x00\x09\x00\x00\x00" ++
+        "\xc6\x84\x24\xb9\x00\x00\x00\x00\xe8\x00\x00\x00\x00";
+    const key = matchImmediateSso(original).?;
+    try std.testing.expectEqualStrings(" Go ahead", &key);
+    const candidate: Candidate = .{
+        .block = 0,
+        .address = 0,
+        .span = SSO_IMMEDIATE_CALL,
+        .load_file_offset = 0,
+        .length_file_offset = SSO_IMMEDIATE_LENGTH_OPERAND,
+        .original = &key,
+        .sso_immediate = true,
+    };
+    var code = original.*;
+    try writeImmediateSso(&code, candidate, "Proceed");
+    try std.testing.expectEqualSlices(u8, "Proceed\x00", code[2..10]);
+    try std.testing.expectEqual(@as(u8, 0), code[SSO_POINTER_STORE - 1]);
+    try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, code[SSO_IMMEDIATE_LENGTH_OPERAND..][0..4], .little));
+    try std.testing.expectEqualSlices(
+        u8,
+        original[SSO_POINTER_STORE..SSO_IMMEDIATE_LENGTH_OPERAND],
+        code[SSO_POINTER_STORE..SSO_IMMEDIATE_LENGTH_OPERAND],
+    );
+    code = original.*;
+    code[SSO_IMMEDIATE_NUL + SSO_STACK_BYTE_PREFIX.len] ^= 1;
+    try std.testing.expect(matchImmediateSso(&code) == null);
 }
