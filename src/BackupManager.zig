@@ -95,6 +95,28 @@ pub fn backup(self: Self) !void {
     try self.copyWithPermissions(file, backup_path, false);
 }
 
+/// Registers a first external-file backup under the target lock before making the copy visible to cleanup.
+pub fn createTranslationBackup(self: Self) !void {
+    const original = try fileDigest(self.io, self.backup_dir, self.source_filename);
+    const path = try self.sidecar(".bak.patch-id");
+    defer self.allocator.free(path);
+    // An interrupted first backup can leave just the identity. Validate it before retrying.
+    const saved = readIdentity(self.io, self.backup_dir, path) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (saved) |identity| {
+        if (!std.mem.eql(u8, &original, &identity.original)) return error.ExecutableBackupMismatch;
+    } else {
+        const identity: PatchIdentity = .{ .original = original, .previous = original, .next = original };
+        var state = try self.backup_dir.createFileAtomic(self.io, path, .{});
+        defer state.deinit(self.io);
+        try state.file.writeStreamingAll(self.io, std.mem.asBytes(&identity));
+        try state.link(self.io);
+    }
+    try self.backup();
+}
+
 /// Reads a regular backup file into a buffer owned by the caller.
 pub fn readBackup(self: Self) ![]u8 {
     const file = try self.openRegularBackup();

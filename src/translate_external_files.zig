@@ -194,7 +194,7 @@ fn translateFile(
             defer allocator.free(current);
             if (classifyObject(current) == null) return null;
         }
-        try backup.backup();
+        try backup.createTranslationBackup();
         break :first_run try backup.readBackup();
     };
     defer allocator.free(original);
@@ -244,4 +244,37 @@ test "translate_external_files: reports pending recovery once with or without th
         try std.testing.expectEqual(@as(usize, 1), stats.total());
         try std.testing.expectEqual(@as(usize, 1), stats.failed);
     }
+}
+
+test "translate_external_files: clean removes a managed backup after the first translation fails" {
+    const clean_game = @import("clean_game.zig");
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.createDirPath(io, "data/vanilla");
+    const tree = try temp.dir.openDir(io, "data/vanilla", .{ .iterate = true });
+    defer tree.close(io);
+    const original = "print(\"unfinished";
+    try tree.writeFile(io, .{ .sub_path = "broken.lua", .data = original });
+    var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "", .context_free);
+    defer dictionary.deinit();
+    const dictionaries: Dictionaries = .{ .raw = &dictionary, .text_set = &dictionary, .lua = &dictionary };
+    const failure = try processTree(
+        io,
+        allocator,
+        tree,
+        "data/vanilla",
+        true,
+        .{ .translate = .{ .dictionaries = dictionaries, .stats = null } },
+    );
+    try std.testing.expect(failure != null and failure.? == error.UnterminatedLuaLiteral);
+    const path = try temp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(path);
+    try clean_game.cleanGame(io, allocator, path);
+    const contents = try tree.readFileAlloc(io, "broken.lua", allocator, .unlimited);
+    defer allocator.free(contents);
+    try std.testing.expectEqualStrings(original, contents);
+    try std.testing.expectError(error.FileNotFound, tree.statFile(io, "broken.lua.bak", .{}));
+    try std.testing.expectError(error.FileNotFound, tree.statFile(io, "broken.lua.bak.patch-id", .{}));
 }
