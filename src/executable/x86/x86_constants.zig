@@ -153,3 +153,19 @@ pub const LEA_R11_RSP_DISP32_PREFIX = "\x4c\x8d\x9c\x24";
 pub const CMP_RSP_DISP32_R11_PREFIX = "\x4c\x39\x9c\x24";
 pub const CMP_RSI_R11 = "\x4c\x39\xde";
 pub const MOVUPS_RSP_DISP32_XMM0_PREFIX = "\x0f\x11\x84\x24";
+
+pub const MOV_BYTE_RBP_DISP32_IMM8_PREFIX = "\xc6\x85";
+pub const LEA_R11_RBP_DISP32_PREFIX = "\x4c\x8d\x9d";
+pub const CMP_RBP_DISP32_R11_PREFIX = "\x4c\x39\x9d";
+pub const CMP_RCX_R11 = "\x4c\x39\xd9";
+pub const MOVUPS_RBP_DISP32_XMM0_PREFIX = "\x0f\x11\x85";
+
+pub const LEA_RSI_RAX_PLUS_ONE = "\x48\x8d\x70\x01";
+pub const LEA_RAX_RBP_DISP32_PREFIX = "\x48\x8d\x85";
+pub const LEA_RCX_RBP_DISP32_PREFIX = "\x48\x8d\x8d";
+pub const MOV_RAX_RBP_DISP32_PREFIX = "\x48\x8b\x85";
+pub const MOV_RDI_RBP_DISP32_PREFIX = "\x48\x8b\xbd";
+pub const CMP_RDI_RBP_DISP32_PREFIX = "\x48\x3b\xbd";
+pub const MOV_RBP_DISP32_RAX_PREFIX = "\x48\x89\x85";
+pub const MOV_R11_RAX = "\x49\x89\xc3";
+pub const MOV_RAX_R11 = "\x4c\x89\xd8";
