@@ -1,31 +1,34 @@
-# Патчинг строк Dwarf Fortress
+# Dwarf Fortress executable string patching
 
-Этот файл описывает общий процесс. Платформенные детали, проверочные файлы и задачи для продолжения находятся в [плане ELF](EXECUTABLE_PATCH_PLAN_ELF.md) и [плане PE](EXECUTABLE_PATCH_PLAN_PE.md).
+This file describes the overall workflow. The [ELF plan](EXECUTABLE_PATCH_PLAN_ELF.md) and
+[PE plan](EXECUTABLE_PATCH_PLAN_PE.md) cover platform-specific details, test binaries, and remaining work.
 
-## Состояние ветки
+## Branch status
 
-Патчер поддерживает ELF64 и PE32+ на x86-64. На обеих платформах работают замена литералов на месте, изменение подтверждённых операндов длины и перенос в отдельную секцию данных. Есть также патчинг отдельных семейств строк, собранных в машинном коде. Обе платформы используют отдельную исполняемую секцию для вынесенных блоков патча.
+The patcher supports ELF64 and PE32+ on x86-64. Both platforms support in-place literal replacement,
+updates to verified length operands, and relocation to a separate data section. The patcher also handles
+several families of strings assembled in machine code. Both platforms use a separate executable section
+for relocated patch code.
 
-Замеры сделаны на оригиналах `.bak`
-с одним словарём из 25 424 уникальных ключей.
+The measurements use the original `.bak` binaries and the same dictionary of 25,424 unique keys.
 
-| Сборка | Уникальные ключи | Покрытие | Заменено позиций | Всего позиций | Пропущено позиций |
+| Build | Unique keys | Coverage | Patched locations | Total locations | Skipped locations |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Steam ELF | 21 331 | 83,90% | 22 281 | 24 049 | 1 768 |
-| Windows PE 53.17 | 24 145 | 94,97% | 24 178 | 25 470 | 1 292 |
+| Steam ELF | 21,331 | 83.90% | 22,281 | 24,049 | 1,768 |
+| Windows PE 53.17 | 24,145 | 94.97% | 24,178 | 25,470 | 1,292 |
 
-Уникальные ключи и процент берутся из сводки `patch_executable --coverage`. Ключ считается
-покрытым после хотя бы одной применённой замены. `total` и `patched` в выводе CLI считают
-позиции, включая повторные вхождения, суффиксы и строки, собранные в коде.
-`dictionary_entries_not_found` в `analyze_executable` относится к поиску, а не к покрытию патчем.
+The unique key count and percentage come from the `patch_executable --coverage` summary. A key counts
+as covered once at least one replacement is applied. The CLI's `total` and `patched` values count locations,
+including repeated occurrences, suffixes, and strings assembled in code.
+The `dictionary_entries_not_found` value from `analyze_executable` measures discovery rather than patch coverage.
 
-Словарь `dfint_dictionary.csv` содержит оригинал и перевод. Загрузчик читает исходные байты
-полей без перекодирования. SHA-256 словаря для замера —
+The `dfint_dictionary.csv` dictionary contains source strings and translations. The loader reads the field
+bytes without changing their encoding. The SHA-256 of the dictionary used for these measurements is
 `b35f660d86fe3544336eaa48549bcb8b0229f27ffe7f27d403ac34fba4d8214f`.
 
-## Сборка и воспроизведение
+## Build and reproduction
 
-Команды запускать из корня репозитория. Перед изменениями прочитать актуальный [AGENTS.md](AGENTS.md).
+Run the commands from the repository root. Read the current [AGENTS.md](AGENTS.md) before making changes.
 
 ```sh
 zig fmt .
@@ -35,7 +38,7 @@ zlint . --deny-warnings
 (cd cli && zig build -Doptimize=ReleaseFast)
 ```
 
-Для запуска из корня:
+Use these commands from the repository root.
 
 ```sh
 cli=cli/zig-out/bin/df_translation_library_cli
@@ -50,24 +53,57 @@ work=$(mktemp -d /tmp/df-executable-patch.XXXXXX)
   --dictionary dfint_dictionary.csv > "$work/analysis.jsonl"
 ```
 
-Для PE указать путь к `Dwarf Fortress.exe.bak` и имя отдельного выходного файла. Флаг `--output` читает указанный источник напрямую и требует свободный путь назначения. Без этого флага CLI атомарно заменяет указанный бинарник, при первом запуске создаёт соседний `.bak`, а при повторных запусках читает оригинал из существующего бэкапа. Для проверки изменений удобнее создавать отдельную копию и только после сверки заменять файл игры.
+For PE, supply the path to `Dwarf Fortress.exe.bak` and a separate output filename. With `--output`, the CLI
+reads the specified source directly and requires a destination that does not exist. Without this flag, the
+CLI atomically replaces the specified binary, creates an adjacent `.bak` on the first run, and reads the
+original from the existing backup on subsequent runs. To verify changes, create a separate copy and check it
+before replacing the installed game binary.
 
-`--timings` выводит время поиска ссылок, сбора трасс, поиска пересечений и планирования.
+`--timings` reports the time spent finding references, collecting traces, finding intersections, and planning edits.
 
-## Устройство патчера
+## Patcher architecture
 
-- [patch_executable.zig](src/patch_executable.zig) находит словарные литералы, выбирает способ перевода и считает результаты. Повторные вхождения полного оригинала считаются неоднозначными. Четырёхбайтовое выравнивание начала литерала применяется только к PE.
-- [padding_patch.zig](src/executable/common/padding_patch.zig) собирает перекрёстные ссылки и проверяет шаблоны передачи явной длины. Удлинение на месте требует свободных нулевых байтов, включая новый терминатор, и проверенного операнда длины. При укорачивании подтверждённый операнд обновляется либо ранний NUL разрешается для проверенного потребителя C-строки. Для остальных коротких переводов сохраняется дополнение пробелами.
-- [relocation_patch.zig](src/executable/common/relocation_patch.zig) планирует переносы для обеих платформ. При полном переносе патчер проверяет все найденные ссылки. Для разделяемых литералов он может перенаправить подтверждённые ссылки и обновить принадлежащие им длины, сохранив исходные байты для остальных потребителей. Общая проверка RIP-relative `lea` и расчёт знакового `rel32` находятся в [x86_decoder.zig](src/executable/x86/x86_decoder.zig).
-- [x86_trace.zig](src/executable/x86/x86_trace.zig) выполняет ограниченный локальный обход прямых переходов и условных веток. Обычная трасса завершается у `call` или `ret`, при цикле, выходе из диапазона или неподдержанном переходе. [trace_intersections.zig](src/executable/common/trace_intersections.zig) отмечает общие байты инструкций. В PE перенос возможен при общем продолжении путей, если изменяемые инструкции и операнды принадлежат только нужному литералу. Ограничения ELF описаны в его плане.
-- Zydis 4.1.0 закреплён в `build.zig.zon`. C-адаптер передаёт сведения о декодированных инструкциях и операндах. Распознавание и принятие решений остаются в Zig. Для восстановления записей в стек есть [x86_stack_values.zig](src/executable/x86/x86_stack_values.zig), используемый анализатором.
+- [patch_executable.zig](src/patch_executable.zig) finds dictionary literals, selects a translation strategy,
+  and counts the results. Multiple occurrences of the complete source string are treated as ambiguous.
+  Four-byte alignment of literal starts applies only to PE.
+- [padding_patch.zig](src/executable/common/padding_patch.zig) collects cross-references and verifies patterns
+  that pass explicit lengths. In-place extension requires enough unused zero bytes for the translation and
+  its new terminator, as well as a verified length operand. When shortening a string, the patcher updates the
+  verified operand or allows an earlier NUL for a verified C-string consumer. Other shorter translations
+  retain space padding.
+- [relocation_patch.zig](src/executable/common/relocation_patch.zig) plans relocations for both platforms.
+  Full relocation requires checking every reference found. For shared literals, the patcher can redirect verified
+  references and update their associated lengths while preserving the original bytes for other consumers.
+  [x86_decoder.zig](src/executable/x86/x86_decoder.zig) contains the shared RIP-relative `lea` check and signed
+  `rel32` calculation.
+- [x86_trace.zig](src/executable/x86/x86_trace.zig) performs a bounded local traversal of direct jumps and
+  conditional branches. A standard trace ends at a `call`, a `ret`, a loop, an out-of-range target, or an
+  unsupported branch. [trace_intersections.zig](src/executable/common/trace_intersections.zig) identifies
+  instruction bytes shared by traces. PE relocation can handle a shared continuation when the edited
+  instructions and operands belong exclusively to the target literal. The ELF plan describes its constraints.
+- `build.zig.zon` pins Zydis 4.1.0. The C adapter exposes decoded instructions and operands. Zig handles
+  recognition and patch decisions. The analyzer uses
+  [x86_stack_values.zig](src/executable/x86/x86_stack_values.zig) to reconstruct stack writes.
 
-Для патча кода, который собирает текст по частям, сначала восстановить порядок записей, границы буфера и способ передачи длины. Если копирование из секции данных помещается в проверенный участок, разместить его на месте. Если не помещается, можно вынести только нужные инструкции копирования и сохранить исходную логику выбора фрагментов. Для первого варианта вынесенного блока предпочтительны прямые переходы, отсутствие изменений стека и вызовов, проверка входов внутрь заменяемого участка и сохранение живых регистров и флагов.
+When patching code that assembles text in fragments, first reconstruct the order of writes, the buffer
+bounds, and how the length is passed. Copy directly from the data section when the copy fits in the verified
+region. Otherwise, move only the required copy instructions and preserve the original fragment selection.
+For an initial out-of-line implementation, prefer direct branches, avoid stack changes and calls, check for
+entry points inside the replaced region, and preserve live registers and flags.
 
-## Как продолжать анализ
+## Continuing the analysis
 
-`analyze_executable` выводит JSONL. Записи включают литералы, ссылки, внутренние цели, трассы, пересечения и сводку. Адреса — виртуальные адреса ELF и RVA в PE. В ссылках и трассах `target_text` показывает текст с фактического адреса цели. Поле `length_candidate` в записи анализа означает совпадение непосредственного значения с длиной. Для правки нужно отдельно доказать его роль.
+`analyze_executable` emits JSONL records for literals, references, interior targets, traces, intersections,
+and the summary. Addresses are virtual addresses in ELF and RVAs in PE. In references and traces,
+`target_text` shows the text at the actual target address. A `length_candidate` in an analysis record
+indicates that an immediate operand matches the length. Verify the operand's role before editing it.
 
-`--skip_untranslated` убирает большую часть записей без перевода. Для поиска таблиц PE и учёта соседних ячеек полезен полный отчёт. Для измерения эффекта нового шаблона сравнивать отчёт по оригиналу с реально пропатченной копией. Например, статус `shared_code` сам по себе описывает пересечение трасс, а окончательный исход PE-переноса зависит от проверок всех изменяемых байтов.
+`--skip_untranslated` removes most records with no translation. Use the full report to find PE tables and
+account for adjacent slots. To measure the effect of a new pattern, compare the report for the original
+with the patched copy. For example, `shared_code` identifies overlapping traces. The PE relocation decision
+depends on checks of every edited byte.
 
-Длительный анализ воспроизводить через CLI и скрипты из `scripts/`. Сначала ранжировать группы оставшихся строк, затем проверить выбранный шаблон на копии бинарника. Для каждого нового способа сверять цели ссылок, размеры и NUL, сохранение байтов защищённых строк и заголовки секций. Отдельно фиксировать фактическую проверку отображения в игре.
+Use the CLI and scripts in `scripts/` to reproduce longer analyses. Rank the groups of remaining strings first,
+then verify the selected pattern on a copy of the binary. For each new patch strategy, check reference targets,
+sizes and NUL terminators, preservation of protected string bytes, and section headers. Record any in-game
+display checks separately.

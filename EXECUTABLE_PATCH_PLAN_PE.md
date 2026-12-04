@@ -1,81 +1,79 @@
-# Патчинг PE32+ в Windows
+# PE32+ patching on Windows
 
-[Общий план и метрики покрытия](EXECUTABLE_PATCH_PLAN.md)
+[General plan and coverage metrics](EXECUTABLE_PATCH_PLAN.md)
 
-## Проверенная сборка
+## Tested build
 
-DF 53.17 из `../game/df_53_17_win`. SHA-256 оригинала `Dwarf Fortress.exe.bak` —
+DF 53.17 from `../game/df_53_17_win`. The SHA-256 of the original `Dwarf Fortress.exe.bak` is
 `4f833c9d92136e266e56202987dce40845a41990811413c7766fd526a08a0d8f`.
-SHA-256 проверочной копии —
+The SHA-256 of the patched test copy is
 `5876bbdc2ae11e886f8f3ced25ee225ec77f84036ec1bd737f4a4cf9c1c439cb`.
-Проверка копии статическая. RVA ниже относятся к этой сборке. Код находит признаки в самом PE.
+Verification of the copy used static analysis. The RVAs below apply to this build. The patcher recognizes
+patterns in the input PE.
 
-## Литералы и длины
+## Literals and lengths
 
-- [pe.zig](src/executable/pe/pe.zig) ищет четырёхбайтово выровненные литералы в `.rdata`,
-  ссылки RIP-relative на начало и внутренние байты, а также ячейки по релокациям `DIR64`.
-- Для проверенных C-строковых потребителей длина определяется по NUL. Поддерживаются
-  конструкторы, обёртки присваивания и добавления, конкатенация и потоковый вывод.
-  Проверяются указатели в `RDX` или `R8` в зависимости от обёртки. Для условного выбора
-  в `RDX` распознаётся переход, перескакивающий ровно через альтернативную загрузку
-  `lea rdx`. Продолжение проверяется от точки слияния.
-- [padding_patch.zig](src/executable/common/padding_patch.zig) сопоставляет непосредственную
-  длину с проверенным присваиванием или добавлением. Загрузка длины может идти до или после
-  адреса либо через временный регистр. Прямой вход внутрь подготовки аргументов и пересечение
-  изменяемых байтов с чужой трассой блокируют совместную правку длины и адреса.
-- [pe_switch_length.zig](src/executable/pe/pe_switch_length.zig) обрабатывает ветки с локальной
-  или общей загрузкой длины, в том числе через сохранённый регистр. Вынесенный блок задаёт
-  адрес и длину перевода на подтверждённом пути. Другие ссылки могут продолжать использовать
-  исходные байты. [pe_paired_length.zig](src/executable/pe/pe_paired_length.zig) и
-  [pe_cmov_length.zig](src/executable/pe/pe_cmov_length.zig) обрабатывают отдельные формы
-  условного выбора пары адреса и длины, включая `cmov` и `setne`.
-- Подтверждённые полные ссылки могут перенаправляться отдельно от внутренних. Изменяемый
-  суффикс должен совпадать с самостоятельным словарным ключом и иметь подтверждённого потребителя.
+- [pe.zig](src/executable/pe/pe.zig) finds four-byte-aligned literals in `.rdata`, RIP-relative references to
+  their starts and interior bytes, and slots identified by `DIR64` relocations.
+- For verified C-string consumers, the length is determined by the NUL terminator. Supported consumers include
+  constructors, assignment and append wrappers, concatenation, and stream output. The patcher checks pointers
+  in `RDX` or `R8`, depending on the wrapper. For conditional pointer selection in `RDX`, it recognizes
+  a branch that skips exactly one alternative `lea rdx` load. It verifies the continuation from the join point.
+- [padding_patch.zig](src/executable/common/padding_patch.zig) matches an immediate length to a verified assignment
+  or append operation. The length can be loaded before or after the address, or through a temporary register.
+  A direct entry into argument setup or an overlap between edited bytes and an unrelated trace blocks a joint
+  edit of the length and address.
+- [pe_switch_length.zig](src/executable/pe/pe_switch_length.zig) handles branches with local or shared length
+  loads, including loads through a saved register. An out-of-line block sets the translation address and
+  length on the verified path. Other references can continue to use the original bytes.
+  [pe_paired_length.zig](src/executable/pe/pe_paired_length.zig) and
+  [pe_cmov_length.zig](src/executable/pe/pe_cmov_length.zig) handle specific forms of conditional address
+  and length selection, including `cmov` and `setne`.
+- Verified references to complete literals can be redirected separately from interior references.
+  A suffix can be edited if it matches a standalone dictionary key and has a verified consumer.
 
-Если две ветки разделяют непосредственную длину и сходятся к одному потребителю,
-патчер распознаёт форму с условным переходом, пропускающим вторую загрузку `RDX`.
-Только путь через вторую загрузку получает свои адрес и длину. Пересечение с трассой
-первой строки разрешено ровно на инструкции, которая перезаписывает её указатель.
-На DF 53.17 добавился ключ `rumored hunter`. Для него проверены 27 байтов перевода с
-завершающим NUL, длина в `R8D` и возврат к общей подготовке вызова.
+If two branches share an immediate length and converge on the same consumer, the patcher recognizes the form
+with a conditional jump that skips the second `RDX` load. Only the path through the second load gets its own
+address and length. The trace for the first string may overlap at exactly the instruction that overwrites
+its pointer. This added the key `rumored hunter` on DF 53.17. Verification covered the 27 bytes of translation
+with a trailing NUL, the length in `R8D`, and the return to shared call setup.
 
-## Таблицы указателей и секции
+## Pointer tables and sections
 
-Плотные массивы из трёх и более выровненных ячеек `DIR64` с шагом восемь байтов защищены,
-включая полные литералы, на чьи суффиксы указывают таблицы. В текущем прогоне 41 позиция
-пропущена из-за защиты таблиц. Отдельные абсолютные указатели учитываются для анализа.
+Dense arrays of three or more aligned `DIR64` slots at eight-byte intervals are protected. This protects
+complete literals when tables point to their suffixes. Table protection caused 41 locations to be skipped
+in the current run. Individual absolute pointers are also considered during analysis.
 
-`.dftr` хранит переводы, `.dfcp` — вынесенный код. Патчер проверяет свободные записи таблицы
-секций, выравнивание, отсутствие сертификата и диапазон `rel32`, сохраняя адреса старых секций.
+`.dftr` stores translations, and `.dfcp` stores out-of-line code. The patcher checks for free section-table
+entries, alignment, absence of a certificate, and `rel32` range. It preserves the addresses of existing sections.
 
-## Строки, собранные в инструкциях
+## Strings assembled in code
 
-- [pe_inline_copy.zig](src/executable/pe/pe_inline_copy.zig) обрабатывает проверенные короткие
-  объекты MSVC со встроенным буфером. [pe_heap_copy.zig](src/executable/pe/pe_heap_copy.zig)
-  обрабатывает подтверждённые формы выделяемых буферов, включая SIMD-сборку длинных подсказок.
-- [pe_menu_copy.zig](src/executable/pe/pe_menu_copy.zig) обрабатывает ветки главного меню с общей
-  ёмкостью и сохраняет подсчёт длины при центрировании. Ведущие пробелы, добавленные для
-  выравнивания в легаси-версии локализации, удаляются перед копированием.
-- [pe_append_copy.zig](src/executable/pe/pe_append_copy.zig) обрабатывает цепочку `Histories of ` и ограничивает запись ёмкостью каждого пути.
+- [pe_inline_copy.zig](src/executable/pe/pe_inline_copy.zig) handles verified short MSVC objects with inline
+  buffers. [pe_heap_copy.zig](src/executable/pe/pe_heap_copy.zig) handles verified heap-buffer forms, including
+  SIMD assembly of long hints.
+- [pe_menu_copy.zig](src/executable/pe/pe_menu_copy.zig) handles main-menu branches with shared capacity and
+  preserves the length calculation used for centering. It removes leading spaces added for alignment in the
+  legacy localization before copying.
+- [pe_append_copy.zig](src/executable/pe/pe_append_copy.zig) handles the `Histories of ` chain and bounds
+  writes by the capacity of each path.
 
-Для отдельной формы длинного текста интерфейса проверяются выделение, загрузка пары
-`длина / ёмкость` из данных, непрерывная сборка из SIMD и скалярных фрагментов и передача
-того же объекта в функцию вывода. Вынесенный блок копирует перевод с NUL и обновляет длину
-объекта. Выделение и ёмкость сохраняются, поэтому перевод должен помещаться в исходный буфер.
+For one form of long UI text, the patcher verifies the allocation, the load of the length and capacity pair
+from data, contiguous assembly from SIMD and scalar fragments, and passage of the same object to the rendering
+function. The out-of-line block copies the translation with its NUL terminator and updates the object's length.
+The allocation and capacity stay the same, so the translation must fit in the original buffer.
 
-На DF 53.17 добавились четыре замены и два уникальных ключа. Для
-`Set the weather, temperature, and time.` сверены ёмкость, длина в объекте и переход обратно
-к подготовке вызова.
+On DF 53.17, this added four replacements and two unique keys. For `Set the weather, temperature, and time.`,
+verification covered the capacity, the object's length field, and the jump back to call setup.
 
-Вариант с непосредственными полями длины и ёмкости поддерживает один SIMD-блок и
-скалярный хвост. Патчер проверяет, что все записи идут в тот же выделенный буфер,
-завершаются явным NUL и передаются потребителю интерфейса. Ёмкость сохраняется.
-В DF 53.17 эта форма добавила 12 замен и пять уникальных ключей, включая
-`Present Participle`.
+The variant with immediate length and capacity fields supports one SIMD block and a scalar tail. The patcher
+verifies that all writes target the same allocated buffer, that the sequence ends with an explicit NUL, and
+that the object reaches the UI consumer. The capacity stays the same. On DF 53.17, this form added 12 replacements
+and five unique keys, including `Present Participle`.
 
-## Команды анализа
+## Analysis commands
 
-Из корня репозитория после сборки CLI:
+Run these commands from the repository root after building the CLI.
 
 ```sh
 cli=cli/zig-out/bin/df_translation_library_cli
@@ -96,24 +94,22 @@ python3 scripts/analyze_assembled_strings.py "$original" \
   --include-terminator-store --include-unterminated > "$work/assembled.json"
 ```
 
-`pe_relocation` помогает различить неподтверждённого потребителя, использование регистра
-указателя, пересечение изменяемых байтов, внутреннюю или абсолютную ссылку и защиту таблицы.
+`pe_relocation` helps distinguish an unverified consumer, pointer register use, overlapping edited bytes,
+an interior or absolute reference, and table protection.
 
-## Оставшиеся задачи
+## Remaining work
 
-| Потребитель с явной длиной | RVA | Непокрытые ключи | Ключи с единственным наблюдаемым препятствием |
+| Consumer with explicit length | RVA | Uncovered keys | Keys with a single observed blocker |
 | --- | --- | ---: | ---: |
-| Добавление | `0x70fd0` | 99 | 54 |
-| Присваивание | `0x70e90` | 40 | 19 |
+| Append | `0x70fd0` | 99 | 54 |
+| Assignment | `0x70e90` | 40 | 19 |
 
-Это срез `unsupported_consumer_trace_targets` после `aad2aa1`. Ключи могут попадать
-в обе группы. Числа характеризуют выборку, фактический прирост зависит от формы.
+This snapshot of `unsupported_consumer_trace_targets` was taken after `aad2aa1`. Keys can appear in both
+groups. The figures describe the sample. The actual gain depends on the patterns supported.
 
-
-- Вызовы с явной длиной группировать по форме подготовки аргументов. В первую очередь
-  проверять шаблоны, для которых неподдержанный путь к потребителю — единственное
-  наблюдаемое препятствие.
-- Для C-строковых вызовов отдельно разбирать общую загрузку указателя и промежуточные
-  обращения к `RDX`. Для строки из общего буфера сначала подтвердить все записи и потребителя.
-- Для SIMD-сборки группировать оставшиеся формы отдельно для встроенных и выделяемых буферов.
-  Проверять реальный размер выделения, длину, ёмкость, NUL, освобождение и прямые входы.
+- Group explicit-length calls by argument setup pattern. Start with patterns where the unsupported path
+  to the consumer is the only observed blocker.
+- For C-string calls, analyze shared pointer loads and intermediate uses of `RDX` separately.
+  For strings from a shared buffer, verify every write and the consumer first.
+- Group the remaining SIMD assembly patterns separately for inline and heap buffers. Verify the actual
+  allocation size, length, capacity, NUL terminator, deallocation, and direct entry points.
