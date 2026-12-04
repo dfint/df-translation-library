@@ -403,7 +403,6 @@ const C_STRING_STREAM_PREFIX =
     "\x49\xff\xc6" ++ // inc r14
     "\x42\x38\x1c\x32" ++ // cmp BYTE PTR [rdx+r14*1], bl
     "\x75\xf7"; // jne rel8 -0x9
-const C_STRING_STREAM_WRITE_OFFSET = 0x10d;
 // R8 and RDX receive that length and pointer before the stream-buffer write.
 const C_STRING_STREAM_WRITE =
     "\x48\x8b\x06" ++ // mov rax, QWORD PTR [rsi]
@@ -890,7 +889,7 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
                     try isR8CStringConstructorWrapper(bytes, target, body) or
                     try isR8UiLabelWrapper(bytes, target, body)) return .recognized;
             } else {
-                if (std.mem.startsWith(u8, body, C_STRING_LENGTH_LOOP) or isCStringStream(body) or
+                if (std.mem.startsWith(u8, body, C_STRING_LENGTH_LOOP) or isCStringStream(body, target) or
                     isCStringConstructor(body) or try isHeapCStringWrapper(bytes, target, body) or
                     try isCStringConcat(bytes, target, body)) return .recognized;
             }
@@ -1084,11 +1083,45 @@ fn callsWithPrefix(
     return std.mem.startsWith(u8, target, prefix);
 }
 
-/// Recognizes both the NUL scan and the handoff to the stream-buffer write.
-fn isCStringStream(body: []const u8) bool {
-    return std.mem.startsWith(u8, body, C_STRING_STREAM_PREFIX) and
-        body.len >= C_STRING_STREAM_WRITE_OFFSET + C_STRING_STREAM_WRITE.len + @sizeOf(i32) and
-        std.mem.startsWith(u8, body[C_STRING_STREAM_WRITE_OFFSET..], C_STRING_STREAM_WRITE);
+/// Verifies that the stream write is reachable with the pointer and length from the NUL scan.
+fn isCStringStream(body: []const u8, address: u64) bool {
+    if (!std.mem.startsWith(u8, body, C_STRING_STREAM_PREFIX)) return false;
+    const window = 512;
+    const code = body[0..@min(body.len, window)];
+    var pending: std.StaticBitSet(2 * window) = .empty;
+    var visited: std.StaticBitSet(2 * window) = .empty;
+    pending.set(C_STRING_STREAM_PREFIX.len);
+    const measured = Gpr.maskOf(&.{ .r14, .r15 });
+    var found_write = false;
+    while (pending.findFirstSet()) |state| {
+        pending.unset(state);
+        const offset = state % window;
+        if (offset >= code.len or visited.isSet(state)) continue;
+        visited.set(state);
+        const rest = code[offset..];
+        const clobbered = state >= window;
+        if (rest.len >= C_STRING_STREAM_WRITE.len + @sizeOf(i32) and
+            std.mem.startsWith(u8, rest, C_STRING_STREAM_WRITE))
+        {
+            if (clobbered) return false;
+            found_write = true;
+            continue;
+        }
+        const step = decoder.decode(rest, address + offset) catch return false;
+        const state_base: usize = if (clobbered or step.effects.registers_written & measured != 0) window else 0;
+        switch (step.flow) {
+            .conditional, .jump => if (step.branch_target) |target| {
+                if (target >= address + C_STRING_STREAM_PREFIX.len and target - address < code.len)
+                    pending.set(state_base + @as(usize, @intCast(target - address)));
+            },
+            else => {},
+        }
+        if (step.flow == .next or step.flow == .conditional or step.flow == .call) {
+            const next = offset + step.length;
+            if (next < code.len) pending.set(state_base + next);
+        }
+    }
+    return found_write;
 }
 
 /// Maps a forward jump target within the same code window to a file-relative cursor.
@@ -1392,16 +1425,25 @@ test "pe: relocates C strings on independent paths to a single consumer" {
 test "pe: stream consumer must pass the measured length to its write" {
     const pe_fixture = @import("pe_fixture.zig");
     const patch_executable = @import("../../patch_executable.zig");
-    const body_size = C_STRING_STREAM_WRITE_OFFSET + C_STRING_STREAM_WRITE.len + @sizeOf(i32);
+    const write_offset = 0x10d;
+    const body_size = write_offset + C_STRING_STREAM_WRITE.len + @sizeOf(i32);
     var body: [body_size]u8 = @splat(x86_constants.NOP_OPCODE);
     @memcpy(body[0..C_STRING_STREAM_PREFIX.len], C_STRING_STREAM_PREFIX);
-    @memcpy(body[C_STRING_STREAM_WRITE_OFFSET..][0..C_STRING_STREAM_WRITE.len], C_STRING_STREAM_WRITE);
+    @memcpy(body[write_offset..][0..C_STRING_STREAM_WRITE.len], C_STRING_STREAM_WRITE);
+    try std.testing.expect(isCStringStream(&body, 0x1000));
+    var early_return = body;
+    early_return[C_STRING_STREAM_PREFIX.len] = x86_constants.RET_NEAR_OPCODE;
+    try std.testing.expect(!isCStringStream(&early_return, 0x1000));
+    var overwritten = body;
+    const clear_length = "\x45\x31\xf6"; // xor r14d, r14d
+    @memcpy(overwritten[C_STRING_STREAM_PREFIX.len..][0..clear_length.len], clear_length);
+    try std.testing.expect(!isCStringStream(&overwritten, 0x1000));
     for ([_]bool{ true, false }) |matches| {
         var bytes: [1024]u8 = undefined;
         _ = try pe_fixture.buildPaddingCandidate(&bytes, &body, false);
         const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
         try std.testing.expectEqual(@as(usize, if (matches) 1 else 0), stats.shortened_without_spaces);
-        body[C_STRING_STREAM_WRITE_OFFSET + 8] ^= 1;
+        body[write_offset + 8] ^= 1;
     }
 }
 
