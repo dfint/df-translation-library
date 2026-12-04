@@ -127,7 +127,14 @@ pub fn patchExecutable(
         try state.replace(io);
         try output.replace(io);
     } else try output.link(io);
-    if (coverage) |*file| try file.link(io);
+    if (coverage) |*file| file.link(io) catch |err| {
+        var stderr = std.Io.File.stderr().writer(io, &.{});
+        try stderr.interface.print(
+            "Executable written to {s}, but coverage report {s} could not be published: {s}\n",
+            .{ output_path orelse source_path, coverage_path.?, @errorName(err) },
+        );
+        return err;
+    };
 
     var stdout = std.Io.File.stdout().writer(io, &.{});
     try stdout.interface.print(
