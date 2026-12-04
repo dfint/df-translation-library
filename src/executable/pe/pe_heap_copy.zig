@@ -284,7 +284,10 @@ fn match(
         .size = file_offset + object.size_operand,
         .capacity = file_offset + object.capacity_operand,
         .original_capacity = object.capacity,
-        .render_slot = if (object.consumer != .append_string) std.math.cast(i32, object.slot + 16) orelse return null else null,
+        .render_slot = if (object.consumer != .append_string)
+            std.math.cast(i32, object.slot + 16) orelse return null
+        else
+            null,
         .original = entry.key_ptr.original_string,
     };
 }
@@ -420,7 +423,8 @@ test "pe_heap_copy: resizes the allocation and copies the terminated translation
     const body = bytes[stub.offset..][0..stub.size];
     const lea = try decoder.decode(body, stub.address);
     try std.testing.expectEqual(@as(?u64, 0x3000), lea.rip_relative_address);
-    try std.testing.expectEqual(@as(u32, 181), std.mem.readInt(u32, body[encoding.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len ..][0..4], .little));
+    const count_operand = encoding.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len;
+    try std.testing.expectEqual(@as(u32, 181), std.mem.readInt(u32, body[count_operand..][0..4], .little));
     const jump = try decoder.decode(body[body.len - JMP_REL32_SIZE ..], stub.address + body.len - JMP_REL32_SIZE);
     try std.testing.expectEqual(@as(?u64, candidate.address + candidate.span), jump.branch_target);
 }

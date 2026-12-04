@@ -1399,7 +1399,8 @@ test "pe: relocates a long C-string translation into an aligned read-only sectio
     const patch_executable = @import("../../patch_executable.zig");
     const allocator = std.testing.allocator;
     var original: [768]u8 = undefined;
-    _ = try pe_fixture.buildPaddingCandidate(&original, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00" ++ STRING_ASSIGN_PREFIX, false);
+    const wrapper = C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00" ++ STRING_ASSIGN_PREFIX;
+    _ = try pe_fixture.buildPaddingCandidate(&original, wrapper, false);
     try pe_fixture.setImageAlignments(&original);
     const layout = (try translationLayout(&original)).?;
     const before = original;
@@ -1660,7 +1661,8 @@ test "pe: relocates a full C string without changing an interior reference" {
     const patch_executable = @import("../../patch_executable.zig");
     const allocator = std.testing.allocator;
     var original: [768]u8 = undefined;
-    _ = try pe_fixture.buildPaddingCandidate(&original, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00" ++ STRING_ASSIGN_PREFIX, false);
+    const wrapper = C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00" ++ STRING_ASSIGN_PREFIX;
+    _ = try pe_fixture.buildPaddingCandidate(&original, wrapper, false);
     try pe_fixture.setImageAlignments(&original);
     const interior_lea = "\x48\x8d\x05\xfb\x0f\x00\x00";
     @memcpy(original[640..][0..interior_lea.len], interior_lea);
@@ -1899,7 +1901,8 @@ test "pe: assigns out-of-line code the runtime function's unwind record" {
     try std.testing.expectEqualSlices(u8, &runtime, updated[0..RUNTIME_FUNCTION_SIZE]);
     const code = result.code.?;
     const added = runtimeFunction(updated, code.address).?;
-    try std.testing.expectEqual(@as(u32, @intCast(code.address + code.size)), std.mem.readInt(u32, added[4..8], .little));
+    const stub_end = std.mem.readInt(u32, added[4..8], .little);
+    try std.testing.expectEqual(@as(u32, @intCast(code.address + code.size)), stub_end);
     const unwind = try unwindHeader(result.bytes, patched, added);
     try std.testing.expectEqual(@as(u8, 0x21), unwind[0]);
     const chained = (try rvaToOffset(patched, std.mem.readInt(u32, added[8..12], .little), 16)) + 4;

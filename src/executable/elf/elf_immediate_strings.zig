@@ -94,3 +94,43 @@ pub fn matchAt(code: []const u8, address: u64, file_offset: usize) ?Match {
         },
     };
 }
+
+test "elf_immediate_strings: extracts signed slots and checks the remaining instruction bytes" {
+    const pattern = "\x48\x89\x84\x24\xa0\x00\x00\x00"; // mov [rsp+0xa0], rax
+    var moved = pattern.*;
+    std.mem.writeInt(i32, moved[4..8], -32, .little);
+    var slots: [1]i64 = undefined;
+    try std.testing.expect(matchSlots(&moved, pattern, &.{4}, &slots));
+    try std.testing.expectEqual(@as(i64, -32), slots[0]);
+    moved[1] ^= 1;
+    try std.testing.expect(!matchSlots(&moved, pattern, &.{4}, &slots));
+}
+
+test "elf_immediate_strings: accepts relocated stack slots and rejects broken relations" {
+    const head_pattern = x86_constants.MOV_ECX_IMM32_PREFIX ++ "oo";
+    const middle_pattern = before_head ++ "flying-l";
+    const tail_pattern = before_tail ++ "p";
+    var code = (head_pattern ++ middle_pattern ++ tail_pattern ++ suffix).*;
+    const groups = [_]struct { start: usize, operands: []const usize }{
+        .{ .start = head_pattern.len, .operands = &before_head_slots },
+        .{ .start = head_pattern.len + middle_pattern.len, .operands = &before_tail_slots },
+        .{ .start = head_pattern.len + middle_pattern.len + tail_pattern.len, .operands = &suffix_slots },
+    };
+    for (groups) |group| {
+        for (group.operands) |operand| {
+            const field = code[group.start + operand ..][0..4];
+            const displacement = std.mem.readInt(i32, field, .little);
+            std.mem.writeInt(i32, field, displacement + 32, .little);
+        }
+    }
+    const matched = matchAt(&code, 0, 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("flying-loop", &matched.text);
+
+    var wrong_slot = code;
+    wrong_slot[groups[0].start + before_head_slots[3]] ^= 1;
+    try std.testing.expect(matchAt(&wrong_slot, 0, 0) == null);
+
+    var wrong_instruction = code;
+    wrong_instruction[groups[2].start + 1] ^= 1;
+    try std.testing.expect(matchAt(&wrong_instruction, 0, 0) == null);
+}

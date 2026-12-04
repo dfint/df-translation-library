@@ -216,7 +216,11 @@ fn writeSetccStub(
     const transfer = arithmetic + original_arithmetic.len;
     @memcpy(block[transfer..][0..x86.MOV_R8D_ECX.len], x86.MOV_R8D_ECX);
     const exit = transfer + x86.MOV_R8D_ECX.len;
-    try encoder.writeNearJump(block[exit..][0..NEAR_JUMP_SIZE], stub.address + exit, candidate.first.source + SETCC_SPAN);
+    try encoder.writeNearJump(
+        block[exit..][0..NEAR_JUMP_SIZE],
+        stub.address + exit,
+        candidate.first.source + SETCC_SPAN,
+    );
     try encoder.writeNearJump(original[0..NEAR_JUMP_SIZE], candidate.first.source, stub.address);
     @memset(original[NEAR_JUMP_SIZE..], x86.NOP_OPCODE);
 }

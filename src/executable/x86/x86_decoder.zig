@@ -153,7 +153,8 @@ pub fn decode(bytes: []const u8, address: u64) error{InvalidInstruction}!Instruc
 fn decodeEffects(decoded: *const c.DfDecodedInstruction) Effects {
     var effects: Effects = .{};
     for (decoded.operands[0..decoded.operand_count]) |operand| {
-        const address_registers = registers.registerBit(operand.memory_base) | registers.registerBit(operand.memory_index);
+        const address_registers =
+            registers.registerBit(operand.memory_base) | registers.registerBit(operand.memory_index);
         effects.registers_accessed |= registers.registerBit(operand.register_slot) | address_registers;
         effects.registers_read |= address_registers;
         if (operand.reads) effects.registers_read |= registers.registerBit(operand.register_slot);

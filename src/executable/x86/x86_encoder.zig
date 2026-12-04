@@ -48,7 +48,8 @@ test "x86_encoder: redirects RIP-relative LEA at both signed displacement limits
         const target: u64 = @intCast(@as(i64, original_target) + limit);
         var bytes = lea.*;
         try redirectRipLea(&bytes, &bytes, source, 0, original_target, target);
-        try std.testing.expectEqual(limit, std.mem.readInt(i32, bytes[encoding.RIP_LEA_DISPLACEMENT_OFFSET..][0..4], .little));
+        const field = bytes[encoding.RIP_LEA_DISPLACEMENT_OFFSET..][0..4];
+        try std.testing.expectEqual(limit, std.mem.readInt(i32, field, .little));
         try std.testing.expectEqual(@as(?u64, target), (try decoder.decode(&bytes, source)).rip_relative_address);
     }
 }

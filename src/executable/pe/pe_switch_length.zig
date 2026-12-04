@@ -138,7 +138,8 @@ pub fn recognizeSharedLength(bytes: []const u8, ref: padding.Reference, length: 
     };
     const span = encoding.RIP_LEA_SIZE + jump_size;
     if (code.len < span) return null;
-    const jump = decoder.decode(code[encoding.RIP_LEA_SIZE..span], ref.source + encoding.RIP_LEA_SIZE) catch return null;
+    const jump_address = ref.source + encoding.RIP_LEA_SIZE;
+    const jump = decoder.decode(code[encoding.RIP_LEA_SIZE..span], jump_address) catch return null;
     const target = jump.branch_target orelse return null;
     if (target < ref.source + span) return null;
     const continuation = (try sharedLengthContinuation(bytes, target, length)) orelse return null;

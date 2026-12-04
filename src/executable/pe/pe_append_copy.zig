@@ -506,7 +506,11 @@ pub fn writeStub(bytes: []u8, edit: Edit, stub: executable_layout.Section) !void
     const original = bytes[edit.offset..][0..edit.span];
     const code = bytes[stub.offset..][0..stub.size];
     @memcpy(code[0..edit.code_size], edit.code[0..edit.code_size]);
-    try encoder.writeNearJump(code[edit.code_size..][0..JUMP_SIZE], stub.address + edit.code_size, edit.address + edit.span);
+    try encoder.writeNearJump(
+        code[edit.code_size..][0..JUMP_SIZE],
+        stub.address + edit.code_size,
+        edit.address + edit.span,
+    );
     try encoder.writeNearJump(original[0..JUMP_SIZE], edit.address, stub.address);
     @memset(original[JUMP_SIZE..], x86_constants.NOP_OPCODE);
 }

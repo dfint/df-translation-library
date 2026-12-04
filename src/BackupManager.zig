@@ -25,7 +25,12 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, directory: std.Io.Dir, fil
 }
 
 /// Initializes the manager with a backup name that retains the original extension.
-pub fn initKeepingExtension(io: std.Io, allocator: std.mem.Allocator, directory: std.Io.Dir, filename: []const u8) !Self {
+pub fn initKeepingExtension(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    directory: std.Io.Dir,
+    filename: []const u8,
+) !Self {
     return initWithStem(
         io,
         allocator,
@@ -74,7 +79,9 @@ fn getFileNameStem(file_name: []const u8) []const u8 {
 /// Creates a backup without replacing an existing regular backup file.
 pub fn backup(self: Self) !void {
     const backup_path = self.backup_filename_buffer.items;
-    const existing = self.backup_dir.statFile(self.io, backup_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+    const existing = self.backup_dir.statFile(self.io, backup_path, .{
+        .follow_symlinks = false,
+    }) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };

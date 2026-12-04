@@ -387,7 +387,10 @@ fn writeLoad(code: []u8, opcode: []const u8, source: u64, target: u64) !void {
 }
 
 test "elf_inline_copy: centers the translated label and fits only complete inline copies" {
-    const original = BUFFER_LOAD_PREFIX ++ "\xe8\xfc\xff\xff" ++ "\x8b\x85\xf0\xfc\xff\xff\x4c\x8b\xb5\x00\xfd\xff\xff" ++
+    const original =
+        BUFFER_LOAD_PREFIX ++ "\xe8\xfc\xff\xff" ++ // mov rsi, [rbp-0x318]
+        "\x8b\x85\xf0\xfc\xff\xff" ++ // mov eax, [rbp-0x310]
+        "\x4c\x8b\xb5\x00\xfd\xff\xff" ++ // mov r14, [rbp-0x300]
         x86.MOV_DWORD_AT_RSI_IMM32_PREFIX ++ "Quit" ++ "\x83\xe8\x01\xc6\x46\x04\x00";
     var candidate = try parseCandidate(
         original,
@@ -409,7 +412,10 @@ test "elf_inline_copy: centers the translated label and fits only complete inlin
 }
 
 test "elf_inline_copy: a copy stub returns past the original instructions" {
-    const original = BUFFER_LOAD_PREFIX ++ "\xe8\xfc\xff\xff" ++ "\x8b\x85\xf0\xfc\xff\xff\x4c\x8b\xb5\x00\xfd\xff\xff" ++
+    const original =
+        BUFFER_LOAD_PREFIX ++ "\xe8\xfc\xff\xff" ++ // mov rsi, [rbp-0x318]
+        "\x8b\x85\xf0\xfc\xff\xff" ++ // mov eax, [rbp-0x310]
+        "\x4c\x8b\xb5\x00\xfd\xff\xff" ++ // mov r14, [rbp-0x300]
         x86.MOV_DWORD_AT_RSI_IMM32_PREFIX ++ "Quit" ++ "\x83\xe8\x01\xc6\x46\x04\x00";
     var candidate = try parseCandidate(
         original,

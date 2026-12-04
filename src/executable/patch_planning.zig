@@ -75,7 +75,10 @@ pub fn planEdits(
     short_edits: *std.ArrayList(ShorteningEdit),
 ) !PlannedEdits {
     const is_elf = std.mem.startsWith(u8, context.executable, std.elf.MAGIC);
-    const can_relocate = if (is_elf) plan.elf_payload != null and plan.elf_payload.?.data_only != null else plan.pe_layout != null;
+    const can_relocate = if (is_elf)
+        plan.elf_payload != null and plan.elf_payload.?.data_only != null
+    else
+        plan.pe_layout != null;
     const relocation_plan = if (allow_relocation and can_relocate) plan else null;
     const extra_relocations = try planLiteralEdits(
         allocator,
@@ -1024,14 +1027,19 @@ fn planSharedElfReferences(
 }
 
 /// Protects source bytes that are still addressable through an ELF interior reference.
-fn markInteriorReferences(section: executable_layout.Section, refs: []const padding_patch.Reference, entries: *Entries) void {
+fn markInteriorReferences(
+    section: executable_layout.Section,
+    refs: []const padding_patch.Reference,
+    entries: *Entries,
+) void {
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
         if (item.key_ptr.len < 2) continue;
         const entry = item.value_ptr;
         const address = section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address + 1, compareTarget);
-        entry.protected_interior = padding_patch.referencesFor(refs, &cursor, address + 1, item.key_ptr.len - 1).len > 0;
+        const interior = padding_patch.referencesFor(refs, &cursor, address + 1, item.key_ptr.len - 1);
+        entry.protected_interior = interior.len != 0;
     }
 }
 

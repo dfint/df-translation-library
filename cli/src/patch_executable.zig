@@ -58,8 +58,6 @@ pub fn patchExecutable(
     const csv = try cwd.readFileAlloc(io, dictionary_path, allocator, .unlimited);
     defer allocator.free(csv);
 
-    const current = try cwd.readFileAlloc(io, source_path, allocator, .unlimited);
-    defer allocator.free(current);
     const identity_path = if (in_place) try std.fmt.allocPrint(allocator, "{s}.bak.patch-id", .{source_path}) else null;
     defer if (identity_path) |path| allocator.free(path);
     const executable = if (identity_path != null) original: {
@@ -67,11 +65,13 @@ pub fn patchExecutable(
         defer backup.deinit();
         try backup.backup();
         break :original try backup.readBackup();
-    } else current;
-    defer if (in_place) allocator.free(executable);
+    } else try cwd.readFileAlloc(io, source_path, allocator, .unlimited);
+    defer allocator.free(executable);
     // SAFETY: The in-place branch initializes each field before the identity is stored.
     var identity: PatchIdentity = undefined;
     if (identity_path) |path| {
+        const current = try cwd.readFileAlloc(io, source_path, allocator, .unlimited);
+        defer allocator.free(current);
         identity.original = digest(executable);
         identity.previous = digest(current);
         verifyCurrent(io, cwd, path, identity.original, identity.previous) catch |err| {
@@ -169,5 +169,51 @@ pub fn patchExecutable(
             timings.intersections.toMilliseconds(),
             timings.planning.toMilliseconds(),
         },
+    );
+}
+
+test "patch_executable: rejects invalid identity files and accepts the original without one" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+
+    const path = "game.bak.patch-id";
+    const original = digest("original");
+    const patched = digest("patched");
+    try verifyCurrent(io, temp.dir, path, original, original);
+    try std.testing.expectError(error.ExecutableBackupMismatch, verifyCurrent(io, temp.dir, path, original, patched));
+
+    const wrong: PatchIdentity = .{ .original = digest("another build"), .previous = patched, .next = patched };
+    const complete = std.mem.asBytes(&wrong);
+    var oversized: [@sizeOf(PatchIdentity) + 1]u8 = @splat(0);
+    @memcpy(oversized[0..complete.len], complete);
+    const invalid_files = [_][]const u8{ complete[0 .. complete.len - 1], &oversized, complete };
+    for (invalid_files) |data| {
+        try temp.dir.writeFile(io, .{ .sub_path = path, .data = data });
+        try std.testing.expectError(
+            error.ExecutableBackupMismatch,
+            verifyCurrent(io, temp.dir, path, original, patched),
+        );
+    }
+}
+
+test "patch_executable: published identity allows a retry before or after replacement" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+
+    const path = "game.bak.patch-id";
+    const identity: PatchIdentity = .{
+        .original = digest("original"),
+        .previous = digest("previous patch"),
+        .next = digest("next patch"),
+    };
+    try temp.dir.writeFile(io, .{ .sub_path = path, .data = std.mem.asBytes(&identity) });
+    // The source still has the previous digest when writing the identity succeeded but replacement failed.
+    try verifyCurrent(io, temp.dir, path, identity.original, identity.previous);
+    try verifyCurrent(io, temp.dir, path, identity.original, identity.next);
+    try std.testing.expectError(
+        error.ExecutableBackupMismatch,
+        verifyCurrent(io, temp.dir, path, identity.original, digest("updated game")),
     );
 }
