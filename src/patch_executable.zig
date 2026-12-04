@@ -46,7 +46,7 @@ pub fn patch(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !S
     )).stats;
 }
 
-pub const PatchResult = struct {
+const PatchResult = struct {
     stats: Stats,
     expanded_image: ?[]u8 = null,
 };
@@ -60,43 +60,6 @@ pub fn patchWithRelocation(allocator: std.mem.Allocator, executable: []u8, csv: 
         true,
         null,
         null,
-        null,
-    );
-}
-
-/// Applies relocations and optionally measures the reference and trace passes.
-pub fn patchWithRelocationTimed(
-    allocator: std.mem.Allocator,
-    executable: []u8,
-    csv: []const u8,
-    timings: *Timings,
-) !PatchResult {
-    timings.* = .{ .io = timings.io };
-    return patchImage(
-        allocator,
-        executable,
-        csv,
-        true,
-        timings,
-        null,
-        null,
-    );
-}
-
-/// Applies relocations and writes a JSON Lines report of dictionary key coverage.
-pub fn patchWithCoverage(
-    allocator: std.mem.Allocator,
-    executable: []u8,
-    csv: []const u8,
-    timings: ?*Timings,
-    writer: *std.Io.Writer,
-) !PatchResult {
-    return patchWithReports(
-        allocator,
-        executable,
-        csv,
-        timings,
-        writer,
         null,
     );
 }
