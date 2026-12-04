@@ -3,6 +3,7 @@
 const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
+const Gpr = decoder.Gpr;
 const elf = @import("elf.zig");
 const padding = @import("../common/padding_patch.zig");
 const branch_index = @import("../common/branch_index.zig");
@@ -205,7 +206,7 @@ pub fn findCStringImports(executable: []const u8) !CStringImports {
 }
 
 const MOV_EDX_IMM32_SIZE = 1 + @sizeOf(u32);
-const STREAM_TEXT_AND_LENGTH_REGISTERS: u16 = (1 << 6) | (1 << 2);
+const STREAM_TEXT_AND_LENGTH_REGISTERS: u16 = Gpr.maskOf(&.{ .rsi, .rdx });
 
 const CountedConsumer = union(enum) {
     ostream: u64,
@@ -600,7 +601,7 @@ pub fn usesSettingsAssignment(
             return !branch_index.hasInteriorEntry(branches, ref.source, address + step.length) and
                 try isSettingsAssignment(bytes, target, imports);
         }
-        if (step.flow != .next or step.effects.registers_accessed & (@as(u16, 1) << 6) != 0) return false;
+        if (step.flow != .next or step.effects.registers_accessed & Gpr.rsi.mask() != 0) return false;
         offset += step.length;
     }
     return false;
@@ -735,7 +736,7 @@ pub fn usesWideCStringAssign(
             if (branch_index.hasInteriorEntry(branches, ref.source, address + step.length)) return false;
             return isWideCStringAssign(bytes, target, (try elf.codeAt(bytes, target)) orelse return false, imports);
         }
-        if (step.flow != .next or step.effects.registers_accessed & (@as(u16, 1) << 6) != 0) return false;
+        if (step.flow != .next or step.effects.registers_accessed & Gpr.rsi.mask() != 0) return false;
         offset += step.length;
     }
     return false;
@@ -752,7 +753,7 @@ pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Refere
     const code = executable[ref.file_offset..][0..ref.code_remaining];
     const from_rdx = std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX);
     if (!from_rdx and !std.mem.startsWith(u8, code, x86_constants.LEA_RSI_RIP_PREFIX)) return false;
-    const literal_register: u16 = if (from_rdx) 1 << 2 else 1 << 6;
+    const literal_register: u16 = if (from_rdx) Gpr.rdx.mask() else Gpr.rsi.mask();
     var offset: usize = 7;
     for (0..12) |_| {
         if (offset >= code.len) return false;

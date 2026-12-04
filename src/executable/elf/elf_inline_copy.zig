@@ -5,6 +5,7 @@ const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
 const elf = @import("elf.zig");
 const decoder = @import("../x86/x86_decoder.zig");
+const Gpr = decoder.Gpr;
 const executable_layout = @import("../common/executable_layout.zig");
 
 const BUFFER_LOAD = "\x48\x8b\xb5\xe8\xfc\xff\xff";
@@ -153,7 +154,7 @@ const Parse = struct {
 
 /// Confirms the next call constructs a C string and is followed by the menu draw call.
 fn findConstructor(executable: []const u8, code: []const u8, source: u64) !?u64 {
-    const argument_mask: u16 = (1 << 2) | (1 << 6);
+    const argument_mask: u16 = Gpr.maskOf(&.{ .rdx, .rsi });
     var cursor: usize = 0;
     for (0..8) |_| {
         if (cursor >= code.len) return null;

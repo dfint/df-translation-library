@@ -3,6 +3,7 @@ const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
 const pe = @import("pe.zig");
 const decoder = @import("../x86/x86_decoder.zig");
+const Gpr = decoder.Gpr;
 const executable_layout = @import("../common/executable_layout.zig");
 const padding = @import("../common/padding_patch.zig");
 
@@ -24,9 +25,6 @@ const TEMPORARY_LENGTH_LOAD_SIZE = MOV_R15D_IMM32_PREFIX.len + @sizeOf(u32);
 const MOV_R8_R15 = "\x4d\x8b\xc7";
 const MOV_R8_R13 = "\x4d\x8b\xc5";
 const OBJECT_MOVE_SIZE = 3;
-const REGISTER_RCX = 2;
-const REGISTER_RDX = 3;
-const REGISTER_R8 = 9;
 const PreservedLength = struct {
     length_load: [TEMPORARY_LENGTH_LOAD_SIZE]u8,
     join_load: ?[TEMPORARY_LENGTH_LOAD_SIZE]u8,
@@ -274,9 +272,9 @@ pub fn recognizeTemporaryLength(bytes: []const u8, ref: padding.Reference, lengt
 fn recognizeObjectMove(code: []const u8, address: u64) ?[OBJECT_MOVE_SIZE]u8 {
     const object = decoder.decode(code, address) catch return null;
     const source_register = object.effects.source_register;
-    if (object.length != OBJECT_MOVE_SIZE or object.effects.destination_register != REGISTER_RCX or
+    if (object.length != OBJECT_MOVE_SIZE or object.effects.destination_register != Gpr.rcx.slot() or
         object.effects.move_width != 8 or object.effects.source_size != 8 or
-        source_register == 0 or source_register == REGISTER_RDX or source_register == REGISTER_R8) return null;
+        source_register == 0 or source_register == Gpr.rdx.slot() or source_register == Gpr.r8.slot()) return null;
     return code[0..OBJECT_MOVE_SIZE].*;
 }
 
@@ -313,7 +311,7 @@ fn preservesLength(code: []const u8, address: u64, consumer: u64) bool {
     while (i < code.len) {
         starts.set(i);
         const step = decoder.decode(code[i..], address + i) catch return false;
-        if (step.effects.registers_written & (1 << 3) != 0) return false;
+        if (step.effects.registers_written & Gpr.rbx.mask() != 0) return false;
         switch (step.flow) {
             .next => {},
             .call => if (step.branch_target != consumer) return false,

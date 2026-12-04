@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
+const Gpr = decoder.Gpr;
 const x86 = @import("../x86/x86_constants.zig");
 const padding = @import("../common/padding_patch.zig");
 const layout = @import("../common/executable_layout.zig");
@@ -31,7 +32,7 @@ const COMPARE_OFFSET = pe.R8D_LOAD_SIZE;
 const GUARD_OFFSET = COMPARE_OFFSET + COMPARE_DEFAULT.len + @sizeOf(i32);
 const TEST_VALUE_OFFSET = GUARD_OFFSET + 2;
 const GUARDED_PRELUDE_SIZE = TEST_VALUE_OFFSET + LOAD_TEST_VALUE.len + @sizeOf(i32);
-const ARGUMENT_RCX_MASK: u16 = 1 << 1;
+const ARGUMENT_RCX_MASK = Gpr.rcx.mask();
 
 const LOAD_EAX_FROM_STACK_DISP8 = "\x8b\x44\x24";
 const SETCC_VALUE = decoder.RIP_LEA_SIZE + LOAD_EAX_FROM_STACK_DISP8.len + 1;

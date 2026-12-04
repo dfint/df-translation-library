@@ -4,6 +4,7 @@ const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
 const elf = @import("elf.zig");
 const decoder = @import("../x86/x86_decoder.zig");
+const Gpr = decoder.Gpr;
 const copied = @import("elf_allocated_copy.zig");
 const assembled = @import("elf_assembled_strings.zig");
 const padding = @import("../common/padding_patch.zig");
@@ -23,7 +24,8 @@ const BRANCH_OFFSET = CMP_OFFSET + 3;
 const FAST_DESTINATION = "\x48\x01\xd8";
 const FINALIZE = "\x48\x8b\x45\x00\x4c\x89\x65\x08\xc6\x44\x18";
 const ENCODING_WINDOW = 128;
-const VOLATILE_GPR_MASK: u16 = 0x0fc6;
+// The fast path may discard writes to these volatile registers. RAX is kept separately.
+const FAST_COPY_SCRATCH_MASK = Gpr.maskOf(&.{ .rcx, .rdx, .rsi, .rdi, .r8, .r9, .r10, .r11 });
 
 const RBX_SLOW_SETUP = "\x31\xd2\x48\x89\xdf\x48\x89\x74\x24\x08";
 const RBX_RESTORE_POSITION = "\x48\x8b\x74\x24\x08";
@@ -258,7 +260,7 @@ pub fn find(
                 &matches,
             );
             for (matches.items) |match| {
-                if (match.base_register_slot != 1 or match.displacement != 0 or
+                if (match.base_register_slot != Gpr.rax.slot() or match.displacement != 0 or
                     !std.mem.eql(u8, match.text, original)) continue;
                 return .{
                     .ref = ref,
@@ -357,7 +359,7 @@ fn findFrameMutation(
         if (!std.mem.startsWith(u8, guard[after_branch..], FRAME_ADD_DESTINATION)) continue;
         const fast = after_branch + FRAME_ADD_DESTINATION.len;
         const copy = guard[fast..];
-        if (copy.len < JUMP_SIZE or !validFastCopy(copy, address + fast, original.len, 3)) continue;
+        if (copy.len < JUMP_SIZE or !validFastCopy(copy, address + fast, original.len, .rdx)) continue;
         if (index.touchesOtherOwner(address, @intCast(fast), ref.target) or
             index.touchesOtherOwner(slow, @intCast(exit_offset + exit.length), ref.target)) continue;
 
@@ -373,7 +375,7 @@ fn findFrameMutation(
             &matches,
         );
         for (matches.items) |match| {
-            if (match.base_register_slot != 3 or match.displacement != 0 or
+            if (match.base_register_slot != Gpr.rdx.slot() or match.displacement != 0 or
                 !std.mem.eql(u8, match.text, original)) continue;
             return .{
                 .ref = ref,
@@ -495,11 +497,11 @@ fn isFastCopyPadding(code: []const u8) bool {
 
 /// Limits discarded instructions to data movement into the copy buffer or volatile registers.
 fn validFastInstructions(code: []const u8, address: u64, length: usize) bool {
-    return validFastCopy(code, address, length, 1);
+    return validFastCopy(code, address, length, .rax);
 }
 
 /// Validates discarded fast-path instructions against the verified destination register.
-fn validFastCopy(code: []const u8, address: u64, length: usize, base_register: u8) bool {
+fn validFastCopy(code: []const u8, address: u64, length: usize, base_register: Gpr) bool {
     var cursor: usize = 0;
     while (cursor < code.len) {
         const instruction = decoder.decode(code[cursor..], address + cursor) catch return false;
@@ -508,11 +510,11 @@ fn validFastCopy(code: []const u8, address: u64, length: usize, base_register: u
             continue;
         }
         const effects = instruction.effects;
-        const base_mask = @as(u16, 1) << @intCast(base_register - 1);
-        if (instruction.flow != .next or effects.registers_written & (~VOLATILE_GPR_MASK | base_mask) != 0)
+        if (instruction.flow != .next or
+            effects.registers_written & (~FAST_COPY_SCRATCH_MASK | base_register.mask()) != 0)
             return false;
         if (effects.writes_memory) {
-            if (effects.memory_base != base_register or effects.displacement < 0 or
+            if (effects.memory_base != base_register.slot() or effects.displacement < 0 or
                 effects.displacement + effects.memory_width > length or
                 !(effects.immediate_source or effects.source_register != 0 or
                     instruction.vector.store_register != 0)) return false;
@@ -628,5 +630,5 @@ test "elf_branch_mutation: frame guard checks the size and all object offsets" {
     var wrong_capacity = code.*;
     wrong_capacity[FRAME_CAPACITY_OFFSET + FRAME_SELECT_CAPACITY.len] ^= 1;
     try std.testing.expect(!frameGuard(&wrong_capacity, 0x80, 23));
-    try std.testing.expect(!validFastCopy("\x31\xd2", 0, 23, 3));
+    try std.testing.expect(!validFastCopy("\x31\xd2", 0, 23, .rdx));
 }

@@ -3,6 +3,7 @@
 const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
+const Gpr = decoder.Gpr;
 const pe = @import("pe.zig");
 const executable_layout = @import("../common/executable_layout.zig");
 const Dictionary = @import("../../Dictionary.zig");
@@ -23,7 +24,6 @@ const FRAGMENT_BUFFER_SIZE = 14;
 const MAX_FRAGMENT_CODE_SIZE = 32;
 const JUMP_SIZE = 5;
 
-const Register = enum(u8) { rax = 0, rcx = 1, rbx = 3 };
 const Load = struct { prefix: []const u8, width: usize };
 const loads = [_]Load{
     .{ .prefix = "\xf2\x0f\x10\x05", .width = 8 },
@@ -35,7 +35,7 @@ const loads = [_]Load{
 const Fragment = struct {
     offset: usize,
     span: usize,
-    register: Register,
+    register: Gpr,
     text: [FRAGMENT_BUFFER_SIZE]u8,
     len: usize,
 };
@@ -289,12 +289,12 @@ fn conditional(
     return @intCast(target - address);
 }
 
-const Scan = struct { end: usize, register: Register };
+const Scan = struct { end: usize, register: Gpr };
 
 /// Checks the loop that finds NUL from the unchanged shared buffer base.
 fn scanEnd(code: []const u8, address: u64, start: usize, family: *Family) ?Scan {
     const tail = code[start..];
-    const register: Register = if (std.mem.startsWith(
+    const register: Gpr = if (std.mem.startsWith(
         u8,
         tail,
         LEA_RCX_AT_RBX_MINUS_ONE,
@@ -348,7 +348,7 @@ fn recoverArm(
     code: []const u8,
     address: u64,
     offset: usize,
-    register: Register,
+    register: Gpr,
     data: []const u8,
     data_address: u64,
 ) ?Fragment {
@@ -386,7 +386,7 @@ fn recover(
     code: []const u8,
     address: u64,
     start: usize,
-    register: Register,
+    register: Gpr,
     widths: []const usize,
     data: []const u8,
     data_address: u64,
@@ -417,7 +417,7 @@ fn recover(
 }
 
 /// Matches a store to the expected base register and byte displacement.
-fn storeSize(code: []const u8, register: Register, width: usize, displacement: usize) ?usize {
+fn storeSize(code: []const u8, register: Gpr, width: usize, displacement: usize) ?usize {
     const op = switch (width) {
         8 => "\xf2\x0f\x11",
         4 => "\x89",
@@ -428,7 +428,7 @@ fn storeSize(code: []const u8, register: Register, width: usize, displacement: u
     const size = op.len + 1 + @as(usize, @intFromBool(displacement != 0));
     if (code.len < size or !std.mem.startsWith(u8, code, op)) return null;
     const mode: u8 = if (displacement == 0) 0 else 0x40;
-    if (code[op.len] != mode | @backingInt(register) or
+    if (code[op.len] != mode | register.encoding() or
         (displacement != 0 and code[op.len + 1] != displacement)) return null;
     return size;
 }
@@ -464,7 +464,7 @@ fn encode(base_offset: usize, address: u64, fragment: Fragment, translation: []c
         if (size > edit.code.len - cursor) return null;
         @memcpy(edit.code[cursor..][0..opcode.len], opcode);
         cursor += opcode.len;
-        edit.code[cursor] = mode | @backingInt(fragment.register);
+        edit.code[cursor] = mode | fragment.register.encoding();
         cursor += 1;
         if (offset != 0) {
             edit.code[cursor] = @intCast(offset);

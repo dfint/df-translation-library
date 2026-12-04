@@ -4,6 +4,7 @@ const x86_constants = @import("../x86/x86_constants.zig");
 const BranchIndex = @import("branch_index.zig");
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
+const Gpr = decoder.Gpr;
 const elf = @import("../elf/elf.zig");
 const pe = @import("../pe/pe.zig");
 const executable_layout = @import("executable_layout.zig");
@@ -332,7 +333,7 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
     return null;
 }
 
-const RAX_MASK: u16 = 1;
+const RAX_MASK = Gpr.rax.mask();
 const MOV_EAX_IMM32_SIZE = 1 + @sizeOf(u32);
 const MOV_R8_RAX = "\x4c\x8b\xc0";
 
@@ -366,10 +367,8 @@ fn peRaxLengthTransfer(
 }
 
 const ForwardedLength = struct { operand: Edit, register: u16, size: usize };
-const WIN64_ARGUMENT_AND_STACK_MASK: u16 = (1 << 1) | (1 << 2) | (1 << 4) | (1 << 8) | (1 << 9);
-const WIN64_NONVOLATILE_MASK: u16 = (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7) |
-    (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15);
-const REGISTER_R8 = 9;
+const WIN64_ARGUMENT_AND_STACK_MASK = Gpr.maskOf(&.{ .rcx, .rdx, .rsp, .r8, .r9 });
+const WIN64_NONVOLATILE_MASK = Gpr.maskOf(&.{ .rbx, .rbp, .rsi, .rdi, .r12, .r13, .r14, .r15 });
 
 /// Matches adjacent moves from an immediate through a non-argument register to R8D.
 fn peForwardedLength(code: []const u8, offset: usize, address: u64, original: usize) ?ForwardedLength {
@@ -378,11 +377,11 @@ fn peForwardedLength(code: []const u8, offset: usize, address: u64, original: us
         load.effects.destination_register == 0) return null;
     const immediate = load.immediates[0] orelse return null;
     if (immediate.bit_size != 32 or immediate.value != original) return null;
-    const register = @as(u16, 1) << @intCast(load.effects.destination_register - 1);
+    const register = decoder.registerBit(load.effects.destination_register);
     if (register & WIN64_ARGUMENT_AND_STACK_MASK != 0) return null;
     const transfer = decoder.decode(code[load.length..], address + load.length) catch return null;
     const effects = transfer.effects;
-    if (effects.destination_register != REGISTER_R8 or effects.source_register != load.effects.destination_register or
+    if (effects.destination_register != Gpr.r8.slot() or effects.source_register != load.effects.destination_register or
         effects.move_width != 4 or effects.source_size != 4) return null;
     return .{
         .operand = .{ .address = address + immediate.byte_offset, .file_offset = offset + immediate.byte_offset },

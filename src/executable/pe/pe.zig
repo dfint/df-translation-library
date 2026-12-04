@@ -5,6 +5,7 @@ const branch_index = @import("../common/branch_index.zig");
 const std = @import("std");
 const executable_layout = @import("../common/executable_layout.zig");
 const decoder = @import("../x86/x86_decoder.zig");
+const Gpr = decoder.Gpr;
 const spec = @import("pe_constants.zig");
 
 const coff = std.coff;
@@ -71,7 +72,7 @@ pub fn stringSection(bytes: []const u8) executable_layout.FormatError!executable
 pub const R8D_LOAD_PREFIX = x86_constants.MOV_R8D_IMM32_PREFIX;
 pub const R8D_LOAD_SIZE = 6;
 pub const LENGTH_SETUP_WINDOW = 32;
-pub const LENGTH_REGISTERS: u16 = (1 << 2) | (1 << 8);
+pub const LENGTH_REGISTERS: u16 = Gpr.maskOf(&.{ .rdx, .r8 });
 
 pub const CrossReference = struct {
     kind: enum { rip_relative, dir64 },
@@ -577,8 +578,8 @@ fn isR8UiLabelWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
         ));
 }
 
-const RDX_MASK: u16 = 1 << 2;
-const R8_MASK: u16 = 1 << 8;
+const RDX_MASK = Gpr.rdx.mask();
+const R8_MASK = Gpr.r8.mask();
 
 pub const CStringPath = enum {
     recognized,

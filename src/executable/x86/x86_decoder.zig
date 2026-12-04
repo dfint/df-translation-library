@@ -4,6 +4,64 @@ const std = @import("std");
 const c = @import("zydis_c");
 const executable_layout = @import("../common/executable_layout.zig");
 
+/// General-purpose registers in x86 encoding order.
+pub const Gpr = enum(u8) {
+    rax,
+    rcx,
+    rdx,
+    rbx,
+    rsp,
+    rbp,
+    rsi,
+    rdi,
+    r8,
+    r9,
+    r10,
+    r11,
+    r12,
+    r13,
+    r14,
+    r15,
+
+    /// Returns the zero-based encoding, including the REX extension bit.
+    pub fn encoding(self: Gpr) u8 {
+        return @backingInt(self);
+    }
+
+    /// Returns the one-based slot used by the decoder. Zero represents no register.
+    pub fn slot(self: Gpr) u8 {
+        return self.encoding() + 1;
+    }
+
+    /// Returns the bit for this register in a decoder effects mask.
+    pub fn mask(self: Gpr) u16 {
+        return registerBit(self.slot());
+    }
+
+    /// Returns the combined decoder effects mask for the given registers.
+    pub fn maskOf(registers: []const Gpr) u16 {
+        var result: u16 = 0;
+        for (registers) |register| result |= register.mask();
+        return result;
+    }
+};
+
+/// One-based slots for the XMM registers used by the copy recognizers.
+pub const Xmm = enum(u8) {
+    xmm0 = 1,
+    xmm1 = 2,
+
+    /// Returns the vector slot used by the decoder.
+    pub fn slot(self: Xmm) u8 {
+        return @backingInt(self);
+    }
+
+    /// Returns the bit for this register in a vector effects mask.
+    pub fn mask(self: Xmm) u32 {
+        return @as(u32, 1) << @intCast(self.slot() - 1);
+    }
+};
+
 pub const Immediate = struct {
     value: u64,
     byte_offset: u8,
@@ -88,6 +146,18 @@ pub fn scanAddresses(bytes: []const u8, address: u64) error{InvalidInstruction}!
     };
 }
 
+test "x86_decoder: register slots agree with decoded instruction operands" {
+    const move = try decode("\x49\x89\xc5", 0);
+    try std.testing.expectEqual(Gpr.rax.slot(), move.effects.source_register);
+    try std.testing.expectEqual(Gpr.r13.slot(), move.effects.destination_register);
+    try std.testing.expectEqual(Gpr.maskOf(&.{ .rax, .r13 }), move.effects.registers_accessed);
+    try std.testing.expectEqual(Gpr.r13.mask(), move.effects.registers_written);
+
+    const store = try decode("\x0f\x11\x08", 0);
+    try std.testing.expectEqual(Xmm.xmm1.slot(), store.vector.store_register);
+    try std.testing.expectEqual(Xmm.xmm1.mask(), store.vector.accessed);
+}
+
 test "x86_decoder: address scan agrees with full decoding" {
     const code = "\x48\x8d\x35\xff\x00\x00\x00\x75\xf7\xe8\x00\x00\x00\x00\x48\x83\xec\x28\x67\x48" ++
         "\x8b\x05\x00\x00\x00\x00";
@@ -136,7 +206,7 @@ pub fn decode(bytes: []const u8, address: u64) error{InvalidInstruction}!Instruc
 }
 
 /// Returns the mask bit for a one-based general-purpose register slot.
-fn registerBit(slot: u8) u16 {
+pub fn registerBit(slot: u8) u16 {
     return if (slot == 0) 0 else @as(u16, 1) << @intCast(slot - 1);
 }
 
@@ -200,7 +270,7 @@ fn decodeEffects(decoded: *const c.DfDecodedInstruction) Effects {
 test "x86_decoder: tracks hidden stack effects and rejects indexed writes as fixed locations" {
     const push = try decode("\x50", 0);
     try std.testing.expect(push.effects.writes_memory);
-    try std.testing.expect(push.effects.registers_written & (@as(u16, 1) << 4) != 0);
+    try std.testing.expect(push.effects.registers_written & Gpr.rsp.mask() != 0);
 
     const indexed = try decode("\xc6\x04\x04A", 0);
     try std.testing.expect(indexed.effects.writes_memory);
