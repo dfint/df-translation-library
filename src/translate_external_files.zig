@@ -1,5 +1,6 @@
 const std = @import("std");
 const BackupManager = @import("BackupManager.zig");
+const external = @import("external_file_paths.zig");
 const Dictionary = @import("Dictionary.zig");
 const load_csv_dictionary = @import("load_csv_dictionary.zig");
 const translate_external_file = @import("translate_external_file.zig");
@@ -39,7 +40,6 @@ const Operation = union(enum) {
         stats: ?*TranslationStats,
     },
     restore,
-    clean,
 };
 
 /// Translates the game's vanilla object files and Lua scripts in place.
@@ -75,61 +75,6 @@ pub fn restoreExternalFiles(io: std.Io, allocator: std.mem.Allocator, game_path:
     try processGame(io, allocator, game_path, .restore);
 }
 
-/// Cleans managed files in the game root and both external translation trees.
-pub fn cleanGame(io: std.Io, allocator: std.mem.Allocator, game_path: []const u8) !void {
-    const game = try std.Io.Dir.cwd().openDir(io, game_path, .{ .iterate = true });
-    defer game.close(io);
-    var first_error: ?anyerror = null;
-    var entries = game.iterate();
-    while (try entries.next(io)) |entry| {
-        const target = identityTarget(entry.name) orelse continue;
-        cleanTarget(io, allocator, game, target) catch |err| {
-            std.debug.print("{s}/{s}: {s}\n", .{ game_path, target, @errorName(err) });
-            first_error = first_error orelse err;
-        };
-    }
-    const trees = [_][]const u8{ "data/vanilla", "data/init" };
-    for (trees, 0..) |tree, index| {
-        const dir = game.openDir(io, tree, .{ .iterate = true }) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            else => {
-                std.debug.print("{s}: {s}\n", .{ tree, @errorName(err) });
-                first_error = first_error orelse err;
-                continue;
-            },
-        };
-        defer dir.close(io);
-        const failure = processTree(
-            io,
-            allocator,
-            dir,
-            tree,
-            index == 0,
-            .clean,
-        ) catch |err| {
-            std.debug.print("{s}: {s}\n", .{ tree, @errorName(err) });
-            first_error = first_error orelse err;
-            continue;
-        };
-        if (failure) |err| first_error = first_error orelse err;
-    }
-    if (first_error) |err| return err;
-}
-
-/// Returns the filename associated with an adjacent translation identity.
-fn identityTarget(name: []const u8) ?[]const u8 {
-    const suffix = ".bak.patch-id";
-    if (name.len <= suffix.len or !std.mem.endsWith(u8, name, suffix)) return null;
-    return name[0 .. name.len - suffix.len];
-}
-
-/// Cleans one identified target relative to its containing directory.
-fn cleanTarget(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, target: []const u8) !void {
-    var manager = try BackupManager.initKeepingExtension(io, allocator, dir, target);
-    defer manager.deinit();
-    try manager.clean();
-}
-
 /// Opens the game directories and applies the operation to both trees.
 fn processGame(io: std.Io, allocator: std.mem.Allocator, game_path: []const u8, operation: Operation) !void {
     const game = try std.Io.Dir.cwd().openDir(io, game_path, .{});
@@ -162,18 +107,15 @@ fn processTree(
     includes_objects: bool,
     operation: Operation,
 ) !?anyerror {
-    var walker = try dir.walk(allocator);
-    defer walker.deinit();
+    var files = try external.Iterator.init(dir, allocator, includes_objects, switch (operation) {
+        .translate => .source,
+        .restore => .backup,
+    });
+    defer files.deinit();
     var first_error: ?anyerror = null;
-    while (try walker.next(io)) |entry| {
-        if (operation != .clean and entry.kind != .file) continue;
-        const target = switch (operation) {
-            .clean => identityTarget(entry.basename) orelse continue,
-            .translate => entry.basename,
-            .restore => backupTarget(entry.basename) orelse continue,
-        };
-        if (!isCandidate(target, entry.path, includes_objects)) continue;
-
+    while (try files.next(io)) |file| {
+        const entry = file.entry;
+        const target = file.target;
         processFile(io, allocator, entry, target, operation) catch |err| {
             if (operation == .translate) {
                 if (operation.translate.stats) |counts| counts.failed += 1;
@@ -185,22 +127,6 @@ fn processTree(
     return first_error;
 }
 
-/// Returns the original filename encoded in a batch backup name.
-fn backupTarget(basename: []const u8) ?[]const u8 {
-    const suffix = ".bak";
-    if (!std.mem.endsWith(u8, basename, suffix)) return null;
-    return basename[0 .. basename.len - suffix.len];
-}
-
-/// Checks whether a filename and its location are within the batch operation's scope.
-fn isCandidate(basename: []const u8, path: []const u8, includes_objects: bool) bool {
-    const extension = std.fs.path.extension(basename);
-    if (std.ascii.eqlIgnoreCase(extension, ".lua")) {
-        return !std.ascii.eqlIgnoreCase(basename, "language.lua");
-    }
-    return includes_objects and std.ascii.eqlIgnoreCase(extension, ".txt") and isVanillaObjectPath(path);
-}
-
 /// Restores a backup atomically or translates an input file and updates its counters.
 fn processFile(
     io: std.Io,
@@ -210,7 +136,6 @@ fn processFile(
     operation: Operation,
 ) !void {
     switch (operation) {
-        .clean => try cleanTarget(io, allocator, entry.dir, target),
         .restore => {
             var backup = try BackupManager.initKeepingExtension(io, allocator, entry.dir, target);
             defer backup.deinit();
@@ -229,14 +154,6 @@ fn processFile(
             }
         },
     }
-}
-
-/// Checks for a file inside a vanilla module's objects directory.
-fn isVanillaObjectPath(path: []const u8) bool {
-    var parts = std.mem.splitScalar(u8, path, std.fs.path.sep);
-    const module = parts.next().?;
-    const directory = parts.next() orelse return false;
-    return std.mem.startsWith(u8, module, "vanilla_") and std.mem.eql(u8, directory, "objects") and parts.next() != null;
 }
 
 /// Backs up and translates an eligible file, returning its type on success.
