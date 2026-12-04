@@ -889,7 +889,7 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
                     try isR8CStringConstructorWrapper(bytes, target, body) or
                     try isR8UiLabelWrapper(bytes, target, body)) return .recognized;
             } else {
-                if (std.mem.startsWith(u8, body, C_STRING_LENGTH_LOOP) or isCStringStream(body, target) or
+                if (try isCStringLengthWrapper(bytes, target, body) or isCStringStream(body, target) or
                     isCStringConstructor(body) or try isHeapCStringWrapper(bytes, target, body) or
                     try isCStringConcat(bytes, target, body)) return .recognized;
             }
@@ -1083,6 +1083,18 @@ fn callsWithPrefix(
     return std.mem.startsWith(u8, target, prefix);
 }
 
+/// Verifies that the measured C-string length reaches an explicit-length routine via the tail jump.
+fn isCStringLengthWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
+    if (!std.mem.startsWith(u8, body, C_STRING_LENGTH_LOOP)) return false;
+    const jump_offset = C_STRING_LENGTH_LOOP.len - x86_constants.JMP_REL32_PREFIX.len;
+    const jump = decoder.decode(body[jump_offset..], address + jump_offset) catch return false;
+    if (jump.flow != .jump or jump.length != 5) return false;
+    const target = jump.branch_target orelse return false;
+    const consumer = (try codeAt(bytes, target)) orelse return false;
+    return std.mem.startsWith(u8, consumer, STRING_ASSIGN_PREFIX) or
+        std.mem.startsWith(u8, consumer, STRING_APPEND_PREFIX) or try isLengthConstructor(bytes, target);
+}
+
 /// Verifies that the stream write is reachable with the pointer and length from the NUL scan.
 fn isCStringStream(body: []const u8, address: u64) bool {
     if (!std.mem.startsWith(u8, body, C_STRING_STREAM_PREFIX)) return false;
@@ -1145,7 +1157,7 @@ pub fn usesNullTerminator(bytes: []const u8, source: u64, code: []const u8) !boo
 test "pe: shortens a recognized C string only if RDX is untouched" {
     const pe_fixture = @import("pe_fixture.zig");
     const patch_executable = @import("../../patch_executable.zig");
-    const body = C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00";
+    const body = C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00" ++ STRING_ASSIGN_PREFIX;
     for ([_]bool{ false, true }) |uses_rdx| {
         var bytes: [768]u8 = undefined;
         const consumer = try pe_fixture.buildPaddingCandidate(&bytes, body, false);
@@ -1383,7 +1395,7 @@ test "pe: relocates a long C-string translation into an aligned read-only sectio
     const patch_executable = @import("../../patch_executable.zig");
     const allocator = std.testing.allocator;
     var original: [768]u8 = undefined;
-    _ = try pe_fixture.buildPaddingCandidate(&original, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00", false);
+    _ = try pe_fixture.buildPaddingCandidate(&original, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00" ++ STRING_ASSIGN_PREFIX, false);
     try pe_fixture.setImageAlignments(&original);
     const layout = (try translationLayout(&original)).?;
     const before = original;
@@ -1409,7 +1421,7 @@ test "pe: relocates C strings on independent paths to a single consumer" {
     const patch_executable = @import("../../patch_executable.zig");
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
-    try pe_fixture.buildJoinedStringCalls(&bytes, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00");
+    try pe_fixture.buildJoinedStringCalls(&bytes, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00" ++ STRING_ASSIGN_PREFIX);
     const result = try patch_executable.patchWithRelocation(
         allocator,
         &bytes,
@@ -1485,7 +1497,7 @@ test "pe: relocates a full C string without changing an interior reference" {
     const patch_executable = @import("../../patch_executable.zig");
     const allocator = std.testing.allocator;
     var original: [768]u8 = undefined;
-    _ = try pe_fixture.buildPaddingCandidate(&original, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00", false);
+    _ = try pe_fixture.buildPaddingCandidate(&original, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00" ++ STRING_ASSIGN_PREFIX, false);
     try pe_fixture.setImageAlignments(&original);
     const interior_lea = "\x48\x8d\x05\xfb\x0f\x00\x00";
     @memcpy(original[640..][0..interior_lea.len], interior_lea);
