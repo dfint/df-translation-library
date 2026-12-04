@@ -140,4 +140,8 @@ pub fn buildStackMutation(bytes: []u8, consumer: []const u8) !void {
         "\x48\xc7\x84\x24\x08\x01\x00\x00\x05\x00\x00\x00\xc6\x40\x05\x00";
     @memcpy(bytes[574..][0..finalization.len], finalization);
     @memcpy(bytes[602..][0..consumer.len], consumer);
+    const text_offset = @sizeOf(Header) + 3 * @sizeOf(SectionHeader);
+    var text = try executable_layout.read(SectionHeader, bytes, text_offset);
+    text.size = @max(text.size, 602 - text.offset + consumer.len);
+    executable_layout.writeFixture(SectionHeader, bytes, text_offset, text);
 }
