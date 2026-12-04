@@ -70,6 +70,9 @@ python3 scripts/analyze_elf_assembly_coverage.py "$work/analysis.jsonl" \
 
 python3 scripts/analyze_elf_untranslated_calls.py "$original" \
   "$work/dwarfort" "$work/analysis.jsonl" > "$work/remaining-calls.json"
+
+python3 scripts/analyze_elf_mutate.py "$original" \
+  "$work/dwarfort" "$work/analysis.jsonl" > "$work/mutate.json"
 ```
 
 Для поиска дополнительных форм записей можно использовать
@@ -86,6 +89,3 @@ python3 scripts/analyze_elf_untranslated_calls.py "$original" \
 - В отчёте по длинным литералам группа `lea rcx` перед `_M_mutate` содержит **853 позиции
   литералов**, для **658** видна только эта группа. Проверять целиком ёмкость, оба пути
   копирования и финализацию. Общий хвост сам по себе не определяет форму патча.
-- Перед следующей детализацией `_M_mutate` исправить вызов `classify` в
-  [analyze_elf_mutate.py](scripts/analyze_elf_mutate.py). На текущей копии с `.dftr` скрипт
-  завершился с `TypeError`, поскольку передаёт описание одной секции вместо карты секций.

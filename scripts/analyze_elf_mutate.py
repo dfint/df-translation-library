@@ -39,12 +39,12 @@ REGISTER_ALIASES = {
 }
 
 
-def collect_sites(original, patched, code, translation_section, targets, report):
+def collect_sites(original, patched, code, patched_layout, targets, report):
     """Keeps remaining literals and all of their traced _M_mutate call sites."""
     literals, references, traces = load_report(report)
     for address, literal in literals.items():
         refs = references[address]
-        if classify(original, patched, translation_section, literal, refs) != "other_reference_shapes":
+        if classify(original, patched, patched_layout, literal, refs) != "other_reference_shapes":
             continue
         sites = set()
         for ref in refs:
@@ -383,8 +383,7 @@ def main():
     args = parser.parse_args()
     layout = sections(args.original)
     patched_layout = sections(args.patched)
-    translation = patched_layout.get(".dftr")
-    if translation is None or layout.get(".text") != patched_layout.get(".text"):
+    if ".dftr" not in patched_layout or layout.get(".text") != patched_layout.get(".text"):
         parser.error("expected matching .text layouts and a translation section in the patched file")
     targets = {address for address, name in symbol_names(args.original, layout).items()
                if "basic_string<char," in name and "::_M_mutate(" in name}
@@ -393,7 +392,7 @@ def main():
     original = args.original.read_bytes()
     candidates = list(collect_sites(
         original, args.patched.read_bytes(), layout[".text"],
-        translation, targets, args.report,
+        patched_layout, targets, args.report,
     ))
     print(json.dumps(summarize(args.original, candidates, original, layout[".text"]), ensure_ascii=False, indent=2))
 
