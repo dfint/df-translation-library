@@ -60,6 +60,7 @@ fn findLiterals(data: []const u8, alignment: usize, dictionary: *const Dictionar
             const item = try entries.getOrPut(translation.key_ptr.original_string);
             if (item.found_existing) {
                 item.value_ptr.ambiguous = true;
+                item.value_ptr.occurrences += 1;
             } else {
                 item.value_ptr.* = .{ .translation = translation.value_ptr.*, .offset = start };
             }
@@ -244,7 +245,7 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) Stat
         const offset = entry.offset;
         const size = item.key_ptr.len;
         if (entry.ambiguous) {
-            stats.ambiguous += 1;
+            stats.ambiguous += entry.occurrences;
         } else if (entry.pointer_table) {
             stats.pointer_table += 1;
         } else if (entry.relocated) {
@@ -286,11 +287,11 @@ test "patch_executable: patches unique literals in a moved section without chang
         const before = bytes;
         const stats = try patch(std.testing.allocator, &bytes, csv);
         try std.testing.expectEqualDeep(
-            Stats{ .patched = 2, .shortened_with_spaces = 1, .too_long = 1, .ambiguous = 1 },
+            Stats{ .patched = 2, .shortened_with_spaces = 1, .too_long = 1, .ambiguous = 2 },
             stats,
         );
-        try std.testing.expectEqual(@as(usize, 4), stats.total());
-        try std.testing.expectEqual(@as(usize, 2), stats.skipped());
+        try std.testing.expectEqual(@as(usize, 5), stats.total());
+        try std.testing.expectEqual(@as(usize, 3), stats.skipped());
         try std.testing.expectEqualSlices(u8, before[0..offset], bytes[0..offset]);
         try std.testing.expectEqualSlices(
             u8,

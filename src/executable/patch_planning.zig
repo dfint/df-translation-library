@@ -28,6 +28,7 @@ const Entry = struct {
     translation: []const u8,
     offset: usize,
     ambiguous: bool = false,
+    occurrences: usize = 1,
     pointer_table: bool = false,
     length_operand: ?usize = null,
     relocated: bool = false,
