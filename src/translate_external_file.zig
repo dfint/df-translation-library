@@ -22,7 +22,7 @@ pub fn getObjectType(raw: []const u8) ?[]const u8 {
 
 /// Selects a translator by the file's OBJECT header, defaulting to RAW translation.
 /// The caller owns the returned buffer.
-pub fn translateExternalFile(allocator: std.mem.Allocator, raw: []const u8, dictionary: *const Dictionary) ![]u8 {
+fn translateExternalFile(allocator: std.mem.Allocator, raw: []const u8, dictionary: *const Dictionary) ![]u8 {
     if (getObjectType(raw)) |name| {
         if (std.mem.eql(u8, name, "TEXT_SET")) {
             return translate_text_set.translateTextSet(allocator, raw, dictionary);
@@ -32,7 +32,7 @@ pub fn translateExternalFile(allocator: std.mem.Allocator, raw: []const u8, dict
 }
 
 /// Selects Lua translation for a .lua path and otherwise uses OBJECT header detection.
-pub fn translateExternalFileByPath(
+fn translateExternalFileByPath(
     allocator: std.mem.Allocator,
     path: []const u8,
     raw: []const u8,
