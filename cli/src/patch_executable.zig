@@ -24,7 +24,7 @@ pub fn patchExecutable(
     defer allocator.free(csv);
 
     const executable = if (in_place) original: {
-        try backup.backup();
+        try backup.createTranslationBackup();
         break :original try backup.readBackup();
     } else try cwd.readFileAlloc(io, source_path, allocator, .unlimited);
     defer allocator.free(executable);
@@ -101,4 +101,33 @@ pub fn patchExecutable(
             timings.planning.toMilliseconds(),
         },
     );
+}
+
+test "patch_executable: clean restores the original after the first patch fails" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const original = "invalid executable";
+    try temp.dir.writeFile(io, .{ .sub_path = "game", .data = original });
+    try temp.dir.writeFile(io, .{ .sub_path = "dict.csv", .data = "" });
+    const source = try temp.dir.realPathFileAlloc(io, "game", allocator);
+    defer allocator.free(source);
+    const dictionary = try temp.dir.realPathFileAlloc(io, "dict.csv", allocator);
+    defer allocator.free(dictionary);
+    try std.testing.expectError(error.UnsupportedExecutable, patchExecutable(
+        io,
+        allocator,
+        source,
+        dictionary,
+        null,
+        false,
+        null,
+    ));
+    try library.cleanGame(io, allocator, std.fs.path.dirname(source).?);
+    const restored = try temp.dir.readFileAlloc(io, "game", allocator, .unlimited);
+    defer allocator.free(restored);
+    try std.testing.expectEqualStrings(original, restored);
+    try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, "game.bak", .{}));
+    try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, "game.bak.patch-id", .{}));
 }

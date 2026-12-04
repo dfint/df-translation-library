@@ -76,27 +76,35 @@ fn getFileNameStem(file_name: []const u8) []const u8 {
     return if (last_dot_index > 0) file_name[0..last_dot_index] else file_name;
 }
 
-/// Creates a backup without replacing an existing regular backup file.
-pub fn backup(self: Self) !void {
-    const backup_path = self.backup_filename_buffer.items;
-    const existing = self.backup_dir.statFile(self.io, backup_path, .{
+/// Checks for an existing regular backup without following symlinks.
+fn hasBackup(self: Self) !bool {
+    const stat = self.backup_dir.statFile(self.io, self.backup_filename_buffer.items, .{
         .follow_symlinks = false,
     }) catch |err| switch (err) {
-        error.FileNotFound => null,
+        error.FileNotFound => return false,
         else => return err,
     };
-    if (existing) |stat| {
-        if (stat.kind != .file) return error.InvalidBackupFile;
-        return;
-    }
+    if (stat.kind != .file) return error.InvalidBackupFile;
+    return true;
+}
+
+/// Creates a backup without replacing an existing regular backup file.
+pub fn backup(self: Self) !void {
+    if (try self.hasBackup()) return;
+    try self.copySourceToBackup();
+}
+
+/// Atomically creates the first backup from the open source.
+fn copySourceToBackup(self: Self) !void {
     const file = try self.backup_dir.openFile(self.io, self.source_filename, .{ .follow_symlinks = false });
     defer file.close(self.io);
     if ((try file.stat(self.io)).kind != .file) return error.InvalidBackupFile;
-    try self.copyWithPermissions(file, backup_path, false);
+    try self.copyWithPermissions(file, self.backup_filename_buffer.items, false);
 }
 
-/// Registers a first external-file backup under the target lock before making the copy visible to cleanup.
+/// Reuses an existing backup or registers a first backup under the target lock before creating it.
 pub fn createTranslationBackup(self: Self) !void {
+    if (try self.hasBackup()) return;
     const original = try fileDigest(self.io, self.backup_dir, self.source_filename);
     const path = try self.sidecar(".bak.patch-id");
     defer self.allocator.free(path);
@@ -114,7 +122,7 @@ pub fn createTranslationBackup(self: Self) !void {
         try state.file.writeStreamingAll(self.io, std.mem.asBytes(&identity));
         try state.link(self.io);
     }
-    try self.backup();
+    try self.copySourceToBackup();
 }
 
 /// Reads a regular backup file into a buffer owned by the caller.
