@@ -512,22 +512,6 @@ const wide_append_suffix =
     "\x48\x29\xd0" ++ // sub rax, rdx
     "\x49\x39\xc4" ++ // cmp r12, rax
     x86.JA_REL32_PREFIX; // ja rel32
-const compact_assign_prefix =
-    "\x41\x56" ++ // push r14
-    "\x41\x55" ++ // push r13
-    "\x41\x54" ++ // push r12
-    "\x49\x89\xf4" ++ // mov r12, rsi
-    "\x55" ++ // push rbp
-    "\x53" ++ // push rbx
-    "\x48\x89\xfb" ++ // mov rbx, rdi
-    "\x48\x89\xf7"; // mov rdi, rsi
-const compact_assign_suffix =
-    "\x48\x8b\x3b" ++ // mov rdi, QWORD PTR [rbx]
-    "\x4c\x8b\x6b\x08" ++ // mov r13, QWORD PTR [rbx+0x8]
-    "\x48\x89\xc5" ++ // mov rbp, rax
-    "\x48\x8d\x43\x10" ++ // lea rax, [rbx+0x10]
-    "\x48\x39\xc7"; // cmp rdi, rax
-
 // Preserves the prefix in R14 and combines its measured length with the suffix length.
 const concat_prefix =
     "\x41\x57" ++ // push r15
@@ -586,7 +570,6 @@ fn measuresCString(
         },
         .{ .before_call = compact_append_prefix, .after_call = compact_append_suffix, .from_rdx = false },
         .{ .before_call = wide_append_prefix, .after_call = wide_append_suffix, .from_rdx = false },
-        .{ .before_call = compact_assign_prefix, .after_call = compact_assign_suffix, .from_rdx = false },
         .{ .before_call = concat_prefix, .after_call = concat_after_strlen, .from_rdx = false },
         .{ .before_call = concat_rhs_prefix, .after_call = compact_append_suffix, .from_rdx = true },
     };
@@ -1183,7 +1166,6 @@ test "elf_relocation_patch: shortens the literal and finalizes its stack mutatio
 test "elf_relocation_patch: assignment, append and concat must call the strlen import" {
     const elf_fixture = @import("elf_fixture.zig");
     const patterns = [_]CStringMeasurePattern{
-        .{ .before_call = compact_assign_prefix, .after_call = compact_assign_suffix, .from_rdx = false },
         .{
             .before_call = append_prefix[0 .. append_prefix.len - x86.CALL_REL32_PREFIX.len],
             .after_call = append_after_strlen,
@@ -1797,6 +1779,22 @@ test "elf_relocation_patch: heap object mutation requires a straight-line finali
     )) == null);
 }
 
+const compact_assign_prefix =
+    "\x41\x56" ++ // push r14
+    "\x41\x55" ++ // push r13
+    "\x41\x54" ++ // push r12
+    "\x49\x89\xf4" ++ // mov r12, rsi
+    "\x55" ++ // push rbp
+    "\x53" ++ // push rbx
+    "\x48\x89\xfb" ++ // mov rbx, rdi
+    "\x48\x89\xf7"; // mov rdi, rsi
+const compact_assign_suffix =
+    "\x48\x8b\x3b" ++ // mov rdi, QWORD PTR [rbx]
+    "\x4c\x8b\x6b\x08" ++ // mov r13, QWORD PTR [rbx+0x8]
+    "\x48\x89\xc5" ++ // mov rbp, rax
+    "\x48\x8d\x43\x10" ++ // lea rax, [rbx+0x10]
+    "\x48\x39\xc7"; // cmp rdi, rax
+
 test "elf_relocation_patch: rejects assignment that calls strlen but copies a fixed count" {
     const fixture = @import("elf_fixture.zig");
     const fixed_copy =
@@ -1805,8 +1803,9 @@ test "elf_relocation_patch: rejects assignment that calls strlen but copies a fi
         "\x49\x8b\x3c\x24" ++ // mov rdi, [r12]
         x86.CALL_REL32_PREFIX ++ "\x06\x00\x00\x00"; // call memcpy thunk
     const thunk = x86.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00";
-    const prologue = unverified_assign_prefix[x86.ENDBR64.len..];
-    const body = prologue ++ "\x00\x00\x00\x00" ++ fixed_copy ++ thunk ++ thunk;
+    const prologue = compact_assign_prefix ++ x86.CALL_REL32_PREFIX;
+    const continuation = compact_assign_suffix ++ fixed_copy;
+    const body = prologue ++ "\x00\x00\x00\x00" ++ continuation ++ thunk ++ thunk;
     var bytes: [768]u8 = undefined;
     try fixture.buildCStringCandidate(&bytes, body, false, false);
 
@@ -1816,7 +1815,7 @@ test "elf_relocation_patch: rejects assignment that calls strlen but copies a fi
     const first_thunk_address = body_address + body.len - 2 * thunk.len;
     const strlen_slot = 0x3000;
     const memcpy_slot = 0x3008;
-    std.mem.writeInt(i32, bytes[body_offset + prologue.len ..][0..4], fixed_copy.len, .little);
+    std.mem.writeInt(i32, bytes[body_offset + prologue.len ..][0..4], continuation.len, .little);
     const strlen_displacement = strlen_slot - first_thunk_address - thunk.len;
     std.mem.writeInt(i32, bytes[first_thunk_offset + 2 ..][0..4], strlen_displacement, .little);
     const second_thunk_offset = first_thunk_offset + thunk.len;
@@ -1838,7 +1837,7 @@ test "elf_relocation_patch: rejects assignment that calls strlen but copies a fi
     const imports: CStringImports = .{ .strlen = strlen_slot, .memcpy = memcpy_slot };
     const code = bytes[body_offset..][0..body.len];
     const strlen_call = directTarget(code, body_address, prologue.len - 1, .call).?;
-    const memcpy_call = directTarget(code, body_address, prologue.len + 4 + fixed_copy.len - 5, .call).?;
+    const memcpy_call = directTarget(code, body_address, prologue.len + 4 + continuation.len - 5, .call).?;
     try std.testing.expect(try elf.isImportThunk(&bytes, strlen_call, strlen_slot));
     try std.testing.expect(try elf.isImportThunk(&bytes, memcpy_call, memcpy_slot));
     try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, imports));
