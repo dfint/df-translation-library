@@ -35,6 +35,9 @@ zig build run -- restore_external_files --game path/to/game
 
 Patch strings in a Windows PE32+ or Linux ELF64 game executable. The dictionary has two columns, original and translation. If omitted, `--dictionary` defaults to `dfint_dictionary.csv` in the current directory.
 
+Linux must include the [kernel fix for `AT_PHDR` in unusual ELF files](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=0da1d5002745cdc721bc018b582a8a9704d56c42)
+to run patched executables with relocated program headers. Stable and distribution kernels may backport this fix.
+
 Without `--output`, the command creates a backup next to the source before replacing it. For example, `Dwarf Fortress.exe` gets a backup named `Dwarf Fortress.exe.bak`. Subsequent runs read the original bytes from the existing backup and apply the current dictionary from scratch.
 An adjacent `.bak.patch-id` records the original and patched file identities. If a game update leaves an old
 backup behind, move it aside before patching the new build. An executable patched by an earlier CLI without

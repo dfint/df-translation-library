@@ -11,6 +11,9 @@ The SHA-256 of the patched test copy is
 `83c73bcfff7029124c62b484bd3aadd0b74dfac8439ab1664750377715099352`.
 Verification of this copy used static analysis.
 
+Linux must include the [kernel fix for `AT_PHDR` in unusual ELF files](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=0da1d5002745cdc721bc018b582a8a9704d56c42)
+to run patched executables with relocated program headers. Stable and distribution kernels may backport this fix.
+
 ## Literals and references
 
 - [elf.zig](src/executable/elf/elf.zig) finds RIP-relative references to the start and interior bytes of literals,
