@@ -300,12 +300,13 @@ fn scanEnd(code: []const u8, address: u64, start: usize, family: *Family) ?Scan 
         LEA_RCX_AT_RBX_MINUS_ONE,
     )) .rcx else if (std.mem.startsWith(u8, tail, LEA_RAX_AT_RBX_MINUS_ONE)) .rax else return null;
     var cursor = start + 4;
-    for ([_][]const u8{
+    const nop_encodings = [_][]const u8{
         "\x66\x90",
         "\x0f\x1f\x44\x00\x00",
         "\x66\x0f\x1f\x44\x00\x00",
         "\x0f\x1f\x84\x00\x00\x00\x00\x00",
-    }) |nop| {
+    };
+    for (nop_encodings) |nop| {
         if (std.mem.startsWith(u8, code[cursor..], nop)) {
             cursor += nop.len;
             break;

@@ -1208,13 +1208,15 @@ test "pe: R8 constructor requires memcpy on both buffer paths" {
     const allocator_call = inline_call + call.len + LENGTH_CONSTRUCTOR_HEAP_SETUP.len;
     const heap_call = allocator_call + call.len + LENGTH_CONSTRUCTOR_HEAP_COPY_SETUP.len;
     const thunk_offset = wrapper.len + constructor.len;
-    for ([_]usize{ wrapper_call, inline_call, allocator_call, heap_call }, [_]usize{
-        wrapper.len,
-        thunk_offset,
-        thunk_offset + thunk.len,
-        thunk_offset,
-    }) |site, target| {
-        std.mem.writeInt(i32, body[site + 1 ..][0..4], @intCast(target - site - call.len), .little);
+    const calls = [_]struct { site: usize, target: usize }{
+        .{ .site = wrapper_call, .target = wrapper.len },
+        .{ .site = inline_call, .target = thunk_offset },
+        .{ .site = allocator_call, .target = thunk_offset + thunk.len },
+        .{ .site = heap_call, .target = thunk_offset },
+    };
+    for (calls) |entry| {
+        const displacement: i32 = @intCast(entry.target - entry.site - call.len);
+        std.mem.writeInt(i32, body[entry.site + 1 ..][0..4], displacement, .little);
     }
 
     var bytes: [1152]u8 = undefined;

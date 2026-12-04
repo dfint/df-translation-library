@@ -525,11 +525,12 @@ test "padding_patch: shortens a verified PE literal and preserves the fallback f
 test "padding_patch: recognizes direct PE append before and after the pointer load" {
     const pe_fixture = @import("../pe/pe_fixture.zig");
     const patch_executable = @import("../../patch_executable.zig");
-    for ([_]struct { before: bool, bypass: bool }{
+    const cases = [_]struct { before: bool, bypass: bool }{
         .{ .before = false, .bypass = false },
         .{ .before = true, .bypass = false },
         .{ .before = true, .bypass = true },
-    }) |shape| {
+    };
+    for (cases) |shape| {
         var bytes: [768]u8 = undefined;
         try pe_fixture.buildDirectStringCall(&bytes, PE_APPEND_CONSUMER, shape.before, shape.bypass);
         const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");

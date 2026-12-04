@@ -55,8 +55,7 @@ This repository is a Zig library and CLI for processing Dwarf Fortress translati
   or a struct has more than four fields, add a trailing comma and run `zig fmt` so each parameter, argument,
   or field appears on its own line.
 - Declare Zig imports at module scope. A `test` block may import modules used only by that test. Put each test import in its own local `const` declaration on a separate line.
-- Prefer declaring explicit iteration lists as named constants before the loop.
-  In tests, a list containing only both boolean values may be written directly in the loop header.
+- Prefer declaring large multiline iteration lists, such as lists of structs, as named constants before the loop.
 - Prefer Zig for implementation code whenever practical. Keep C adapters as thin as possible and limit them to interoperability. Implement in Zig any logic that can reasonably be expressed there.
 - Follow DRY (Don't Repeat Yourself): when you find duplicated functionality, such as similar functions or structures, or substantial similar code blocks, suggest consolidating it or extracting it into a suitable shared module (for example, `utils.zig`) when feasible.
 - Add documentation for every new function.
