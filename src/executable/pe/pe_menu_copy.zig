@@ -82,6 +82,8 @@ pub fn find(
     var candidates: std.ArrayList(Candidate) = .empty;
     defer candidates.deinit(allocator);
     var cursor: usize = 0;
+    var sites: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    defer sites.deinit(allocator);
     while (std.mem.indexOfPos(u8, code, cursor, DISPATCH)) |offset| {
         cursor = offset + DISPATCH.len;
         const address = text.address + offset;
@@ -115,8 +117,12 @@ pub fn find(
             count += 1;
         }
         if (count != table.len / @sizeOf(u32)) continue;
-        for (family[0..count]) |*candidate| candidate.capacity = capacity;
-        try candidates.appendSlice(allocator, family[0..count]);
+        for (family[0..count]) |*candidate| {
+            const site = try sites.getOrPut(allocator, candidate.file_offset);
+            if (site.found_existing) continue;
+            candidate.capacity = capacity;
+            try candidates.append(allocator, candidate.*);
+        }
     }
     if (candidates.items.len != 0)
         try branches.markInlineBranchEntries(allocator, executable, Candidate, candidates.items);
