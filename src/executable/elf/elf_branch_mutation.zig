@@ -25,6 +25,17 @@ const FINALIZE = "\x48\x8b\x45\x00\x4c\x89\x65\x08\xc6\x44\x18";
 const ENCODING_WINDOW = 128;
 const VOLATILE_GPR_MASK: u16 = 0x0fc6;
 
+const RBX_SLOW_SETUP = "\x31\xd2\x48\x89\xdf\x48\x89\x74\x24\x08";
+const RBX_RESTORE_POSITION = "\x48\x8b\x74\x24\x08";
+const RBX_CHECK_HEAD = "\x48\x8b\x03\x48\x8d\x53\x10\x48\x8d\x6e";
+const RBX_CHECK_CAPACITY = "\x48\x8b\x53\x10\x48\x39\xd5";
+const RBX_FAST_DESTINATION = "\x48\x01\xf0";
+const RBX_FINALIZE = "\x48\x8b\x03\x48\x89\x6b\x08\xc6\x44\x30";
+const RBX_CHECK_LIMIT = "\x48\x83\xf9";
+const RBX_LIMIT_FAILURE_BRANCH = "\x0f\x86";
+const RBX_LIMIT_SIZE = RBX_CHECK_LIMIT.len + 1 + RBX_LIMIT_FAILURE_BRANCH.len + 4;
+const MOV_RDI_IMM64_PREFIX = "\x48\xbf";
+
 const FRAME_SLOW_RECEIVER = "\x4c\x8d\x6d";
 const FRAME_SLOW_ARGUMENTS = "\x31\xd2\x48\x89\xde";
 const FRAME_SLOW_OBJECT = "\x4c\x89\xef";
@@ -71,6 +82,7 @@ pub const Candidate = struct {
     rejoin: u64,
     blocked: bool = false,
     frame: ?FrameEdits = null,
+    rbx: bool = false,
 
     /// Rejects entries that would skip the length calculation or enter a replaced path.
     pub fn blocksBranch(self: Candidate, source: u64, target: u64) bool {
@@ -81,11 +93,15 @@ pub const Candidate = struct {
                 return target != self.slow or source != self.branch;
             return false;
         }
+        const head = if (self.rbx) RBX_CHECK_HEAD else CHECK_HEAD;
+        const final = if (self.rbx) RBX_FINALIZE else FINALIZE;
+        const guard_start = if (self.rbx) self.guard - RBX_LIMIT_SIZE else self.guard;
+        const compare_offset = head.len + 1 + CHECK_SSO.len + 4 + 4;
         const sso_entry = self.sso_exit - LOAD_SSO_CAPACITY.len;
         if (target >= sso_entry and target <= self.sso_exit)
-            return target != sso_entry or source != self.guard + CHECK_HEAD.len + 1 + 3;
-        if (target > self.guard and target < self.rejoin + FINALIZE.len + 2)
-            return !(target == self.guard + CMP_OFFSET and source == self.sso_exit) and
+            return target != sso_entry or source != self.guard + head.len + 1 + 3;
+        if (target > guard_start and target < self.rejoin + final.len + 2)
+            return !(target == self.guard + compare_offset and source == self.sso_exit) and
                 !(target == self.rejoin and source == self.slow_exit);
         if (target >= self.slow and target < self.slow_end)
             return target != self.slow or source != self.branch;
@@ -110,7 +126,7 @@ pub fn find(
     index: *const intersections.Index,
     unique: bool,
 ) !?Candidate {
-    if (original.len > 127 or translation.len < copied.PAYLOAD_SIZE or translation.len > 127 or
+    if (original.len > 127 or translation.len == 0 or translation.len > 127 or
         std.mem.indexOfScalar(u8, translation, 0) != null or ref.kind != .rip_relative or
         ref.instruction_length != decoder.RIP_LEA_SIZE or ref.source < SLOW_SIZE or ref.file_offset < SLOW_SIZE)
         return null;
@@ -125,47 +141,66 @@ pub fn find(
         index,
     )) |candidate| return candidate;
 
-    if (!unique) return null;
-    const slow = ref.source - SLOW_SIZE;
+    const rbx_slow_size = x86_constants.MOV_R8D_IMM32_PREFIX.len + 4 + RBX_SLOW_SETUP.len;
+    const rbx = ref.file_offset >= rbx_slow_size and ref.source >= rbx_slow_size and
+        std.mem.startsWith(u8, executable[ref.file_offset - RBX_SLOW_SETUP.len ..], RBX_SLOW_SETUP);
+    if (!unique and !rbx) return null;
+    if (!rbx and !unique) return null;
+    const slow_size = if (rbx) rbx_slow_size else SLOW_SIZE;
+    const arguments = if (rbx)
+        RBX_SLOW_SETUP ++ x86_constants.LEA_RCX_RIP_PREFIX
+    else
+        MUTATE_ARGUMENT_SETUP ++ x86_constants.LEA_RCX_RIP_PREFIX;
+    const slow = ref.source - slow_size;
     const code = (try elf.codeAt(executable, slow)) orelse return null;
-    if (code.ptr != executable[ref.file_offset - SLOW_SIZE ..].ptr or code.len < SLOW_SIZE +
+    if (code.ptr != executable[ref.file_offset - slow_size ..].ptr or code.len < slow_size +
         decoder.RIP_LEA_SIZE + CALL_SIZE + 2 or
         !std.mem.startsWith(u8, code, x86_constants.MOV_R8D_IMM32_PREFIX) or
         std.mem.readInt(u32, code[x86_constants.MOV_R8D_IMM32_PREFIX.len..][0..4], .little) != original.len or
-        !std.mem.startsWith(u8, code[x86_constants.MOV_R8D_IMM32_PREFIX.len +
-            4 ..], MUTATE_ARGUMENT_SETUP ++ x86_constants.LEA_RCX_RIP_PREFIX)) return null;
-
-    const call_offset = SLOW_SIZE + decoder.RIP_LEA_SIZE;
+        !std.mem.startsWith(u8, code[x86_constants.MOV_R8D_IMM32_PREFIX.len + 4 ..], arguments)) return null;
+    const call_offset = slow_size + decoder.RIP_LEA_SIZE;
     const call = decoder.decode(code[call_offset..], slow + call_offset) catch return null;
     if (call.flow != .call or call.length != CALL_SIZE) return null;
     const body = (try elf.codeAt(executable, call.branch_target orelse return null)) orelse return null;
     if (!std.mem.startsWith(u8, body, padding.ELF_CONSUMER)) return null;
-    const exit_offset = call_offset + CALL_SIZE;
+    const after_call = call_offset + CALL_SIZE;
+    if (rbx and !std.mem.startsWith(u8, code[after_call..], RBX_RESTORE_POSITION)) return null;
+    const exit_offset = after_call + if (rbx) @as(usize, RBX_RESTORE_POSITION.len) else 0;
+    if (code.len <= exit_offset) return null;
     const exit = decoder.decode(code[exit_offset..], slow + exit_offset) catch return null;
     if (exit.flow != .jump) return null;
     const rejoin = exit.branch_target orelse return null;
     if (rejoin >= slow or rejoin < ENCODING_WINDOW) return null;
     const final = (try elf.codeAt(executable, rejoin)) orelse return null;
-    if (final.len < FINALIZE.len + 2 or !std.mem.startsWith(u8, final, FINALIZE) or
-        final[FINALIZE.len] != original.len or final[FINALIZE.len + 1] != 0) return null;
+    const finalize = if (rbx) RBX_FINALIZE else FINALIZE;
+    if (final.len < finalize.len + 2 or !std.mem.startsWith(u8, final, finalize) or
+        final[finalize.len] != original.len or final[finalize.len + 1] != 0) return null;
 
     const start_address = rejoin - ENCODING_WINDOW;
     const window = (try elf.codeAt(executable, start_address)) orelse return null;
     if (window.len < ENCODING_WINDOW) return null;
-    var next: usize = 0;
-    while (std.mem.indexOfPos(u8, window[0..ENCODING_WINDOW], next, CHECK_HEAD)) |position| {
+    const head = if (rbx) RBX_CHECK_HEAD else CHECK_HEAD;
+    var next: usize = if (rbx) RBX_LIMIT_SIZE else 0;
+    while (std.mem.indexOfPos(u8, window[0..ENCODING_WINDOW], next, head)) |position| {
         next = position + 1;
         const guard = start_address + position;
+        const limit_size: usize = if (rbx) RBX_LIMIT_SIZE else 0;
+        if (rbx and !hasRbxLimit(window[position - limit_size .. position], original.len)) continue;
         const candidate = (try matchGuard(
             executable,
             window[position..ENCODING_WINDOW],
             guard,
             slow,
             original.len,
+            rbx,
         )) orelse continue;
         // RIP-relative fragment loads own traces from the fast copy into finalization.
         // Check the guard and slow call here, and use direct entries to protect the shared tail.
-        if (index.touchesOtherOwner(guard, @intCast(candidate.assembly_offset), ref.target) or
+        if (index.touchesOtherOwner(
+            guard - limit_size,
+            @intCast(candidate.assembly_offset + limit_size),
+            ref.target,
+        ) or
             index.touchesOtherOwner(slow, @intCast(exit_offset + exit.length), ref.target)) continue;
         const fast = window[position + candidate.copy_offset .. ENCODING_WINDOW];
         const assembly = window[position + candidate.assembly_offset .. ENCODING_WINDOW];
@@ -190,11 +225,12 @@ pub fn find(
                 .slow_end = slow + exit_offset + exit.length,
                 .guard = guard,
                 .guard_file_offset = @intFromPtr(window.ptr) - @intFromPtr(executable.ptr) + position,
-                .branch = guard + BRANCH_OFFSET,
+                .branch = candidate.branch,
                 .sso_exit = candidate.sso_exit,
                 .slow_exit = slow + exit_offset,
                 .fast_copy = guard + candidate.copy_offset,
                 .rejoin = rejoin,
+                .rbx = rbx,
             };
         }
     }
@@ -315,8 +351,15 @@ fn findFrameMutation(
     return null;
 }
 
-const Guard = struct { assembly_offset: usize, copy_offset: usize, sso_exit: u64 };
+const Guard = struct { assembly_offset: usize, copy_offset: usize, sso_exit: u64, branch: u64 };
 const LOAD_SSO_CAPACITY = "\xba\x0f\x00\x00\x00";
+
+/// Verifies the length-limit comparison that precedes this register-based append.
+fn hasRbxLimit(code: []const u8, length: usize) bool {
+    return length != 0 and std.mem.startsWith(u8, code, RBX_CHECK_LIMIT) and
+        code[RBX_CHECK_LIMIT.len] == length - 1 and
+        std.mem.startsWith(u8, code[RBX_CHECK_LIMIT.len + 1 ..], RBX_LIMIT_FAILURE_BRANCH);
+}
 
 /// Verifies the heap/SSO capacity join and the branch to the matching slow block.
 fn matchGuard(
@@ -325,30 +368,37 @@ fn matchGuard(
     address: u64,
     slow: u64,
     length: usize,
+    rbx: bool,
 ) !?Guard {
-    const sso_check = CHECK_HEAD.len + 1;
-    if (code.len < BRANCH_OFFSET + 2 + FAST_DESTINATION.len + JUMP_SIZE or
-        code[CHECK_HEAD.len] != length or !std.mem.startsWith(u8, code[sso_check..], CHECK_SSO) or
-        !std.mem.startsWith(u8, code[CMP_OFFSET - 4 ..], CHECK_CAPACITY)) return null;
+    const head = if (rbx) RBX_CHECK_HEAD else CHECK_HEAD;
+    const capacity = if (rbx) RBX_CHECK_CAPACITY else CHECK_CAPACITY;
+    const destination = if (rbx) RBX_FAST_DESTINATION else FAST_DESTINATION;
+    const sso_check = head.len + 1;
+    const compare_offset = sso_check + CHECK_SSO.len + 4 + 4;
+    const branch_offset = compare_offset + 3;
+    if (code.len < branch_offset + 2 + destination.len + JUMP_SIZE or
+        code[head.len] != length or !std.mem.startsWith(u8, code[sso_check..], CHECK_SSO) or
+        !std.mem.startsWith(u8, code[compare_offset - 4 ..], capacity)) return null;
     const sso_jump = decoder.decode(code[sso_check + 3 ..], address + sso_check + 3) catch return null;
     const sso = sso_jump.branch_target orelse return null;
     const sso_code = (try elf.codeAt(executable, sso)) orelse return null;
     if (!std.mem.startsWith(u8, sso_code, LOAD_SSO_CAPACITY)) return null;
     const sso_exit = sso + LOAD_SSO_CAPACITY.len;
     const sso_back = decoder.decode(sso_code[LOAD_SSO_CAPACITY.len..], sso_exit) catch return null;
-    if (sso_back.flow != .jump or sso_back.branch_target != address + CMP_OFFSET) return null;
+    if (sso_back.flow != .jump or sso_back.branch_target != address + compare_offset) return null;
 
-    const branch = code[BRANCH_OFFSET..];
+    const branch = code[branch_offset..];
     if (branch[0] != 0x77 and !std.mem.startsWith(u8, branch, x86_constants.JA_REL32_PREFIX)) return null;
-    const instruction = decoder.decode(branch, address + BRANCH_OFFSET) catch return null;
+    const instruction = decoder.decode(branch, address + branch_offset) catch return null;
     if (instruction.branch_target != slow) return null;
-    const fallthrough_offset = BRANCH_OFFSET + instruction.length;
+    const fallthrough_offset = branch_offset + instruction.length;
     const fallthrough = code[fallthrough_offset..];
-    const destination_offset = fastDestinationOffset(fallthrough) orelse return null;
+    const destination_offset = fastDestinationOffset(fallthrough, destination) orelse return null;
     return .{
-        .assembly_offset = fallthrough_offset + (if (destination_offset == 0) FAST_DESTINATION.len else 0),
-        .copy_offset = fallthrough_offset + destination_offset + FAST_DESTINATION.len,
+        .assembly_offset = fallthrough_offset + (if (destination_offset == 0) destination.len else 0),
+        .copy_offset = fallthrough_offset + destination_offset + destination.len,
         .sso_exit = sso_exit,
+        .branch = address + branch_offset,
     };
 }
 
@@ -356,25 +406,30 @@ const MOV_RCX_IMM64_PREFIX = "\x48\xb9";
 const MOVDQA_XMM0_RIP_PREFIX = "\x66\x0f\x6f\x05";
 
 /// Allows the compiler to load a literal fragment before computing the destination.
-fn fastDestinationOffset(code: []const u8) ?usize {
+fn fastDestinationOffset(code: []const u8, destination: []const u8) ?usize {
     const offset: usize = if (std.mem.startsWith(u8, code, MOV_RCX_IMM64_PREFIX))
         MOV_RCX_IMM64_PREFIX.len + @sizeOf(u64)
+    else if (std.mem.startsWith(u8, code, MOV_RDI_IMM64_PREFIX))
+        MOV_RDI_IMM64_PREFIX.len + @sizeOf(u64)
     else if (std.mem.startsWith(u8, code, MOVDQA_XMM0_RIP_PREFIX))
         MOVDQA_XMM0_RIP_PREFIX.len + @sizeOf(i32)
     else
         0;
-    if (code.len < offset + FAST_DESTINATION.len + JUMP_SIZE or
-        !std.mem.startsWith(u8, code[offset..], FAST_DESTINATION)) return null;
+    if (code.len < offset + destination.len + JUMP_SIZE or
+        !std.mem.startsWith(u8, code[offset..], destination)) return null;
     return offset;
 }
 
 test "elf_branch_mutation: accepts a fragment load before the destination add" {
     const tail = FAST_DESTINATION ++ "\x48\x89\x08\x90\x90";
-    try std.testing.expectEqual(@as(?usize, 0), fastDestinationOffset(tail));
-    try std.testing.expectEqual(@as(?usize, 10), fastDestinationOffset(MOV_RCX_IMM64_PREFIX ++ "fragment" ++ tail));
+    try std.testing.expectEqual(@as(?usize, 0), fastDestinationOffset(tail, FAST_DESTINATION));
+    try std.testing.expectEqual(
+        @as(?usize, 10),
+        fastDestinationOffset(MOV_RCX_IMM64_PREFIX ++ "fragment" ++ tail, FAST_DESTINATION),
+    );
     try std.testing.expectEqual(@as(?usize, 8), fastDestinationOffset(MOVDQA_XMM0_RIP_PREFIX ++
-        "\x00\x00\x00\x00" ++ tail));
-    try std.testing.expect(fastDestinationOffset(MOV_RCX_IMM64_PREFIX ++ "fragment") == null);
+        "\x00\x00\x00\x00" ++ tail, FAST_DESTINATION));
+    try std.testing.expect(fastDestinationOffset(MOV_RCX_IMM64_PREFIX ++ "fragment", FAST_DESTINATION) == null);
 }
 
 const FAST_COPY_PADDING = [_][]const u8{
@@ -453,6 +508,12 @@ pub fn write(
         executable[rejoin_offset + FRAME_FINAL_SIZE - 2] = @intCast(length);
         break :blk frame.argument_file_offset;
     } else blk: {
+        if (candidate.rbx) {
+            executable[offset - RBX_LIMIT_SIZE + RBX_CHECK_LIMIT.len] = @intCast(length - 1);
+            executable[offset + RBX_CHECK_HEAD.len] = @intCast(length);
+            executable[rejoin_offset + RBX_FINALIZE.len] = @intCast(length);
+            break :blk candidate.ref.file_offset - RBX_SLOW_SETUP.len - @sizeOf(u32);
+        }
         executable[offset + CHECK_HEAD.len] = @intCast(length);
         executable[rejoin_offset + FINALIZE.len] = @intCast(length);
         break :blk candidate.ref.file_offset - SLOW_SIZE + x86_constants.MOV_R8D_IMM32_PREFIX.len;

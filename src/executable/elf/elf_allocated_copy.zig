@@ -77,8 +77,29 @@ pub fn stubSize(candidate: Candidate, length: usize) usize {
     return copyStubSize(length) + capacity_size;
 }
 
+const ScalarChunk = struct {
+    width: usize,
+    load: []const u8,
+    store: []const u8,
+};
+
+const SCALAR_CHUNKS = [_]ScalarChunk{
+    .{ .width = 8, .load = "\x48\x8b\x0d", .store = "\x48\x89\x48" },
+    .{ .width = 4, .load = "\x8b\x0d", .store = "\x89\x48" },
+    .{ .width = 2, .load = "\x66\x8b\x0d", .store = "\x66\x89\x48" },
+    .{ .width = 1, .load = "\x8a\x0d", .store = "\x88\x48" },
+};
+
 /// Returns the size of a bounded copy and its return jump.
 pub fn copyStubSize(length: usize) usize {
+    const count = length + 1;
+    if (count < PAYLOAD_SIZE) {
+        var size: usize = JUMP_SIZE;
+        for (SCALAR_CHUNKS) |chunk| {
+            if (count & chunk.width != 0) size += chunk.load.len + FIELD_SIZE + chunk.store.len + 1;
+        }
+        return size;
+    }
     const chunks = length / PAYLOAD_SIZE + 1;
     return chunks * CHUNK_CODE_SIZE + JUMP_SIZE;
 }
@@ -982,7 +1003,7 @@ pub fn writeStub(
     std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..FIELD_SIZE], length, .little);
 }
 
-/// Emits a bounded copy into RAX using XMM0 and jumps to the continuation.
+/// Copies through RAX using volatile RCX or XMM0 and jumps to the continuation.
 pub fn writePayloadCopy(
     code: []u8,
     address: u64,
@@ -991,6 +1012,13 @@ pub fn writePayloadCopy(
     continuation: u64,
 ) !void {
     const count: usize = @as(usize, length) + 1;
+    if (count < PAYLOAD_SIZE) return writeScalarCopy(
+        code,
+        address,
+        target,
+        count,
+        continuation,
+    );
     var cursor: usize = 0;
     var copied: usize = 0;
     while (copied < count) : (copied += PAYLOAD_SIZE) {
@@ -1005,6 +1033,32 @@ pub fn writePayloadCopy(
         @memcpy(code[cursor..][0..STUB_STORE_PREFIX.len], STUB_STORE_PREFIX);
         std.mem.writeInt(u32, code[cursor + STUB_STORE_PREFIX.len ..][0..FIELD_SIZE], @intCast(start), .little);
         cursor += STUB_STORE_PREFIX.len + FIELD_SIZE;
+    }
+    try writeJump(code[cursor..][0..JUMP_SIZE], address + cursor, continuation);
+}
+
+/// Copies exactly the selected bytes in descending scalar widths without changing flags.
+fn writeScalarCopy(
+    code: []u8,
+    address: u64,
+    target: u64,
+    count: usize,
+    continuation: u64,
+) !void {
+    var cursor: usize = 0;
+    var offset: usize = 0;
+    for (SCALAR_CHUNKS) |chunk| {
+        if (count & chunk.width == 0) continue;
+        const end = cursor + chunk.load.len + FIELD_SIZE;
+        const relative = std.math.cast(i32, @as(i128, target) + offset - address - end) orelse
+            return error.InvalidStringReference;
+        @memcpy(code[cursor..][0..chunk.load.len], chunk.load);
+        std.mem.writeInt(i32, code[end - FIELD_SIZE ..][0..FIELD_SIZE], relative, .little);
+        @memcpy(code[end..][0..chunk.store.len], chunk.store);
+        cursor = end + chunk.store.len;
+        code[cursor] = @intCast(offset);
+        cursor += 1;
+        offset += chunk.width;
     }
     try writeJump(code[cursor..][0..JUMP_SIZE], address + cursor, continuation);
 }
@@ -1332,4 +1386,36 @@ test "elf_allocated_copy: rewrites a verified inline string without changing its
     code = original.*;
     code[SSO_IMMEDIATE_NUL + SSO_STACK_BYTE_PREFIX.len] ^= 1;
     try std.testing.expect(matchImmediateSso(&code) == null);
+}
+
+test "elf_allocated_copy: scalar payload copies cover exactly the text and NUL" {
+    const stub_address = 0x1000;
+    const payload_address = 0x2000;
+    const continuation = 0x3000;
+    for (0..PAYLOAD_SIZE - 1) |length| {
+        var bytes: [64]u8 = undefined;
+        const size = copyStubSize(length);
+        try writePayloadCopy(
+            bytes[0..size],
+            stub_address,
+            payload_address,
+            @intCast(length),
+            continuation,
+        );
+        var cursor: usize = 0;
+        var offset: usize = 0;
+        while (cursor < size - JUMP_SIZE) {
+            const load = try decoder.decode(bytes[cursor..size], stub_address + cursor);
+            try std.testing.expectEqual(@as(?u64, payload_address + offset), load.rip_relative_address);
+            cursor += load.length;
+            const store = try decoder.decode(bytes[cursor..size], stub_address + cursor);
+            try std.testing.expectEqual(@as(i64, @intCast(offset)), store.effects.displacement);
+            try std.testing.expectEqual(@as(u16, load.effects.move_width), store.effects.memory_width);
+            offset += store.effects.memory_width;
+            cursor += store.length;
+        }
+        try std.testing.expectEqual(length + 1, offset);
+        const back = try decoder.decode(bytes[cursor..size], stub_address + cursor);
+        try std.testing.expectEqual(@as(?u64, continuation), back.branch_target);
+    }
 }
