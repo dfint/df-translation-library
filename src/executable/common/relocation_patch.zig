@@ -107,6 +107,11 @@ pub const Coverage = struct {
     keys: std.StringHashMapUnmanaged(void) = .empty,
 };
 
+/// Removes left padding used to align text in the legacy localization.
+fn trimLegacyCenterPadding(translation: []const u8) []const u8 {
+    return std.mem.trimStart(u8, translation, " ");
+}
+
 pub const Plan = struct {
     coverage: ?*Coverage = null,
     allocator: std.mem.Allocator,
@@ -596,7 +601,11 @@ pub const Plan = struct {
     }
 
     /// Stages the padded payload and the code patch for a verified inline copy.
-    pub fn recordInlineCopy(self: *Plan, candidate: inline_copy.Candidate, translation: []const u8) !bool {
+    pub fn recordInlineCopy(self: *Plan, candidate: inline_copy.Candidate, raw_translation: []const u8) !bool {
+        const translation = if (candidate.center_operand != null)
+            trimLegacyCenterPadding(raw_translation)
+        else
+            raw_translation;
         if (std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         const width = inline_copy.payloadWidth(candidate, translation.len) orelse return false;
         const out_of_line = inline_copy.copyWidth(candidate, translation.len) == null;
@@ -624,7 +633,8 @@ pub const Plan = struct {
     }
 
     /// Records an ELF translation with a bounded copy or a verified allocation resize.
-    pub fn recordAllocatedCopy(self: *Plan, candidate: allocated_copy.Candidate, translation: []const u8) !bool {
+    pub fn recordAllocatedCopy(self: *Plan, candidate: allocated_copy.Candidate, raw_translation: []const u8) !bool {
+        const translation = if (candidate.menu != null) trimLegacyCenterPadding(raw_translation) else raw_translation;
         if (candidate.blocked or translation.len == 0 or (if (candidate.rep_copy or
             candidate.sso_allocator != null or candidate.growable) translation.len >= std.math.maxInt(
             i32,
@@ -720,7 +730,8 @@ pub const Plan = struct {
     }
 
     /// Records a menu translation that fits the original scratch buffer and code span.
-    pub fn recordPeMenuCopy(self: *Plan, candidate: pe_menu.Candidate, translation: []const u8) !void {
+    pub fn recordPeMenuCopy(self: *Plan, candidate: pe_menu.Candidate, raw_translation: []const u8) !void {
+        const translation = trimLegacyCenterPadding(raw_translation);
         if (candidate.blocked or std.mem.indexOfScalar(u8, translation, 0) != null) return;
         const width = pe_menu.payloadWidth(candidate, translation.len) orelse return;
         const offset = self.payload.items.len;
@@ -1001,6 +1012,42 @@ fn assessPeTarget(
         .r8_access => .r8_access,
         .control_flow => .control_flow,
     };
+}
+
+test "relocation_patch: trims the legacy left padding before sizing centered menu copies" {
+    var plan: Plan = .{ .allocator = std.testing.allocator };
+    defer plan.deinit();
+
+    var elf_label: inline_copy.Candidate = .{
+        .block = 0,
+        .address = 0,
+        .file_offset = 0,
+        .span = 24,
+        .constructor = 0,
+        .original = @splat(0),
+        .original_len = 0,
+        .kept = @splat(0),
+        .kept_len = 1,
+        .center_operand = 0,
+    };
+    try std.testing.expect(try plan.recordInlineCopy(elf_label, "   New  "));
+    try std.testing.expectEqualSlices(u8, "New  \x00\x00\x00", plan.payload.items);
+    try std.testing.expectEqual(@as(u8, 2), plan.inline_copies.items[0].candidate.kept[0]);
+
+    elf_label.center_operand = null;
+    try std.testing.expect(try plan.recordInlineCopy(elf_label, "   New"));
+    try std.testing.expectEqualSlices(u8, "   New\x00\x00", plan.payload.items[8..16]);
+
+    const pe_label: pe_menu.Candidate = .{
+        .address = 0,
+        .file_offset = 0,
+        .span = 10,
+        .original = @splat(0),
+        .original_len = 0,
+        .capacity = 16,
+    };
+    try plan.recordPeMenuCopy(pe_label, "   New world map");
+    try std.testing.expectEqualSlices(u8, "New world map\x00\x00\x00", plan.payload.items[16..]);
 }
 
 test "relocation_patch: maps a translation and rewrites a validated reference" {
