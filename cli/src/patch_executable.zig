@@ -2,6 +2,45 @@ const std = @import("std");
 
 const library = @import("df_translation_library");
 
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Digest = [Sha256.digest_length]u8;
+const PatchIdentity = struct {
+    original: Digest,
+    previous: Digest,
+    next: Digest,
+};
+
+/// Computes a content identity for an executable image.
+fn digest(bytes: []const u8) Digest {
+    // SAFETY: Sha256.hash writes the entire digest.
+    var result: Digest = undefined;
+    Sha256.hash(bytes, &result, .{});
+    return result;
+}
+
+/// Accepts the original image or a patched image recorded for this exact backup.
+fn verifyCurrent(
+    io: std.Io,
+    cwd: std.Io.Dir,
+    identity_path: []const u8,
+    original: Digest,
+    current: Digest,
+) !void {
+    if (std.mem.eql(u8, &current, &original)) return;
+    var bytes: [@sizeOf(PatchIdentity) + 1]u8 = undefined;
+    const file = cwd.openFile(io, identity_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return error.ExecutableBackupMismatch,
+        else => return err,
+    };
+    defer file.close(io);
+    const size = try file.readPositionalAll(io, &bytes, 0);
+    if (size != @sizeOf(PatchIdentity)) return error.ExecutableBackupMismatch;
+    const saved = std.mem.bytesToValue(PatchIdentity, bytes[0..@sizeOf(PatchIdentity)]);
+    if (!std.mem.eql(u8, &saved.original, &original) or
+        (!std.mem.eql(u8, &current, &saved.previous) and !std.mem.eql(u8, &current, &saved.next)))
+        return error.ExecutableBackupMismatch;
+}
+
 /// Patches an executable in place with a backup, or writes a separate copy.
 pub fn patchExecutable(
     io: std.Io,
@@ -19,13 +58,35 @@ pub fn patchExecutable(
     const csv = try cwd.readFileAlloc(io, dictionary_path, allocator, .unlimited);
     defer allocator.free(csv);
 
-    const executable = if (in_place) original: {
+    const current = try cwd.readFileAlloc(io, source_path, allocator, .unlimited);
+    defer allocator.free(current);
+    const identity_path = if (in_place) try std.fmt.allocPrint(allocator, "{s}.bak.patch-id", .{source_path}) else null;
+    defer if (identity_path) |path| allocator.free(path);
+    const executable = if (identity_path != null) original: {
         var backup = try library.BackupManager.initKeepingExtension(io, allocator, cwd, source_path);
         defer backup.deinit();
         try backup.backup();
         break :original try backup.readBackup();
-    } else try cwd.readFileAlloc(io, source_path, allocator, .unlimited);
-    defer allocator.free(executable);
+    } else current;
+    defer if (in_place) allocator.free(executable);
+    // SAFETY: The in-place branch initializes each field before the identity is stored.
+    var identity: PatchIdentity = undefined;
+    if (identity_path) |path| {
+        identity.original = digest(executable);
+        identity.previous = digest(current);
+        verifyCurrent(io, cwd, path, identity.original, identity.previous) catch |err| {
+            if (err == error.ExecutableBackupMismatch) {
+                var stderr = std.Io.File.stderr().writer(io, &.{});
+                try stderr.interface.print(
+                    "The executable does not match its backup or recorded patch. " ++
+                        "If this is a new game build, move its old .bak aside before patching. " ++
+                        "For an older patch of the same build, restore the .bak first.\n",
+                    .{},
+                );
+            }
+            return err;
+        };
+    }
 
     var timings: library.patch_executable.Timings = .{ .io = io };
     var coverage = if (coverage_path) |path|
@@ -54,9 +115,18 @@ pub fn patchExecutable(
         .replace = in_place,
     });
     defer output.deinit(io);
-    try output.file.writeStreamingAll(io, result.expanded_image orelse executable);
+    const patched = result.expanded_image orelse executable;
+    try output.file.writeStreamingAll(io, patched);
     if (report) |*writer| try writer.interface.flush();
-    if (in_place) try output.replace(io) else try output.link(io);
+    if (identity_path) |path| {
+        identity.next = digest(patched);
+        // Keep both digests so a failed executable replacement can be retried.
+        var state = try cwd.createFileAtomic(io, path, .{ .replace = true });
+        defer state.deinit(io);
+        try state.file.writeStreamingAll(io, std.mem.asBytes(&identity));
+        try state.replace(io);
+        try output.replace(io);
+    } else try output.link(io);
     if (coverage) |*file| try file.link(io);
 
     var stdout = std.Io.File.stdout().writer(io, &.{});

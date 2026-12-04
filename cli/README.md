@@ -36,6 +36,9 @@ zig build run -- restore_external_files --game path/to/game
 Patch strings in a Windows PE32+ or Linux ELF64 game executable. The dictionary has two columns, original and translation. If omitted, `--dictionary` defaults to `dfint_dictionary.csv` in the current directory.
 
 Without `--output`, the command creates a backup next to the source before replacing it. For example, `Dwarf Fortress.exe` gets a backup named `Dwarf Fortress.exe.bak`. Subsequent runs read the original bytes from the existing backup and apply the current dictionary from scratch.
+An adjacent `.bak.patch-id` records the original and patched file identities. If a game update leaves an old
+backup behind, move it aside before patching the new build. An executable patched by an earlier CLI without
+an identity file can be patched again after restoring the backup for that same build.
 
 ```shell
 zig build run -- patch_executable --source "path/to/Dwarf Fortress.exe" \
