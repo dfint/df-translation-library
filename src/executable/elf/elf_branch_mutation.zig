@@ -1,4 +1,4 @@
-//! Recognizes one GCC append shape with inline and _M_mutate paths.
+//! Recognizes GCC append shapes with inline and _M_mutate paths.
 
 const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
@@ -25,6 +25,39 @@ const FINALIZE = "\x48\x8b\x45\x00\x4c\x89\x65\x08\xc6\x44\x18";
 const ENCODING_WINDOW = 128;
 const VOLATILE_GPR_MASK: u16 = 0x0fc6;
 
+const FRAME_SLOW_RECEIVER = "\x4c\x8d\x6d";
+const FRAME_SLOW_ARGUMENTS = "\x31\xd2\x48\x89\xde";
+const FRAME_SLOW_OBJECT = "\x4c\x89\xef";
+const FRAME_SLOW_LENGTH_LOAD = FRAME_SLOW_RECEIVER.len + 1;
+const FRAME_SLOW_PREFIX = FRAME_SLOW_LENGTH_LOAD + x86_constants.MOV_R8D_IMM32_PREFIX.len + 4 +
+    FRAME_SLOW_ARGUMENTS.len;
+
+const FRAME_MAX_LENGTH = "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x8b\x5d";
+const FRAME_MAX_COMPARE = "\x48\x29\xd8\x48\x83\xf8";
+const FRAME_MAX_BRANCH = "\x0f\x86";
+const FRAME_LOAD_POINTER = "\x48\x8b\x55";
+const FRAME_DEFAULT_CAPACITY = "\xb8\x0f\x00\x00\x00";
+const FRAME_COMPARE_INLINE = "\x48\x3b\x95";
+const FRAME_NEW_LENGTH = "\x48\x8d\x7b";
+const FRAME_SELECT_CAPACITY = "\x48\x0f\x45\x45";
+const FRAME_COMPARE_CAPACITY = "\x49\x89\xfc\x48\x39\xc7";
+const FRAME_ADD_DESTINATION = "\x48\x01\xda";
+const FRAME_FINAL_POINTER = "\x48\x8b\x45";
+const FRAME_FINAL_LENGTH = "\x4c\x89\x65";
+const FRAME_FINAL_NUL = "\xc6\x44\x18";
+const FRAME_FINAL_SIZE = FRAME_FINAL_POINTER.len + 1 + FRAME_FINAL_LENGTH.len + 1 + FRAME_FINAL_NUL.len + 2;
+const FRAME_COPY_BASE = "\x48\x89\xd0";
+const FRAME_MAX_OPERAND = FRAME_MAX_LENGTH.len + 1 + FRAME_MAX_COMPARE.len;
+const FRAME_POINTER_OFFSET = FRAME_MAX_OPERAND + 1 + FRAME_MAX_BRANCH.len + 4;
+const FRAME_LENGTH_OFFSET = FRAME_POINTER_OFFSET + FRAME_LOAD_POINTER.len + 1 + FRAME_DEFAULT_CAPACITY.len +
+    FRAME_COMPARE_INLINE.len + 4;
+const FRAME_CAPACITY_OFFSET = FRAME_LENGTH_OFFSET + FRAME_NEW_LENGTH.len + 1;
+const FRAME_BRANCH_OFFSET = FRAME_CAPACITY_OFFSET + FRAME_SELECT_CAPACITY.len + 1 + FRAME_COMPARE_CAPACITY.len;
+
+const FrameEdits = struct {
+    argument_file_offset: usize,
+};
+
 pub const Candidate = struct {
     ref: padding.Reference,
     slow: u64,
@@ -37,9 +70,17 @@ pub const Candidate = struct {
     fast_copy: u64,
     rejoin: u64,
     blocked: bool = false,
+    frame: ?FrameEdits = null,
 
     /// Rejects entries that would skip the length calculation or enter a replaced path.
     pub fn blocksBranch(self: Candidate, source: u64, target: u64) bool {
+        if (self.frame != null) {
+            if (target > self.guard and target < self.rejoin + FRAME_FINAL_SIZE)
+                return target != self.rejoin or source != self.slow_exit;
+            if (target >= self.slow and target < self.slow_end)
+                return target != self.slow or source != self.branch;
+            return false;
+        }
         const sso_entry = self.sso_exit - LOAD_SSO_CAPACITY.len;
         if (target >= sso_entry and target <= self.sso_exit)
             return target != sso_entry or source != self.guard + CHECK_HEAD.len + 1 + 3;
@@ -50,9 +91,14 @@ pub const Candidate = struct {
             return target != self.slow or source != self.branch;
         return false;
     }
+
+    /// Returns the size of the fast-path copy including optional register setup.
+    pub fn stubSize(self: Candidate, length: usize) usize {
+        return copied.copyStubSize(length) + if (self.frame != null) @as(usize, FRAME_COPY_BASE.len) else 0;
+    }
 };
 
-/// Matches a unique literal's append procedure and verifies both copy paths.
+/// Matches an append procedure and verifies both copy paths.
 pub fn find(
     allocator: std.mem.Allocator,
     executable: []const u8,
@@ -62,12 +108,24 @@ pub fn find(
     translation: []const u8,
     dictionary: *const Dictionary,
     index: *const intersections.Index,
+    unique: bool,
 ) !?Candidate {
     if (original.len > 127 or translation.len < copied.PAYLOAD_SIZE or translation.len > 127 or
         std.mem.indexOfScalar(u8, translation, 0) != null or ref.kind != .rip_relative or
         ref.instruction_length != decoder.RIP_LEA_SIZE or ref.source < SLOW_SIZE or ref.file_offset < SLOW_SIZE)
         return null;
 
+    if (try findFrameMutation(
+        allocator,
+        executable,
+        strings,
+        ref,
+        original,
+        dictionary,
+        index,
+    )) |candidate| return candidate;
+
+    if (!unique) return null;
     const slow = ref.source - SLOW_SIZE;
     const code = (try elf.codeAt(executable, slow)) orelse return null;
     if (code.ptr != executable[ref.file_offset - SLOW_SIZE ..].ptr or code.len < SLOW_SIZE +
@@ -137,6 +195,120 @@ pub fn find(
                 .slow_exit = slow + exit_offset,
                 .fast_copy = guard + candidate.copy_offset,
                 .rejoin = rejoin,
+            };
+        }
+    }
+    return null;
+}
+
+/// Verifies the frame slot, length and capacity checks for a CMOV-based branch.
+fn frameGuard(code: []const u8, slot: u8, length: usize) bool {
+    return code.len >= FRAME_BRANCH_OFFSET + 6 and std.mem.startsWith(u8, code, FRAME_MAX_LENGTH) and
+        code[FRAME_MAX_LENGTH.len] == slot +% 8 and
+        std.mem.startsWith(u8, code[FRAME_MAX_LENGTH.len + 1 ..], FRAME_MAX_COMPARE) and
+        code[FRAME_MAX_OPERAND] == length - 1 and
+        std.mem.startsWith(u8, code[FRAME_MAX_OPERAND + 1 ..], FRAME_MAX_BRANCH) and
+        std.mem.startsWith(u8, code[FRAME_POINTER_OFFSET..], FRAME_LOAD_POINTER) and
+        code[FRAME_POINTER_OFFSET + FRAME_LOAD_POINTER.len] == slot and
+        std.mem.startsWith(
+            u8,
+            code[FRAME_POINTER_OFFSET + FRAME_LOAD_POINTER.len + 1 ..],
+            FRAME_DEFAULT_CAPACITY ++ FRAME_COMPARE_INLINE,
+        ) and
+        std.mem.startsWith(u8, code[FRAME_LENGTH_OFFSET..], FRAME_NEW_LENGTH) and
+        code[FRAME_LENGTH_OFFSET + FRAME_NEW_LENGTH.len] == length and
+        std.mem.startsWith(u8, code[FRAME_CAPACITY_OFFSET..], FRAME_SELECT_CAPACITY) and
+        code[FRAME_CAPACITY_OFFSET + FRAME_SELECT_CAPACITY.len] == slot +% 16 and
+        std.mem.startsWith(u8, code[FRAME_CAPACITY_OFFSET + FRAME_SELECT_CAPACITY.len + 1 ..], FRAME_COMPARE_CAPACITY);
+}
+
+/// Finds the frame-based variant with a conditional capacity load and a copy through RDX.
+fn findFrameMutation(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    strings: executable_layout.Section,
+    ref: padding.Reference,
+    original: []const u8,
+    dictionary: *const Dictionary,
+    index: *const intersections.Index,
+) !?Candidate {
+    if (original.len == 0 or ref.source < FRAME_SLOW_PREFIX or ref.file_offset < FRAME_SLOW_PREFIX) return null;
+    const slow = ref.source - FRAME_SLOW_PREFIX;
+    const offset = ref.file_offset - FRAME_SLOW_PREFIX;
+    const code = executable[offset..];
+    const call_offset = FRAME_SLOW_PREFIX + decoder.RIP_LEA_SIZE + FRAME_SLOW_OBJECT.len;
+    const exit_offset = call_offset + CALL_SIZE;
+    if (code.len < exit_offset + JUMP_SIZE or !std.mem.startsWith(u8, code, FRAME_SLOW_RECEIVER) or
+        !std.mem.startsWith(u8, code[FRAME_SLOW_LENGTH_LOAD..], x86_constants.MOV_R8D_IMM32_PREFIX)) return null;
+    const slot = code[FRAME_SLOW_RECEIVER.len];
+    if (slot < 0x80 or slot > 0xef) return null;
+    const argument = FRAME_SLOW_LENGTH_LOAD + x86_constants.MOV_R8D_IMM32_PREFIX.len;
+    if (std.mem.readInt(u32, code[argument..][0..4], .little) != original.len or
+        !std.mem.startsWith(u8, code[argument + 4 ..], FRAME_SLOW_ARGUMENTS ++ x86_constants.LEA_RCX_RIP_PREFIX) or
+        !std.mem.startsWith(u8, code[FRAME_SLOW_PREFIX + decoder.RIP_LEA_SIZE ..], FRAME_SLOW_OBJECT)) return null;
+    const call = decoder.decode(code[call_offset..], slow + call_offset) catch return null;
+    if (call.flow != .call or call.length != CALL_SIZE) return null;
+    const consumer = (try elf.codeAt(executable, call.branch_target orelse return null)) orelse return null;
+    if (!std.mem.startsWith(u8, consumer, padding.ELF_CONSUMER)) return null;
+    const exit = decoder.decode(code[exit_offset..], slow + exit_offset) catch return null;
+    if (exit.flow != .jump) return null;
+    const rejoin = exit.branch_target orelse return null;
+    if (rejoin >= slow or rejoin < ENCODING_WINDOW) return null;
+    const final = (try elf.codeAt(executable, rejoin)) orelse return null;
+    if (final.len < FRAME_FINAL_SIZE or !std.mem.startsWith(u8, final, FRAME_FINAL_POINTER) or
+        final[FRAME_FINAL_POINTER.len] != slot or
+        !std.mem.startsWith(u8, final[FRAME_FINAL_POINTER.len + 1 ..], FRAME_FINAL_LENGTH) or
+        final[FRAME_FINAL_POINTER.len + FRAME_FINAL_LENGTH.len + 1] != slot +% 8 or
+        !std.mem.startsWith(u8, final[FRAME_FINAL_POINTER.len + FRAME_FINAL_LENGTH.len + 2 ..], FRAME_FINAL_NUL) or
+        final[FRAME_FINAL_SIZE - 2] != original.len or final[FRAME_FINAL_SIZE - 1] != 0) return null;
+
+    const window_start = rejoin - ENCODING_WINDOW;
+    const window = (try elf.codeAt(executable, window_start)) orelse return null;
+    if (window.len < ENCODING_WINDOW) return null;
+    var cursor: usize = 0;
+    while (std.mem.indexOfPos(u8, window[0..ENCODING_WINDOW], cursor, FRAME_MAX_LENGTH)) |position| {
+        cursor = position + 1;
+        const guard = window[position..ENCODING_WINDOW];
+        if (!frameGuard(guard, slot, original.len)) continue;
+        const address = window_start + position;
+        const branch = address + FRAME_BRANCH_OFFSET;
+        if (!std.mem.startsWith(u8, guard[FRAME_BRANCH_OFFSET..], x86_constants.JA_REL32_PREFIX)) continue;
+        const jump = decoder.decode(guard[FRAME_BRANCH_OFFSET..], branch) catch continue;
+        if (jump.branch_target != slow) continue;
+        const after_branch = FRAME_BRANCH_OFFSET + jump.length;
+        if (!std.mem.startsWith(u8, guard[after_branch..], FRAME_ADD_DESTINATION)) continue;
+        const fast = after_branch + FRAME_ADD_DESTINATION.len;
+        const copy = guard[fast..];
+        if (copy.len < JUMP_SIZE or !validFastCopy(copy, address + fast, original.len, 3)) continue;
+        if (index.touchesOtherOwner(address, @intCast(fast), ref.target) or
+            index.touchesOtherOwner(slow, @intCast(exit_offset + exit.length), ref.target)) continue;
+
+        var matches: std.ArrayList(assembled.Match) = .empty;
+        defer matches.deinit(allocator);
+        try assembled.scanCode(
+            allocator,
+            copy,
+            address + fast,
+            executable[strings.offset..][0..strings.size],
+            strings.address,
+            dictionary,
+            &matches,
+        );
+        for (matches.items) |match| {
+            if (match.base_register_slot != 3 or match.displacement != 0 or
+                !std.mem.eql(u8, match.text, original)) continue;
+            return .{
+                .ref = ref,
+                .slow = slow,
+                .slow_end = slow + exit_offset + exit.length,
+                .guard = address,
+                .guard_file_offset = @intFromPtr(guard.ptr) - @intFromPtr(executable.ptr),
+                .branch = branch,
+                .sso_exit = 0,
+                .slow_exit = slow + exit_offset,
+                .fast_copy = address + fast,
+                .rejoin = rejoin,
+                .frame = .{ .argument_file_offset = offset + argument },
             };
         }
     }
@@ -224,6 +396,11 @@ fn isFastCopyPadding(code: []const u8) bool {
 
 /// Limits discarded instructions to data movement into the copy buffer or volatile registers.
 fn validFastInstructions(code: []const u8, address: u64, length: usize) bool {
+    return validFastCopy(code, address, length, 1);
+}
+
+/// Validates discarded fast-path instructions against the verified destination register.
+fn validFastCopy(code: []const u8, address: u64, length: usize, base_register: u8) bool {
     var cursor: usize = 0;
     while (cursor < code.len) {
         const instruction = decoder.decode(code[cursor..], address + cursor) catch return false;
@@ -232,9 +409,11 @@ fn validFastInstructions(code: []const u8, address: u64, length: usize) bool {
             continue;
         }
         const effects = instruction.effects;
-        if (instruction.flow != .next or effects.registers_written & ~VOLATILE_GPR_MASK != 0) return false;
+        const base_mask = @as(u16, 1) << @intCast(base_register - 1);
+        if (instruction.flow != .next or effects.registers_written & (~VOLATILE_GPR_MASK | base_mask) != 0)
+            return false;
         if (effects.writes_memory) {
-            if (effects.memory_base != 1 or effects.displacement < 0 or
+            if (effects.memory_base != base_register or effects.displacement < 0 or
                 effects.displacement + effects.memory_width > length or
                 !(effects.immediate_source or effects.source_register != 0 or
                     instruction.vector.store_register != 0)) return false;
@@ -257,18 +436,27 @@ pub fn write(
     const copy_offset = offset + @as(usize, @intCast(candidate.fast_copy - candidate.guard));
     const rejoin_offset = offset + @as(usize, @intCast(candidate.rejoin - candidate.guard));
     const copy = executable[copy_offset..rejoin_offset];
+    const register_setup: usize = if (candidate.frame != null) FRAME_COPY_BASE.len else 0;
+    @memcpy(executable[stub.offset..][0..register_setup], FRAME_COPY_BASE[0..register_setup]);
     try copied.writePayloadCopy(
-        executable[stub.offset..][0..stub.size],
-        stub.address,
+        executable[stub.offset + register_setup ..][0 .. stub.size - register_setup],
+        stub.address + register_setup,
         target,
         length,
         candidate.rejoin,
     );
     try copied.writeJump(copy[0..JUMP_SIZE], candidate.fast_copy, stub.address);
     @memset(copy[JUMP_SIZE..], 0x90);
-    executable[offset + CHECK_HEAD.len] = @intCast(length);
-    executable[rejoin_offset + FINALIZE.len] = @intCast(length);
-    const operand = candidate.ref.file_offset - SLOW_SIZE + x86_constants.MOV_R8D_IMM32_PREFIX.len;
+    const operand = if (candidate.frame) |frame| blk: {
+        executable[offset + FRAME_MAX_OPERAND] = @intCast(length - 1);
+        executable[offset + FRAME_LENGTH_OFFSET + FRAME_NEW_LENGTH.len] = @intCast(length);
+        executable[rejoin_offset + FRAME_FINAL_SIZE - 2] = @intCast(length);
+        break :blk frame.argument_file_offset;
+    } else blk: {
+        executable[offset + CHECK_HEAD.len] = @intCast(length);
+        executable[rejoin_offset + FINALIZE.len] = @intCast(length);
+        break :blk candidate.ref.file_offset - SLOW_SIZE + x86_constants.MOV_R8D_IMM32_PREFIX.len;
+    };
     std.mem.writeInt(u32, executable[operand..][0..4], length, .little);
     const ref = candidate.ref;
     try decoder.redirectRipLea(
@@ -311,4 +499,19 @@ test "elf_branch_mutation: fast copy rejects modifications outside the destinati
     try std.testing.expect(!validFastInstructions(store, 0, 19));
     try std.testing.expect(!validFastInstructions("\x48\x89\xd0" ++ store, 0, 20));
     try std.testing.expect(!validFastInstructions("\xb8\x00\x00\x00\x00" ++ store, 0, 20));
+}
+
+test "elf_branch_mutation: frame guard checks the size and all object offsets" {
+    const code = FRAME_MAX_LENGTH ++ "\x88" ++ FRAME_MAX_COMPARE ++ "\x16" ++
+        FRAME_MAX_BRANCH ++ "\x00\x00\x00\x00" ++ FRAME_LOAD_POINTER ++ "\x80" ++
+        FRAME_DEFAULT_CAPACITY ++ FRAME_COMPARE_INLINE ++ "\x08\xff\xff\xff" ++
+        FRAME_NEW_LENGTH ++ "\x17" ++ FRAME_SELECT_CAPACITY ++ "\x90" ++ FRAME_COMPARE_CAPACITY ++
+        x86_constants.JA_REL32_PREFIX ++ "\x00\x00\x00\x00";
+    try std.testing.expect(frameGuard(code, 0x80, 23));
+    try std.testing.expect(!frameGuard(code, 0x80, 24));
+    try std.testing.expect(!frameGuard(code, 0x90, 23));
+    var wrong_capacity = code.*;
+    wrong_capacity[FRAME_CAPACITY_OFFSET + FRAME_SELECT_CAPACITY.len] ^= 1;
+    try std.testing.expect(!frameGuard(&wrong_capacity, 0x80, 23));
+    try std.testing.expect(!validFastCopy("\x31\xd2", 0, 23, 3));
 }

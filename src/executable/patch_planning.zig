@@ -717,18 +717,21 @@ fn planBranchMutations(
         const address = section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
         const matching = padding_patch.referencesFor(refs, &cursor, address, original.len + 1);
-        if (matching.len != 1 or matching[0].target != address) continue;
-        if (try mutation_copy.find(
-            allocator,
-            executable,
-            section,
-            matching[0],
-            original,
-            entry.translation,
-            dictionary,
-            index,
-        )) |candidate|
-            try candidates.append(allocator, candidate);
+        for (matching) |ref| {
+            if (ref.target != address) continue;
+            if (try mutation_copy.find(
+                allocator,
+                executable,
+                section,
+                ref,
+                original,
+                entry.translation,
+                dictionary,
+                index,
+                matching.len == 1,
+            )) |candidate|
+                try candidates.append(allocator, candidate);
+        }
     }
     if (candidates.items.len == 0) return;
     try branches.markInlineBranchEntries(allocator, executable, mutation_copy.Candidate, candidates.items);

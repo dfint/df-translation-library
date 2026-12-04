@@ -661,7 +661,7 @@ pub const Plan = struct {
     /// Stages a translation used by both paths of a verified append.
     pub fn recordMutationCopy(self: *Plan, candidate: mutation_copy.Candidate, translation: []const u8) !void {
         const offset = self.payload.items.len;
-        const code_size = try std.math.add(usize, self.inline_code_size, allocated_copy.copyStubSize(translation.len));
+        const code_size = try std.math.add(usize, self.inline_code_size, candidate.stubSize(translation.len));
         try self.payload.ensureUnusedCapacity(self.allocator, translation.len + 1);
         try self.mutation_copies.ensureUnusedCapacity(self.allocator, 1);
         self.payload.appendSliceAssumeCapacity(translation);
@@ -890,7 +890,7 @@ pub const Plan = struct {
                 .{
                     .address = code.address + copy.stub_offset,
                     .offset = code.offset + copy.stub_offset,
-                    .size = allocated_copy.copyStubSize(copy.length),
+                    .size = copy.candidate.stubSize(copy.length),
                 },
             );
         }
