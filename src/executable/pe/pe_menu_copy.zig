@@ -8,18 +8,37 @@ const inline_copy = @import("pe_inline_copy.zig");
 const pe = @import("pe.zig");
 const executable_layout = @import("../common/executable_layout.zig");
 
-const DISPATCH = "\x4a\x63\x0c\x28\x83\xf9";
-const TABLE_JUMP = "\x49\x03\xc9\xff\xe1";
+const DISPATCH =
+    "\x4a\x63\x0c\x28" ++ // movsxd rcx, DWORD PTR [rax+r13*1]
+    "\x83\xf9"; // cmp ecx, imm8 (operand follows)
+const TABLE_JUMP =
+    "\x49\x03\xc9" ++ // add rcx, r9
+    "\xff\xe1"; // jmp rcx
 const BUFFER_LEA_SIZE = x86.LEA_RBX_R8_DISP32_PREFIX.len + @sizeOf(i32);
 const DISPATCH_LIMIT = 16;
 const ARM_WINDOW = 2048;
 const MAX_ORIGINAL = 33;
 const CALL_SIZE = 5;
 const NUL_SCAN = "\x48\xc7\xc0\xff\xff\xff\xff";
-const NUL_SCAN_LOOP = "\x48\xff\xc0\x80\x3c\x03\x00\x75\xf7";
-const CENTER_LABEL_CODE = "\xff\xc8\xd1\xf8\x46\x8d\x04\x36\x41\xd1\xf8\x44\x2b\xc0\x41\x8b\xd7";
-const CONSTRUCT = "\x48\x8b\xd3\x48\x8d\x4d\xd0";
-const DRAW = "\x90\x45\x33\xc9\x41\xb0\x01\x48\x8d\x55\xd0";
+const NUL_SCAN_LOOP =
+    "\x48\xff\xc0" ++ // inc rax
+    "\x80\x3c\x03\x00" ++ // cmp BYTE PTR [rbx+rax*1], 0x0
+    "\x75\xf7"; // jne rel8 -0x9
+const CENTER_LABEL_CODE =
+    "\xff\xc8" ++ // dec eax
+    "\xd1\xf8" ++ // sar eax, 1
+    "\x46\x8d\x04\x36" ++ // lea r8d, [rsi+r14*1]
+    "\x41\xd1\xf8" ++ // sar r8d, 1
+    "\x44\x2b\xc0" ++ // sub r8d, eax
+    "\x41\x8b\xd7"; // mov edx, r15d
+const CONSTRUCT =
+    "\x48\x8b\xd3" ++ // mov rdx, rbx
+    "\x48\x8d\x4d\xd0"; // lea rcx, [rbp-0x30]
+const DRAW =
+    x86.NOP_1_BYTE ++ // nop
+    "\x45\x33\xc9" ++ // xor r9d, r9d
+    "\x41\xb0\x01" ++ // mov r8b, 0x1
+    "\x48\x8d\x55\xd0"; // lea rdx, [rbp-0x30]
 
 const Chunk = struct { load: []const u8, store: []const u8, width: usize, offset: usize };
 const chunks = [_]Chunk{

@@ -15,8 +15,15 @@ const Dictionary = @import("../../Dictionary.zig");
 const CALL_SIZE = 5;
 const WRITE_LENGTH_SIZE = x86.MOV_QWORD_RBP_DISP32_IMM32_PREFIX.len + 2 * @sizeOf(u32);
 const MAX_LENGTH = 512;
-const COPY_SETUP = "\x4c\x8b\xd6\x4c\x8b\xdf\x48\x8b\xf8";
-const COPY_AND_RESTORE = "\xf3\xa4\x49\x8b\xf2\x49\x8b\xfb\x48\x8b\xc8";
+const COPY_SETUP =
+    "\x4c\x8b\xd6" ++ // mov r10, rsi
+    "\x4c\x8b\xdf" ++ // mov r11, rdi
+    "\x48\x8b\xf8"; // mov rdi, rax
+const COPY_AND_RESTORE =
+    x86.REP_MOVSB ++ // rep movs BYTE PTR [rdi], BYTE PTR [rsi]
+    "\x49\x8b\xf2" ++ // mov rsi, r10
+    "\x49\x8b\xfb" ++ // mov rdi, r11
+    x86.MOV_RCX_RAX; // mov rcx, rax
 const JMP_REL32_SIZE = 5;
 const STUB_SIZE = COPY_SETUP.len + decoder.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32) +
     COPY_AND_RESTORE.len + JMP_REL32_SIZE;

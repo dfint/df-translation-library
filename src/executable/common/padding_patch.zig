@@ -9,7 +9,10 @@ const elf = @import("../elf/elf.zig");
 const pe = @import("../pe/pe.zig");
 const executable_layout = @import("executable_layout.zig");
 
-const MUTATE_ARGUMENT_SETUP_PREFIX = "\x31\xd2\x48\x89\xde" ++ x86_constants.LEA_RCX_RIP_PREFIX;
+const MUTATE_ARGUMENT_SETUP_PREFIX =
+    x86_constants.XOR_EDX_EDX ++ // xor edx, edx
+    "\x48\x89\xde" ++ // mov rsi, rbx
+    x86_constants.LEA_RCX_RIP_PREFIX; // lea rcx, [rip + disp32] (operand follows)
 
 pub const Reference = struct {
     kind: enum { rip_relative, dir64 },
@@ -218,10 +221,26 @@ pub fn elfLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?
 }
 
 // The caller initializes both replaced range arguments to zero and passes the new length in R8D.
-const replace_arguments = "\x31\xd2\x31\xf6\x48\x89\xef\x48\x8d\x0d";
-const replace_prefix = "\xf3\x0f\x1e\xfa\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x41\x57\x41\x56\x41\x55" ++
-    "\x49\x89\xd5\x41\x54\x4c\x01\xe8\x55\x53\x48\x83\xec\x18\x48\x8b\x57\x08\x48\x29" ++
-    "\xd0\x49\x39\xc0";
+const replace_arguments =
+    x86_constants.XOR_EDX_EDX ++ // xor edx, edx
+    x86_constants.XOR_ESI_ESI ++ // xor esi, esi
+    x86_constants.MOV_RDI_RBP ++ // mov rdi, rbp
+    x86_constants.LEA_RCX_RIP_PREFIX; // lea rcx, [rip + disp32] (operand follows)
+const replace_prefix =
+    x86_constants.ENDBR64 ++ // endbr64
+    "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f" ++ // movabs rax, 0x7fffffffffffffff
+    "\x41\x57" ++ // push r15
+    "\x41\x56" ++ // push r14
+    "\x41\x55" ++ // push r13
+    "\x49\x89\xd5" ++ // mov r13, rdx
+    "\x41\x54" ++ // push r12
+    "\x4c\x01\xe8" ++ // add rax, r13
+    "\x55" ++ // push rbp
+    "\x53" ++ // push rbx
+    "\x48\x83\xec\x18" ++ // sub rsp, 0x18
+    "\x48\x8b\x57\x08" ++ // mov rdx, QWORD PTR [rdi+0x8]
+    "\x48\x29\xd0" ++ // sub rax, rdx
+    "\x49\x39\xc0"; // cmp r8, rax
 
 /// Matches the fixed-length basic_string replacement call with an empty replaced range.
 pub fn elfReplaceLengthOperand(executable: []const u8, ref: Reference, old_length: usize) !?Edit {
@@ -417,9 +436,26 @@ fn beforePeLength(bytes: []const u8, ref: Reference, old_length: usize) ?Edit {
 }
 
 // SysV basic_string::_M_mutate calculates the new allocation size using r8.
-pub const ELF_CONSUMER = "\xf3\x0f\x1e\xfa\x41\x57\x41\x56\x4d\x89\xc6\x41\x55\x41\x54\x49\x89\xf4\x48\x01" ++
-    "\xd6\x55\x4c\x89\xc5\x53\x48\x89\xfb\x48\x29\xd5\x4c\x8d\x6b\x10\x48\x83\xec\x28" ++
-    "\x48\x8b\x47\x08\x48\x89\x74\x24\x18\x48\x89\xc7\x48\x01\xc5";
+pub const ELF_CONSUMER =
+    x86_constants.ENDBR64 ++ // endbr64
+    "\x41\x57" ++ // push r15
+    "\x41\x56" ++ // push r14
+    "\x4d\x89\xc6" ++ // mov r14, r8
+    "\x41\x55" ++ // push r13
+    "\x41\x54" ++ // push r12
+    "\x49\x89\xf4" ++ // mov r12, rsi
+    "\x48\x01\xd6" ++ // add rsi, rdx
+    "\x55" ++ // push rbp
+    "\x4c\x89\xc5" ++ // mov rbp, r8
+    "\x53" ++ // push rbx
+    "\x48\x89\xfb" ++ // mov rbx, rdi
+    "\x48\x29\xd5" ++ // sub rbp, rdx
+    "\x4c\x8d\x6b\x10" ++ // lea r13, [rbx+0x10]
+    "\x48\x83\xec\x28" ++ // sub rsp, 0x28
+    "\x48\x8b\x47\x08" ++ // mov rax, QWORD PTR [rdi+0x8]
+    "\x48\x89\x74\x24\x18" ++ // mov QWORD PTR [rsp+0x18], rsi
+    x86_constants.MOV_RDI_RAX ++ // mov rdi, rax
+    "\x48\x01\xc5"; // add rbp, rax
 // Win64 string assignment compares r8 with capacity and stores it as the new size.
 const PE_CONSUMER = pe.STRING_ASSIGN_PREFIX;
 

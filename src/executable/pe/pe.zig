@@ -356,28 +356,91 @@ pub fn codeAt(bytes: []const u8, rva: u64) executable_layout.FormatError!?[]cons
 }
 
 // MSVC wrappers that compute the byte count from RDX before passing it in R8.
-const C_STRING_LENGTH_LOOP = "\x49\xc7\xc0\xff\xff\xff\xff\x66" ++
-    x86_constants.NOP_8_BYTES ++ "\x49\xff\xc0\x42" ++
-    "\x80\x3c\x02\x00\x75\xf6\xe9";
-const C_STRING_CONSTRUCTOR = "\x40\x53\x48\x83\xec\x20\x33\xc0\x0f\x57\xc0\x0f\x11\x01\x48\x89\x41\x10\x48\x8b" ++
-    "\xd9\x48\x89\x41\x18\x49\xc7\xc0\xff\xff\xff\xff\x49\xff\xc0\x42\x38\x04\x02\x75" ++
-    "\xf7\xe8";
-const C_STRING_CONSTRUCTOR_RETURN = "\x48\x8b\xc3\x48\x83\xc4\x20\x5b\xc3";
+const C_STRING_LENGTH_LOOP =
+    "\x49\xc7\xc0\xff\xff\xff\xff" ++ // mov r8, 0xffffffffffffffff
+    "\x66" ++ x86_constants.NOP_8_BYTES ++ // nop WORD PTR [rax+rax*1+0x0]
+    "\x49\xff\xc0" ++ // inc r8
+    "\x42\x80\x3c\x02\x00" ++ // cmp BYTE PTR [rdx+r8*1], 0x0
+    "\x75\xf6" ++ // jne rel8 -0xa
+    x86_constants.JMP_REL32_PREFIX; // jmp rel32
+const C_STRING_CONSTRUCTOR =
+    "\x40\x53" ++ // rex push rbx
+    "\x48\x83\xec\x20" ++ // sub rsp, 0x20
+    "\x33\xc0" ++ // xor eax, eax
+    x86_constants.XORPS_XMM0_XMM0 ++ // xorps xmm0, xmm0
+    "\x0f\x11\x01" ++ // movups XMMWORD PTR [rcx], xmm0
+    "\x48\x89\x41\x10" ++ // mov QWORD PTR [rcx+0x10], rax
+    "\x48\x8b\xd9" ++ // mov rbx, rcx
+    "\x48\x89\x41\x18" ++ // mov QWORD PTR [rcx+0x18], rax
+    "\x49\xc7\xc0\xff\xff\xff\xff" ++ // mov r8, 0xffffffffffffffff
+    "\x49\xff\xc0" ++ // inc r8
+    "\x42\x38\x04\x02" ++ // cmp BYTE PTR [rdx+r8*1], al
+    "\x75\xf7" ++ // jne rel8 -0x9
+    x86_constants.CALL_REL32_PREFIX; // call rel32
+const C_STRING_CONSTRUCTOR_RETURN =
+    "\x48\x8b\xc3" ++ // mov rax, rbx
+    "\x48\x83\xc4\x20" ++ // add rsp, 0x20
+    "\x5b" ++ // pop rbx
+    "\xc3"; // ret
 // MSVC stream insertion saves the pointer in R15 and measures its length in R14.
-const C_STRING_STREAM_PREFIX = "\x48\x89\x5c\x24\x10\x48\x89\x4c\x24\x08\x56\x57\x41\x54\x41\x56\x41\x57\x48\x83" ++
-    "\xec\x30\x4c\x8b\xfa\x48\x8b\xf1\x33\xdb\x89\x5c\x24\x70\x49\xc7\xc6\xff\xff\xff" ++
-    "\xff\x0f\x1f\x80\x00\x00\x00\x00\x49\xff\xc6\x42\x38\x1c\x32\x75\xf7";
+const C_STRING_STREAM_PREFIX =
+    "\x48\x89\x5c\x24\x10" ++ // mov QWORD PTR [rsp+0x10], rbx
+    "\x48\x89\x4c\x24\x08" ++ // mov QWORD PTR [rsp+0x8], rcx
+    "\x56" ++ // push rsi
+    "\x57" ++ // push rdi
+    "\x41\x54" ++ // push r12
+    "\x41\x56" ++ // push r14
+    "\x41\x57" ++ // push r15
+    "\x48\x83\xec\x30" ++ // sub rsp, 0x30
+    "\x4c\x8b\xfa" ++ // mov r15, rdx
+    "\x48\x8b\xf1" ++ // mov rsi, rcx
+    "\x33\xdb" ++ // xor ebx, ebx
+    "\x89\x5c\x24\x70" ++ // mov DWORD PTR [rsp+0x70], ebx
+    "\x49\xc7\xc6\xff\xff\xff\xff" ++ // mov r14, 0xffffffffffffffff
+    "\x0f\x1f\x80\x00\x00\x00\x00" ++ // nop DWORD PTR [rax+0x0]
+    "\x49\xff\xc6" ++ // inc r14
+    "\x42\x38\x1c\x32" ++ // cmp BYTE PTR [rdx+r14*1], bl
+    "\x75\xf7"; // jne rel8 -0x9
 const C_STRING_STREAM_WRITE_OFFSET = 0x10d;
 // R8 and RDX receive that length and pointer before the stream-buffer write.
-const C_STRING_STREAM_WRITE = "\x48\x8b\x06\x48\x63\x48\x04\x4d\x8b\xc6\x49\x8b\xd7\x48\x8b\x4c\x31\x48\xff\x15";
+const C_STRING_STREAM_WRITE =
+    "\x48\x8b\x06" ++ // mov rax, QWORD PTR [rsi]
+    "\x48\x63\x48\x04" ++ // movsxd rcx, DWORD PTR [rax+0x4]
+    "\x4d\x8b\xc6" ++ // mov r8, r14
+    "\x49\x8b\xd7" ++ // mov rdx, r15
+    "\x48\x8b\x4c\x31\x48" ++ // mov rcx, QWORD PTR [rcx+rsi*1+0x48]
+    "\xff\x15"; // call QWORD PTR [rip + disp32] (operand follows)
 
 // A nullable string is copied into a heap-allocated, initially empty MSVC string object.
-const HEAP_C_STRING_SETUP = "\x48\x89\x5c\x24\x18\x56\x48\x83\xec\x20\x48\x8b\xf1\x48\x89\x7c\x24\x30\xb9\x20" ++
-    "\x00\x00\x00\x48\x8b\xda";
-const HEAP_C_STRING_SCAN = "\x0f\x57\xc0\x48\x89\x44\x24\x38\x48\x8b\xf8\x49\xc7\xc0\xff\xff\xff\xff\x0f\x11" ++
-    "\x00\x48\xc7\x40\x10\x00\x00\x00\x00\x48\xc7\x40\x18\x0f\x00\x00\x00\xc6\x00\x00" ++
-    "\x49\xff\xc0\x42\x80\x3c\x03\x00\x75\xf6\x48\x8b\xd3\x48\x8b\xcf";
-const HEAP_C_STRING_ALLOCATOR = "\x40\x53\x48\x83\xec\x20\x48\x8b\xd9\xeb\x0f\x48\x8b\xcb\xe8";
+const HEAP_C_STRING_SETUP =
+    "\x48\x89\x5c\x24\x18" ++ // mov QWORD PTR [rsp+0x18], rbx
+    "\x56" ++ // push rsi
+    "\x48\x83\xec\x20" ++ // sub rsp, 0x20
+    "\x48\x8b\xf1" ++ // mov rsi, rcx
+    "\x48\x89\x7c\x24\x30" ++ // mov QWORD PTR [rsp+0x30], rdi
+    "\xb9\x20\x00\x00\x00" ++ // mov ecx, 0x20
+    "\x48\x8b\xda"; // mov rbx, rdx
+const HEAP_C_STRING_SCAN =
+    x86_constants.XORPS_XMM0_XMM0 ++ // xorps xmm0, xmm0
+    "\x48\x89\x44\x24\x38" ++ // mov QWORD PTR [rsp+0x38], rax
+    "\x48\x8b\xf8" ++ // mov rdi, rax
+    "\x49\xc7\xc0\xff\xff\xff\xff" ++ // mov r8, 0xffffffffffffffff
+    x86_constants.MOVUPS_AT_RAX_XMM0 ++ // movups XMMWORD PTR [rax], xmm0
+    "\x48\xc7\x40\x10\x00\x00\x00\x00" ++ // mov QWORD PTR [rax+0x10], 0x0
+    "\x48\xc7\x40\x18\x0f\x00\x00\x00" ++ // mov QWORD PTR [rax+0x18], 0xf
+    "\xc6\x00\x00" ++ // mov BYTE PTR [rax], 0x0
+    "\x49\xff\xc0" ++ // inc r8
+    "\x42\x80\x3c\x03\x00" ++ // cmp BYTE PTR [rbx+r8*1], 0x0
+    "\x75\xf6" ++ // jne rel8 -0xa
+    "\x48\x8b\xd3" ++ // mov rdx, rbx
+    "\x48\x8b\xcf"; // mov rcx, rdi
+const HEAP_C_STRING_ALLOCATOR =
+    "\x40\x53" ++ // rex push rbx
+    "\x48\x83\xec\x20" ++ // sub rsp, 0x20
+    "\x48\x8b\xd9" ++ // mov rbx, rcx
+    "\xeb\x0f" ++ // jmp rel8 +0xf
+    "\x48\x8b\xcb" ++ // mov rcx, rbx
+    x86_constants.CALL_REL32_PREFIX; // call rel32
 const DIRECT_CALL_SIZE = 5;
 const HEAP_NULL_JUMP_OFFSET = x86_constants.TEST_RDX_RDX.len;
 const HEAP_SETUP_OFFSET = HEAP_NULL_JUMP_OFFSET + x86_constants.JE_REL32_PREFIX.len + @sizeOf(i32);
@@ -387,23 +450,88 @@ const HEAP_ASSIGN_OFFSET = HEAP_SCAN_OFFSET + HEAP_C_STRING_SCAN.len;
 
 // Win64 operator+(const char*, const std::string&) measures the prefix in RBX.
 const C_STRING_CONCAT_SCAN =
-    "\x40\x53\x55\x56\x41\x56\x41\x57\x48\x83\xec\x30\x48\x8b\xf2\x4d\x8b\xf0\x33\xd2\x4c\x8b\xf9" ++
-    "\x48\xc7\xc3\xff\xff\xff\xff\x66\x90\x48\xff\xc3\x38\x14\x1e\x75\xf8" ++
-    "\x49\x8b\x68\x10\x48\xb9\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x8b\xc1\x48\x2b\xc5\x48\x3b\xc3\x0f\x82";
+    "\x40\x53" ++ // rex push rbx
+    "\x55" ++ // push rbp
+    "\x56" ++ // push rsi
+    "\x41\x56" ++ // push r14
+    "\x41\x57" ++ // push r15
+    "\x48\x83\xec\x30" ++ // sub rsp, 0x30
+    "\x48\x8b\xf2" ++ // mov rsi, rdx
+    "\x4d\x8b\xf0" ++ // mov r14, r8
+    "\x33\xd2" ++ // xor edx, edx
+    "\x4c\x8b\xf9" ++ // mov r15, rcx
+    "\x48\xc7\xc3\xff\xff\xff\xff" ++ // mov rbx, 0xffffffffffffffff
+    x86_constants.NOP_2_BYTES ++ // xchg ax, ax
+    "\x48\xff\xc3" ++ // inc rbx
+    "\x38\x14\x1e" ++ // cmp BYTE PTR [rsi+rbx*1], dl
+    "\x75\xf8" ++ // jne rel8 -0x8
+    "\x49\x8b\x68\x10" ++ // mov rbp, QWORD PTR [r8+0x10]
+    "\x48\xb9\xff\xff\xff\xff\xff\xff\xff\x7f" ++ // movabs rcx, 0x7fffffffffffffff
+    "\x48\x8b\xc1" ++ // mov rax, rcx
+    "\x48\x2b\xc5" ++ // sub rax, rbp
+    "\x48\x3b\xc3" ++ // cmp rax, rbx
+    "\x0f\x82"; // jb rel32
 // Selects the source string storage and reserves prefix length plus source length.
 const C_STRING_CONCAT_ALLOCATE =
-    "\x49\x83\x78\x18\x0f\x48\x89\x7c\x24\x60\x4c\x89\x64\x24\x68\x4c\x89\x6c\x24\x70\x76\x03\x4d\x8b\x30" ++
-    "\x0f\x57\xc0\x4c\x8d\x2c\x2b\x41\x0f\x11\x07\xbf\x0f\x00\x00\x00\x49\x89\x57\x10\x49\x89\x57\x18" ++
-    "\x4d\x8b\xe7\x4c\x3b\xef\x76\x2c\x49\x8b\xfd\x48\x83\xcf\x0f\x48\x3b\xf9\x76\x05\x48\x8b\xf9\xeb\x0c" ++
-    "\xb8\x16\x00\x00\x00\x48\x3b\xf8\x48\x0f\x42\xf8\x48\x8d\x4f\x01";
+    "\x49\x83\x78\x18\x0f" ++ // cmp QWORD PTR [r8+0x18], 0xf
+    "\x48\x89\x7c\x24\x60" ++ // mov QWORD PTR [rsp+0x60], rdi
+    "\x4c\x89\x64\x24\x68" ++ // mov QWORD PTR [rsp+0x68], r12
+    "\x4c\x89\x6c\x24\x70" ++ // mov QWORD PTR [rsp+0x70], r13
+    "\x76\x03" ++ // jbe rel8 +0x3
+    "\x4d\x8b\x30" ++ // mov r14, QWORD PTR [r8]
+    x86_constants.XORPS_XMM0_XMM0 ++ // xorps xmm0, xmm0
+    "\x4c\x8d\x2c\x2b" ++ // lea r13, [rbx+rbp*1]
+    "\x41\x0f\x11\x07" ++ // movups XMMWORD PTR [r15], xmm0
+    "\xbf\x0f\x00\x00\x00" ++ // mov edi, 0xf
+    "\x49\x89\x57\x10" ++ // mov QWORD PTR [r15+0x10], rdx
+    "\x49\x89\x57\x18" ++ // mov QWORD PTR [r15+0x18], rdx
+    "\x4d\x8b\xe7" ++ // mov r12, r15
+    "\x4c\x3b\xef" ++ // cmp r13, rdi
+    "\x76\x2c" ++ // jbe rel8 +0x2c
+    "\x49\x8b\xfd" ++ // mov rdi, r13
+    "\x48\x83\xcf\x0f" ++ // or rdi, 0xf
+    "\x48\x3b\xf9" ++ // cmp rdi, rcx
+    "\x76\x05" ++ // jbe rel8 +0x5
+    "\x48\x8b\xf9" ++ // mov rdi, rcx
+    "\xeb\x0c" ++ // jmp rel8 +0xc
+    "\xb8\x16\x00\x00\x00" ++ // mov eax, 0x16
+    "\x48\x3b\xf8" ++ // cmp rdi, rax
+    "\x48\x0f\x42\xf8" ++ // cmovb rdi, rax
+    "\x48\x8d\x4f\x01"; // lea rcx, [rdi+0x1]
 const C_STRING_CONCAT_PREFIX_COPY =
-    "\x4c\x8b\xe0\x49\x89\x07\x4c\x8b\xc3\x4d\x89\x6f\x10\x48\x8b\xd6\x49\x89\x7f\x18\x49\x8b\xcc";
-const C_STRING_CONCAT_SUFFIX_COPY = "\x49\x8d\x0c\x1c\x4c\x8b\xc5\x49\x8b\xd6";
+    "\x4c\x8b\xe0" ++ // mov r12, rax
+    "\x49\x89\x07" ++ // mov QWORD PTR [r15], rax
+    "\x4c\x8b\xc3" ++ // mov r8, rbx
+    "\x4d\x89\x6f\x10" ++ // mov QWORD PTR [r15+0x10], r13
+    "\x48\x8b\xd6" ++ // mov rdx, rsi
+    "\x49\x89\x7f\x18" ++ // mov QWORD PTR [r15+0x18], rdi
+    "\x49\x8b\xcc"; // mov rcx, r12
+const C_STRING_CONCAT_SUFFIX_COPY =
+    "\x49\x8d\x0c\x1c" ++ // lea rcx, [r12+rbx*1]
+    "\x4c\x8b\xc5" ++ // mov r8, rbp
+    "\x49\x8b\xd6"; // mov rdx, r14
 const C_STRING_CONCAT_ALLOCATOR =
-    "\x48\x83\xec\x28\x48\x85\xc9\x75\x07\x33\xc0\x48\x83\xc4\x28\xc3\x48\x81\xf9\x00\x10\x00\x00\x72\x31";
+    "\x48\x83\xec\x28" ++ // sub rsp, 0x28
+    "\x48\x85\xc9" ++ // test rcx, rcx
+    "\x75\x07" ++ // jne rel8 +0x7
+    "\x33\xc0" ++ // xor eax, eax
+    "\x48\x83\xc4\x28" ++ // add rsp, 0x28
+    "\xc3" ++ // ret
+    "\x48\x81\xf9\x00\x10\x00\x00" ++ // cmp rcx, 0x1000
+    "\x72\x31"; // jb rel8 +0x31
 const C_STRING_CONCAT_RETURN =
-    "\x48\x8b\x7c\x24\x60\x49\x8b\xc7\x43\xc6\x04\x2c\x00\x4c\x8b\x6c\x24\x70\x4c\x8b\x64\x24\x68" ++
-    "\x48\x83\xc4\x30\x41\x5f\x41\x5e\x5e\x5d\x5b\xc3";
+    "\x48\x8b\x7c\x24\x60" ++ // mov rdi, QWORD PTR [rsp+0x60]
+    "\x49\x8b\xc7" ++ // mov rax, r15
+    "\x43\xc6\x04\x2c\x00" ++ // mov BYTE PTR [r12+r13*1], 0x0
+    "\x4c\x8b\x6c\x24\x70" ++ // mov r13, QWORD PTR [rsp+0x70]
+    "\x4c\x8b\x64\x24\x68" ++ // mov r12, QWORD PTR [rsp+0x68]
+    "\x48\x83\xc4\x30" ++ // add rsp, 0x30
+    "\x41\x5f" ++ // pop r15
+    "\x41\x5e" ++ // pop r14
+    "\x5e" ++ // pop rsi
+    "\x5d" ++ // pop rbp
+    "\x5b" ++ // pop rbx
+    "\xc3"; // ret
 const CONCAT_CAPACITY_OFFSET = C_STRING_CONCAT_SCAN.len + @sizeOf(i32);
 const CONCAT_ALLOCATE_OFFSET = CONCAT_CAPACITY_OFFSET + C_STRING_CONCAT_ALLOCATE.len;
 const CONCAT_PREFIX_OFFSET = CONCAT_ALLOCATE_OFFSET + DIRECT_CALL_SIZE;
@@ -414,19 +542,62 @@ const CONCAT_RETURN_OFFSET = CONCAT_SECOND_COPY_OFFSET + DIRECT_CALL_SIZE;
 const CONCAT_END = CONCAT_RETURN_OFFSET + C_STRING_CONCAT_RETURN.len;
 
 // MSVC assignment compares R8 with capacity and stores it as the new byte count.
-pub const STRING_ASSIGN_PREFIX = "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x56\x57\x41\x57\x48\x83\xec\x20\x48\x8b" ++
-    "\x69\x18\x49\x8b\xf0\x4c\x8b\xfa\x48\x8b\xd9\x4c\x3b\xc5\x77\x21\x48\x8b\xf9\x48" ++
-    "\x83\xfd\x0f\x76\x03\x48\x8b\x39\x48\x89\x71\x10";
+pub const STRING_ASSIGN_PREFIX =
+    "\x48\x89\x5c\x24\x10" ++ // mov QWORD PTR [rsp+0x10], rbx
+    "\x48\x89\x6c\x24\x18" ++ // mov QWORD PTR [rsp+0x18], rbp
+    "\x56" ++ // push rsi
+    "\x57" ++ // push rdi
+    "\x41\x57" ++ // push r15
+    "\x48\x83\xec\x20" ++ // sub rsp, 0x20
+    "\x48\x8b\x69\x18" ++ // mov rbp, QWORD PTR [rcx+0x18]
+    "\x49\x8b\xf0" ++ // mov rsi, r8
+    "\x4c\x8b\xfa" ++ // mov r15, rdx
+    "\x48\x8b\xd9" ++ // mov rbx, rcx
+    "\x4c\x3b\xc5" ++ // cmp r8, rbp
+    "\x77\x21" ++ // ja rel8 +0x21
+    "\x48\x8b\xf9" ++ // mov rdi, rcx
+    "\x48\x83\xfd\x0f" ++ // cmp rbp, 0xf
+    "\x76\x03" ++ // jbe rel8 +0x3
+    "\x48\x8b\x39" ++ // mov rdi, QWORD PTR [rcx]
+    "\x48\x89\x71\x10"; // mov QWORD PTR [rcx+0x10], rsi
 
 // Saves the R8 pointer, counts bytes through NUL, then passes RDX and R8 to append.
 const R8_C_STRING_APPEND_WRAPPER_PREFIX =
-    "\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x30\x49\x8b\xc0\x4c\x8b\xca" ++
-    "\x49\xc7\xc0\xff\xff\xff\xff\x48\x8b\xd9\x33\xff\x0f\x1f\x40\x00" ++
-    "\x49\xff\xc0\x42\x38\x3c\x00\x75\xf7\x48\x8b\xd0\x49\x8b\xc9\xe8";
+    "\x48\x89\x5c\x24\x08" ++ // mov QWORD PTR [rsp+0x8], rbx
+    "\x57" ++ // push rdi
+    "\x48\x83\xec\x30" ++ // sub rsp, 0x30
+    "\x49\x8b\xc0" ++ // mov rax, r8
+    "\x4c\x8b\xca" ++ // mov r9, rdx
+    "\x49\xc7\xc0\xff\xff\xff\xff" ++ // mov r8, 0xffffffffffffffff
+    "\x48\x8b\xd9" ++ // mov rbx, rcx
+    "\x33\xff" ++ // xor edi, edi
+    x86_constants.NOP_4_BYTES ++ // nop DWORD PTR [rax+0x0]
+    "\x49\xff\xc0" ++ // inc r8
+    "\x42\x38\x3c\x00" ++ // cmp BYTE PTR [rax+r8*1], dil
+    "\x75\xf7" ++ // jne rel8 -0x9
+    x86_constants.MOV_RDX_RAX ++ // mov rdx, rax
+    "\x49\x8b\xc9" ++ // mov rcx, r9
+    x86_constants.CALL_REL32_PREFIX; // call rel32
 
-pub const STRING_APPEND_PREFIX = "\x48\x89\x5c\x24\x18\x55\x56\x57\x41\x55\x41\x56\x48\x83\xec\x20\x48\x8b\x69\x18" ++
-    "\x49\x8b\xf0\x4c\x8b\x71\x10\x48\x8b\xc5\x49\x2b\xc6\x4c\x8b\xea\x48\x8b\xf9\x4c" ++
-    "\x3b\xc0\x77\x29\x4b\x8d\x04\x06\x48\x89\x41\x10";
+pub const STRING_APPEND_PREFIX =
+    "\x48\x89\x5c\x24\x18" ++ // mov QWORD PTR [rsp+0x18], rbx
+    "\x55" ++ // push rbp
+    "\x56" ++ // push rsi
+    "\x57" ++ // push rdi
+    "\x41\x55" ++ // push r13
+    "\x41\x56" ++ // push r14
+    "\x48\x83\xec\x20" ++ // sub rsp, 0x20
+    "\x48\x8b\x69\x18" ++ // mov rbp, QWORD PTR [rcx+0x18]
+    "\x49\x8b\xf0" ++ // mov rsi, r8
+    "\x4c\x8b\x71\x10" ++ // mov r14, QWORD PTR [rcx+0x10]
+    "\x48\x8b\xc5" ++ // mov rax, rbp
+    "\x49\x2b\xc6" ++ // sub rax, r14
+    "\x4c\x8b\xea" ++ // mov r13, rdx
+    "\x48\x8b\xf9" ++ // mov rdi, rcx
+    "\x4c\x3b\xc0" ++ // cmp r8, rax
+    "\x77\x29" ++ // ja rel8 +0x29
+    "\x4b\x8d\x04\x06" ++ // lea rax, [r14+r8*1]
+    "\x48\x89\x41\x10"; // mov QWORD PTR [rcx+0x10], rax
 
 /// Verifies the R8 wrapper's call to the explicit-length MSVC append routine.
 fn isR8CStringAppendWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
@@ -438,27 +609,85 @@ fn isR8CStringAppendWrapper(bytes: []const u8, address: u64, body: []const u8) !
 }
 
 const R8_C_STRING_CONSTRUCTOR_WRAPPER_PREFIX =
-    "\x40\x53\x48\x83\xec\x20\x8b\x02\x48\x8b\xd9\x89\x01\x0f\x57\xc0" ++
-    "\x48\x83\xc1\x08\x4d\x8b\xc8\x33\xc0\x49\xc7\xc0\xff\xff\xff\xff" ++
-    "\x0f\x11\x01\x48\x89\x41\x10\x48\x89\x41\x18\x0f\x1f\x44\x00\x00" ++
-    "\x49\xff\xc0\x43\x38\x04\x01\x75\xf7\x49\x8b\xd1";
-const R8_C_STRING_CONSTRUCTOR_WRAPPER_RETURN = "\x48\x8b\xc3\x48\x83\xc4\x20\x5b\xc3";
+    "\x40\x53" ++ // rex push rbx
+    "\x48\x83\xec\x20" ++ // sub rsp, 0x20
+    "\x8b\x02" ++ // mov eax, DWORD PTR [rdx]
+    "\x48\x8b\xd9" ++ // mov rbx, rcx
+    "\x89\x01" ++ // mov DWORD PTR [rcx], eax
+    x86_constants.XORPS_XMM0_XMM0 ++ // xorps xmm0, xmm0
+    "\x48\x83\xc1\x08" ++ // add rcx, 0x8
+    "\x4d\x8b\xc8" ++ // mov r9, r8
+    "\x33\xc0" ++ // xor eax, eax
+    "\x49\xc7\xc0\xff\xff\xff\xff" ++ // mov r8, 0xffffffffffffffff
+    "\x0f\x11\x01" ++ // movups XMMWORD PTR [rcx], xmm0
+    "\x48\x89\x41\x10" ++ // mov QWORD PTR [rcx+0x10], rax
+    "\x48\x89\x41\x18" ++ // mov QWORD PTR [rcx+0x18], rax
+    x86_constants.NOP_5_BYTES ++ // nop DWORD PTR [rax+rax*1+0x0]
+    "\x49\xff\xc0" ++ // inc r8
+    "\x43\x38\x04\x01" ++ // cmp BYTE PTR [r9+r8*1], al
+    "\x75\xf7" ++ // jne rel8 -0x9
+    "\x49\x8b\xd1"; // mov rdx, r9
+const R8_C_STRING_CONSTRUCTOR_WRAPPER_RETURN =
+    "\x48\x8b\xc3" ++ // mov rax, rbx
+    "\x48\x83\xc4\x20" ++ // add rsp, 0x20
+    "\x5b" ++ // pop rbx
+    "\xc3"; // ret
 
 // Both paths copy the measured byte count and terminate the destination at that count.
 const LENGTH_CONSTRUCTOR_INLINE_SETUP =
-    "\x48\x89\x6c\x24\x10\x48\x89\x74\x24\x18\x48\x89\x7c\x24\x20\x41\x56\x48\x83\xec\x20" ++
-    "\x48\xbd\xff\xff\xff\xff\xff\xff\xff\x7f\x49\x8b\xf8\x4c\x8b\xf2\x48\x8b\xf1\x4c\x3b\xc5" ++
-    "\x0f\x87\x81\x00\x00\x00\x49\x83\xf8\x0f\x77\x17\x4c\x89\x41\x10\x48\xc7\x41\x18\x0f\x00\x00\x00";
+    "\x48\x89\x6c\x24\x10" ++ // mov QWORD PTR [rsp+0x10], rbp
+    "\x48\x89\x74\x24\x18" ++ // mov QWORD PTR [rsp+0x18], rsi
+    "\x48\x89\x7c\x24\x20" ++ // mov QWORD PTR [rsp+0x20], rdi
+    "\x41\x56" ++ // push r14
+    "\x48\x83\xec\x20" ++ // sub rsp, 0x20
+    "\x48\xbd\xff\xff\xff\xff\xff\xff\xff\x7f" ++ // movabs rbp, 0x7fffffffffffffff
+    "\x49\x8b\xf8" ++ // mov rdi, r8
+    "\x4c\x8b\xf2" ++ // mov r14, rdx
+    "\x48\x8b\xf1" ++ // mov rsi, rcx
+    "\x4c\x3b\xc5" ++ // cmp r8, rbp
+    "\x0f\x87\x81\x00\x00\x00" ++ // ja rel32 +0x81
+    "\x49\x83\xf8\x0f" ++ // cmp r8, 0xf
+    "\x77\x17" ++ // ja rel8 +0x17
+    "\x4c\x89\x41\x10" ++ // mov QWORD PTR [rcx+0x10], r8
+    "\x48\xc7\x41\x18\x0f\x00\x00\x00"; // mov QWORD PTR [rcx+0x18], 0xf
 const LENGTH_CONSTRUCTOR_HEAP_SETUP =
-    "\xc6\x04\x37\x00\xeb\x4e\x48\x8b\xc7\x48\x89\x5c\x24\x30\x48\x83\xc8\x0f\x48\x3b\xc5" ++
-    "\x77\x0f\xb9\x16\x00\x00\x00\x48\x8b\xe8\x48\x3b\xc1\x48\x0f\x42\xe9\x48\x8d\x4d\x01";
+    "\xc6\x04\x37\x00" ++ // mov BYTE PTR [rdi+rsi*1], 0x0
+    "\xeb\x4e" ++ // jmp rel8 +0x4e
+    "\x48\x8b\xc7" ++ // mov rax, rdi
+    "\x48\x89\x5c\x24\x30" ++ // mov QWORD PTR [rsp+0x30], rbx
+    "\x48\x83\xc8\x0f" ++ // or rax, 0xf
+    "\x48\x3b\xc5" ++ // cmp rax, rbp
+    "\x77\x0f" ++ // ja rel8 +0xf
+    "\xb9\x16\x00\x00\x00" ++ // mov ecx, 0x16
+    "\x48\x8b\xe8" ++ // mov rbp, rax
+    "\x48\x3b\xc1" ++ // cmp rax, rcx
+    "\x48\x0f\x42\xe9" ++ // cmovb rbp, rcx
+    "\x48\x8d\x4d\x01"; // lea rcx, [rbp+0x1]
 const LENGTH_CONSTRUCTOR_HEAP_COPY_SETUP =
-    "\x4c\x8b\xc7\x48\x89\x06\x49\x8b\xd6\x48\x89\x7e\x10\x48\x8b\xc8\x48\x89\x6e\x18\x48\x8b\xd8";
+    "\x4c\x8b\xc7" ++ // mov r8, rdi
+    "\x48\x89\x06" ++ // mov QWORD PTR [rsi], rax
+    "\x49\x8b\xd6" ++ // mov rdx, r14
+    "\x48\x89\x7e\x10" ++ // mov QWORD PTR [rsi+0x10], rdi
+    x86_constants.MOV_RCX_RAX ++ // mov rcx, rax
+    "\x48\x89\x6e\x18" ++ // mov QWORD PTR [rsi+0x18], rbp
+    "\x48\x8b\xd8"; // mov rbx, rax
 const LENGTH_CONSTRUCTOR_RETURN =
-    "\xc6\x04\x3b\x00\x48\x8b\x5c\x24\x30\x48\x8b\x6c\x24\x38\x48\x8b\x74\x24\x40" ++
-    "\x48\x8b\x7c\x24\x48\x48\x83\xc4\x20\x41\x5e\xc3";
+    "\xc6\x04\x3b\x00" ++ // mov BYTE PTR [rbx+rdi*1], 0x0
+    "\x48\x8b\x5c\x24\x30" ++ // mov rbx, QWORD PTR [rsp+0x30]
+    "\x48\x8b\x6c\x24\x38" ++ // mov rbp, QWORD PTR [rsp+0x38]
+    "\x48\x8b\x74\x24\x40" ++ // mov rsi, QWORD PTR [rsp+0x40]
+    "\x48\x8b\x7c\x24\x48" ++ // mov rdi, QWORD PTR [rsp+0x48]
+    "\x48\x83\xc4\x20" ++ // add rsp, 0x20
+    "\x41\x5e" ++ // pop r14
+    "\xc3"; // ret
 const LENGTH_CONSTRUCTOR_ALLOCATOR_PREFIX =
-    "\x48\x83\xec\x28\x48\x85\xc9\x75\x07\x33\xc0\x48\x83\xc4\x28\xc3\x48\x81\xf9\x00\x10\x00\x00";
+    "\x48\x83\xec\x28" ++ // sub rsp, 0x28
+    "\x48\x85\xc9" ++ // test rcx, rcx
+    "\x75\x07" ++ // jne rel8 +0x7
+    "\x33\xc0" ++ // xor eax, eax
+    "\x48\x83\xc4\x28" ++ // add rsp, 0x28
+    "\xc3" ++ // ret
+    "\x48\x81\xf9\x00\x10\x00\x00"; // cmp rcx, 0x1000
 
 /// Confirms the NUL scan, capacity calculation and memcpy on both constructor paths.
 fn isR8CStringConstructorWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
@@ -506,29 +735,80 @@ fn isLengthConstructor(bytes: []const u8, target: u64) !bool {
 
 // The interface wrapper passes the address of the saved R8 argument to the label builder.
 const R8_UI_LABEL_WRAPPER_SETUP =
-    "\x48\x89\x5c\x24\x08\x4c\x89\x44\x24\x18\x48\x89\x54\x24\x10\x56\x57\x41\x56\x48\x83\xec\x40" ++
-    "\x4c\x8b\xf2\x48\x8b\xf1\x33\xdb\x89\x5c\x24\x20\x48\x8d\x54\x24\x70\x49\x8b\xce";
+    "\x48\x89\x5c\x24\x08" ++ // mov QWORD PTR [rsp+0x8], rbx
+    "\x4c\x89\x44\x24\x18" ++ // mov QWORD PTR [rsp+0x18], r8
+    "\x48\x89\x54\x24\x10" ++ // mov QWORD PTR [rsp+0x10], rdx
+    "\x56" ++ // push rsi
+    "\x57" ++ // push rdi
+    "\x41\x56" ++ // push r14
+    "\x48\x83\xec\x40" ++ // sub rsp, 0x40
+    "\x4c\x8b\xf2" ++ // mov r14, rdx
+    "\x48\x8b\xf1" ++ // mov rsi, rcx
+    "\x33\xdb" ++ // xor ebx, ebx
+    "\x89\x5c\x24\x20" ++ // mov DWORD PTR [rsp+0x20], ebx
+    "\x48\x8d\x54\x24\x70" ++ // lea rdx, [rsp+0x70]
+    "\x49\x8b\xce"; // mov rcx, r14
 const UI_LABEL_COOKIE_SETUP =
-    "\x48\x89\x5c\x24\x18\x48\x89\x6c\x24\x20\x56\x57\x41\x56\x48\x83\xec\x60\x48\x8b\x05";
+    "\x48\x89\x5c\x24\x18" ++ // mov QWORD PTR [rsp+0x18], rbx
+    "\x48\x89\x6c\x24\x20" ++ // mov QWORD PTR [rsp+0x20], rbp
+    "\x56" ++ // push rsi
+    "\x57" ++ // push rdi
+    "\x41\x56" ++ // push r14
+    "\x48\x83\xec\x60" ++ // sub rsp, 0x60
+    "\x48\x8b\x05"; // mov rax, QWORD PTR [rip + disp32] (operand follows)
 const UI_LABEL_ALLOCATE_SETUP =
-    "\x48\x33\xc4\x48\x89\x44\x24\x58\x48\x8b\xda\x48\x8b\xf1\x48\x89\x4c\x24\x28\x33\xed\xb9\x90" ++
-    "\x01\x00\x00";
+    "\x48\x33\xc4" ++ // xor rax, rsp
+    "\x48\x89\x44\x24\x58" ++ // mov QWORD PTR [rsp+0x58], rax
+    "\x48\x8b\xda" ++ // mov rbx, rdx
+    "\x48\x8b\xf1" ++ // mov rsi, rcx
+    "\x48\x89\x4c\x24\x28" ++ // mov QWORD PTR [rsp+0x28], rcx
+    "\x33\xed" ++ // xor ebp, ebp
+    "\xb9\x90\x01\x00\x00"; // mov ecx, 0x190
 const UI_LABEL_OBJECT_SETUP =
-    "\x4c\x8b\xf0\x48\x89\x44\x24\x28\x0f\x57\xc0\x0f\x11\x00\xc7\x40\x08\x01\x00\x00\x00\xc7\x40" ++
-    "\x0c\x01\x00\x00\x00\x48\x8d\x05";
+    "\x4c\x8b\xf0" ++ // mov r14, rax
+    "\x48\x89\x44\x24\x28" ++ // mov QWORD PTR [rsp+0x28], rax
+    x86_constants.XORPS_XMM0_XMM0 ++ // xorps xmm0, xmm0
+    x86_constants.MOVUPS_AT_RAX_XMM0 ++ // movups XMMWORD PTR [rax], xmm0
+    "\xc7\x40\x08\x01\x00\x00\x00" ++ // mov DWORD PTR [rax+0x8], 0x1
+    "\xc7\x40\x0c\x01\x00\x00\x00" ++ // mov DWORD PTR [rax+0xc], 0x1
+    "\x48\x8d\x05"; // lea rax, [rip + disp32] (operand follows)
 const UI_LABEL_LENGTH_SCAN =
-    "\x49\x89\x06\x49\x8d\x7e\x10\x48\x89\x7c\x24\x30\x48\x8b\x13\x0f\x11\x44\x24\x38\x48\x89\x6c" ++
-    "\x24\x48\x48\x89\x6c\x24\x50\x49\xc7\xc0\xff\xff\xff\xff\x49\xff\xc0\x42\x80\x3c\x02\x00\x75" ++
-    "\xf6\x48\x8d\x4c\x24\x38";
+    "\x49\x89\x06" ++ // mov QWORD PTR [r14], rax
+    "\x49\x8d\x7e\x10" ++ // lea rdi, [r14+0x10]
+    "\x48\x89\x7c\x24\x30" ++ // mov QWORD PTR [rsp+0x30], rdi
+    "\x48\x8b\x13" ++ // mov rdx, QWORD PTR [rbx]
+    "\x0f\x11\x44\x24\x38" ++ // movups XMMWORD PTR [rsp+0x38], xmm0
+    "\x48\x89\x6c\x24\x48" ++ // mov QWORD PTR [rsp+0x48], rbp
+    "\x48\x89\x6c\x24\x50" ++ // mov QWORD PTR [rsp+0x50], rbp
+    "\x49\xc7\xc0\xff\xff\xff\xff" ++ // mov r8, 0xffffffffffffffff
+    "\x49\xff\xc0" ++ // inc r8
+    "\x42\x80\x3c\x02\x00" ++ // cmp BYTE PTR [rdx+r8*1], 0x0
+    "\x75\xf6" ++ // jne rel8 -0xa
+    "\x48\x8d\x4c\x24\x38"; // lea rcx, [rsp+0x38]
 const UI_LABEL_BASE_SETUP =
-    "\x90\x48\x8b\xcf";
+    x86_constants.NOP_1_BYTE ++ // nop
+    "\x48\x8b\xcf"; // mov rcx, rdi
 const UI_LABEL_TYPE_SETUP =
-    "\x90\x48\x8d\x05";
+    x86_constants.NOP_1_BYTE ++ // nop
+    "\x48\x8d\x05"; // lea rax, [rip + disp32] (operand follows)
 const UI_LABEL_ASSIGN_SETUP =
-    "\x48\x89\x07\x48\x8d\x8f\x50\x01\x00\x00\x0f\x57\xc0\x0f\x11\x01\x48\x89\x69\x10\x48\xc7\x41" ++
-    "\x18\x0f\x00\x00\x00\xc6\x01\x00\xc7\x87\x72\x01\x00\x00\x00\x00\x01\x00\x48\x89\xaf\x78\x01" ++
-    "\x00\x00\x66\xc7\x87\x70\x01\x00\x00\x07\x00\x48\x8d\x44\x24\x38\x48\x3b\xc8\x74\x1b\x48\x8d" ++
-    "\x54\x24\x38\x48\x83\x7c\x24\x50\x0f\x48\x0f\x47\x54\x24\x38\x4c\x8b\x44\x24\x48";
+    "\x48\x89\x07" ++ // mov QWORD PTR [rdi], rax
+    "\x48\x8d\x8f\x50\x01\x00\x00" ++ // lea rcx, [rdi+0x150]
+    x86_constants.XORPS_XMM0_XMM0 ++ // xorps xmm0, xmm0
+    "\x0f\x11\x01" ++ // movups XMMWORD PTR [rcx], xmm0
+    "\x48\x89\x69\x10" ++ // mov QWORD PTR [rcx+0x10], rbp
+    "\x48\xc7\x41\x18\x0f\x00\x00\x00" ++ // mov QWORD PTR [rcx+0x18], 0xf
+    "\xc6\x01\x00" ++ // mov BYTE PTR [rcx], 0x0
+    "\xc7\x87\x72\x01\x00\x00\x00\x00\x01\x00" ++ // mov DWORD PTR [rdi+0x172], 0x10000
+    "\x48\x89\xaf\x78\x01\x00\x00" ++ // mov QWORD PTR [rdi+0x178], rbp
+    "\x66\xc7\x87\x70\x01\x00\x00\x07\x00" ++ // mov WORD PTR [rdi+0x170], 0x7
+    "\x48\x8d\x44\x24\x38" ++ // lea rax, [rsp+0x38]
+    "\x48\x3b\xc8" ++ // cmp rcx, rax
+    "\x74\x1b" ++ // je rel8 +0x1b
+    "\x48\x8d\x54\x24\x38" ++ // lea rdx, [rsp+0x38]
+    "\x48\x83\x7c\x24\x50\x0f" ++ // cmp QWORD PTR [rsp+0x50], 0xf
+    "\x48\x0f\x47\x54\x24\x38" ++ // cmova rdx, QWORD PTR [rsp+0x38]
+    "\x4c\x8b\x44\x24\x48"; // mov r8, QWORD PTR [rsp+0x48]
 
 /// Verifies the saved pointer, NUL scan, and construction and assignment of the label.
 fn isR8UiLabelWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {

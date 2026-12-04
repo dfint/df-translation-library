@@ -7,11 +7,19 @@ const Gpr = decoder.Gpr;
 const executable_layout = @import("../common/executable_layout.zig");
 const padding = @import("../common/padding_patch.zig");
 
-const LOAD_RCX_FROM_RSI_AND_CALL_PREFIX = "\x48\x8b\xce\xe8";
-const SIGN_EXTEND_INDEX_AND_LOAD_IMAGE_BASE_PREFIX = "\x48\x98" ++ x86_constants.LEA_RCX_RIP_PREFIX;
+const LOAD_RCX_FROM_RSI_AND_CALL_PREFIX =
+    "\x48\x8b\xce" ++ // mov rcx, rsi
+    x86_constants.CALL_REL32_PREFIX; // call rel32
+const SIGN_EXTEND_INDEX_AND_LOAD_IMAGE_BASE_PREFIX =
+    "\x48\x98" ++ // cdqe
+    x86_constants.LEA_RCX_RIP_PREFIX; // lea rcx, [rip + disp32] (operand follows)
 
-const arm_prefix = "\x4c\x8b\xc3" ++ x86_constants.LEA_RDX_RIP_PREFIX;
-const dispatch_end = "\x48\x03\xc1\xff\xe0";
+const arm_prefix =
+    "\x4c\x8b\xc3" ++ // mov r8, rbx
+    x86_constants.LEA_RDX_RIP_PREFIX; // lea rdx, [rip + disp32] (operand follows)
+const dispatch_end =
+    "\x48\x03\xc1" ++ // add rax, rcx
+    "\xff\xe0"; // jmp rax
 const arm_size = 15;
 const NEAR_JUMP_SIZE = 5;
 const SHORT_JUMP_SIZE = 2;

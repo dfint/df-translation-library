@@ -28,7 +28,11 @@ const SETCC_VALUE = decoder.RIP_LEA_SIZE + x86.MOV_EAX_RSP_DISP8_PREFIX.len + 1;
 const SETCC_ALT_POINTER = SETCC_VALUE + x86.TEST_AL_AL.len;
 const SETCC_POINTER = SETCC_ALT_POINTER + decoder.RIP_LEA_SIZE;
 const SETCC_ARITHMETIC = SETCC_POINTER + x86.CMOVE_RDX_RCX.len;
-const ORIGINAL_SETCC_LENGTH_PREFIX = "\x45\x33\xc0" ++ x86.TEST_AL_AL ++ "\x41\x0f\x95\xc0\x49\x83\xc0";
+const ORIGINAL_SETCC_LENGTH_PREFIX =
+    "\x45\x33\xc0" ++ // xor r8d, r8d
+    x86.TEST_AL_AL ++ // test al, al
+    "\x41\x0f\x95\xc0" ++ // setne r8b
+    "\x49\x83\xc0"; // add r8, imm8 (operand follows)
 const SETCC_SPAN = SETCC_ARITHMETIC + ORIGINAL_SETCC_LENGTH_PREFIX.len + 1;
 const TRANSLATED_SETCC_SETUP_SIZE = x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32) +
     pe.R8D_LOAD_SIZE + x86.CMOVE_ECX_R8D.len;

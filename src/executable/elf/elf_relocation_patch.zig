@@ -10,7 +10,10 @@ const padding = @import("../common/padding_patch.zig");
 const branch_index = @import("../common/branch_index.zig");
 const intersections = @import("../common/trace_intersections.zig");
 
-const MUTATION_ARGUMENT_SETUP_PREFIX = "\x31\xd2\x31\xf6" ++ x86.LEA_RCX_RIP_PREFIX;
+const MUTATION_ARGUMENT_SETUP_PREFIX =
+    x86.XOR_EDX_EDX ++ // xor edx, edx
+    x86.XOR_ESI_ESI ++ // xor esi, esi
+    x86.LEA_RCX_RIP_PREFIX; // lea rcx, [rip + disp32] (operand follows)
 
 const StackMutation = struct { argument: usize, finalization: padding.RelocationLengths.Finalization };
 const MUTATION_PREFIX_SIZE = 18;
@@ -93,9 +96,13 @@ fn stackMutation(bytes: []const u8, ref: padding.Reference, old_length: usize, n
     return .{ .argument = start + 10, .finalization = .{ .size = start + 49, .terminator = start + 55 } };
 }
 
-const HEAP_OBJECT_SETUP = "\x48\x89\xc5\x48\x8d\x40\x10";
+const HEAP_OBJECT_SETUP =
+    "\x48\x89\xc5" ++ // mov rbp, rax
+    "\x48\x8d\x40\x10"; // lea rax, [rax+0x10]
 const STORE_HEAP_OBJECT_POINTER = "\x48\x89\x45\x00";
-const INIT_EMPTY_HEAP_OBJECT = "\x48\xc7\x45\x08\x00\x00\x00\x00\xc6\x45\x10\x00";
+const INIT_EMPTY_HEAP_OBJECT =
+    "\x48\xc7\x45\x08\x00\x00\x00\x00" ++ // mov QWORD PTR [rbp+0x8], 0x0
+    "\xc6\x45\x10\x00"; // mov BYTE PTR [rbp+0x10], 0x0
 const LOAD_HEAP_OBJECT_POINTER = "\x48\x8b\x45\x00";
 
 /// Matches straight-line initialization and finalization of a heap-allocated string object.
@@ -160,10 +167,32 @@ pub fn heapMutationLengths(
 }
 
 // libstdc++ C-string consumers and the GCC C-string constructor.
-const assign_prefix = "\xf3\x0f\x1e\xfa\x41\x56\x41\x55\x49\x89\xf5\x41\x54\x49\x89\xfc\x48\x89\xf7\x55\x53\xe8";
-const append_prefix = "\xf3\x0f\x1e\xfa\x41\x55\x49\x89\xf5\x41\x54\x49\x89\xfc\x48\x89\xf7\x53\xe8";
-const append_after_strlen = "\x49\x8b\x74\x24\x08\x49\x89\xc0\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x29" ++
-    "\xf0\x4c\x39\xc0";
+const assign_prefix =
+    x86.ENDBR64 ++ // endbr64
+    "\x41\x56" ++ // push r14
+    "\x41\x55" ++ // push r13
+    "\x49\x89\xf5" ++ // mov r13, rsi
+    "\x41\x54" ++ // push r12
+    "\x49\x89\xfc" ++ // mov r12, rdi
+    "\x48\x89\xf7" ++ // mov rdi, rsi
+    "\x55" ++ // push rbp
+    "\x53" ++ // push rbx
+    x86.CALL_REL32_PREFIX; // call rel32
+const append_prefix =
+    x86.ENDBR64 ++ // endbr64
+    "\x41\x55" ++ // push r13
+    "\x49\x89\xf5" ++ // mov r13, rsi
+    "\x41\x54" ++ // push r12
+    "\x49\x89\xfc" ++ // mov r12, rdi
+    "\x48\x89\xf7" ++ // mov rdi, rsi
+    "\x53" ++ // push rbx
+    x86.CALL_REL32_PREFIX; // call rel32
+const append_after_strlen =
+    "\x49\x8b\x74\x24\x08" ++ // mov rsi, QWORD PTR [r12+0x8]
+    "\x49\x89\xc0" ++ // mov r8, rax
+    "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f" ++ // movabs rax, 0x7fffffffffffffff
+    "\x48\x29\xf0" ++ // sub rax, rsi
+    "\x4c\x39\xc0"; // cmp rax, r8
 
 /// Recognizes the append implementation that measures RSI before checking the resulting length.
 fn isCStringAppend(body: []const u8) bool {
@@ -292,15 +321,43 @@ fn countedLengthOperand(
     return null;
 }
 
-const counted_append_setup = "\xf3\x0f\x1e\xfa\x41\x54\x49\x89\xfc\x53\x49\x8d\x44\x24\x10\x48\x83\xec\x08\x4c" ++
-    "\x8b\x4f" ++
-    "\x08\x48\x8b\x3f\x49\x8d\x1c\x11\x48\x39\xc7\x74";
-const counted_append_capacity = "\x49\x8b\x44\x24\x10\x48\x39\xc3\x77";
-const counted_append_copy = "\x48\x85\xd2\x74\x12\x4c\x01\xcf\x48\x83\xfa\x01\x74\x55";
-const counted_append_finish = "\x49\x8b\x3c\x24\x49\x89\x5c\x24\x08\x4c\x89\xe0\xc6\x04\x1f\x00\x48\x83\xc4\x08" ++
-    "\x5b\x41" ++
-    "\x5c\xc3";
-const counted_append_growth = "\x49\x89\xd0\x48\x89\xf1\x4c\x89\xe7\x31\xd2\x4c\x89\xce";
+const counted_append_setup =
+    x86.ENDBR64 ++ // endbr64
+    "\x41\x54" ++ // push r12
+    "\x49\x89\xfc" ++ // mov r12, rdi
+    "\x53" ++ // push rbx
+    "\x49\x8d\x44\x24\x10" ++ // lea rax, [r12+0x10]
+    "\x48\x83\xec\x08" ++ // sub rsp, 0x8
+    "\x4c\x8b\x4f\x08" ++ // mov r9, QWORD PTR [rdi+0x8]
+    "\x48\x8b\x3f" ++ // mov rdi, QWORD PTR [rdi]
+    "\x49\x8d\x1c\x11" ++ // lea rbx, [r9+rdx*1]
+    "\x48\x39\xc7" ++ // cmp rdi, rax
+    "\x74"; // je rel8
+const counted_append_capacity =
+    "\x49\x8b\x44\x24\x10" ++ // mov rax, QWORD PTR [r12+0x10]
+    "\x48\x39\xc3" ++ // cmp rbx, rax
+    "\x77"; // ja rel8
+const counted_append_copy =
+    x86.TEST_RDX_RDX ++ // test rdx, rdx
+    "\x74\x12" ++ // je rel8 +0x12
+    "\x4c\x01\xcf" ++ // add rdi, r9
+    "\x48\x83\xfa\x01" ++ // cmp rdx, 0x1
+    "\x74\x55"; // je rel8 +0x55
+const counted_append_finish =
+    "\x49\x8b\x3c\x24" ++ // mov rdi, QWORD PTR [r12]
+    "\x49\x89\x5c\x24\x08" ++ // mov QWORD PTR [r12+0x8], rbx
+    "\x4c\x89\xe0" ++ // mov rax, r12
+    "\xc6\x04\x1f\x00" ++ // mov BYTE PTR [rdi+rbx*1], 0x0
+    "\x48\x83\xc4\x08" ++ // add rsp, 0x8
+    "\x5b" ++ // pop rbx
+    "\x41\x5c" ++ // pop r12
+    "\xc3"; // ret
+const counted_append_growth =
+    "\x49\x89\xd0" ++ // mov r8, rdx
+    "\x48\x89\xf1" ++ // mov rcx, rsi
+    "\x4c\x89\xe7" ++ // mov rdi, r12
+    x86.XOR_EDX_EDX ++ // xor edx, edx
+    "\x4c\x89\xce"; // mov rsi, r9
 const counted_append_growth_finish = "\x49\x8b\x3c\x24";
 
 /// Verifies _M_append's byte copy and growth calls, and common NUL finalization.
@@ -331,20 +388,64 @@ fn isCountedAppend(bytes: []const u8, address: u64, memcpy_slot: u64) !bool {
     return std.mem.startsWith(u8, (try elf.codeAt(bytes, mutate)) orelse return false, padding.ELF_CONSUMER);
 }
 
-const fragment_append_setup = "\x41\x57\x49\x89\xf0\x41\x56\x4c\x8d\x77\x10\x41\x55\x41\x54\x49\x89\xd4\x55\x53" ++
-    "\x48\x89" ++
-    "\xfb\x48\x83\xec\x18\x4c\x8b\x6f\x08\x48\x8b\x2f\x4d\x8d\x7c\x15\x00\x4c\x39\xf5\x74";
-const fragment_append_capacity = "\x48\x8b\x47\x10\x49\x39\xc7\x77";
-const fragment_append_copy_setup = "\x4d\x85\xe4\x74\x1d\x4a\x8d\x7c\x2d\x00\x49\x83\xfc\x01\x0f\x84";
-const fragment_append_copy_arguments = "\x4c\x89\xe2\x4c\x89\xc6";
-const fragment_append_finish = "\x48\x8b\x2b\x4c\x89\x7b\x08\x42\xc6\x44\x3d\x00\x00";
-const fragment_growth_setup = "\x4d\x85\xff\x0f\x88";
-const fragment_capacity_double = "\x48\x01\xc0\x48\x89\x04\x24\x49\x39\xc7\x0f\x82";
-const fragment_capacity_allocate = "\x4c\x89\x3c\x24\x48\x8b\x3c\x24\x48\x83\xc7\x01\x0f\x88";
+const fragment_append_setup =
+    "\x41\x57" ++ // push r15
+    "\x49\x89\xf0" ++ // mov r8, rsi
+    "\x41\x56" ++ // push r14
+    "\x4c\x8d\x77\x10" ++ // lea r14, [rdi+0x10]
+    "\x41\x55" ++ // push r13
+    "\x41\x54" ++ // push r12
+    "\x49\x89\xd4" ++ // mov r12, rdx
+    "\x55" ++ // push rbp
+    "\x53" ++ // push rbx
+    "\x48\x89\xfb" ++ // mov rbx, rdi
+    "\x48\x83\xec\x18" ++ // sub rsp, 0x18
+    "\x4c\x8b\x6f\x08" ++ // mov r13, QWORD PTR [rdi+0x8]
+    "\x48\x8b\x2f" ++ // mov rbp, QWORD PTR [rdi]
+    "\x4d\x8d\x7c\x15\x00" ++ // lea r15, [r13+rdx*1+0x0]
+    "\x4c\x39\xf5" ++ // cmp rbp, r14
+    "\x74"; // je rel8
+const fragment_append_capacity =
+    "\x48\x8b\x47\x10" ++ // mov rax, QWORD PTR [rdi+0x10]
+    "\x49\x39\xc7" ++ // cmp r15, rax
+    "\x77"; // ja rel8
+const fragment_append_copy_setup =
+    "\x4d\x85\xe4" ++ // test r12, r12
+    "\x74\x1d" ++ // je rel8 +0x1d
+    "\x4a\x8d\x7c\x2d\x00" ++ // lea rdi, [rbp+r13*1+0x0]
+    "\x49\x83\xfc\x01" ++ // cmp r12, 0x1
+    x86.JE_REL32_PREFIX; // je rel32
+const fragment_append_copy_arguments =
+    "\x4c\x89\xe2" ++ // mov rdx, r12
+    "\x4c\x89\xc6"; // mov rsi, r8
+const fragment_append_finish =
+    "\x48\x8b\x2b" ++ // mov rbp, QWORD PTR [rbx]
+    "\x4c\x89\x7b\x08" ++ // mov QWORD PTR [rbx+0x8], r15
+    "\x42\xc6\x44\x3d\x00\x00"; // mov BYTE PTR [rbp+r15*1+0x0], 0x0
+const fragment_growth_setup =
+    "\x4d\x85\xff" ++ // test r15, r15
+    "\x0f\x88"; // js rel32
+const fragment_capacity_double =
+    "\x48\x01\xc0" ++ // add rax, rax
+    x86.MOV_AT_RSP_RAX ++ // mov QWORD PTR [rsp], rax
+    "\x49\x39\xc7" ++ // cmp r15, rax
+    "\x0f\x82"; // jb rel32
+const fragment_capacity_allocate =
+    "\x4c\x89\x3c\x24" ++ // mov QWORD PTR [rsp], r15
+    "\x48\x8b\x3c\x24" ++ // mov rdi, QWORD PTR [rsp]
+    "\x48\x83\xc7\x01" ++ // add rdi, 0x1
+    "\x0f\x88"; // js rel32
 const fragment_save_source = "\x4c\x89\x44\x24\x08";
-const fragment_growth_copy = "\x4d\x85\xc0\x74\x1b\x4d\x85\xe4\x74\x16\x4a\x8d\x7c\x2d\x00\x49\x83\xfc\x01\x74" ++
-    "\x67\x4c" ++
-    "\x89\xe2\x4c\x89\xc6";
+const fragment_growth_copy =
+    "\x4d\x85\xc0" ++ // test r8, r8
+    "\x74\x1b" ++ // je rel8 +0x1b
+    "\x4d\x85\xe4" ++ // test r12, r12
+    "\x74\x16" ++ // je rel8 +0x16
+    "\x4a\x8d\x7c\x2d\x00" ++ // lea rdi, [rbp+r13*1+0x0]
+    "\x49\x83\xfc\x01" ++ // cmp r12, 0x1
+    "\x74\x67" ++ // je rel8 +0x67
+    "\x4c\x89\xe2" ++ // mov rdx, r12
+    "\x4c\x89\xc6"; // mov rsi, r8
 
 /// Verifies the game-specific explicit-length append, including the copy after growth.
 fn isFragmentAppend(bytes: []const u8, address: u64, memcpy_slot: u64, allocate_slot: ?u64) !bool {
@@ -390,24 +491,89 @@ fn matchesStreamLength(code: []const u8, old_length: usize) bool {
     return code[0] == x86.MOV_EDX_IMM32_OPCODE and std.mem.readInt(u32, code[1..5], .little) == old_length;
 }
 
-const compact_append_prefix = "\x41\x54\x49\x89\xf4\x55\x53\x48\x89\xfb\x48\x89\xf7";
-const compact_append_suffix = "\x48\x8b\x73\x08\x49\x89\xc0\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x29\xf0" ++
-    "\x49\x39\xc0\x0f\x87";
-const wide_append_prefix = "\x41\x57\x41\x56\x49\x89\xf6\x41\x55\x41\x54\x55\x53\x48\x89\xfb\x48\x89\xf7\x48" ++
-    "\x83\xec\x18";
-const wide_append_suffix = "\x48\x8b\x53\x08\x49\x89\xc4\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x29\xd0" ++
-    "\x49\x39\xc4\x0f\x87";
-const compact_assign_prefix = "\x41\x56\x41\x55\x41\x54\x49\x89\xf4\x55\x53\x48\x89\xfb\x48\x89\xf7";
-const compact_assign_suffix = "\x48\x8b\x3b\x4c\x8b\x6b\x08\x48\x89\xc5\x48\x8d\x43\x10\x48\x39\xc7";
+const compact_append_prefix =
+    "\x41\x54" ++ // push r12
+    "\x49\x89\xf4" ++ // mov r12, rsi
+    "\x55" ++ // push rbp
+    "\x53" ++ // push rbx
+    "\x48\x89\xfb" ++ // mov rbx, rdi
+    "\x48\x89\xf7"; // mov rdi, rsi
+const compact_append_suffix =
+    "\x48\x8b\x73\x08" ++ // mov rsi, QWORD PTR [rbx+0x8]
+    "\x49\x89\xc0" ++ // mov r8, rax
+    "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f" ++ // movabs rax, 0x7fffffffffffffff
+    "\x48\x29\xf0" ++ // sub rax, rsi
+    "\x49\x39\xc0" ++ // cmp r8, rax
+    x86.JA_REL32_PREFIX; // ja rel32
+const wide_append_prefix =
+    "\x41\x57" ++ // push r15
+    "\x41\x56" ++ // push r14
+    "\x49\x89\xf6" ++ // mov r14, rsi
+    "\x41\x55" ++ // push r13
+    "\x41\x54" ++ // push r12
+    "\x55" ++ // push rbp
+    "\x53" ++ // push rbx
+    "\x48\x89\xfb" ++ // mov rbx, rdi
+    "\x48\x89\xf7" ++ // mov rdi, rsi
+    "\x48\x83\xec\x18"; // sub rsp, 0x18
+const wide_append_suffix =
+    "\x48\x8b\x53\x08" ++ // mov rdx, QWORD PTR [rbx+0x8]
+    "\x49\x89\xc4" ++ // mov r12, rax
+    "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f" ++ // movabs rax, 0x7fffffffffffffff
+    "\x48\x29\xd0" ++ // sub rax, rdx
+    "\x49\x39\xc4" ++ // cmp r12, rax
+    x86.JA_REL32_PREFIX; // ja rel32
+const compact_assign_prefix =
+    "\x41\x56" ++ // push r14
+    "\x41\x55" ++ // push r13
+    "\x41\x54" ++ // push r12
+    "\x49\x89\xf4" ++ // mov r12, rsi
+    "\x55" ++ // push rbp
+    "\x53" ++ // push rbx
+    "\x48\x89\xfb" ++ // mov rbx, rdi
+    "\x48\x89\xf7"; // mov rdi, rsi
+const compact_assign_suffix =
+    "\x48\x8b\x3b" ++ // mov rdi, QWORD PTR [rbx]
+    "\x4c\x8b\x6b\x08" ++ // mov r13, QWORD PTR [rbx+0x8]
+    "\x48\x89\xc5" ++ // mov rbp, rax
+    "\x48\x8d\x43\x10" ++ // lea rax, [rbx+0x10]
+    "\x48\x39\xc7"; // cmp rdi, rax
 
 // Preserves the prefix in R14 and combines its measured length with the suffix length.
-const concat_prefix = "\x41\x57\x41\x56\x49\x89\xf6\x41\x55\x41\x54\x49\x89\xfc\x48\x89\xf7\x55\x49\x8d" ++
-    "\x6c\x24\x10\x53\x48\x89\xd3\x48\x83\xec\x18";
-const concat_after_strlen = "\x41\xc6\x44\x24\x10\x00\x49\xc7\x44\x24\x08\x00\x00\x00\x00" ++
-    "\x4c\x8b\x7b\x08\x49\x89\xc5\x49\x89\x2c\x24\x49\x01\xc7\x49\x83\xff\x0f" ++ x86.JA_REL32_PREFIX;
+const concat_prefix =
+    "\x41\x57" ++ // push r15
+    "\x41\x56" ++ // push r14
+    "\x49\x89\xf6" ++ // mov r14, rsi
+    "\x41\x55" ++ // push r13
+    "\x41\x54" ++ // push r12
+    "\x49\x89\xfc" ++ // mov r12, rdi
+    "\x48\x89\xf7" ++ // mov rdi, rsi
+    "\x55" ++ // push rbp
+    "\x49\x8d\x6c\x24\x10" ++ // lea rbp, [r12+0x10]
+    "\x53" ++ // push rbx
+    "\x48\x89\xd3" ++ // mov rbx, rdx
+    "\x48\x83\xec\x18"; // sub rsp, 0x18
+const concat_after_strlen =
+    "\x41\xc6\x44\x24\x10\x00" ++ // mov BYTE PTR [r12+0x10], 0x0
+    "\x49\xc7\x44\x24\x08\x00\x00\x00\x00" ++ // mov QWORD PTR [r12+0x8], 0x0
+    "\x4c\x8b\x7b\x08" ++ // mov r15, QWORD PTR [rbx+0x8]
+    "\x49\x89\xc5" ++ // mov r13, rax
+    "\x49\x89\x2c\x24" ++ // mov QWORD PTR [r12], rbp
+    "\x49\x01\xc7" ++ // add r15, rax
+    "\x49\x83\xff\x0f" ++ // cmp r15, 0xf
+    x86.JA_REL32_PREFIX; // ja rel32
 
 // Moves the RHS pointer from RDX to RDI for strlen and preserves it in R13.
-const concat_rhs_prefix = "\x41\x56\x41\x55\x49\x89\xd5\x41\x54\x49\x89\xfc\x48\x89\xd7\x55\x53\x48\x89\xf3";
+const concat_rhs_prefix =
+    "\x41\x56" ++ // push r14
+    "\x41\x55" ++ // push r13
+    "\x49\x89\xd5" ++ // mov r13, rdx
+    "\x41\x54" ++ // push r12
+    "\x49\x89\xfc" ++ // mov r12, rdi
+    "\x48\x89\xd7" ++ // mov rdi, rdx
+    "\x55" ++ // push rbp
+    "\x53" ++ // push rbx
+    "\x48\x89\xf3"; // mov rbx, rsi
 
 const CStringMeasurePattern = struct {
     before_call: []const u8,
@@ -447,19 +613,56 @@ fn measuresCString(
 }
 
 // Constructs a heap-owned string for the widget from a NUL-terminated RSI argument.
-const health_allocate_setup = "\x41\x57\x41\x56\x41\x55\x49\x89\xf5\x41\x54\x49\x89\xfc\xbf\x20\x00\x00\x00\x55" ++
-    "\x53\x48\x83" ++
-    "\xec\x18\x64\x48\x8b\x04\x25\x28\x00\x00\x00\x48\x89\x44\x24\x08\x31\xc0";
-const health_strlen_setup = "\x4c\x89\xef\x4c\x8d\x70\x10\x48\xc7\x40\x08\x00\x00\x00\x00\x48\x89\xc3\x4c\x89" ++
-    "\x30\xc6\x40" ++
-    "\x10\x00\x48\x89\x04\x24";
-const health_length_check = "\x48\x89\xc5\x48\x83\xf8\x0f\x77";
-const health_finish = "\x48\x89\x6b\x08\x41\xc6\x07\x00\x49\x8b\x74\x24\x08\x49\x3b\x74\x24\x10";
-const health_copy_check = "\x48\x83\xf8\x01\x74";
-const health_copy_setup = "\x48\x89\xc2\x4c\x89\xee\x4c\x89\xf7";
-const health_grow_setup = "\x49\x89\xc0\x4c\x89\xe9\x31\xd2\x31\xf6\x48\x89\xdf";
-const health_grow_finish = "\x4c\x8b\x3b\x49\x01\xef";
-const health_single_byte_copy = "\x41\x0f\xb6\x45\x00\x88\x43\x10";
+const health_allocate_setup =
+    "\x41\x57" ++ // push r15
+    "\x41\x56" ++ // push r14
+    "\x41\x55" ++ // push r13
+    "\x49\x89\xf5" ++ // mov r13, rsi
+    "\x41\x54" ++ // push r12
+    "\x49\x89\xfc" ++ // mov r12, rdi
+    "\xbf\x20\x00\x00\x00" ++ // mov edi, 0x20
+    "\x55" ++ // push rbp
+    "\x53" ++ // push rbx
+    "\x48\x83\xec\x18" ++ // sub rsp, 0x18
+    "\x64\x48\x8b\x04\x25\x28\x00\x00\x00" ++ // mov rax, QWORD PTR fs:0x28
+    "\x48\x89\x44\x24\x08" ++ // mov QWORD PTR [rsp+0x8], rax
+    "\x31\xc0"; // xor eax, eax
+const health_strlen_setup =
+    x86.MOV_RDI_R13 ++ // mov rdi, r13
+    "\x4c\x8d\x70\x10" ++ // lea r14, [rax+0x10]
+    "\x48\xc7\x40\x08\x00\x00\x00\x00" ++ // mov QWORD PTR [rax+0x8], 0x0
+    "\x48\x89\xc3" ++ // mov rbx, rax
+    "\x4c\x89\x30" ++ // mov QWORD PTR [rax], r14
+    "\xc6\x40\x10\x00" ++ // mov BYTE PTR [rax+0x10], 0x0
+    x86.MOV_AT_RSP_RAX; // mov QWORD PTR [rsp], rax
+const health_length_check =
+    "\x48\x89\xc5" ++ // mov rbp, rax
+    "\x48\x83\xf8\x0f" ++ // cmp rax, 0xf
+    "\x77"; // ja rel8
+const health_finish =
+    "\x48\x89\x6b\x08" ++ // mov QWORD PTR [rbx+0x8], rbp
+    "\x41\xc6\x07\x00" ++ // mov BYTE PTR [r15], 0x0
+    "\x49\x8b\x74\x24\x08" ++ // mov rsi, QWORD PTR [r12+0x8]
+    "\x49\x3b\x74\x24\x10"; // cmp rsi, QWORD PTR [r12+0x10]
+const health_copy_check =
+    "\x48\x83\xf8\x01" ++ // cmp rax, 0x1
+    "\x74"; // je rel8
+const health_copy_setup =
+    "\x48\x89\xc2" ++ // mov rdx, rax
+    "\x4c\x89\xee" ++ // mov rsi, r13
+    "\x4c\x89\xf7"; // mov rdi, r14
+const health_grow_setup =
+    "\x49\x89\xc0" ++ // mov r8, rax
+    "\x4c\x89\xe9" ++ // mov rcx, r13
+    x86.XOR_EDX_EDX ++ // xor edx, edx
+    x86.XOR_ESI_ESI ++ // xor esi, esi
+    "\x48\x89\xdf"; // mov rdi, rbx
+const health_grow_finish =
+    "\x4c\x8b\x3b" ++ // mov r15, QWORD PTR [rbx]
+    "\x49\x01\xef"; // add r15, rbp
+const health_single_byte_copy =
+    "\x41\x0f\xb6\x45\x00" ++ // movzx eax, BYTE PTR [r13+0x0]
+    "\x88\x43\x10"; // mov BYTE PTR [rbx+0x10], al
 
 /// Reads an expected direct transfer from a bounded instruction window.
 fn directTarget(code: []const u8, address: u64, offset: usize, flow: decoder.Flow) ?u64 {
@@ -524,13 +727,52 @@ fn isHealthDescriptionConsumer(bytes: []const u8, address: u64, body: []const u8
 }
 
 // GCC string assignment used for descriptions in the settings interface.
-const settings_assign_setup = "\x41\x56\x41\x55\x41\x54\x49\x89\xf4\x55\x53\x48\x89\xfb\x48\x89\xf7";
-const settings_capacity_setup = "\x48\x8b\x3b\x4c\x8b\x6b\x08\x48\x89\xc5\x48\x8d\x43\x10\x48\x39\xc7\x0f\x84";
-const settings_heap_capacity = "\x48\x8b\x43\x10\x48\x39\xc5\x0f\x87";
-const settings_copy_check = "\x4c\x39\xe7\x76\x31\x48\x85\xed\x74\x18\x48\x83\xfd\x01\x0f\x84";
-const settings_copy_arguments = "\x48\x89\xea\x4c\x89\xe6";
-const settings_finish = "\x48\x8b\x3b\x48\x89\x6b\x08\xc6\x04\x2f\x00\x5b\x5d\x41\x5c\x41\x5d\x41\x5e\xc3";
-const settings_grow_setup = "\x49\x89\xe8\x4c\x89\xe1\x4c\x89\xea\x31\xf6\x48\x89\xdf";
+const settings_assign_setup =
+    "\x41\x56" ++ // push r14
+    "\x41\x55" ++ // push r13
+    "\x41\x54" ++ // push r12
+    "\x49\x89\xf4" ++ // mov r12, rsi
+    "\x55" ++ // push rbp
+    "\x53" ++ // push rbx
+    "\x48\x89\xfb" ++ // mov rbx, rdi
+    "\x48\x89\xf7"; // mov rdi, rsi
+const settings_capacity_setup =
+    "\x48\x8b\x3b" ++ // mov rdi, QWORD PTR [rbx]
+    "\x4c\x8b\x6b\x08" ++ // mov r13, QWORD PTR [rbx+0x8]
+    "\x48\x89\xc5" ++ // mov rbp, rax
+    "\x48\x8d\x43\x10" ++ // lea rax, [rbx+0x10]
+    "\x48\x39\xc7" ++ // cmp rdi, rax
+    x86.JE_REL32_PREFIX; // je rel32
+const settings_heap_capacity =
+    "\x48\x8b\x43\x10" ++ // mov rax, QWORD PTR [rbx+0x10]
+    "\x48\x39\xc5" ++ // cmp rbp, rax
+    x86.JA_REL32_PREFIX; // ja rel32
+const settings_copy_check =
+    "\x4c\x39\xe7" ++ // cmp rdi, r12
+    "\x76\x31" ++ // jbe rel8 +0x31
+    "\x48\x85\xed" ++ // test rbp, rbp
+    "\x74\x18" ++ // je rel8 +0x18
+    "\x48\x83\xfd\x01" ++ // cmp rbp, 0x1
+    x86.JE_REL32_PREFIX; // je rel32
+const settings_copy_arguments =
+    "\x48\x89\xea" ++ // mov rdx, rbp
+    "\x4c\x89\xe6"; // mov rsi, r12
+const settings_finish =
+    "\x48\x8b\x3b" ++ // mov rdi, QWORD PTR [rbx]
+    "\x48\x89\x6b\x08" ++ // mov QWORD PTR [rbx+0x8], rbp
+    "\xc6\x04\x2f\x00" ++ // mov BYTE PTR [rdi+rbp*1], 0x0
+    "\x5b" ++ // pop rbx
+    "\x5d" ++ // pop rbp
+    "\x41\x5c" ++ // pop r12
+    "\x41\x5d" ++ // pop r13
+    "\x41\x5e" ++ // pop r14
+    "\xc3"; // ret
+const settings_grow_setup =
+    "\x49\x89\xe8" ++ // mov r8, rbp
+    "\x4c\x89\xe1" ++ // mov rcx, r12
+    "\x4c\x89\xea" ++ // mov rdx, r13
+    x86.XOR_ESI_ESI ++ // xor esi, esi
+    "\x48\x89\xdf"; // mov rdi, rbx
 const settings_grow_finish = "\x48\x8b\x3b";
 
 /// Recognizes the settings assignment on both the memcpy and allocation paths.
@@ -599,20 +841,60 @@ pub fn usesSettingsAssignment(
 }
 
 // Appends measured text to the string used by order hints.
-const orders_append_setup = "\x41\x57\x41\x56\x41\x55\x49\x89\xf5\x41\x54\x55\x53\x48\x89\xfb\x48\x89\xf7\x48" ++
-    "\x83\xec" ++
-    "\x18";
-const orders_capacity_setup = "\x48\x8b\x53\x08\x49\x89\xc4\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x29\xd0" ++
-    "\x49\x39" ++
-    "\xc4\x0f\x87";
-const orders_inline_storage = "\x48\x8b\x2b\x48\x8d\x43\x10\x4d\x8d\x34\x14\x48\x39\xc5\x0f\x84";
-const orders_heap_capacity = "\x48\x8b\x43\x10\x49\x39\xc6\x0f\x87";
-const orders_copy_check = "\x48\x85\xd2\x0f\x95\xc0\x4d\x85\xe4\x0f\x95\xc1\x21\xc8\x4c\x39\xed";
-const orders_copy_branch = "\x4d\x85\xe4\x0f\x85";
-const orders_copy_setup = "\x49\x83\xfc\x01\x74";
-const orders_copy_arguments = "\x48\x89\xef\x4c\x89\xe2\x4c\x89\xee";
-const orders_finish = "\x4c\x89\x73\x08\x42\xc6\x44\x35\x00\x00";
-const orders_grow_setup = "\x4d\x89\xe0\x4c\x89\xe9\x31\xd2\x31\xf6\x48\x89\xdf";
+const orders_append_setup =
+    "\x41\x57" ++ // push r15
+    "\x41\x56" ++ // push r14
+    "\x41\x55" ++ // push r13
+    "\x49\x89\xf5" ++ // mov r13, rsi
+    "\x41\x54" ++ // push r12
+    "\x55" ++ // push rbp
+    "\x53" ++ // push rbx
+    "\x48\x89\xfb" ++ // mov rbx, rdi
+    "\x48\x89\xf7" ++ // mov rdi, rsi
+    "\x48\x83\xec\x18"; // sub rsp, 0x18
+const orders_capacity_setup =
+    "\x48\x8b\x53\x08" ++ // mov rdx, QWORD PTR [rbx+0x8]
+    "\x49\x89\xc4" ++ // mov r12, rax
+    "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f" ++ // movabs rax, 0x7fffffffffffffff
+    "\x48\x29\xd0" ++ // sub rax, rdx
+    "\x49\x39\xc4" ++ // cmp r12, rax
+    x86.JA_REL32_PREFIX; // ja rel32
+const orders_inline_storage =
+    "\x48\x8b\x2b" ++ // mov rbp, QWORD PTR [rbx]
+    "\x48\x8d\x43\x10" ++ // lea rax, [rbx+0x10]
+    "\x4d\x8d\x34\x14" ++ // lea r14, [r12+rdx*1]
+    "\x48\x39\xc5" ++ // cmp rbp, rax
+    x86.JE_REL32_PREFIX; // je rel32
+const orders_heap_capacity =
+    "\x48\x8b\x43\x10" ++ // mov rax, QWORD PTR [rbx+0x10]
+    "\x49\x39\xc6" ++ // cmp r14, rax
+    x86.JA_REL32_PREFIX; // ja rel32
+const orders_copy_check =
+    x86.TEST_RDX_RDX ++ // test rdx, rdx
+    "\x0f\x95\xc0" ++ // setne al
+    "\x4d\x85\xe4" ++ // test r12, r12
+    "\x0f\x95\xc1" ++ // setne cl
+    "\x21\xc8" ++ // and eax, ecx
+    "\x4c\x39\xed"; // cmp rbp, r13
+const orders_copy_branch =
+    "\x4d\x85\xe4" ++ // test r12, r12
+    "\x0f\x85"; // jne rel32
+const orders_copy_setup =
+    "\x49\x83\xfc\x01" ++ // cmp r12, 0x1
+    "\x74"; // je rel8
+const orders_copy_arguments =
+    x86.MOV_RDI_RBP ++ // mov rdi, rbp
+    "\x4c\x89\xe2" ++ // mov rdx, r12
+    "\x4c\x89\xee"; // mov rsi, r13
+const orders_finish =
+    "\x4c\x89\x73\x08" ++ // mov QWORD PTR [rbx+0x8], r14
+    "\x42\xc6\x44\x35\x00\x00"; // mov BYTE PTR [rbp+r14*1+0x0], 0x0
+const orders_grow_setup =
+    "\x4d\x89\xe0" ++ // mov r8, r12
+    "\x4c\x89\xe9" ++ // mov rcx, r13
+    x86.XOR_EDX_EDX ++ // xor edx, edx
+    x86.XOR_ESI_ESI ++ // xor esi, esi
+    "\x48\x89\xdf"; // mov rdi, rbx
 const orders_grow_finish = "\x48\x8b\x2b";
 
 /// Verifies the measured append, including its byte copy and growth paths.
@@ -660,14 +942,51 @@ fn isOrdersAppend(bytes: []const u8, address: u64, code: []const u8, imports: CS
         orders_copy_arguments.len, .call) orelse return false, memcpy_slot);
 }
 
-const wide_assign_setup = "\x41\x56\x41\x55\x49\x89\xf5\x41\x54\x49\x89\xfc\x48\x89\xf7\x55\x53";
-const wide_assign_inline_check = "\x49\x8b\x3c\x24\x4d\x8b\x74\x24\x08\x48\x89\xc3\x49\x8d\x44\x24\x10\x48\x39\xc7" ++
-    "\x0f\x84";
-const wide_assign_capacity = "\x49\x8b\x44\x24\x10\x48\x39\xc3\x0f\x87";
-const wide_assign_copy_check = "\x4c\x39\xef\x76\x39\x48\x85\xdb\x74\x19\x48\x83\xfb\x01\x0f\x84";
-const wide_assign_copy_arguments = "\x48\x89\xda\x4c\x89\xee";
-const wide_assign_finish = "\x49\x8b\x3c\x24\x49\x89\x5c\x24\x08\x4c\x89\xe0\xc6\x04\x1f\x00\x5b\x5d\x41\x5c\x41\x5d";
-const wide_assign_growth = "\x49\x89\xd8\x4c\x89\xe9\x4c\x89\xf2\x31\xf6\x4c\x89\xe7";
+const wide_assign_setup =
+    "\x41\x56" ++ // push r14
+    "\x41\x55" ++ // push r13
+    "\x49\x89\xf5" ++ // mov r13, rsi
+    "\x41\x54" ++ // push r12
+    "\x49\x89\xfc" ++ // mov r12, rdi
+    "\x48\x89\xf7" ++ // mov rdi, rsi
+    "\x55" ++ // push rbp
+    "\x53"; // push rbx
+const wide_assign_inline_check =
+    "\x49\x8b\x3c\x24" ++ // mov rdi, QWORD PTR [r12]
+    "\x4d\x8b\x74\x24\x08" ++ // mov r14, QWORD PTR [r12+0x8]
+    "\x48\x89\xc3" ++ // mov rbx, rax
+    "\x49\x8d\x44\x24\x10" ++ // lea rax, [r12+0x10]
+    "\x48\x39\xc7" ++ // cmp rdi, rax
+    x86.JE_REL32_PREFIX; // je rel32
+const wide_assign_capacity =
+    "\x49\x8b\x44\x24\x10" ++ // mov rax, QWORD PTR [r12+0x10]
+    "\x48\x39\xc3" ++ // cmp rbx, rax
+    x86.JA_REL32_PREFIX; // ja rel32
+const wide_assign_copy_check =
+    "\x4c\x39\xef" ++ // cmp rdi, r13
+    "\x76\x39" ++ // jbe rel8 +0x39
+    "\x48\x85\xdb" ++ // test rbx, rbx
+    "\x74\x19" ++ // je rel8 +0x19
+    "\x48\x83\xfb\x01" ++ // cmp rbx, 0x1
+    x86.JE_REL32_PREFIX; // je rel32
+const wide_assign_copy_arguments =
+    "\x48\x89\xda" ++ // mov rdx, rbx
+    "\x4c\x89\xee"; // mov rsi, r13
+const wide_assign_finish =
+    "\x49\x8b\x3c\x24" ++ // mov rdi, QWORD PTR [r12]
+    "\x49\x89\x5c\x24\x08" ++ // mov QWORD PTR [r12+0x8], rbx
+    "\x4c\x89\xe0" ++ // mov rax, r12
+    "\xc6\x04\x1f\x00" ++ // mov BYTE PTR [rdi+rbx*1], 0x0
+    "\x5b" ++ // pop rbx
+    "\x5d" ++ // pop rbp
+    "\x41\x5c" ++ // pop r12
+    "\x41\x5d"; // pop r13
+const wide_assign_growth =
+    "\x49\x89\xd8" ++ // mov r8, rbx
+    "\x4c\x89\xe9" ++ // mov rcx, r13
+    "\x4c\x89\xf2" ++ // mov rdx, r14
+    x86.XOR_ESI_ESI ++ // xor esi, esi
+    "\x4c\x89\xe7"; // mov rdi, r12
 const wide_assign_growth_finish = "\x49\x8b\x3c\x24";
 
 /// Verifies the wide C-string assignment and its two length-dependent copy paths.

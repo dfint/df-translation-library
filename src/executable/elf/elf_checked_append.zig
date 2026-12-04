@@ -13,8 +13,14 @@ const Dictionary = @import("../../Dictionary.zig");
 const Plan = @import("../common/relocation_patch.zig").Plan;
 
 const STORE_AX_AT_RBP_PLUS_12 = "\x66\x89\x45\x0c";
-const LOAD_RELATIVE_TABLE_ENTRY_AND_JUMP = "\x89\xd2\x48\x63\x04\x91\x48\x01\xc8\x3e\xff\xe0";
-const LOAD_RDI_FROM_RBX_AND_CALL_PREFIX = "\x48\x89\xdf\xe8";
+const LOAD_RELATIVE_TABLE_ENTRY_AND_JUMP =
+    "\x89\xd2" ++ // mov edx, edx
+    "\x48\x63\x04\x91" ++ // movsxd rax, DWORD PTR [rcx+rdx*4]
+    "\x48\x01\xc8" ++ // add rax, rcx
+    "\x3e\xff\xe0"; // notrack jmp rax
+const LOAD_RDI_FROM_RBX_AND_CALL_PREFIX =
+    "\x48\x89\xdf" ++ // mov rdi, rbx
+    x86_constants.CALL_REL32_PREFIX; // call rel32
 
 const PREFIX_SIZE = 13;
 const INIT_SIZE = 33;

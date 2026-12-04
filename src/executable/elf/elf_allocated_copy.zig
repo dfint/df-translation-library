@@ -15,7 +15,9 @@ pub const PAYLOAD_SIZE = 16;
 const MAX_BODY_SIZE = 192;
 const MAX_GUARDED_BODY_SIZE = 256;
 const MAX_ALLOCATION_SIZE = 192;
-const ALLOCATION = "\x48\x89\x1c\x24\xe8";
+const ALLOCATION =
+    "\x48\x89\x1c\x24" ++ // mov QWORD PTR [rsp], rbx
+    x86.CALL_REL32_PREFIX; // call rel32
 const CALL_SIZE = 5;
 const DIRECT_ALLOCATION_END = 2 * CALL_SIZE;
 const LOAD_OFFSET = 14;
@@ -26,12 +28,31 @@ const CHUNK_CODE_SIZE = x86.MOVDQU_XMM0_RIP_PREFIX.len + FIELD_SIZE +
     x86.MOVUPS_RAX_DISP32_XMM0_PREFIX.len + FIELD_SIZE;
 const COMPARE_RDI_SIZE = 3;
 const LEA_RSI_RAX_PLUS_ONE = "\x48\x8d\x70\x01";
-const NOTIFICATION_PROLOGUE = "\xf3\x0f\x1e\xfa\x41\x57\x41\x56\x41\x55\x41\x54\x55\x53" ++
-    "\x48\x81\xec\xb8\x00\x00\x00\x44\x0f\xb6\x25";
-const NOTIFICATION_ARGUMENT_CHECKS = "\x64\x48\x8b\x04\x25\x28\x00\x00\x00" ++
-    "\x48\x89\x84\x24\xa8\x00\x00\x00\x31\xc0\x45\x84\xe4\x74";
-const NOTIFICATION_READS_EVENT_AND_LENGTH = "\x48\x0f\xbf\x02\x48\x89\xd5\x66\x3d\x63\x01\x77";
-const NOTIFICATION_STRING_LENGTH = "\x48\x83\x7e\x08\x00\x49\x89\xf7\x0f\x84";
+const NOTIFICATION_PROLOGUE =
+    x86.ENDBR64 ++ // endbr64
+    "\x41\x57" ++ // push r15
+    "\x41\x56" ++ // push r14
+    "\x41\x55" ++ // push r13
+    "\x41\x54" ++ // push r12
+    "\x55" ++ // push rbp
+    "\x53" ++ // push rbx
+    "\x48\x81\xec\xb8\x00\x00\x00" ++ // sub rsp, 0xb8
+    "\x44\x0f\xb6\x25"; // movzx r12d, BYTE PTR [rip + disp32] (operand follows)
+const NOTIFICATION_ARGUMENT_CHECKS =
+    "\x64\x48\x8b\x04\x25\x28\x00\x00\x00" ++ // mov rax, QWORD PTR fs:0x28
+    "\x48\x89\x84\x24\xa8\x00\x00\x00" ++ // mov QWORD PTR [rsp+0xa8], rax
+    "\x31\xc0" ++ // xor eax, eax
+    "\x45\x84\xe4" ++ // test r12b, r12b
+    "\x74"; // je rel8
+const NOTIFICATION_READS_EVENT_AND_LENGTH =
+    "\x48\x0f\xbf\x02" ++ // movsx rax, WORD PTR [rdx]
+    "\x48\x89\xd5" ++ // mov rbp, rdx
+    "\x66\x3d\x63\x01" ++ // cmp ax, 0x163
+    "\x77"; // ja rel8
+const NOTIFICATION_STRING_LENGTH =
+    "\x48\x83\x7e\x08\x00" ++ // cmp QWORD PTR [rsi+0x8], 0x0
+    "\x49\x89\xf7" ++ // mov r15, rsi
+    x86.JE_REL32_PREFIX; // je rel32
 const consumers = [_][]const u8{
     "_ZN17curses_text_boxst13add_paragraphERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEi",
     "_ZN9graphicst5addstERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE13justificationi",
@@ -303,8 +324,12 @@ fn setsObjectArgument(code: []const u8, address: u64, require_rbp: bool) bool {
     return sets_rsi;
 }
 
-const SET_COPY_DESTINATION_AND_SAVE_POINTER = x86.MOV_RDI_RAX ++ x86.MOV_AT_RSP_RAX;
-const PARAGRAPH_ARGUMENT_SETUP_PREFIX = "\x48\x89\xee\x48\x8d\x3d";
+const SET_COPY_DESTINATION_AND_SAVE_POINTER =
+    x86.MOV_RDI_RAX ++ // mov rdi, rax
+    x86.MOV_AT_RSP_RAX; // mov QWORD PTR [rsp], rax
+const PARAGRAPH_ARGUMENT_SETUP_PREFIX =
+    x86.MOV_RSI_RBP ++ // mov rsi, rbp
+    x86.LEA_RDI_RIP_PREFIX; // lea rdi, [rip + disp32] (operand follows)
 
 const REP_COUNT_LOAD_OFFSET = LOAD_OFFSET;
 const PARAGRAPH_FLAGS_LOAD_OFFSET = REP_COUNT_LOAD_OFFSET + 1 + FIELD_SIZE;
@@ -366,9 +391,18 @@ fn matchRepCopy(
     };
 }
 
-const SSO_COPY_COUNT = "\x48\x89\x1c\x24\xb9";
-const SSO_COPY_ARGUMENTS = "\x48\x89\xdf\xba";
-const SSO_CLEANUP = "\x48\x8b\x3c\x24\x48\x39\xdf\x74\x0e\x48\x8b\x44\x24\x10\x48\x8d\x70\x01";
+const SSO_COPY_COUNT =
+    "\x48\x89\x1c\x24" ++ // mov QWORD PTR [rsp], rbx
+    x86.MOV_ECX_IMM32_PREFIX; // mov ecx, imm32 (operand follows)
+const SSO_COPY_ARGUMENTS =
+    "\x48\x89\xdf" ++ // mov rdi, rbx
+    x86.MOV_EDX_IMM32_PREFIX; // mov edx, imm32 (operand follows)
+const SSO_CLEANUP =
+    "\x48\x8b\x3c\x24" ++ // mov rdi, QWORD PTR [rsp]
+    "\x48\x39\xdf" ++ // cmp rdi, rbx
+    "\x74\x0e" ++ // je rel8 +0xe
+    "\x48\x8b\x44\x24\x10" ++ // mov rax, QWORD PTR [rsp+0x10]
+    "\x48\x8d\x70\x01"; // lea rsi, [rax+0x1]
 const SSO_FLAGS = SSO_COPY_COUNT.len + FIELD_SIZE + SSO_COPY_ARGUMENTS.len;
 const SSO_LOAD = SSO_FLAGS + FIELD_SIZE;
 const SSO_DRAW = SSO_LOAD + decoder.RIP_LEA_SIZE + x86.REP_MOVSB.len;
@@ -1142,7 +1176,9 @@ pub fn writeMenuOperands(executable: []u8, candidate: Candidate, translation: []
     }
 }
 
-const SSO_STUB_CAPACITY = x86.MOV_AT_RSP_RAX ++ x86.MOV_QWORD_RSP_PLUS_16_IMM32_PREFIX;
+const SSO_STUB_CAPACITY =
+    x86.MOV_AT_RSP_RAX ++ // mov QWORD PTR [rsp], rax
+    x86.MOV_QWORD_RSP_PLUS_16_IMM32_PREFIX; // mov QWORD PTR [rsp + 0x10], imm32 (operand follows)
 const SSO_STUB_COPY = x86.MOV_EDI_IMM32_PREFIX.len + FIELD_SIZE + CALL_SIZE + SSO_STUB_CAPACITY.len +
     FIELD_SIZE + x86.MOV_EDX_IMM32_PREFIX.len + FIELD_SIZE;
 

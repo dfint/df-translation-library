@@ -13,10 +13,25 @@ const LEA_RCX_AT_RBX_MINUS_ONE = "\x48\x8d\x4b\xff";
 const LEA_RAX_AT_RBX_MINUS_ONE = "\x48\x8d\x43\xff";
 
 const BUFFER_BASE_LEA_SIZE = x86_constants.LEA_RBX_R14_DISP32_PREFIX.len + @sizeOf(i32);
-const RANDOM_FUNCTION_PREFIX = "\x40\x53\x48\x83\xec\x10\x48\x0f\xbf\x05";
+const RANDOM_FUNCTION_PREFIX =
+    "\x40\x53" ++ // rex push rbx
+    "\x48\x83\xec\x10" ++ // sub rsp, 0x10
+    "\x48\x0f\xbf\x05"; // movsx rax, WORD PTR [rip + disp32] (operand follows)
 const CHOICE =
-    "\x8b\xc8\xb8\x03\x00\x00\x00\xf7\xe1\x8b\xc1\x2b\xc2\xd1\xe8\x03\xc2\xc1\xe8\x1e" ++
-    "\x69\xc0\x01\x00\x00\x80\x03\xc8\xb8\xff\xff\xff\x4f\xf7\xe1\xc1\xea\x1b\x85\xd2";
+    "\x8b\xc8" ++ // mov ecx, eax
+    "\xb8\x03\x00\x00\x00" ++ // mov eax, 0x3
+    "\xf7\xe1" ++ // mul ecx
+    "\x8b\xc1" ++ // mov eax, ecx
+    "\x2b\xc2" ++ // sub eax, edx
+    "\xd1\xe8" ++ // shr eax, 1
+    "\x03\xc2" ++ // add eax, edx
+    "\xc1\xe8\x1e" ++ // shr eax, 0x1e
+    "\x69\xc0\x01\x00\x00\x80" ++ // imul eax, eax, 0x80000001
+    "\x03\xc8" ++ // add ecx, eax
+    "\xb8\xff\xff\xff\x4f" ++ // mov eax, 0x4fffffff
+    "\xf7\xe1" ++ // mul ecx
+    "\xc1\xea\x1b" ++ // shr edx, 0x1b
+    "\x85\xd2"; // test edx, edx
 const ARMS = 5;
 const MAX_SPAN = 512;
 const CALL_SIZE = 5;

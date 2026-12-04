@@ -12,30 +12,61 @@ const Dictionary = @import("../../Dictionary.zig");
 const executable_layout = @import("../common/executable_layout.zig");
 const intersections = @import("../common/trace_intersections.zig");
 
-const MUTATE_ARGUMENT_SETUP = "\x31\xd2\x48\x89\xde\x48\x89\xef";
+const MUTATE_ARGUMENT_SETUP =
+    x86.XOR_EDX_EDX ++ // xor edx, edx
+    "\x48\x89\xde" ++ // mov rsi, rbx
+    x86.MOV_RDI_RBP; // mov rdi, rbp
 const SLOW_SIZE = x86.MOV_R8D_IMM32_PREFIX.len + 4 + MUTATE_ARGUMENT_SETUP.len;
 const CALL_SIZE = 5;
 const JUMP_SIZE = 5;
-const CHECK_HEAD = "\x48\x8b\x45\x00\x48\x8d\x55\x10\x4c\x8d\x63";
-const CHECK_SSO = "\x48\x39\xd0\x0f\x84";
-const CHECK_CAPACITY = "\x48\x8b\x55\x10\x49\x39\xd4";
+const CHECK_HEAD =
+    "\x48\x8b\x45\x00" ++ // mov rax, QWORD PTR [rbp+0x0]
+    "\x48\x8d\x55\x10" ++ // lea rdx, [rbp+0x10]
+    "\x4c\x8d\x63"; // lea r12, [rbx + disp8] (operand follows)
+const CHECK_SSO =
+    "\x48\x39\xd0" ++ // cmp rax, rdx
+    x86.JE_REL32_PREFIX; // je rel32
+const CHECK_CAPACITY =
+    "\x48\x8b\x55\x10" ++ // mov rdx, QWORD PTR [rbp+0x10]
+    "\x49\x39\xd4"; // cmp r12, rdx
 const CMP_OFFSET = CHECK_HEAD.len + 1 + CHECK_SSO.len + 4 + 4;
 const BRANCH_OFFSET = CMP_OFFSET + 3;
-const FINALIZE = "\x48\x8b\x45\x00\x4c\x89\x65\x08\xc6\x44\x18";
+const FINALIZE =
+    "\x48\x8b\x45\x00" ++ // mov rax, QWORD PTR [rbp+0x0]
+    "\x4c\x89\x65\x08" ++ // mov QWORD PTR [rbp+0x8], r12
+    x86.MOV_BYTE_RAX_RBX_DISP8_IMM8_PREFIX; // mov BYTE PTR [rax + rbx + disp8], imm8 (operand follows)
 const ENCODING_WINDOW = 128;
 // The fast path may discard writes to these volatile registers. RAX is kept separately.
 const FAST_COPY_SCRATCH_MASK = Gpr.maskOf(&.{ .rcx, .rdx, .rsi, .rdi, .r8, .r9, .r10, .r11 });
 
-const RBX_SLOW_SETUP = "\x31\xd2\x48\x89\xdf\x48\x89\x74\x24\x08";
+const RBX_SLOW_SETUP =
+    x86.XOR_EDX_EDX ++ // xor edx, edx
+    "\x48\x89\xdf" ++ // mov rdi, rbx
+    "\x48\x89\x74\x24\x08"; // mov QWORD PTR [rsp+0x8], rsi
 const RBX_RESTORE_POSITION = "\x48\x8b\x74\x24\x08";
-const RBX_CHECK_HEAD = "\x48\x8b\x03\x48\x8d\x53\x10\x48\x8d\x6e";
-const RBX_CHECK_CAPACITY = "\x48\x8b\x53\x10\x48\x39\xd5";
-const RBX_FINALIZE = "\x48\x8b\x03\x48\x89\x6b\x08\xc6\x44\x30";
+const RBX_CHECK_HEAD =
+    "\x48\x8b\x03" ++ // mov rax, QWORD PTR [rbx]
+    "\x48\x8d\x53\x10" ++ // lea rdx, [rbx+0x10]
+    "\x48\x8d\x6e"; // lea rbp, [rsi + disp8] (operand follows)
+const RBX_CHECK_CAPACITY =
+    "\x48\x8b\x53\x10" ++ // mov rdx, QWORD PTR [rbx+0x10]
+    "\x48\x39\xd5"; // cmp rbp, rdx
+const RBX_FINALIZE =
+    "\x48\x8b\x03" ++ // mov rax, QWORD PTR [rbx]
+    "\x48\x89\x6b\x08" ++ // mov QWORD PTR [rbx+0x8], rbp
+    "\xc6\x44\x30"; // mov BYTE PTR [rax + rsi + disp8], imm8 (operand follows)
 
-const RBP_CACHED_CHECK_HEAD = "\x48\x8b\x45\x00\x4c\x8d\x63";
-const RBP_CACHED_CHECK_SSO = "\x49\x39\xc6\x0f\x84";
-const RBP_CACHED_LIMIT = "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x8b\x5d\x08" ++
-    "\x48\x29\xd8\x48\x83\xf8";
+const RBP_CACHED_CHECK_HEAD =
+    "\x48\x8b\x45\x00" ++ // mov rax, QWORD PTR [rbp+0x0]
+    "\x4c\x8d\x63"; // lea r12, [rbx + disp8] (operand follows)
+const RBP_CACHED_CHECK_SSO =
+    "\x49\x39\xc6" ++ // cmp r14, rax
+    x86.JE_REL32_PREFIX; // je rel32
+const RBP_CACHED_LIMIT =
+    "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f" ++ // movabs rax, 0x7fffffffffffffff
+    "\x48\x8b\x5d\x08" ++ // mov rbx, QWORD PTR [rbp+0x8]
+    "\x48\x29\xd8" ++ // sub rax, rbx
+    "\x48\x83\xf8"; // cmp rax, imm8 (operand follows)
 
 const GuardShape = enum {
     legacy,
@@ -73,15 +104,23 @@ const GuardShape = enum {
     }
 };
 
-const FRAME_SLOW_ARGUMENTS = "\x31\xd2\x48\x89\xde";
+const FRAME_SLOW_ARGUMENTS =
+    x86.XOR_EDX_EDX ++ // xor edx, edx
+    "\x48\x89\xde"; // mov rsi, rbx
 const FRAME_SLOW_LENGTH_LOAD = x86.LEA_R13_RBP_DISP8_PREFIX.len + 1;
 const FRAME_SLOW_PREFIX = FRAME_SLOW_LENGTH_LOAD + x86.MOV_R8D_IMM32_PREFIX.len + 4 +
     FRAME_SLOW_ARGUMENTS.len;
 
-const FRAME_MAX_LENGTH = "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x48\x8b\x5d";
-const FRAME_MAX_COMPARE = "\x48\x29\xd8\x48\x83\xf8";
+const FRAME_MAX_LENGTH =
+    "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f" ++ // movabs rax, 0x7fffffffffffffff
+    "\x48\x8b\x5d"; // mov rbx, QWORD PTR [rbp + disp8] (operand follows)
+const FRAME_MAX_COMPARE =
+    "\x48\x29\xd8" ++ // sub rax, rbx
+    "\x48\x83\xf8"; // cmp rax, imm8 (operand follows)
 const FRAME_DEFAULT_CAPACITY = "\xb8\x0f\x00\x00\x00";
-const FRAME_COMPARE_CAPACITY = "\x49\x89\xfc\x48\x39\xc7";
+const FRAME_COMPARE_CAPACITY =
+    "\x49\x89\xfc" ++ // mov r12, rdi
+    "\x48\x39\xc7"; // cmp rdi, rax
 const FRAME_FINAL_LENGTH_OFFSET = x86.MOV_RAX_RBP_DISP8_PREFIX.len + 1;
 const FRAME_FINAL_NUL_OFFSET = FRAME_FINAL_LENGTH_OFFSET + x86.MOV_RBP_DISP8_R12_PREFIX.len + 1;
 const FRAME_FINAL_SIZE = FRAME_FINAL_NUL_OFFSET + x86.MOV_BYTE_RAX_RBX_DISP8_IMM8_PREFIX.len + 2;

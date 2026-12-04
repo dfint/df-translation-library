@@ -7,8 +7,18 @@ const decoder = @import("../x86/x86_decoder.zig");
 const pe = @import("pe.zig");
 
 pub const PAYLOAD_SIZE = 16;
-const CONSUMER_PROLOGUE = "\x40\x53\x56\x57\x48\x83\xec\x50\x48\x8b\x05";
-const CONSUMER_STRING_USE = "\x48\x33\xc4\x48\x89\x44\x24\x40\x49\x63\xd9\x48\x8b\xf9\x48\x83\x7a\x10\x00";
+const CONSUMER_PROLOGUE =
+    "\x40\x53" ++ // rex push rbx
+    "\x56" ++ // push rsi
+    "\x57" ++ // push rdi
+    "\x48\x83\xec\x50" ++ // sub rsp, 0x50
+    "\x48\x8b\x05"; // mov rax, QWORD PTR [rip + disp32] (operand follows)
+const CONSUMER_STRING_USE =
+    "\x48\x33\xc4" ++ // xor rax, rsp
+    "\x48\x89\x44\x24\x40" ++ // mov QWORD PTR [rsp+0x40], rax
+    "\x49\x63\xd9" ++ // movsxd rbx, r9d
+    "\x48\x8b\xf9" ++ // mov rdi, rcx
+    "\x48\x83\x7a\x10\x00"; // cmp QWORD PTR [rdx+0x10], 0x0
 
 pub const Candidate = struct {
     address: u64,

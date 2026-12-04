@@ -10,8 +10,16 @@ const Gpr = decoder.Gpr;
 const executable_layout = @import("../common/executable_layout.zig");
 
 const BUFFER_LOAD = "\x48\x8b\xb5\xe8\xfc\xff\xff";
-const BUFFER_ORIGIN = "\x48\x8b\x85\xf8\xfc\xff\xff\x48\x05\xb8\x04\x00\x00\x48\x89\x85\xe8\xfc\xff\xff";
-const DRAW_ARGUMENTS = "\x31\xc9\xba\x01\x00\x00\x00\x4c\x89\xf6\x4c\x89\xff\xe8";
+const BUFFER_ORIGIN =
+    "\x48\x8b\x85\xf8\xfc\xff\xff" ++ // mov rax, QWORD PTR [rbp-0x308]
+    "\x48\x05\xb8\x04\x00\x00" ++ // add rax, 0x4b8
+    "\x48\x89\x85\xe8\xfc\xff\xff"; // mov QWORD PTR [rbp-0x318], rax
+const DRAW_ARGUMENTS =
+    "\x31\xc9" ++ // xor ecx, ecx
+    "\xba\x01\x00\x00\x00" ++ // mov edx, 0x1
+    "\x4c\x89\xf6" ++ // mov rsi, r14
+    "\x4c\x89\xff" ++ // mov rdi, r15
+    x86.CALL_REL32_PREFIX; // call rel32
 const WINDOW = 64;
 const FAMILY_RADIUS = 1024;
 const ORIGIN_LOOKBACK = 2048;
