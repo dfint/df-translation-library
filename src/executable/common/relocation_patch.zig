@@ -680,10 +680,11 @@ pub const Plan = struct {
     pub fn recordPeHeapCopy(self: *Plan, candidate: pe_heap.Candidate, translation: []const u8) !void {
         const layout = self.pe_layout orelse return;
         if (!layout.has_code_header or candidate.blocked or translation.len == 0 or translation.len >= 4096 or
+            (candidate.render_slot != null and translation.len > candidate.original_capacity) or
             std.mem.indexOfScalar(u8, translation, 0) != null) return;
 
         const offset = self.payload.items.len;
-        const code_size = try std.math.add(usize, self.inline_code_size, pe_heap.STUB_SIZE);
+        const code_size = try std.math.add(usize, self.inline_code_size, pe_heap.stubSize(candidate));
         try self.payload.ensureUnusedCapacity(self.allocator, translation.len + 1);
         try self.pe_heap_copies.append(self.allocator, .{
             .candidate = candidate,
@@ -815,7 +816,7 @@ pub const Plan = struct {
                 .{
                     .address = code.address + copy.stub_offset,
                     .offset = code.offset + copy.stub_offset,
-                    .size = pe_heap.STUB_SIZE,
+                    .size = pe_heap.stubSize(copy.candidate),
                 },
             );
         }

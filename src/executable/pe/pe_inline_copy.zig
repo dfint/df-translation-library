@@ -111,18 +111,17 @@ fn match(code: []const u8, address: u64, file_offset: usize) ?Candidate {
 }
 
 /// Confirms the same stack object is passed to the recognized Win64 text consumer.
-fn verifyConsumer(executable: []const u8, candidate: Candidate, tail: []const u8) !bool {
+pub fn verifyConsumer(executable: []const u8, tail: []const u8, address: u64, slot: i64) !bool {
     const zero_r9 = "\x45\x33\xc9";
     if (!std.mem.startsWith(u8, tail, zero_r9)) return false;
     var cursor: usize = zero_r9.len;
     const object = memory(tail[cursor..], "\x48\x8d", 2) orelse return false;
-    const storage = memory(candidate.store[0..candidate.store_len], INIT_STORE_PREFIX, 0).?;
-    if (object.displacement != storage.displacement) return false;
+    if (object.displacement != slot) return false;
     cursor += object.end;
     if (tail.len - cursor < 12 or !std.mem.startsWith(u8, tail[cursor..], x86_constants.LEA_RCX_RIP_PREFIX))
         return false;
     cursor += 7;
-    const call = decoder.decode(tail[cursor..], candidate.address + candidate.span + cursor) catch return false;
+    const call = decoder.decode(tail[cursor..], address + cursor) catch return false;
     if (call.flow != .call) return false;
     const code = (try pe.codeAt(executable, call.branch_target orelse return false)) orelse return false;
     return isTextConsumer(code);
@@ -145,7 +144,13 @@ pub fn find(allocator: std.mem.Allocator, branches: *BranchIndex, executable: []
     while (std.mem.indexOfPos(u8, code, cursor, ZERO_XMM0)) |offset| {
         cursor = offset + ZERO_XMM0.len;
         const candidate = match(code[offset..], text.address + offset, text.offset + offset) orelse continue;
-        if (!try verifyConsumer(executable, candidate, code[offset + candidate.span ..])) continue;
+        const storage = memory(candidate.store[0..candidate.store_len], INIT_STORE_PREFIX, 0).?;
+        if (!try verifyConsumer(
+            executable,
+            code[offset + candidate.span ..],
+            candidate.address + candidate.span,
+            storage.displacement,
+        )) continue;
         try candidates.append(allocator, candidate);
         cursor = offset + candidate.span;
     }

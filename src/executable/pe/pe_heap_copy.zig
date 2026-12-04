@@ -7,21 +7,31 @@ const padding = @import("../common/padding_patch.zig");
 const decoder = @import("../x86/x86_decoder.zig");
 const x86 = @import("../x86/x86_constants.zig");
 const pe = @import("pe.zig");
+const inline_copy = @import("pe_inline_copy.zig");
 const Dictionary = @import("../../Dictionary.zig");
 
 const ALLOCATION = "\xb9";
 const CALL_SIZE = 5;
 const SAVE_ALLOCATED_POINTER = "\x48\x8b\xc8";
+const SAVE_RENDER_BUFFER = "\x48\x8b\xd0";
+const LOAD_FIELDS = "\x66\x0f\x6f\x05";
+const SAVE_FIELDS_PREFIX = "\xf3\x0f\x7f";
+const LOAD_ECX_RIP_PREFIX = "\x8b\x0d";
+const WRITE_LENGTH_PREFIX = "\x48\xc7\x85";
+const WRITE_LENGTH_SIZE = WRITE_LENGTH_PREFIX.len + 2 * @sizeOf(u32);
 const MAX_LENGTH = 512;
 const COPY_SETUP = "\x4c\x8b\xd6\x4c\x8b\xdf\x48\x8b\xf8";
 const COPY_COUNT = "\xb9";
 const COPY_AND_RESTORE = "\xf3\xa4\x49\x8b\xf2\x49\x8b\xfb\x48\x8b\xc8";
 const JMP_REL32_SIZE = 5;
-pub const STUB_SIZE = COPY_SETUP.len + decoder.RIP_LEA_SIZE + COPY_COUNT.len + @sizeOf(u32) +
+const STUB_SIZE = COPY_SETUP.len + decoder.RIP_LEA_SIZE + COPY_COUNT.len + @sizeOf(u32) +
     COPY_AND_RESTORE.len + JMP_REL32_SIZE;
 
-const Register = enum(u8) { rax = 1, rcx = 2, rbp = 6, r13 = 14 };
+const Register = enum(u8) { rax = 1, rcx = 2, rdx = 3, rbp = 6, r13 = 14 };
 const loads = .{
+    .{ "\x0f\x10\x05", 16, 1 },
+    .{ "\x0f\x10\x0d", 16, 2 },
+    .{ LOAD_ECX_RIP_PREFIX, 4, 0 },
     .{ "\x0f\x28\x05", 16, 1 },
     .{ "\x0f\x28\x0d", 16, 2 },
     .{ "\xf2\x0f\x10\x05", 8, 1 },
@@ -40,6 +50,7 @@ pub const Candidate = struct {
     capacity: usize,
     original_capacity: u32,
     original: []const u8,
+    render_slot: ?i32 = null,
     blocked: bool = false,
 };
 
@@ -50,15 +61,22 @@ const Object = struct {
     size_operand: usize,
     capacity_operand: usize,
     copy: usize,
+    render: bool = false,
 };
 
 /// Verifies that the allocator request and MSVC string fields describe the same heap buffer.
-fn readObject(executable: []const u8, code: []const u8, address: u64) !?Object {
+fn readObject(
+    executable: []const u8,
+    code: []const u8,
+    address: u64,
+    strings: layout.Section,
+) !?Object {
     const call_offset = ALLOCATION.len + @sizeOf(u32);
     const saved = call_offset + CALL_SIZE;
     const pointer_offset = saved + SAVE_ALLOCATED_POINTER.len;
-    if (code.len <= pointer_offset or !std.mem.startsWith(u8, code, ALLOCATION) or
-        !std.mem.startsWith(u8, code[saved..], SAVE_ALLOCATED_POINTER)) return null;
+    if (code.len <= pointer_offset or !std.mem.startsWith(u8, code, ALLOCATION)) return null;
+    const render = std.mem.startsWith(u8, code[saved..], SAVE_RENDER_BUFFER);
+    if (!render and !std.mem.startsWith(u8, code[saved..], SAVE_ALLOCATED_POINTER)) return null;
     const allocation = std.mem.readInt(u32, code[ALLOCATION.len..][0..4], .little);
     if (allocation < 32 or allocation > MAX_LENGTH or allocation % 16 != 0) return null;
     const call = decoder.decode(code[call_offset..], address + call_offset) catch return null;
@@ -70,6 +88,21 @@ fn readObject(executable: []const u8, code: []const u8, address: u64) !?Object {
         pointer.effects.source_register != @backingInt(Register.rax)) return null;
     const slot = pointer.effects.displacement;
     var cursor = pointer_offset + pointer.length;
+    if (render) return readRenderObject(
+        executable,
+        code[cursor..],
+        address + cursor,
+        strings,
+        .{
+            .slot = slot,
+            .length = 0,
+            .capacity = allocation - 1,
+            .size_operand = 0,
+            .capacity_operand = 0,
+            .copy = cursor,
+            .render = true,
+        },
+    );
     var length: u32 = 0;
     var size_operand: usize = 0;
     var capacity_operand: usize = 0;
@@ -102,6 +135,34 @@ fn readObject(executable: []const u8, code: []const u8, address: u64) !?Object {
     };
 }
 
+/// Reads the original packed length and capacity, leaving the shared constant intact.
+fn readRenderObject(
+    executable: []const u8,
+    code: []const u8,
+    address: u64,
+    strings: layout.Section,
+    fields: Object,
+) ?Object {
+    if (!std.mem.startsWith(u8, code, LOAD_FIELDS)) return null;
+    const load = decoder.decode(code, address) catch return null;
+    const target = load.rip_relative_address orelse return null;
+    if (target < strings.address or target - strings.address > strings.size or
+        strings.size - (target - strings.address) < 16) return null;
+    const source = strings.offset + @as(usize, @intCast(target - strings.address));
+    const length = std.mem.readInt(u64, executable[source..][0..8], .little);
+    const capacity = std.mem.readInt(u64, executable[source + 8 ..][0..8], .little);
+    if (capacity != fields.capacity or length < 16 or length > capacity) return null;
+    const tail = code[load.length..];
+    if (!std.mem.startsWith(u8, tail, SAVE_FIELDS_PREFIX)) return null;
+    const store = decoder.decode(tail, address + load.length) catch return null;
+    if (store.effects.memory_base != @backingInt(Register.rbp) or store.effects.memory_width != 16 or
+        store.effects.displacement != fields.slot + 16 or store.vector.store_register != 1) return null;
+    var result = fields;
+    result.copy += load.length + store.length;
+    result.length = @intCast(length);
+    return result;
+}
+
 /// Confirms the next call appends to the same local string object.
 fn reachesAppend(executable: []const u8, code: []const u8, address: u64, slot: i64) !bool {
     const object = pe.R8D_LOAD_SIZE + decoder.RIP_LEA_SIZE;
@@ -132,11 +193,12 @@ fn match(
     strings: layout.Section,
     dictionary: *const Dictionary,
 ) !?Candidate {
-    const object = (try readObject(executable, code, address)) orelse return null;
+    const object = (try readObject(executable, code, address, strings)) orelse return null;
     var cursor = object.copy;
     var count: usize = 0;
     var text: [MAX_LENGTH]u8 = undefined;
     var vectors: usize = 0;
+    var buffer_in_rax = true;
     while (count < object.length) {
         if (cursor >= code.len) return null;
         var matched = false;
@@ -147,19 +209,31 @@ fn match(
                 const width = shape[1];
                 if (target < strings.address or target - strings.address > strings.size or
                     width > strings.size - (target - strings.address) or width > object.length - count) return null;
+                if (load.effects.registers_written & 1 != 0) buffer_in_rax = false;
                 cursor += load.length;
                 if (cursor >= code.len) return null;
                 const store = decoder.decode(code[cursor..], address + cursor) catch return null;
                 if (store.effects.memory_width != width or store.effects.displacement != count) return null;
                 if (shape[2] != 0) {
-                    if (store.effects.memory_base != @backingInt(Register.rax)) return null;
+                    if (store.effects.memory_base != @backingInt(Register.rax) or !buffer_in_rax) return null;
                     if (width == 16) {
                         if (store.vector.store_register != shape[2]) return null;
                         vectors += 1;
                     } else if (!std.mem.startsWith(u8, code[cursor..], "\xf2\x0f\x11") or
                         code[cursor + 3] & 0x38 != 0) return null;
-                } else if (store.effects.memory_base != @backingInt(Register.rcx) or
-                    store.effects.source_register != @backingInt(Register.rax)) return null;
+                } else {
+                    const source_register: Register = if (std.mem.eql(u8, shape[0], LOAD_ECX_RIP_PREFIX))
+                        .rcx
+                    else
+                        .rax;
+                    if (!object.render and source_register == .rcx) return null;
+                    const base: Register = if (object.render)
+                        (if (source_register == .rcx and buffer_in_rax) .rax else .rdx)
+                    else
+                        .rcx;
+                    if (store.effects.memory_base != @backingInt(base) or
+                        store.effects.source_register != @backingInt(source_register)) return null;
+                }
                 const source: usize = strings.offset + @as(usize, @intCast(target - strings.address));
                 @memcpy(text[count..][0..width], executable[source..][0..width]);
                 count += width;
@@ -171,10 +245,17 @@ fn match(
     }
     if (vectors < 2 or cursor >= code.len) return null;
     const zero = decoder.decode(code[cursor..], address + cursor) catch return null;
-    if (zero.effects.memory_base != @backingInt(Register.rcx) or zero.effects.memory_width != 1 or
-        zero.effects.source_register != @backingInt(Register.r13) or zero.effects.displacement != count) return null;
+    if (zero.effects.memory_width != 1 or zero.effects.displacement != count) return null;
     cursor += zero.length;
-    if (!try reachesAppend(executable, code[cursor..], address + cursor, object.slot)) return null;
+    if (object.render) {
+        if (zero.effects.memory_base != @backingInt(Register.rdx) or !zero.effects.immediate_source or
+            zero.immediates[0] == null or zero.immediates[0].?.value != 0 or
+            !try inline_copy.verifyConsumer(executable, code[cursor..], address + cursor, object.slot)) return null;
+    } else {
+        if (zero.effects.memory_base != @backingInt(Register.rcx) or
+            zero.effects.source_register != @backingInt(Register.r13) or
+            !try reachesAppend(executable, code[cursor..], address + cursor, object.slot)) return null;
+    }
     const entry = dictionary.entries.getEntry(.{ .original_string = text[0..count] }) orelse return null;
     return .{
         .block = address,
@@ -185,6 +266,7 @@ fn match(
         .size = file_offset + object.size_operand,
         .capacity = file_offset + object.capacity_operand,
         .original_capacity = object.capacity,
+        .render_slot = if (object.render) std.math.cast(i32, object.slot + 16) orelse return null else null,
         .original = entry.key_ptr.original_string,
     };
 }
@@ -221,6 +303,11 @@ pub fn find(
     return candidates.toOwnedSlice(allocator);
 }
 
+/// Returns the copy stub size, including the length store for a render object.
+pub fn stubSize(candidate: Candidate) usize {
+    return STUB_SIZE + if (candidate.render_slot != null) WRITE_LENGTH_SIZE else @as(usize, 0);
+}
+
 /// Writes the resized heap fields and a bounded copy preserving Win64 nonvolatile registers.
 pub fn write(
     bytes: []u8,
@@ -229,6 +316,7 @@ pub fn write(
     length: u32,
     stub: layout.Section,
 ) !void {
+    if (candidate.render_slot != null and length > candidate.original_capacity) return error.InvalidStringReference;
     const capacity = @max(length | 15, candidate.original_capacity);
     const code = bytes[stub.offset..][0..stub.size];
     @memcpy(code[0..COPY_SETUP.len], COPY_SETUP);
@@ -242,15 +330,24 @@ pub fn write(
     std.mem.writeInt(u32, code[count + COPY_COUNT.len ..][0..4], length + 1, .little);
     const copy = count + COPY_COUNT.len + @sizeOf(u32);
     @memcpy(code[copy..][0..COPY_AND_RESTORE.len], COPY_AND_RESTORE);
-    const jump = copy + COPY_AND_RESTORE.len;
+    var jump = copy + COPY_AND_RESTORE.len;
+    if (candidate.render_slot) |slot| {
+        const field = code[jump..][0..WRITE_LENGTH_SIZE];
+        @memcpy(field[0..WRITE_LENGTH_PREFIX.len], WRITE_LENGTH_PREFIX);
+        std.mem.writeInt(i32, field[WRITE_LENGTH_PREFIX.len..][0..4], slot, .little);
+        std.mem.writeInt(u32, field[WRITE_LENGTH_SIZE - 4 ..][0..4], length, .little);
+        jump += field.len;
+    }
     try writeJump(code[jump..][0..JMP_REL32_SIZE], stub.address + jump, candidate.address + candidate.span);
 
     const original = bytes[candidate.file_offset..][0..candidate.span];
     try writeJump(original[0..JMP_REL32_SIZE], candidate.address, stub.address);
     @memset(original[JMP_REL32_SIZE..], 0x90);
-    std.mem.writeInt(u32, bytes[candidate.allocation..][0..4], capacity + 1, .little);
-    std.mem.writeInt(u32, bytes[candidate.size..][0..4], length, .little);
-    std.mem.writeInt(u32, bytes[candidate.capacity..][0..4], capacity, .little);
+    if (candidate.render_slot == null) {
+        std.mem.writeInt(u32, bytes[candidate.allocation..][0..4], capacity + 1, .little);
+        std.mem.writeInt(u32, bytes[candidate.size..][0..4], length, .little);
+        std.mem.writeInt(u32, bytes[candidate.capacity..][0..4], capacity, .little);
+    }
 }
 
 /// Encodes a near jump to the translated copy or original continuation.
@@ -259,6 +356,30 @@ fn writeJump(code: *[JMP_REL32_SIZE]u8, address: u64, target: u64) !void {
         return error.InvalidStringReference;
     code[0] = 0xe9;
     std.mem.writeInt(i32, code[1..5], offset, .little);
+}
+
+test "pe_heap_copy: render copy changes only the length of the heap object" {
+    var bytes: [256]u8 = @splat(0);
+    const candidate: Candidate = .{
+        .block = 0x1000,
+        .address = 0x1020,
+        .span = 32,
+        .file_offset = 32,
+        .allocation = 1,
+        .size = 0,
+        .capacity = 0,
+        .original_capacity = 47,
+        .original = "Help text",
+        .render_slot = -24,
+    };
+    const stub = layout.Section{ .address = 0x2000, .offset = 128, .size = stubSize(candidate) };
+    try std.testing.expectError(error.InvalidStringReference, write(&bytes, candidate, 0x3000, 48, stub));
+    try write(&bytes, candidate, 0x3000, 45, stub);
+    try std.testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), bytes[0..32]);
+    const field_offset = stub.offset + stub.size - JMP_REL32_SIZE - WRITE_LENGTH_SIZE;
+    const field = try decoder.decode(bytes[field_offset..], stub.address + field_offset - stub.offset);
+    try std.testing.expectEqual(@as(i64, -24), field.effects.displacement);
+    try std.testing.expectEqual(@as(u64, 45), field.immediates[0].?.value);
 }
 
 test "pe_heap_copy: resizes the allocation and copies the terminated translation" {
