@@ -24,6 +24,16 @@ const trace_intersections = @import("common/trace_intersections.zig");
 const executable_layout = @import("common/executable_layout.zig");
 const padding_patch = @import("common/padding_patch.zig");
 
+pub const LiteralDecision = enum {
+    ambiguous,
+    pointer_table,
+    relocated,
+    protected_interior,
+    resized,
+    too_long,
+    in_place,
+};
+
 const Entry = struct {
     translation: []const u8,
     offset: usize,
@@ -34,12 +44,24 @@ const Entry = struct {
     length_operand: ?usize = null,
     relocated: bool = false,
     shorten_at_nul: bool = false,
+    padding_operand_shared: bool = false,
+
+    /// Resolves the final action after all planning passes have updated this literal.
+    pub fn decision(self: Entry, size: usize) LiteralDecision {
+        if (self.ambiguous) return .ambiguous;
+        if (self.pointer_table) return .pointer_table;
+        if (self.relocated) return .relocated;
+        if (self.protected_interior) return .protected_interior;
+        if (self.length_operand != null or self.shorten_at_nul) return .resized;
+        if (self.translation.len > size) return .too_long;
+        return .in_place;
+    }
 };
 
 pub const Entries = std.StringHashMap(Entry);
 
 /// Searches complete null-delimited literals and records duplicate occurrences.
-pub fn findLiterals(data: []const u8, alignment: usize, dictionary: *const Dictionary, entries: *Entries) !void {
+fn findLiterals(data: []const u8, alignment: usize, dictionary: *const Dictionary, entries: *Entries) !void {
     var start: usize = 0;
     while (std.mem.indexOfScalarPos(u8, data, start, 0)) |end| {
         defer start = end + 1;
@@ -83,7 +105,7 @@ const PlannedEdits = struct {
 };
 
 /// Plans edits before the image is mutated and returns the owned PE append edits.
-pub fn planEdits(
+fn planEdits(
     allocator: std.mem.Allocator,
     context: *const PatchPlanningContext,
     entries: *Entries,
@@ -155,31 +177,131 @@ pub fn planEdits(
     };
 }
 
-/// Records the patcher's ELF literal decisions without applying the planned edits.
-pub fn previewElfRelocations(
-    allocator: std.mem.Allocator,
-    executable: []const u8,
-    section: executable_layout.Section,
-    dictionary: *const Dictionary,
-    entries: *Entries,
-) !void {
-    var plan: relocation.Plan = .{ .allocator = allocator };
-    defer plan.deinit();
-    plan.setElfPayload(executable);
-    if (plan.elf_payload == null or plan.elf_payload.?.data_only == null) return;
-    var branches: BranchIndex = .{ .collect = elf.collectBranches };
-    defer branches.deinit(allocator);
-    var short_edits: std.ArrayList(ShorteningEdit) = .empty;
-    defer short_edits.deinit(allocator);
-    _ = try planLiteralEdits(
-        allocator,
-        &.{ .branches = &branches, .executable = executable, .section = section, .dictionary = dictionary },
-        entries,
-        &plan,
-        null,
-        &short_edits,
-    );
-}
+pub const Stats = struct {
+    patched: usize = 0,
+    patched_with_padding: usize = 0,
+    relocated: usize = 0,
+    inline_copies: usize = 0,
+    out_of_line_copies: usize = 0,
+    shortened_with_spaces: usize = 0,
+    shortened_without_spaces: usize = 0,
+    too_long: usize = 0,
+    ambiguous: usize = 0,
+    pointer_table: usize = 0,
+    protected_interior: usize = 0,
+
+    /// Counts final decisions for complete dictionary literals, including duplicate occurrences.
+    pub fn fromLiterals(entries: *const Entries) Stats {
+        var result: Stats = .{};
+        var iterator = entries.iterator();
+        while (iterator.next()) |item| {
+            const entry = item.value_ptr;
+            const size = item.key_ptr.len;
+            switch (entry.decision(size)) {
+                .ambiguous => result.ambiguous += entry.occurrences,
+                .pointer_table => result.pointer_table += 1,
+                .protected_interior => result.protected_interior += 1,
+                .too_long => result.too_long += 1,
+                .relocated => {
+                    result.patched += 1;
+                    result.relocated += 1;
+                },
+                .resized => {
+                    result.patched += 1;
+                    if (entry.translation.len > size) result.patched_with_padding += 1;
+                    if (entry.translation.len < size) result.shortened_without_spaces += 1;
+                },
+                .in_place => {
+                    result.patched += 1;
+                    if (entry.translation.len < size) result.shortened_with_spaces += 1;
+                },
+            }
+        }
+        return result;
+    }
+
+    /// Returns the number of matched originals that were skipped.
+    pub fn skipped(self: Stats) usize {
+        return self.too_long + self.ambiguous + self.pointer_table + self.protected_interior;
+    }
+
+    /// Returns the total number of patched and skipped positions.
+    pub fn total(self: Stats) usize {
+        return self.patched + self.skipped();
+    }
+};
+
+/// Owns the decisions and edit buffers for one read-only planning pass.
+pub const PreparedPlan = struct {
+    entries: Entries,
+    relocation_plan: relocation.Plan,
+    branches: BranchIndex,
+    short_edits: std.ArrayList(ShorteningEdit) = .empty,
+    edits: PlannedEdits = .{ .extra_relocations = 0, .append_edits = &.{} },
+
+    /// Plans against the original image; borrowed image and dictionary data must outlive the plan.
+    pub fn init(
+        allocator: std.mem.Allocator,
+        executable: []const u8,
+        section: executable_layout.Section,
+        dictionary: *const Dictionary,
+        allow_relocation: bool,
+        timings: ?*Timings,
+        coverage: ?*relocation.Coverage,
+    ) !PreparedPlan {
+        const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
+        var result: PreparedPlan = .{
+            .entries = Entries.init(allocator),
+            .relocation_plan = .{ .allocator = allocator, .coverage = coverage },
+            .branches = .{ .collect = if (is_elf) elf.collectBranches else pe.collectBranches },
+        };
+        errdefer result.deinit();
+        const data = executable[section.offset..][0..section.size];
+        try findLiterals(data, section.literal_alignment, dictionary, &result.entries);
+        if (allow_relocation) {
+            if (is_elf) {
+                result.relocation_plan.setElfPayload(executable);
+            } else {
+                result.relocation_plan.pe_layout = try pe.translationLayout(executable);
+                result.relocation_plan.pe_source = executable;
+            }
+        }
+        result.edits = try planEdits(
+            allocator,
+            &.{ .branches = &result.branches, .executable = executable, .section = section, .dictionary = dictionary },
+            &result.entries,
+            &result.relocation_plan,
+            allow_relocation,
+            timings,
+            &result.short_edits,
+        );
+        return result;
+    }
+
+    /// Counts all planned patches, including suffix and instruction-level edits.
+    pub fn stats(self: *const PreparedPlan) Stats {
+        const plan = &self.relocation_plan;
+        const edits = self.edits;
+        var result = Stats.fromLiterals(&self.entries);
+        result.out_of_line_copies = plan.stub_count + plan.pe_append_stubs.items.len;
+        const copied = plan.inline_copies.items.len + plan.allocated_copies.items.len +
+            plan.pe_inline_copies.items.len + plan.pe_menu_copies.items.len + plan.pe_heap_copies.items.len;
+        result.inline_copies = copied + plan.mutation_copies.items.len + edits.append_edits.len - result.out_of_line_copies;
+        result.patched += edits.extra_relocations + copied + edits.append_edits.len;
+        result.relocated += edits.extra_relocations + copied;
+        return result;
+    }
+
+    /// Releases all planning buffers without touching the input image.
+    pub fn deinit(self: *PreparedPlan) void {
+        const allocator = self.relocation_plan.allocator;
+        allocator.free(self.edits.append_edits);
+        self.short_edits.deinit(allocator);
+        self.relocation_plan.deinit();
+        self.branches.deinit(allocator);
+        self.entries.deinit();
+    }
+};
 
 /// Looks up translations for verified literals assembled in ELF instructions.
 fn planInlineCopies(
@@ -492,6 +614,7 @@ fn planLiteralEdit(
                 entry.length_operand = edit.file_offset;
                 return;
             }
+            entry.padding_operand_shared = true;
         }
     }
     if (relocation_plan) |plan| {

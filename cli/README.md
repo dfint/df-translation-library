@@ -92,13 +92,22 @@ zig build run -Ddev=true -Doptimize=ReleaseFast -- analyze_executable \
   --dictionary ../dfint_dictionary.csv > executable-analysis.jsonl
 ```
 
-The report lists dictionary matches and printable ASCII literals, with separate records for references, local traces and dictionary entries that were absent. The last record summarizes the results. `patchable` means the current patcher would accept the literal. `length_analysis_required` means the translation could fit in the observed zero bytes if reference and length checks succeed. Other reasons include `too_long`, `unaligned`, `ambiguous` and `no_translation`.
+The report lists dictionary matches and printable ASCII literals, with separate records for references, local
+traces and dictionary entries that were absent. The last record summarizes the results. Its `patch_stats` object
+uses the same plan and counters as `patch_executable`, including relocations of suffixes and instruction-level
+replacements. `patchable` means the current patcher would accept the literal. In `status_without_overlap`,
+`length_analysis_required` means the translation could fit in the observed zero bytes if reference and length
+checks succeed. Other reasons include `too_long`, `unaligned`, `ambiguous` and `no_translation`.
 
 Addresses are RVAs for PE and virtual addresses for ELF. Length candidates are immediate values found by a bounded forward trace. A match does not establish that the instruction controls copying. PE `DIR64` references have a `pointer_table` flag for runs of at least three adjacent aligned cells targeting string data. The patcher skips their target literals, and the report classifies eligible dictionary matches as `pointer_table`. ELF stack traces cover the currently recognized immediate-string pattern. The command opens the executable read-only.
 
 Pass `--skip_untranslated` to omit strings that have no translation in the dictionary, along with their references and traces. Trace records include the original text.
 
-A `trace_intersection` record lists the strings and reports the shared instruction bytes as a half-open range. The report marks otherwise eligible strings with shared code as `shared_code` and retains their previous classification in `status_without_overlap`. With `--skip_untranslated`, an untranslated string may still appear as a participant in an intersection that blocks a translated string. These classifications apply to the analysis report.
+A `trace_intersection` record lists the strings and reports the shared instruction bytes as a half-open range. The
+`shared_code` flag identifies literals that share code. The literal’s `status` reports the final patch decision.
+The diagnostic `status_without_overlap` records padding candidates that require a verified length edit. With
+`--skip_untranslated`, an untranslated string may still appear as a participant in an intersection that blocks a
+translated string. These classifications apply to the analysis report.
 
 `patchable_with_padding` identifies a string that can grow into padding at a recognized length-setting site. The analyzer checks references, the affected instruction range and the code that consumes the length. The patch summary counts these replacements under `using padding`.
 

@@ -20,7 +20,6 @@ const Status = enum {
     too_long,
     length_analysis_required,
     immediate_patch_not_supported,
-    shared_code,
     pointer_table,
     protected_interior,
     relocated,
@@ -77,6 +76,8 @@ const LiteralContext = struct {
 };
 const Totals = struct {
     statuses: std.EnumArray(Status, usize) = .initFill(0),
+    shared_literals: usize = 0,
+    padding_candidates: usize = 0,
     blocked_padding: usize = 0,
     interior_strings: usize = 0,
     shorter_c_strings: usize = 0,
@@ -108,9 +109,16 @@ pub fn analyzeExecutable(
     var trace_index: intersections.Index = .{};
     defer trace_index.deinit(allocator);
 
-    var entries = planning.Entries.init(allocator);
-    defer entries.deinit();
-    try planning.findLiterals(data, section.literal_alignment, &dictionary, &entries);
+    var prepared = try planning.PreparedPlan.init(
+        allocator,
+        executable,
+        section,
+        &dictionary,
+        true,
+        null,
+        null,
+    );
+    defer prepared.deinit();
     const input: Input = .{
         .executable = executable,
         .section = section,
@@ -119,14 +127,6 @@ pub fn analyzeExecutable(
         .is_elf = is_elf,
     };
     try collectTraces(allocator, input, immediate_matches, &trace_index);
-
-    if (needsRelocationPreview(input, &entries)) try planning.previewElfRelocations(
-        allocator,
-        executable,
-        section,
-        &dictionary,
-        &entries,
-    );
 
     try emit(writer, .{
         .kind = "header",
@@ -156,7 +156,7 @@ pub fn analyzeExecutable(
         input,
         .{
             .dictionary = &dictionary,
-            .entries = &entries,
+            .entries = &prepared.entries,
             .shared = &shared,
             .trace_index = &trace_index,
             .c_string_imports = try patch.findCStringImports(executable),
@@ -185,20 +185,13 @@ pub fn analyzeExecutable(
         &totals,
     );
     const missing_count = try reportMissingEntries(writer, &dictionary, &seen);
-    try reportSummary(writer, totals, missing_count, overlap_count);
-}
-
-/// Selects ELF reports with a longer translation and a reference into the original literal.
-fn needsRelocationPreview(input: Input, entries: *const planning.Entries) bool {
-    if (!input.is_elf) return false;
-    var iterator = entries.iterator();
-    while (iterator.next()) |item| {
-        const entry = item.value_ptr;
-        const length = item.key_ptr.len;
-        if (entry.ambiguous or entry.translation.len <= length) continue;
-        if (padding_patch.hasInteriorReference(input.refs, input.section.address + entry.offset, length)) return true;
-    }
-    return false;
+    try reportSummary(
+        writer,
+        totals,
+        missing_count,
+        overlap_count,
+        prepared.stats(),
+    );
 }
 
 /// Collects instruction ranges before reporting.
@@ -413,25 +406,27 @@ fn reportLiteral(
     if (translation != null) try seen.put(text, {});
     const tail = input.data[offset + text.len + 1 ..];
     const padding = std.mem.indexOfNone(u8, tail, &.{0}) orelse tail.len;
-    const original_status: Status = if (translation == null)
-        .no_translation
-    else if (offset % input.section.literal_alignment != 0)
-        .unaligned
-    else if (context.entries.get(text).?.ambiguous)
-        .ambiguous
-    else if (input.is_elf and padding_patch.hasInteriorReference(literal.references, address, text.len))
-        if (context.entries.get(text).?.relocated) .relocated else .protected_interior
-    else if (translation.?.len <= text.len)
-        .patchable
-    else if (translation.?.len - text.len <= padding)
-        .length_analysis_required
+    const entry = if (offset % input.section.literal_alignment == 0) context.entries.get(text) else null;
+    const status: Status = if (translation == null) .no_translation else if (entry) |planned|
+        switch (planned.decision(text.len)) {
+            .in_place => .patchable,
+            .resized => if (planned.translation.len > text.len) .patchable_with_padding else .patchable,
+            .relocated => .relocated,
+            .ambiguous => .ambiguous,
+            .too_long => .too_long,
+            .pointer_table => .pointer_table,
+            .protected_interior => .protected_interior,
+        }
     else
-        .too_long;
-    const has_shared_code = context.shared.contains(address);
-    const blocked_by_table = original_status != .no_translation and original_status != .unaligned and
-        original_status != .ambiguous and padding_patch.hasPointerTableReference(literal.references);
-    const shorter_c_string = !blocked_by_table and original_status == .patchable and
-        translation.?.len < text.len and try patch.canShortenCString(
+        .unaligned;
+    const shared_code = context.shared.contains(address) or if (entry) |e| e.padding_operand_shared else false;
+    const padding_candidate = translation != null and translation.?.len > text.len and
+        translation.?.len - text.len <= padding;
+    const needs_length_analysis = padding_candidate and (status == .too_long or status == .patchable_with_padding);
+    if (needs_length_analysis) totals.padding_candidates += 1;
+    if (shared_code) totals.shared_literals += 1;
+    if (shared_code and padding_candidate and status == .too_long) totals.blocked_padding += 1;
+    const shorter_c_string = status == .patchable and translation.?.len < text.len and try patch.canShortenCString(
         input.executable,
         input.refs,
         address,
@@ -439,34 +434,6 @@ fn reportLiteral(
         context.c_string_imports,
     );
     if (shorter_c_string) totals.shorter_c_strings += 1;
-    if (has_shared_code and original_status == .length_analysis_required) totals.blocked_padding += 1;
-    const proposed_edit = if (!blocked_by_table and !has_shared_code and original_status == .length_analysis_required)
-        try padding_patch.lengthOperand(
-            input.executable,
-            input.is_elf,
-            input.section,
-            input.refs,
-            offset,
-            text.len,
-            translation.?.len,
-        )
-    else
-        null;
-    const edit_blocked = if (proposed_edit) |edit| context.trace_index.touchesOtherOwner(
-        edit.address,
-        4,
-        address,
-    ) else false;
-    if (edit_blocked) totals.blocked_padding += 1;
-    const status: Status = if (blocked_by_table)
-        .pointer_table
-    else if (edit_blocked or has_shared_code and (original_status == .patchable or
-        original_status == .length_analysis_required))
-        .shared_code
-    else if (proposed_edit != null)
-        .patchable_with_padding
-    else
-        original_status;
     totals.statuses.getPtr(status).* += 1;
     try emit(writer, .{
         .kind = "literal",
@@ -479,12 +446,12 @@ fn reportLiteral(
         .zero_padding_bytes = padding,
         .shorter_c_string = shorter_c_string,
         .reference_count = literal.references.len,
-        .shared_code = has_shared_code or edit_blocked,
-        .length_operand_file_offset = if (!edit_blocked) (if (proposed_edit) |edit|
-            edit.file_offset
+        .shared_code = shared_code,
+        .length_operand_file_offset = if (entry) |e| e.length_operand else null,
+        .status_without_overlap = if (needs_length_analysis)
+            Status.length_analysis_required
         else
-            null) else null,
-        .status_without_overlap = original_status,
+            status,
     });
 }
 
@@ -574,21 +541,28 @@ fn reportMissingEntries(
 }
 
 /// Emits report totals after all detail records.
-fn reportSummary(writer: *std.Io.Writer, totals: Totals, missing: usize, overlap_count: usize) !void {
+fn reportSummary(
+    writer: *std.Io.Writer,
+    totals: Totals,
+    missing: usize,
+    overlap_count: usize,
+    patch_stats: planning.Stats,
+) !void {
     try emit(writer, .{
         .kind = "summary",
+        .patch_stats = patch_stats,
         .patchable = totals.statuses.get(.patchable),
         .patchable_with_padding = totals.statuses.get(.patchable_with_padding),
         .no_translation = totals.statuses.get(.no_translation),
         .unaligned = totals.statuses.get(.unaligned),
         .ambiguous = totals.statuses.get(.ambiguous),
         .too_long = totals.statuses.get(.too_long),
-        .length_analysis_required = totals.statuses.get(.length_analysis_required),
+        .length_analysis_required = totals.padding_candidates,
         .immediate_patch_not_supported = totals.statuses.get(.immediate_patch_not_supported),
         .dictionary_entries_not_found = missing,
         .assembled_string_candidates = totals.assembled_string_candidates,
         .dictionary_entries_found_by_assembly = totals.dictionary_entries_found_by_assembly,
-        .shared_code = totals.statuses.get(.shared_code),
+        .shared_code = totals.shared_literals,
         .pointer_table = totals.statuses.get(.pointer_table),
         .relocated = totals.statuses.get(.relocated),
         .protected_interior = totals.statuses.get(.protected_interior),
@@ -743,5 +717,50 @@ test "analyze_executable: ELF interior references protect equal-length replaceme
         try std.testing.expect(std.mem.indexOf(u8, output.written(), status) != null);
         try std.testing.expectEqual(@intFromBool(interior), stats.protected_interior);
         try std.testing.expectEqual(@intFromBool(!interior), stats.patched);
+    }
+}
+
+test "analyze_executable: PE report filters preserve full patch statistics" {
+    const fixture = @import("executable/pe/pe_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [768]u8 = undefined;
+    try fixture.buildPointerTable(&bytes);
+    const original = bytes;
+    const csv = "One,Uno\nTwo,Dos\nThree,Third\nFour,Cinq";
+    const result = try patch.patchWithRelocation(allocator, &bytes, csv);
+    defer if (result.expanded_image) |image| allocator.free(image);
+    for ([_]bool{ false, true }) |filtered| {
+        var output: std.Io.Writer.Allocating = .init(allocator);
+        defer output.deinit();
+        try analyzeExecutable(
+            allocator,
+            &original,
+            csv,
+            filtered,
+            &output.writer,
+        );
+        var lines = std.mem.tokenizeScalar(u8, output.written(), '\n');
+        var table_count: usize = 0;
+        var patchable_count: usize = 0;
+        var summary_count: usize = 0;
+        while (lines.next()) |line| {
+            const record = try std.json.parseFromSlice(struct {
+                kind: []const u8,
+                status: ?[]const u8 = null,
+                patch_stats: ?planning.Stats = null,
+            }, allocator, line, .{ .ignore_unknown_fields = true });
+            defer record.deinit();
+            if (std.mem.eql(u8, record.value.kind, "summary")) {
+                try std.testing.expectEqualDeep(result.stats, record.value.patch_stats.?);
+                summary_count += 1;
+            } else if (std.mem.eql(u8, record.value.kind, "literal")) {
+                const status = record.value.status.?;
+                if (std.mem.eql(u8, status, "pointer_table")) table_count += 1;
+                if (std.mem.eql(u8, status, "patchable")) patchable_count += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), summary_count);
+        try std.testing.expectEqual(result.stats.pointer_table, table_count);
+        try std.testing.expectEqual(result.stats.patched, patchable_count);
     }
 }
