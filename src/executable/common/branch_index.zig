@@ -96,6 +96,23 @@ pub const BranchIndex = struct {
         }
     }
 
+    /// Checks for a direct entry from outside a bounded code region.
+    pub fn hasOutsideEntry(
+        self: *BranchIndex,
+        allocator: std.mem.Allocator,
+        bytes: []const u8,
+        start: u64,
+        end: u64,
+    ) !bool {
+        const branches = try self.get(allocator, bytes);
+        const first = std.sort.upperBound(DirectBranch, branches, start, DirectBranch.targetOrder);
+        for (branches[first..]) |branch| {
+            if (branch.target >= end) break;
+            if (branch.source < start or branch.source >= end) return true;
+        }
+        return false;
+    }
+
     /// Checks whether a branch enters a traced region from outside or lands mid-instruction.
     pub fn hasExternalBranchEntry(
         self: *BranchIndex,

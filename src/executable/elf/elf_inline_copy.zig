@@ -24,6 +24,9 @@ const DRAW_ARGUMENTS =
 const WINDOW = 64;
 const FAMILY_RADIUS = 1024;
 const ORIGIN_LOOKBACK = 2048;
+const BUFFER_ORIGIN_SIZE = x86.MOV_RAX_RBP_DISP32_PREFIX.len + @sizeOf(i32) +
+    BUFFER_ADD_PREFIX.len + @sizeOf(i32) + x86.MOV_RBP_DISP32_RAX_PREFIX.len + @sizeOf(i32);
+const BUFFER_CHECK_WINDOW = ORIGIN_LOOKBACK + FAMILY_RADIUS + BUFFER_LOAD_SIZE;
 const MAX_TEXT = 32;
 
 const Op = enum {
@@ -214,21 +217,60 @@ fn parseCandidate(
 }
 
 /// Matches a saved buffer pointer derived from a frame object plus a displacement.
-fn hasBufferOrigin(code: []const u8, slot: i32) bool {
+fn bufferOrigin(code: []const u8, slot: i32) ?usize {
     const load = x86.MOV_RAX_RBP_DISP32_PREFIX;
     const store = x86.MOV_RBP_DISP32_RAX_PREFIX;
     const add_offset = load.len + @sizeOf(i32);
     const store_offset = add_offset + BUFFER_ADD_PREFIX.len + @sizeOf(i32);
     const end = store_offset + store.len + @sizeOf(i32);
+    var origin: ?usize = null;
     var cursor: usize = 0;
     while (std.mem.indexOfPos(u8, code, cursor, load)) |offset| {
         cursor = offset + load.len;
         const body = code[offset..];
         if (body.len >= end and std.mem.startsWith(u8, body[add_offset..], BUFFER_ADD_PREFIX) and
             std.mem.startsWith(u8, body[store_offset..], store) and
-            std.mem.readInt(i32, body[store_offset + store.len ..][0..4], .little) == slot) return true;
+            std.mem.readInt(i32, body[store_offset + store.len ..][0..4], .little) == slot) origin = offset;
     }
-    return false;
+    return origin;
+}
+
+/// Proves that neither load can be preceded by another write to the saved buffer slot.
+fn stableBufferSlot(
+    code: []const u8,
+    base: u64,
+    first: usize,
+    second: usize,
+    slot: i32,
+) bool {
+    if (BUFFER_ORIGIN_SIZE > first or first > second or second >= code.len or second >= BUFFER_CHECK_WINDOW)
+        return false;
+    var offset = BUFFER_ORIGIN_SIZE;
+    var boundaries: std.StaticBitSet(BUFFER_CHECK_WINDOW) = .empty;
+    var targets: std.StaticBitSet(BUFFER_CHECK_WINDOW) = .empty;
+    while (offset < second) {
+        boundaries.set(offset);
+        const step = decoder.decode(code[offset..], base + offset) catch return false;
+        if (step.flow == .call or (step.flow == .jump and step.branch_target == null) or
+            step.effects.registers_written & Gpr.rbp.mask() != 0) return false;
+        if (step.branch_target) |target| {
+            if (target >= base and target - base <= second) {
+                const destination: usize = @intCast(target - base);
+                if (destination < BUFFER_ORIGIN_SIZE) return false;
+                targets.set(destination);
+            }
+        }
+        if (step.effects.writes_memory) {
+            const location = step.effects.displacement;
+            if (step.effects.memory_base == 0 or
+                (step.effects.memory_base == Gpr.rbp.slot() and
+                    location < @as(i64, slot) + @sizeOf(u64) and
+                    location + step.effects.memory_width > slot)) return false;
+        }
+        offset += step.length;
+    }
+    boundaries.set(second);
+    return offset == second and boundaries.isSet(first) and targets.subsetOf(boundaries);
 }
 
 /// Finds menu labels sharing the verified buffer and blocks direct entries into the edits.
@@ -275,8 +317,21 @@ pub fn find(
             const left: usize = @intCast(candidate.block - text.address);
             const right: usize = @intCast(anchor.block - text.address);
             const slot = std.mem.readInt(i32, code[left + BUFFER_LOAD_PREFIX.len ..][0..4], .little);
-            if (std.mem.readInt(i32, code[right + BUFFER_LOAD_PREFIX.len ..][0..4], .little) != slot or
-                !hasBufferOrigin(code[start -| ORIGIN_LOOKBACK..start], slot)) continue;
+            if (std.mem.readInt(i32, code[right + BUFFER_LOAD_PREFIX.len ..][0..4], .little) != slot) continue;
+            const end = @max(left, right);
+            const search_start = start -| ORIGIN_LOOKBACK;
+            const origin = search_start + (bufferOrigin(code[search_start..start], slot) orelse continue);
+            const base = text.address + origin;
+            if (!stableBufferSlot(
+                code[origin..],
+                base,
+                start - origin,
+                end - origin,
+                slot,
+            ) or
+                try branches.hasOutsideEntry(allocator, executable, base, base + BUFFER_ORIGIN_SIZE) or
+                try branches.hasOutsideEntry(allocator, executable, base, text.address + end + BUFFER_LOAD_SIZE))
+                continue;
             try verified.append(allocator, candidate);
             break;
         }
@@ -452,6 +507,23 @@ test "elf_inline_copy: matches a relocated saved buffer slot" {
         x86.MOV_RAX_RBP_DISP32_PREFIX ++ "\xc0\xfd\xff\xff" ++ // mov rax, [rbp-0x240]
         BUFFER_ADD_PREFIX ++ "\x50\x01\x00\x00" ++ // add rax, 0x150
         x86.MOV_RBP_DISP32_RAX_PREFIX ++ "\xe0\xfd\xff\xff"; // mov [rbp-0x220], rax
-    try std.testing.expect(hasBufferOrigin(code, -0x220));
-    try std.testing.expect(!hasBufferOrigin(code, -0x318));
+    try std.testing.expectEqual(@as(?usize, 0), bufferOrigin(code, -0x220));
+    try std.testing.expect(bufferOrigin(code, -0x318) == null);
+    const load = BUFFER_LOAD_PREFIX ++ "\xe0\xfd\xff\xff"; // mov rsi, [rbp-0x220]
+    const redirect = x86.MOV_RBP_DISP32_RAX_PREFIX ++ "\xe0\xfd\xff\xff"; // mov [rbp-0x220], rax
+    try std.testing.expect(stableBufferSlot(
+        code ++ load ++ load,
+        0,
+        code.len,
+        code.len + load.len,
+        -0x220,
+    ));
+    const overwritten = code ++ load ++ redirect ++ load;
+    try std.testing.expect(!stableBufferSlot(
+        overwritten,
+        0,
+        code.len,
+        overwritten.len - load.len,
+        -0x220,
+    ));
 }
