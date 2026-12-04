@@ -1336,7 +1336,7 @@ pub fn find(
     strings: executable_layout.Section,
     dictionary: *const Dictionary,
 ) ![]Candidate {
-    const new_slot = (try elf.findImportSlot(executable, "_Znwm")) orelse return allocator.alloc(Candidate, 0);
+    const new_slot = try elf.findImportSlot(executable, "_Znwm");
     const delete_import = try elf.findImportSlot(executable, "_ZdlPvm");
     const code_section = (try elf.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
     var slots: [consumers.len]?u64 = undefined;
@@ -1350,7 +1350,8 @@ pub fn find(
     defer recovered.deinit(allocator);
 
     var cursor: usize = 0;
-    while (std.mem.indexOfScalarPos(u8, code, cursor, x86.MOV_EDI_IMM32_OPCODE)) |start| {
+    while (new_slot != null) {
+        const start = std.mem.indexOfScalarPos(u8, code, cursor, x86.MOV_EDI_IMM32_OPCODE) orelse break;
         cursor = start + 1;
         const available = code[start..];
         const address = code_section.address + start;
@@ -1374,7 +1375,7 @@ pub fn find(
         const original_length = capacity - 1;
         const allocation = decoder.decode(body[call_offset..], address + call_offset) catch continue;
         const allocation_target = allocation.branch_target orelse continue;
-        if (!try elf.isImportThunk(executable, allocation_target, new_slot)) continue;
+        if (!try elf.isImportThunk(executable, allocation_target, new_slot.?)) continue;
         if (deferred) |*site| site.target = allocation_target;
 
         const rep_candidate = if (!legacy) null else matchRepCopy(
@@ -1465,7 +1466,7 @@ pub fn find(
 
     if (slots[0]) |paragraph_slot| {
         if (delete_import) |delete_slot| {
-            if (try findAllocationThunk(executable, new_slot)) |allocator_thunk| {
+            if (new_slot) |slot| if (try findAllocationThunk(executable, slot)) |allocator_thunk| {
                 cursor = 0;
                 while (std.mem.indexOfPos(u8, code, cursor, SSO_COPY_COUNT)) |start| {
                     cursor = start + SSO_COPY_COUNT.len;
@@ -1484,18 +1485,18 @@ pub fn find(
                         candidate,
                     );
                 }
-            }
+            };
         }
     }
 
-    if (slots[1]) |render_slot|
+    if (new_slot) |slot| if (slots[1]) |render_slot|
         try collectMenuLabels(
             allocator,
             executable,
             code_section,
             strings,
             dictionary,
-            new_slot,
+            slot,
             render_slot,
             &candidates,
         );
@@ -1532,11 +1533,11 @@ pub fn find(
         allocator,
     );
 
-    if (delete_import) |delete_slot| try collectDialogueHeap(
+    if (new_slot) |allocate_slot| if (delete_import) |delete_slot| try collectDialogueHeap(
         executable,
         code_section,
         dictionary,
-        .{ .allocate = new_slot, .delete = delete_slot, .strings = strings },
+        .{ .allocate = allocate_slot, .delete = delete_slot, .strings = strings },
         &recovered,
         &candidates,
         allocator,
