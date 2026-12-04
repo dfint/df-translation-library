@@ -153,7 +153,13 @@ fn processFile(
     operation: Operation,
 ) !void {
     switch (operation) {
-        .restore => try entry.dir.copyFile(entry.basename, entry.dir, target, io, .{ .replace = true }),
+        .restore => {
+            var backup = try BackupManager.initKeepingExtension(io, allocator, entry.dir, target);
+            defer backup.deinit();
+            const lock = try backup.lock();
+            defer lock.close(io);
+            try backup.restoreReplacing();
+        },
         .translate => |translation| {
             const file_type = try translateFile(io, allocator, entry, translation.dictionaries) orelse return;
             if (translation.stats) |counts| {
@@ -182,11 +188,10 @@ fn translateFile(
     entry: std.Io.Dir.Walker.Entry,
     dictionaries: Dictionaries,
 ) !?FileType {
-    const current = try entry.dir.readFileAlloc(io, entry.basename, allocator, .unlimited);
-    defer allocator.free(current);
-
     var backup = try BackupManager.initKeepingExtension(io, allocator, entry.dir, entry.basename);
     defer backup.deinit();
+    const lock = try backup.lock();
+    defer lock.close(io);
     const existing_original: ?[]u8 = backup.readBackup() catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
@@ -194,29 +199,32 @@ fn translateFile(
 
     const is_lua = std.ascii.eqlIgnoreCase(std.fs.path.extension(entry.basename), ".lua");
     const original = existing_original orelse first_run: {
-        if (!is_lua and classifyObject(current) == null) return null;
+        if (!is_lua) {
+            const current = try entry.dir.readFileAlloc(io, entry.basename, allocator, .unlimited);
+            defer allocator.free(current);
+            if (classifyObject(current) == null) return null;
+        }
         try backup.backup();
         break :first_run try backup.readBackup();
     };
     defer allocator.free(original);
     const file_type: FileType = if (is_lua) .lua else classifyObject(original) orelse return null;
 
+    const identity = try backup.identify(original);
     const translated = switch (file_type) {
         .lua => try translate_lua.translateLuaFile(allocator, original, dictionaries.lua),
         .text_set => try translate_text_set.translateTextSet(allocator, original, dictionaries.text_set),
         .raw => try translate_raw.translateRawFile(allocator, original, dictionaries.raw),
     };
     defer allocator.free(translated);
-    if (std.mem.eql(u8, current, translated)) return file_type;
 
     const stat = try entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false });
     var output = try entry.dir.createFileAtomic(io, entry.basename, .{
         .permissions = stat.permissions,
-        .replace = true,
     });
     defer output.deinit(io);
     try output.file.writeStreamingAll(io, translated);
-    try output.replace(io);
+    try backup.publish(identity, translated, &output);
     return file_type;
 }
 

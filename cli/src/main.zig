@@ -92,8 +92,6 @@ pub fn main(init: std.process.Init) !void {
             ),
             .restore_executable => |opts| {
                 const source = opts.source orelse return error.MissingExecutablePath;
-                const lock = try executable_patch.lockExecutable(io, init.gpa, .cwd(), source);
-                defer lock.close(io);
                 var backup = try library.BackupManager.initKeepingExtension(
                     io,
                     init.gpa,
@@ -101,6 +99,8 @@ pub fn main(init: std.process.Init) !void {
                     source,
                 );
                 defer backup.deinit();
+                const lock = try backup.lock();
+                defer lock.close(io);
                 try backup.restoreReplacing();
             },
             .restore_external_files => |opts| {

@@ -24,6 +24,9 @@ zig build run -- translate_external_files --game path/to/game \
   --lua_dictionary path/to/lua.csv
 ```
 
+The batch translator uses the same SHA-256 identity records and per-file locks as executable patching.
+It reports a conflict if the installed file has changed since translation and continues with the other files.
+
 ## restore_external_files
 
 Restore the original game files in place from the backups created by `translate_external_files`. The command atomically replaces existing files and recreates missing files. It keeps the backups and reports individual failures by path.
