@@ -58,7 +58,15 @@ pub const Candidate = struct {
     original_capacity: u32,
     original: []const u8,
     render_slot: ?i32 = null,
+    inline_render: ?InlineRender = null,
     blocked: bool = false,
+};
+
+const InlineRender = struct {
+    address: u64,
+    file_offset: usize,
+    span: usize,
+    can_grow: bool,
 };
 
 const Consumer = enum { append_string, render_packed, render_immediate };
@@ -70,6 +78,7 @@ const Object = struct {
     size_operand: usize,
     capacity_operand: usize,
     copy: usize,
+    fields: usize = 0,
     consumer: Consumer,
 };
 
@@ -118,9 +127,11 @@ fn readObject(
             .size_operand = 0,
             .capacity_operand = 0,
             .copy = cursor,
+            .fields = cursor,
             .consumer = consumer,
         },
     );
+    const fields = cursor;
     var length: u32 = 0;
     var size_operand: usize = 0;
     var capacity_operand: usize = 0;
@@ -150,6 +161,7 @@ fn readObject(
         .size_operand = size_operand,
         .capacity_operand = capacity_operand,
         .copy = cursor,
+        .fields = fields,
         .consumer = consumer,
     };
 }
@@ -275,6 +287,16 @@ fn match(
             !try reachesAppend(executable, code[cursor..], address + cursor, object.slot)) return null;
     }
     const entry = dictionary.entries.getEntry(.{ .original_string = text[0..count] }) orelse return null;
+    const inline_render: ?InlineRender = if (object.consumer != .append_string and
+        cursor - object.fields >= 2 * WRITE_LENGTH_SIZE + STUB_SIZE - JMP_REL32_SIZE)
+        .{
+            .address = address + object.fields,
+            .file_offset = file_offset + object.fields,
+            .span = cursor - object.fields,
+            .can_grow = try inline_copy.verifiesHeapCleanup(executable, code[cursor..], address + cursor, object.slot),
+        }
+    else
+        null;
     return .{
         .block = address,
         .address = address + object.copy,
@@ -289,6 +311,7 @@ fn match(
         else
             null,
         .original = entry.key_ptr.original_string,
+        .inline_render = inline_render,
     };
 }
 
@@ -329,6 +352,34 @@ pub fn stubSize(candidate: Candidate) usize {
     return STUB_SIZE + if (candidate.render_slot != null) WRITE_LENGTH_SIZE else @as(usize, 0);
 }
 
+/// Reports whether the replacement can reuse the original frame and cleanup.
+pub fn canWriteInline(candidate: Candidate, length: usize) bool {
+    const render = candidate.inline_render orelse return false;
+    return length <= candidate.original_capacity or (render.can_grow and length <= 4079);
+}
+
+/// Emits a bounded copy in the original render assembly, without detouring from its unwind frame.
+pub fn writeInline(bytes: []u8, candidate: Candidate, target: u64, length: u32) !void {
+    if (!canWriteInline(candidate, length)) return error.InvalidStringReference;
+    const render = candidate.inline_render.?;
+    const slot = candidate.render_slot.?;
+    const capacity = @max(length | 15, candidate.original_capacity);
+    const code = bytes[render.file_offset..][0..render.span];
+    @memset(code, x86.NOP_OPCODE);
+    writeRenderField(code, slot, length);
+    writeRenderField(code[WRITE_LENGTH_SIZE..], slot + 8, capacity);
+    _ = try writeCopy(code[2 * WRITE_LENGTH_SIZE ..], render.address + 2 * WRITE_LENGTH_SIZE, target, length);
+    std.mem.writeInt(u32, bytes[candidate.allocation..][0..4], capacity + 1, .little);
+}
+
+/// Writes one MSVC string field relative to the original frame pointer.
+fn writeRenderField(code: []u8, slot: i32, value: u32) void {
+    const field = code[0..WRITE_LENGTH_SIZE];
+    @memcpy(field[0..x86.MOV_QWORD_RBP_DISP32_IMM32_PREFIX.len], x86.MOV_QWORD_RBP_DISP32_IMM32_PREFIX);
+    std.mem.writeInt(i32, field[x86.MOV_QWORD_RBP_DISP32_IMM32_PREFIX.len..][0..4], slot, .little);
+    std.mem.writeInt(u32, field[WRITE_LENGTH_SIZE - 4 ..][0..4], value, .little);
+}
+
 /// Writes the resized heap fields and a bounded copy preserving Win64 nonvolatile registers.
 pub fn write(
     bytes: []u8,
@@ -340,23 +391,10 @@ pub fn write(
     if (candidate.render_slot != null and length > candidate.original_capacity) return error.InvalidStringReference;
     const capacity = @max(length | 15, candidate.original_capacity);
     const code = bytes[stub.offset..][0..stub.size];
-    const lea = code[0..encoding.RIP_LEA_SIZE];
-    @memcpy(lea[0..x86.LEA_R10_RIP_PREFIX.len], x86.LEA_R10_RIP_PREFIX);
-    const displacement = encoder.ripLeaDisplacement(stub.address, target) orelse
-        return error.InvalidStringReference;
-    std.mem.writeInt(i32, lea[x86.LEA_R10_RIP_PREFIX.len..][0..4], displacement, .little);
-    const count = lea.len;
-    @memcpy(code[count..][0..x86.MOV_ECX_IMM32_PREFIX.len], x86.MOV_ECX_IMM32_PREFIX);
-    std.mem.writeInt(u32, code[count + x86.MOV_ECX_IMM32_PREFIX.len ..][0..4], length + 1, .little);
-    const copy = count + x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32);
-    @memcpy(code[copy..][0..COPY_TAIL.len], COPY_TAIL);
-    var jump = copy + COPY_TAIL.len;
+    var jump = try writeCopy(code, stub.address, target, length);
     if (candidate.render_slot) |slot| {
-        const field = code[jump..][0..WRITE_LENGTH_SIZE];
-        @memcpy(field[0..x86.MOV_QWORD_RBP_DISP32_IMM32_PREFIX.len], x86.MOV_QWORD_RBP_DISP32_IMM32_PREFIX);
-        std.mem.writeInt(i32, field[x86.MOV_QWORD_RBP_DISP32_IMM32_PREFIX.len..][0..4], slot, .little);
-        std.mem.writeInt(u32, field[WRITE_LENGTH_SIZE - 4 ..][0..4], length, .little);
-        jump += field.len;
+        writeRenderField(code[jump..], slot, length);
+        jump += WRITE_LENGTH_SIZE;
     }
     try encoder.writeNearJump(code[jump..][0..JMP_REL32_SIZE], stub.address + jump, candidate.address + candidate.span);
 
@@ -368,6 +406,21 @@ pub fn write(
         std.mem.writeInt(u32, bytes[candidate.size..][0..4], length, .little);
         std.mem.writeInt(u32, bytes[candidate.capacity..][0..4], capacity, .little);
     }
+}
+
+/// Emits the same stack-neutral copy for in-place and out-of-line render patches.
+fn writeCopy(code: []u8, address: u64, target: u64, length: u32) !usize {
+    const lea = code[0..encoding.RIP_LEA_SIZE];
+    @memcpy(lea[0..x86.LEA_R10_RIP_PREFIX.len], x86.LEA_R10_RIP_PREFIX);
+    const displacement = encoder.ripLeaDisplacement(address, target) orelse
+        return error.InvalidStringReference;
+    std.mem.writeInt(i32, lea[x86.LEA_R10_RIP_PREFIX.len..][0..4], displacement, .little);
+    const count = lea.len;
+    @memcpy(code[count..][0..x86.MOV_ECX_IMM32_PREFIX.len], x86.MOV_ECX_IMM32_PREFIX);
+    std.mem.writeInt(u32, code[count + x86.MOV_ECX_IMM32_PREFIX.len ..][0..4], length + 1, .little);
+    const copy = count + x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32);
+    @memcpy(code[copy..][0..COPY_TAIL.len], COPY_TAIL);
+    return copy + COPY_TAIL.len;
 }
 
 test "pe_heap_copy: render copy changes only the length of the heap object" {
@@ -439,4 +492,35 @@ test "pe_heap_copy: resizes the allocation and copies the terminated translation
     try std.testing.expectEqual(@as(u32, 181), std.mem.readInt(u32, body[count_operand..][0..4], .little));
     const jump = try decoder.decode(body[body.len - JMP_REL32_SIZE ..], stub.address + body.len - JMP_REL32_SIZE);
     try std.testing.expectEqual(@as(?u64, candidate.address + candidate.span), jump.branch_target);
+}
+
+test "pe_heap_copy: inline rendering grows only with verified cleanup" {
+    var bytes: [128]u8 = @splat(x86.NOP_OPCODE);
+    var candidate: Candidate = .{
+        .block = 0x1000,
+        .address = 0x1030,
+        .span = 64,
+        .file_offset = 48,
+        .allocation = 1,
+        .size = 0,
+        .capacity = 0,
+        .original_capacity = 31,
+        .original = "Heap label",
+        .render_slot = -24,
+        .inline_render = .{ .address = 0x1020, .file_offset = 32, .span = 64, .can_grow = false },
+    };
+    const original = bytes;
+    try std.testing.expectError(error.InvalidStringReference, writeInline(&bytes, candidate, 0x2000, 45));
+    try std.testing.expectEqual(original, bytes);
+    candidate.inline_render.?.can_grow = true;
+    try writeInline(&bytes, candidate, 0x2000, 45);
+    try std.testing.expectEqual(@as(u32, 48), std.mem.readInt(u32, bytes[1..5], .little));
+    const size = try decoder.decode(bytes[32..], 0x1020);
+    try std.testing.expectEqual(@as(i64, -24), size.effects.displacement);
+    try std.testing.expectEqual(@as(u64, 45), size.immediates[0].?.value);
+    const capacity = try decoder.decode(bytes[32 + WRITE_LENGTH_SIZE ..], 0x1020 + WRITE_LENGTH_SIZE);
+    try std.testing.expectEqual(@as(i64, -16), capacity.effects.displacement);
+    try std.testing.expectEqual(@as(u64, 47), capacity.immediates[0].?.value);
+    const lea = try decoder.decode(bytes[32 + 2 * WRITE_LENGTH_SIZE ..], 0x1020 + 2 * WRITE_LENGTH_SIZE);
+    try std.testing.expectEqual(@as(?u64, 0x2000), lea.rip_relative_address);
 }

@@ -54,7 +54,7 @@ const PeHeapCopy = struct {
     candidate: pe_heap.Candidate,
     payload_offset: usize,
     length: u32,
-    stub_offset: usize,
+    stub_offset: ?usize,
 };
 
 const PeInlineCopy = struct {
@@ -719,24 +719,28 @@ pub const Plan = struct {
     /// Stages a complete heap-text copy and its code block.
     pub fn recordPeHeapCopy(self: *Plan, candidate: pe_heap.Candidate, translation: []const u8) !void {
         const layout = self.pe_layout orelse return;
-        if (!layout.has_code_header or candidate.blocked or translation.len == 0 or translation.len >= 4096 or
-            !try self.canRecordPeStub(candidate.address, null) or
-            (candidate.render_slot != null and translation.len > candidate.original_capacity) or
+        if (candidate.blocked or translation.len == 0 or translation.len >= 4096 or
             std.mem.indexOfScalar(u8, translation, 0) != null) return;
+        const in_place = pe_heap.canWriteInline(candidate, translation.len);
+        if (!in_place and (!layout.has_code_header or !try self.canRecordPeStub(candidate.address, null) or
+            (candidate.render_slot != null and translation.len > candidate.original_capacity))) return;
 
         const offset = self.payload.items.len;
-        const code_size = try std.math.add(usize, self.inline_code_size, pe_heap.stubSize(candidate));
+        const code_size = if (in_place)
+            self.inline_code_size
+        else
+            try std.math.add(usize, self.inline_code_size, pe_heap.stubSize(candidate));
         try self.payload.ensureUnusedCapacity(self.allocator, translation.len + 1);
         try self.pe_heap_copies.append(self.allocator, .{
             .candidate = candidate,
             .payload_offset = offset,
             .length = @intCast(translation.len),
-            .stub_offset = self.inline_code_size,
+            .stub_offset = if (in_place) null else self.inline_code_size,
         });
         self.payload.appendSliceAssumeCapacity(translation);
         self.payload.appendAssumeCapacity(0);
         self.inline_code_size = code_size;
-        self.stub_count += 1;
+        self.stub_count += @intFromBool(!in_place);
         try self.recordKey(candidate.original);
     }
 
@@ -796,9 +800,9 @@ pub const Plan = struct {
     fn peStubRanges(self: Plan) ![]pe.StubRange {
         var stubs: std.ArrayList(pe.StubRange) = .empty;
         defer stubs.deinit(self.allocator);
-        for (self.pe_heap_copies.items) |copy| try stubs.append(self.allocator, .{
+        for (self.pe_heap_copies.items) |copy| if (copy.stub_offset) |offset| try stubs.append(self.allocator, .{
             .origin = copy.candidate.address,
-            .offset = copy.stub_offset,
+            .offset = offset,
             .size = pe_heap.stubSize(copy.candidate),
         });
         for (self.pe_append_stubs.items) |stub| try stubs.append(self.allocator, .{
@@ -895,18 +899,21 @@ pub const Plan = struct {
             }
         }
         for (self.pe_heap_copies.items) |copy| {
-            const code = image.code.?;
-            try pe_heap.write(
-                image.bytes,
-                copy.candidate,
-                image.address + copy.payload_offset,
-                copy.length,
-                .{
-                    .address = code.address + copy.stub_offset,
-                    .offset = code.offset + copy.stub_offset,
-                    .size = pe_heap.stubSize(copy.candidate),
-                },
-            );
+            const address = image.address + copy.payload_offset;
+            if (copy.stub_offset) |offset| {
+                const code = image.code.?;
+                try pe_heap.write(
+                    image.bytes,
+                    copy.candidate,
+                    address,
+                    copy.length,
+                    .{
+                        .address = code.address + offset,
+                        .offset = code.offset + offset,
+                        .size = pe_heap.stubSize(copy.candidate),
+                    },
+                );
+            } else try pe_heap.writeInline(image.bytes, copy.candidate, address, copy.length);
         }
         for (self.pe_inline_copies.items) |copy| {
             const address = try std.math.add(u64, image.address, copy.payload_offset);

@@ -135,6 +135,37 @@ pub fn verifyConsumer(executable: []const u8, tail: []const u8, address: u64, sl
     return isTextConsumer(code);
 }
 
+const STRING_DESTRUCTOR_PREFIX =
+    "\x40\x53" ++ // rex push rbx
+    "\x48\x83\xec\x20" ++ // sub rsp, 0x20
+    "\x48\x8b\x51\x18" ++ // mov rdx, [rcx+0x18]
+    "\x48\x8b\xd9" ++ // mov rbx, rcx
+    "\x48\x83\xfa\x0f" ++ // cmp rdx, 15
+    "\x76\x2c" ++ // jbe inline_cleanup
+    "\x48\x8b\x09" ++ // mov rcx, [rcx]
+    "\x48\xff\xc2" ++ // inc rdx
+    "\x48\x81\xfa\x00\x10\x00\x00" ++ // cmp rdx, 0x1000
+    "\x72\x18"; // jb ordinary_delete
+const RENDER_CALL_SETUP_SIZE = 3;
+const DESTRUCTOR_CALL_OFFSET = STRING_DESTRUCTOR_PREFIX.len + 24;
+
+/// Checks the immediate renderer cleanup against the object's capacity-based destructor.
+pub fn verifiesHeapCleanup(executable: []const u8, code: []const u8, address: u64, slot: i64) !bool {
+    if (code.len < RENDER_CALL_SETUP_SIZE) return false;
+    const argument = memory(code[RENDER_CALL_SETUP_SIZE..], x86_constants.LEA_QWORD_PREFIX, 2) orelse return false;
+    const call_end = RENDER_CALL_SETUP_SIZE + argument.end + 7 + 5;
+    if (code.len <= call_end) return false;
+    const cleanup = call_end + @as(usize, @intFromBool(code[call_end] == x86_constants.NOP_OPCODE));
+    const object = memory(code[cleanup..], x86_constants.LEA_QWORD_PREFIX, 1) orelse return false;
+    if (object.displacement != slot) return false;
+    const call = decoder.decode(code[cleanup + object.end ..], address + cleanup + object.end) catch return false;
+    if (call.flow != .call) return false;
+    const destructor = (try pe.codeAt(executable, call.branch_target orelse return false)) orelse return false;
+    return destructor.len > DESTRUCTOR_CALL_OFFSET and
+        std.mem.startsWith(u8, destructor, STRING_DESTRUCTOR_PREFIX) and
+        destructor[DESTRUCTOR_CALL_OFFSET] == x86_constants.CALL_REL32_OPCODE;
+}
+
 /// Recognizes the shared Win64 text rendering consumer.
 pub fn isTextConsumer(code: []const u8) bool {
     const check_offset = CONSUMER_PROLOGUE.len + @sizeOf(i32);
