@@ -4,6 +4,7 @@ const x86 = @import("../x86/x86_constants.zig");
 const std = @import("std");
 const elf = @import("elf.zig");
 const decoder = @import("../x86/x86_decoder.zig");
+const tracer = @import("../x86/x86_trace.zig");
 const registers = @import("../x86/x86_registers.zig");
 const encoding = @import("../x86/x86_encoding_common.zig");
 const encoder = @import("../x86/x86_encoder.zig");
@@ -275,7 +276,15 @@ pub fn find(
                 index.touchesOtherOwner(slow, @intCast(exit_offset + exit.length), ref.target)) continue;
             const fast = window[position + candidate.copy_offset .. ENCODING_WINDOW];
             const assembly = window[position + candidate.assembly_offset .. ENCODING_WINDOW];
-            if (!validFastInstructions(fast, guard + candidate.copy_offset, original.len)) continue;
+            if (!validFastInstructions(fast, guard + candidate.copy_offset, original.len) or
+                !try fastCopyWritesAreDead(
+                    allocator,
+                    executable,
+                    fast,
+                    rejoin,
+                    ref,
+                    false,
+                )) continue;
             var matches: std.ArrayList(assembled.Match) = .empty;
             defer matches.deinit(allocator);
             try assembled.scanCode(
@@ -389,7 +398,15 @@ fn findFrameMutation(
         if (!std.mem.startsWith(u8, guard[after_branch..], x86.ADD_RDX_RBX)) continue;
         const fast = after_branch + x86.ADD_RDX_RBX.len;
         const copy = guard[fast..];
-        if (copy.len < JUMP_SIZE or !validFastCopy(copy, address + fast, original.len, .rdx)) continue;
+        if (copy.len < JUMP_SIZE or !validFastCopy(copy, address + fast, original.len, .rdx) or
+            !try fastCopyWritesAreDead(
+                allocator,
+                executable,
+                copy,
+                rejoin,
+                ref,
+                true,
+            )) continue;
         if (index.touchesOtherOwner(address, @intCast(fast), ref.target) or
             index.touchesOtherOwner(slow, @intCast(exit_offset + exit.length), ref.target)) continue;
 
@@ -552,6 +569,64 @@ fn validFastCopy(code: []const u8, address: u64, length: usize, base_register: G
     return true;
 }
 
+/// Requires every continuation to discard the registers changed by the original copy or its replacement.
+fn fastCopyWritesAreDead(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    fast: []const u8,
+    rejoin: u64,
+    ref: padding.Reference,
+    frame: bool,
+) !bool {
+    // The copy stub uses RCX for small payloads or XMM0 for larger ones.
+    var general = Gpr.rcx.mask();
+    var vector = registers.Xmm.xmm0.mask();
+    if (frame) general |= Gpr.rax.mask();
+    var offset: usize = 0;
+    while (offset < fast.len) {
+        const step = decoder.decode(fast[offset..], rejoin - fast.len + offset) catch return false;
+        general |= step.effects.registers_written;
+        vector |= step.vector.written;
+        offset += step.length;
+    }
+
+    const section = (try elf.codeSectionAt(executable, rejoin)) orelse return false;
+    // Check the literal and continuation in the same executable section.
+    if (ref.source < section.address or ref.source - section.address >= section.size) return false;
+    const code = executable[section.offset..][0..section.size];
+    const trace = tracer.trace(
+        allocator,
+        code,
+        section.address,
+        rejoin,
+        .{ .max_paths = 8, .max_instructions_per_path = 64 },
+    ) catch |err| switch (err) {
+        error.PathLimitExceeded => return false,
+        else => return err,
+    };
+    defer trace.deinit(allocator);
+    for (trace.paths) |path| {
+        if (!discardsCopyWrites(path, general, vector)) return false;
+    }
+    return true;
+}
+
+/// Rejects a continuation that reads a changed register before fully overwriting it.
+fn discardsCopyWrites(path: tracer.Path, general: u16, vector: u32) bool {
+    var pending = general;
+    var pending_vector = vector;
+    for (path.steps) |step| {
+        if (pending == 0 and pending_vector == 0) return true;
+        const instruction = step.instruction;
+        if (instruction.effects.registers_read & pending != 0 or
+            instruction.vector.read & pending_vector != 0) return false;
+        pending &= ~instruction.effects.registers_fully_written;
+        if (instruction.vector.load_register != 0 and instruction.vector.width == 16)
+            pending_vector &= ~instruction.vector.written;
+    }
+    return pending == 0 and pending_vector == 0;
+}
+
 /// Updates both paths and installs a bounded copy at the fast-path entry.
 pub fn write(
     executable: []u8,
@@ -661,4 +736,17 @@ test "elf_branch_mutation: frame guard checks the size and all object offsets" {
     wrong_capacity[FRAME_CAPACITY_OFFSET + x86.CMOVNE_RAX_RBP_DISP8_PREFIX.len] ^= 1;
     try std.testing.expect(!frameGuard(&wrong_capacity, 0x80, 23));
     try std.testing.expect(!validFastCopy("\x31\xd2", 0, 23, .rdx));
+}
+
+test "elf_branch_mutation: rejects a continuation that observes a discarded register write" {
+    const reads_r10 = try decoder.decode("\x4c\x89\xd0", 0); // mov rax, r10
+    const overwrites_r10 = try decoder.decode("\x41\xba\x01\x00\x00\x00", 0); // mov r10d, 1
+    const live = [_]tracer.Step{.{ .address = 0, .instruction = reads_r10 }};
+    const dead = [_]tracer.Step{
+        .{ .address = 0, .instruction = overwrites_r10 },
+        .{ .address = overwrites_r10.length, .instruction = reads_r10 },
+    };
+    try std.testing.expect(!discardsCopyWrites(.{ .steps = &live, .end = .ret, .end_address = 3 }, Gpr.r10.mask(), 0));
+    const path: tracer.Path = .{ .steps = &dead, .end = .ret, .end_address = 9 };
+    try std.testing.expect(discardsCopyWrites(path, Gpr.r10.mask(), 0));
 }

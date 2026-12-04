@@ -45,6 +45,7 @@ pub const Instruction = struct {
 };
 
 pub const VectorEffects = struct {
+    read: u32 = 0,
     written: u32 = 0,
     accessed: u32 = 0,
     load_register: u8 = 0,
@@ -59,6 +60,7 @@ fn decodeVectorEffects(decoded: *const c.DfDecodedInstruction) VectorEffects {
         if (operand.vector_slot == 0) continue;
         const bit = @as(u32, 1) << @intCast(operand.vector_slot - 1);
         result.accessed |= bit;
+        if (operand.reads) result.read |= bit;
         if (operand.writes) result.written |= bit;
     }
     if (decoded.opcode != c.DF_OPCODE_VECTOR_MOV or decoded.visible_operand_count != 2)
