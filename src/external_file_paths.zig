@@ -4,6 +4,7 @@ pub const FileKind = enum {
     source,
     backup,
     identity,
+    recovery,
 
     /// Maps a directory entry to the source basename it represents.
     pub fn target(kind: FileKind, name: []const u8) ?[]const u8 {
@@ -11,6 +12,7 @@ pub const FileKind = enum {
             .source => return name,
             .backup => ".bak",
             .identity => ".bak.patch-id",
+            .recovery => ".patch-recovery",
         };
         if (name.len <= suffix.len or !std.mem.endsWith(u8, name, suffix)) return null;
         return name[0 .. name.len - suffix.len];
@@ -37,8 +39,9 @@ pub const Iterator = struct {
     /// Yields eligible targets with paths valid until the next iteration.
     pub fn next(self: *Iterator, io: std.Io) !?File {
         while (try self.walker.next(io)) |entry| {
-            if (self.kind != .identity and entry.kind != .file) continue;
-            const target = self.kind.target(entry.basename) orelse continue;
+            const kind = if (self.kind == .source and entry.kind == .directory) FileKind.recovery else self.kind;
+            if (kind != .identity and kind != .recovery and entry.kind != .file) continue;
+            const target = kind.target(entry.basename) orelse continue;
             if (isCandidate(target, entry.path, self.includes_objects)) return .{ .entry = entry, .target = target };
         }
         return null;

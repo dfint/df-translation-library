@@ -138,7 +138,13 @@ fn processFile(
     switch (operation) {
         .restore => try BackupManager.restoreAdjacent(io, allocator, entry.dir, target),
         .translate => |translation| {
-            const file_type = try translateFile(io, allocator, entry, translation.dictionaries) orelse return;
+            const file_type = try translateFile(
+                io,
+                allocator,
+                entry,
+                target,
+                translation.dictionaries,
+            ) orelse return;
             if (translation.stats) |counts| {
                 switch (file_type) {
                     .raw => counts.raw += 1,
@@ -155,21 +161,36 @@ fn translateFile(
     io: std.Io,
     allocator: std.mem.Allocator,
     entry: std.Io.Dir.Walker.Entry,
+    target: []const u8,
     dictionaries: Dictionaries,
 ) !?FileType {
-    var backup = try BackupManager.initKeepingExtension(io, allocator, entry.dir, entry.basename);
+    var backup = try BackupManager.initKeepingExtension(io, allocator, entry.dir, target);
     defer backup.deinit();
     const lock = try backup.lock();
     defer lock.close(io);
+    if (entry.kind == .directory) {
+        // The regular source entry handles this target when both names are present.
+        _ = entry.dir.statFile(io, target, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => {
+                try backup.ensureNoRecovery(entry.basename);
+                return null;
+            },
+            else => return err,
+        };
+        return null;
+    }
+    const recovery = try std.mem.concat(allocator, u8, &.{ target, ".patch-recovery" });
+    defer allocator.free(recovery);
+    try backup.ensureNoRecovery(recovery);
     const existing_original: ?[]u8 = backup.readBackup() catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
 
-    const is_lua = std.ascii.eqlIgnoreCase(std.fs.path.extension(entry.basename), ".lua");
+    const is_lua = std.ascii.eqlIgnoreCase(std.fs.path.extension(target), ".lua");
     const original = existing_original orelse first_run: {
         if (!is_lua) {
-            const current = try entry.dir.readFileAlloc(io, entry.basename, allocator, .unlimited);
+            const current = try entry.dir.readFileAlloc(io, target, allocator, .unlimited);
             defer allocator.free(current);
             if (classifyObject(current) == null) return null;
         }
@@ -187,8 +208,8 @@ fn translateFile(
     };
     defer allocator.free(translated);
 
-    const stat = try entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false });
-    var output = try entry.dir.createFileAtomic(io, entry.basename, .{
+    const stat = try entry.dir.statFile(io, target, .{ .follow_symlinks = false });
+    var output = try entry.dir.createFileAtomic(io, target, .{
         .permissions = stat.permissions,
     });
     defer output.deinit(io);
@@ -203,4 +224,30 @@ fn classifyObject(raw: []const u8) ?FileType {
     if (std.mem.eql(u8, object_type, "LANGUAGE")) return null;
     if (std.mem.eql(u8, object_type, "TEXT_SET")) return .text_set;
     return .raw;
+}
+
+test "translate_external_files: reports pending recovery once with or without the source" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{ .iterate = true });
+    defer temp.cleanup();
+    try temp.dir.createDir(io, "dialog.lua.patch-recovery", .default_dir);
+    var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "", .context_free);
+    defer dictionary.deinit();
+    const dictionaries: Dictionaries = .{ .raw = &dictionary, .text_set = &dictionary, .lua = &dictionary };
+    for (0..2) |iteration| {
+        if (iteration == 1) try temp.dir.writeFile(io, .{ .sub_path = "dialog.lua", .data = "" });
+        var stats: TranslationStats = .{};
+        const failure = try processTree(
+            io,
+            allocator,
+            temp.dir,
+            "data/init",
+            false,
+            .{ .translate = .{ .dictionaries = dictionaries, .stats = &stats } },
+        );
+        try std.testing.expect(failure != null and failure.? == error.ExecutableRecoveryPending);
+        try std.testing.expectEqual(@as(usize, 1), stats.total());
+        try std.testing.expectEqual(@as(usize, 1), stats.failed);
+    }
 }

@@ -550,7 +550,7 @@ fn sidecar(self: Self, suffix: []const u8) ![]u8 {
 }
 
 /// Refuses to modify a file with an unresolved publication.
-fn ensureNoRecovery(self: Self, path: []const u8) !void {
+pub fn ensureNoRecovery(self: Self, path: []const u8) !void {
     _ = self.backup_dir.statFile(self.io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
