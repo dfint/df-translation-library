@@ -75,7 +75,8 @@ pub fn planEdits(
     short_edits: *std.ArrayList(ShorteningEdit),
 ) !PlannedEdits {
     const is_elf = std.mem.startsWith(u8, context.executable, std.elf.MAGIC);
-    const relocation_plan = if (allow_relocation and (is_elf or plan.pe_layout != null)) plan else null;
+    const can_relocate = if (is_elf) plan.elf_payload != null and plan.elf_payload.?.data_only != null else plan.pe_layout != null;
+    const relocation_plan = if (allow_relocation and can_relocate) plan else null;
     const extra_relocations = try planLiteralEdits(
         allocator,
         context,
@@ -84,7 +85,7 @@ pub fn planEdits(
         timings,
         short_edits,
     );
-    if (is_elf and allow_relocation) {
+    if (is_elf and relocation_plan != null) {
         try planInlineCopies(allocator, context, plan);
         try planAllocatedCopies(allocator, context, plan);
     }
@@ -296,7 +297,7 @@ fn planLiteralEdits(
     }
     if (is_elf) {
         if (relocation_plan) |plan| {
-            try planBranchMutations(
+            if (plan.allowsElfCode()) try planBranchMutations(
                 allocator,
                 context,
                 refs,

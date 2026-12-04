@@ -24,22 +24,27 @@ const Tables = struct {
 };
 
 pub const PayloadAddresses = struct {
-    data_only: u64,
-    with_code: u64,
-
-    /// Calculates the translation payload address for the final number of added segments.
-    fn at(segment: u64, existing_programs: usize, added_programs: usize) !u64 {
-        return std.math.add(u64, segment, (existing_programs + added_programs) * @sizeOf(Program));
-    }
+    data_only: ?u64 = null,
+    with_code: ?u64 = null,
 };
 
-/// Computes both possible payload starts so reference planning can check signed rel32 reach.
+/// Returns the size of the relocated program table if the layout can be emitted.
+fn programTableSize(header: Header, added_sections: u16) ?usize {
+    if (@as(usize, header.shnum) + added_sections >= 0xff00) return null;
+    const size = (@as(usize, header.phnum) + added_sections) * @sizeOf(Program);
+    return if (size <= 65536) size else null;
+}
+
+/// Computes the payload starts for the layouts the writer can emit.
 pub fn payloadAddresses(bytes: []const u8) !PayloadAddresses {
     const tables = try readTables(bytes);
     const segment = try alignUp(tables.memory_end, page_size);
+    const data_only = programTableSize(tables.header, 1);
+    const code_name = @as(u64, tables.names.len) + executable_layout.TRANSLATION_SECTION_NAME.len + 1;
+    const with_code = if (code_name <= std.math.maxInt(u32)) programTableSize(tables.header, 2) else null;
     return .{
-        .data_only = try PayloadAddresses.at(segment, tables.header.phnum, 1),
-        .with_code = try PayloadAddresses.at(segment, tables.header.phnum, 2),
+        .data_only = if (data_only) |size| std.math.add(u64, segment, size) catch null else null,
+        .with_code = if (with_code) |size| std.math.add(u64, segment, size) catch null else null,
     };
 }
 
@@ -54,14 +59,12 @@ pub fn addWithCode(allocator: std.mem.Allocator, bytes: []const u8, payload: []c
     if (payload.len == 0) return error.EmptyTranslationSection;
     const tables = try readTables(bytes);
     const added_sections: u16 = if (code_size == 0) 1 else 2;
-    if (@as(usize, tables.header.shnum) + added_sections >= 0xff00) return error.UnsupportedExecutable;
+    const program_size = programTableSize(tables.header, added_sections) orelse return error.UnsupportedExecutable;
     const program_count = @as(usize, tables.header.phnum) + added_sections;
-    const program_size = program_count * @sizeOf(Program);
-    if (program_size > 65536) return error.UnsupportedExecutable;
     const segment_offset = try alignUp(bytes.len, page_size);
     const segment_address = try alignUp(tables.memory_end, page_size);
     const payload_offset = try std.math.add(usize, segment_offset, program_size);
-    const payload_address = try PayloadAddresses.at(segment_address, tables.header.phnum, added_sections);
+    const payload_address = try std.math.add(u64, segment_address, program_size);
     const data_end = try std.math.add(usize, payload_offset, payload.len);
     const segment_size = data_end - segment_offset;
     const memory_end = try std.math.add(u64, segment_address, segment_size);
@@ -345,4 +348,13 @@ test "elf_translation_section: maps the new section and relocated program header
         executable_layout.COPY_CODE_SECTION_NAME,
         std.mem.sliceTo(with_code.bytes[@intCast(code_names.offset + code_header.name)..], 0),
     );
+}
+
+test "elf_translation_section: program table limit permits data-only at 1169 headers" {
+    var header = std.mem.zeroes(Header);
+    header.phnum = 1169;
+    try std.testing.expectEqual(@as(?usize, 65520), programTableSize(header, 1));
+    try std.testing.expectEqual(@as(?usize, null), programTableSize(header, 2));
+    header.phnum += 1;
+    try std.testing.expectEqual(@as(?usize, null), programTableSize(header, 1));
 }

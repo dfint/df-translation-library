@@ -295,9 +295,14 @@ pub const Plan = struct {
         );
     }
 
+    /// Returns whether the ELF writer can add a separate executable segment.
+    pub fn allowsElfCode(self: Plan) bool {
+        return if (self.elf_payload) |payload| payload.with_code != null else true;
+    }
+
     /// Captures both ELF payload addresses before planning any references.
     pub fn setElfPayload(self: *Plan, bytes: []const u8) void {
-        self.elf_payload = elf_translation_section.payloadAddresses(bytes) catch null;
+        self.elf_payload = elf_translation_section.payloadAddresses(bytes) catch .{};
     }
 
     /// Validates pointer and length edits before staging a replacement.
@@ -398,10 +403,13 @@ pub const Plan = struct {
             return assessment.supported;
         }
         if (self.elf_payload) |payload| {
-            const data_only = std.math.add(u64, payload.data_only, offset) catch return null;
-            const with_code = std.math.add(u64, payload.with_code, offset) catch return null;
-            if (encoder.ripLeaDisplacement(ref.source, data_only) == null or
-                encoder.ripLeaDisplacement(ref.source, with_code) == null) return null;
+            const base = payload.data_only orelse return null;
+            const data_only = std.math.add(u64, base, offset) catch return null;
+            if (encoder.ripLeaDisplacement(ref.source, data_only) == null) return null;
+            if (payload.with_code) |with_code| {
+                const target = std.math.add(u64, with_code, offset) catch return null;
+                if (encoder.ripLeaDisplacement(ref.source, target) == null) return null;
+            }
         }
         if (address > owner and (selection == .elf_replace_suffix or selection == .all)) {
             if (try padding.elfReplaceLengthOperand(executable, ref, old_length, self.elf_branches)) |operand| {
@@ -627,6 +635,7 @@ pub const Plan = struct {
         if (std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         const width = inline_copy.payloadWidth(candidate, translation.len) orelse return false;
         const out_of_line = inline_copy.copyWidth(candidate, translation.len) == null;
+        if (out_of_line and !self.allowsElfCode()) return false;
         const code_size = if (out_of_line)
             try std.math.add(usize, self.inline_code_size, inline_copy.stubSize(candidate, width))
         else
@@ -664,6 +673,7 @@ pub const Plan = struct {
             translation.len >= allocated_copy.PAYLOAD_SIZE);
         const minimum_width: usize = if (candidate.rep_copy) 0 else allocated_copy.PAYLOAD_SIZE;
         const width = @max(translation.len + 1, minimum_width);
+        if (out_of_line and !self.allowsElfCode()) return false;
         const code_size = if (out_of_line)
             try std.math.add(usize, self.inline_code_size, if (candidate.sso_allocator != null)
                 allocated_copy.paragraphStubSize(translation.len)
