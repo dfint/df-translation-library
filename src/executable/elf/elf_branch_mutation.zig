@@ -320,6 +320,8 @@ fn frameGuard(code: []const u8, slot: u8, length: usize) bool {
             code[FRAME_POINTER_OFFSET + x86.MOV_RDX_RBP_DISP8_PREFIX.len + 1 ..],
             FRAME_DEFAULT_CAPACITY ++ x86.CMP_RDX_RBP_DISP32_PREFIX,
         ) and
+        std.mem.readInt(i32, code[FRAME_LENGTH_OFFSET - 4 ..][0..4], .little) ==
+            @as(i32, @as(i8, @bitCast(slot))) + 16 and
         std.mem.startsWith(u8, code[FRAME_LENGTH_OFFSET..], x86.LEA_RDI_RBX_DISP8_PREFIX) and
         code[FRAME_LENGTH_OFFSET + x86.LEA_RDI_RBX_DISP8_PREFIX.len] == length and
         std.mem.startsWith(u8, code[FRAME_CAPACITY_OFFSET..], x86.CMOVNE_RAX_RBP_DISP8_PREFIX) and
@@ -643,12 +645,15 @@ test "elf_branch_mutation: cached RBP guard checks the original length limit" {
 test "elf_branch_mutation: frame guard checks the size and all object offsets" {
     const code = FRAME_MAX_LENGTH ++ "\x88" ++ FRAME_MAX_COMPARE ++ "\x16" ++
         x86.JBE_REL32_PREFIX ++ "\x00\x00\x00\x00" ++ x86.MOV_RDX_RBP_DISP8_PREFIX ++ "\x80" ++
-        FRAME_DEFAULT_CAPACITY ++ x86.CMP_RDX_RBP_DISP32_PREFIX ++ "\x08\xff\xff\xff" ++
+        FRAME_DEFAULT_CAPACITY ++ x86.CMP_RDX_RBP_DISP32_PREFIX ++ "\x90\xff\xff\xff" ++
         x86.LEA_RDI_RBX_DISP8_PREFIX ++ "\x17" ++ x86.CMOVNE_RAX_RBP_DISP8_PREFIX ++ "\x90" ++ FRAME_COMPARE_CAPACITY ++
         x86.JA_REL32_PREFIX ++ "\x00\x00\x00\x00";
     try std.testing.expect(frameGuard(code, 0x80, 23));
     try std.testing.expect(!frameGuard(code, 0x80, 24));
     try std.testing.expect(!frameGuard(code, 0x90, 23));
+    var wrong_comparison = code.*;
+    wrong_comparison[FRAME_LENGTH_OFFSET - 4] = 0x08;
+    try std.testing.expect(!frameGuard(&wrong_comparison, 0x80, 23));
     var wrong_capacity = code.*;
     wrong_capacity[FRAME_CAPACITY_OFFSET + x86.CMOVNE_RAX_RBP_DISP8_PREFIX.len] ^= 1;
     try std.testing.expect(!frameGuard(&wrong_capacity, 0x80, 23));
