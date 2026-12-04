@@ -30,3 +30,71 @@ Restore the original game files in place from the backups created by `translate_
 ```shell
 zig build run -- restore_external_files --game path/to/game
 ```
+
+## patch_executable
+
+Patch strings in a Windows PE32+ or Linux ELF64 game executable. The dictionary has two columns, original and translation. If omitted, `--dictionary` defaults to `dfint_dictionary.csv` in the current directory.
+
+Linux must include the [kernel fix for `AT_PHDR` in unusual ELF files](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=0da1d5002745cdc721bc018b582a8a9704d56c42)
+to run patched executables with relocated program headers. Stable and distribution kernels may backport this fix.
+
+Without `--output`, the command creates a backup next to the source before replacing it. For example, `Dwarf Fortress.exe` gets a backup named `Dwarf Fortress.exe.bak`. Subsequent runs read the original bytes from the existing backup and apply the current dictionary from scratch.
+An adjacent `.bak.patch-id` records the original and patched file identities. If a game update leaves an old
+backup behind, move it aside before patching the new build. An executable patched by an earlier CLI without
+an identity file can be patched again after restoring the backup for that same build.
+
+In-place patching and `restore_executable` share an adjacent `.bak.lock` file. Keep it in place while either
+command may be running. To publish a patch, the CLI moves the current executable into an adjacent
+`.patch-recovery` directory, verifies it, and installs the patched copy only if the original path is vacant.
+If a game updater installs a new file during publication, the CLI preserves it. If patching is interrupted
+or recovery fails, inspect the executable and the `executable` file inside `.patch-recovery` before patching again.
+Move the recovery file back if the executable is missing, or move it aside after identifying the build
+that should remain installed. Remove the empty recovery directory before retrying.
+
+```shell
+zig build run -- patch_executable --source "path/to/Dwarf Fortress.exe" \
+  --dictionary ../dfint_dictionary.csv
+```
+
+Pass `--output path/to/copy` to write a separate copy. The copy mode requires a new output path and leaves the source untouched.
+
+Pass `--timings` to report the time spent finding references, collecting traces, identifying shared code and planning edits, in milliseconds.
+
+Pass `--coverage path/to/coverage.jsonl` to write a dictionary coverage report. The first record
+contains the total number of distinct dictionary keys, the number with at least one applied replacement,
+and the percentage. Each following record gives an original without an applied replacement. Originals
+with non-UTF-8 bytes are encoded as JSON byte arrays. Use a new report path for each run.
+
+## restore_executable
+
+Restore an executable from the adjacent `.bak` created by `patch_executable`. Pass the executable path
+as `--source`. The command atomically replaces or recreates the executable, copies the backup's file
+permissions, and keeps the backup.
+
+```shell
+zig build run -- restore_executable --source "path/to/Dwarf Fortress.exe"
+```
+
+## analyze_executable
+
+Inspect a PE32+ or ELF64 executable and write a JSON Lines report to standard output. Pass the exact file to inspect with `--source`. Use the original or its `.bak` to compare against the original strings in the dictionary.
+
+```shell
+zig build run -Doptimize=ReleaseFast -- analyze_executable \
+  --source "path/to/Dwarf Fortress.exe.bak" \
+  --dictionary ../dfint_dictionary.csv > executable-analysis.jsonl
+```
+
+The report lists dictionary matches and printable ASCII literals, with separate records for references, local traces and dictionary entries that were absent. The last record summarizes the results. `patchable` means the current patcher would accept the literal. `length_analysis_required` means the translation could fit in the observed zero bytes if reference and length checks succeed. Other reasons include `too_long`, `unaligned`, `ambiguous` and `no_translation`.
+
+Addresses are RVAs for PE and virtual addresses for ELF. Length candidates are immediate values found by a bounded forward trace. A match does not establish that the instruction controls copying. PE `DIR64` references have a `pointer_table` flag for runs of at least three adjacent aligned cells targeting string data. The patcher skips their target literals, and the report classifies eligible dictionary matches as `pointer_table`. ELF stack traces cover the currently recognized immediate-string pattern. The command opens the executable read-only.
+
+Pass `--skip_untranslated` to omit strings that have no translation in the dictionary, along with their references and traces. Trace records include the original text.
+
+A `trace_intersection` record lists the strings and reports the shared instruction bytes as a half-open range. The report marks otherwise eligible strings with shared code as `shared_code` and retains their previous classification in `status_without_overlap`. With `--skip_untranslated`, an untranslated string may still appear as a participant in an intersection that blocks a translated string. These classifications apply to the analysis report.
+
+`patchable_with_padding` identifies a string that can grow into padding at a recognized length-setting site. The analyzer checks references, the affected instruction range and the code that consumes the length. The patch summary counts these replacements under `using padding`.
+
+An `interior_string` record identifies a referenced suffix and its parent literal. It reports the suffix offset and length, whether it has a dictionary translation, and the number of references. A suffix with a translation appears even if `--skip_untranslated` hides its untranslated parent. For references and forward traces, `text` is the full literal and `target_text` starts at the referenced byte. A reference into a literal can also be a partial read.
+
+For literals whose translation is shorter than the original, `shorter_c_string` marks strings that can end at the translated length because every reference uses a recognized C-string consumer. The summary counts these under `shorter_c_strings`.

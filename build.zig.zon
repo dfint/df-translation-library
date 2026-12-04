@@ -5,7 +5,12 @@
 
     .minimum_zig_version = "0.17.1",
 
-    .dependencies = .{},
+    .dependencies = .{
+        .zydis = .{
+            .url = "https://github.com/zyantific/zydis/releases/download/v4.1.0/zydis-amalgamated.tar.gz",
+            .hash = "N-V-__8AANgevAAQNhKc9x4DHcrcBSzalFjaHTIvGGcjwpmY",
+        },
+    },
 
     .paths = .{
         "build.zig",

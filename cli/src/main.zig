@@ -1,11 +1,28 @@
 const std = @import("std");
 const argsParser = @import("zig_args");
 
+const analyzeExecutable = @import("analyze_executable.zig").analyzeExecutable;
+const executable_patch = @import("patch_executable.zig");
 const translate_external_file = @import("translate_external_file.zig").translateExternalFile;
 
 const library = @import("df_translation_library");
 
 const Verbs = union(enum) {
+    analyze_executable: struct {
+        source: ?[]const u8 = null,
+        dictionary: ?[]const u8 = null,
+        skip_untranslated: bool = false,
+    },
+    patch_executable: struct {
+        source: ?[]const u8 = null,
+        dictionary: ?[]const u8 = null,
+        output: ?[]const u8 = null,
+        timings: bool = false,
+        coverage: ?[]const u8 = null,
+    },
+    restore_executable: struct {
+        source: ?[]const u8 = null,
+    },
     restore_external_files: struct {
         game: ?[]const u8 = null,
     },
@@ -36,6 +53,35 @@ pub fn main(init: std.process.Init) !void {
 
     if (options.verb) |verb| {
         switch (verb) {
+            .analyze_executable => |opts| try analyzeExecutable(
+                io,
+                init.gpa,
+                opts.source orelse return error.MissingExecutablePath,
+                opts.dictionary orelse "dfint_dictionary.csv",
+                opts.skip_untranslated,
+            ),
+            .patch_executable => |opts| try executable_patch.patchExecutable(
+                io,
+                init.gpa,
+                opts.source orelse return error.MissingExecutablePath,
+                opts.dictionary orelse "dfint_dictionary.csv",
+                opts.output,
+                opts.timings,
+                opts.coverage,
+            ),
+            .restore_executable => |opts| {
+                const source = opts.source orelse return error.MissingExecutablePath;
+                const lock = try executable_patch.lockExecutable(io, init.gpa, .cwd(), source);
+                defer lock.close(io);
+                var backup = try library.BackupManager.initKeepingExtension(
+                    io,
+                    init.gpa,
+                    .cwd(),
+                    source,
+                );
+                defer backup.deinit();
+                try backup.restoreReplacing();
+            },
             .restore_external_files => |opts| {
                 try library.restoreExternalFiles(io, init.gpa, opts.game orelse return error.MissingGamePath);
             },
@@ -64,7 +110,13 @@ pub fn main(init: std.process.Init) !void {
                 const raw_path = opts.raw orelse return error.MissingRawPath;
                 const dictionary_path = opts.dictionary orelse return error.MissingDictionaryPath;
                 const output_path = opts.output orelse return error.MissingOutputPath;
-                try translate_external_file(io, init.gpa, raw_path, dictionary_path, output_path);
+                try translate_external_file(
+                    io,
+                    init.gpa,
+                    raw_path,
+                    dictionary_path,
+                    output_path,
+                );
             },
         }
     }

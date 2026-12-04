@@ -1,0 +1,1189 @@
+//! Plans and applies relocations for both executable formats.
+
+const x86_constants = @import("../x86/x86_constants.zig");
+const std = @import("std");
+const Dictionary = @import("../../Dictionary.zig");
+const decoder = @import("../x86/x86_decoder.zig");
+const encoding = @import("../x86/x86_encoding_common.zig");
+const encoder = @import("../x86/x86_encoder.zig");
+const elf = @import("../elf/elf.zig");
+const inline_copy = @import("../elf/elf_inline_copy.zig");
+const allocated_copy = @import("../elf/elf_allocated_copy.zig");
+const mutation_copy = @import("../elf/elf_branch_mutation.zig");
+const elf_consumer = @import("../elf/elf_relocation_patch.zig");
+const pe = @import("../pe/pe.zig");
+const pe_heap = @import("../pe/pe_heap_copy.zig");
+const pe_inline = @import("../pe/pe_inline_copy.zig");
+const switch_length = @import("../pe/pe_switch_length.zig");
+const pe_cmov = @import("../pe/pe_cmov_length.zig");
+const pe_pair = @import("../pe/pe_paired_length.zig");
+const pe_menu = @import("../pe/pe_menu_copy.zig");
+const pe_append = @import("../pe/pe_append_copy.zig");
+const padding = @import("padding_patch.zig");
+const branch_index = @import("branch_index.zig");
+const intersections = @import("trace_intersections.zig");
+const elf_translation_section = @import("../elf/elf_translation_section.zig");
+const executable_layout = @import("executable_layout.zig");
+
+const ReferenceSelection = union(enum) {
+    all,
+    independent: elf_consumer.CStringImports,
+    elf_replace_suffix,
+    elf_assign,
+};
+
+const ReferenceEdit = struct {
+    reference: padding.Reference,
+    lengths: padding.RelocationLengths,
+};
+
+const Replacement = struct {
+    payload_offset: usize,
+    length: u32,
+    edits: []const ReferenceEdit,
+};
+
+const InlineCopy = struct {
+    candidate: inline_copy.Candidate,
+    payload_offset: usize,
+    width: usize,
+    stub_offset: ?usize,
+};
+
+const PeHeapCopy = struct {
+    candidate: pe_heap.Candidate,
+    payload_offset: usize,
+    length: u32,
+    stub_offset: ?usize,
+};
+
+const PeInlineCopy = struct {
+    candidate: pe_inline.Candidate,
+    payload_offset: usize,
+    length: u32,
+};
+
+const PeMenuCopy = struct {
+    candidate: pe_menu.Candidate,
+    payload_offset: usize,
+    width: usize,
+};
+
+const PeAppendStub = struct { edit: pe_append.Edit, offset: usize };
+
+const AllocatedCopy = struct {
+    candidate: allocated_copy.Candidate,
+    payload_offset: usize,
+    length: u32,
+    stub_offset: ?usize,
+};
+
+const MutationCopy = struct {
+    candidate: mutation_copy.Candidate,
+    payload_offset: usize,
+    length: u32,
+    stub_offset: usize,
+};
+
+const PePairSelection = union(enum) {
+    branch: pe_pair.Candidate,
+    cmov: pe_cmov.Candidate,
+
+    /// Returns the reserved executable size for the chosen pair.
+    fn stubSize(self: PePairSelection) usize {
+        return switch (self) {
+            .branch => pe_pair.STUB_SIZE,
+            .cmov => |candidate| candidate.stubSize(),
+        };
+    }
+};
+
+const PePairStub = struct {
+    selection: PePairSelection,
+    offsets: [2]usize,
+    lengths: [2]u32,
+    stub_offset: usize,
+};
+
+pub const Coverage = struct {
+    dictionary: *const Dictionary,
+    keys: std.StringHashMapUnmanaged(void) = .empty,
+};
+
+/// Removes left padding used to align text in the legacy localization.
+fn trimLegacyCenterPadding(translation: []const u8) []const u8 {
+    return std.mem.trimStart(u8, translation, " ");
+}
+
+pub const Plan = struct {
+    coverage: ?*Coverage = null,
+    allocator: std.mem.Allocator,
+    payload: std.ArrayList(u8) = .empty,
+    elf_branches: []const branch_index.DirectBranch = &.{},
+    elf_payload: ?elf_translation_section.PayloadAddresses = null,
+    elf_relocation_imports: elf_consumer.CStringImports = .{},
+    pe_layout: ?pe.TranslationLayout = null,
+    pe_source: ?[]const u8 = null,
+    replacements: std.ArrayList(Replacement) = .empty,
+    inline_copies: std.ArrayList(InlineCopy) = .empty,
+    allocated_copies: std.ArrayList(AllocatedCopy) = .empty,
+    mutation_copies: std.ArrayList(MutationCopy) = .empty,
+    pe_heap_copies: std.ArrayList(PeHeapCopy) = .empty,
+    pe_inline_copies: std.ArrayList(PeInlineCopy) = .empty,
+    pe_menu_copies: std.ArrayList(PeMenuCopy) = .empty,
+    pe_append_stubs: std.ArrayList(PeAppendStub) = .empty,
+    switch_arms: std.ArrayList(struct {
+        candidate: switch_length.Candidate,
+        offset: usize,
+        length: u32,
+        stub_offset: ?usize,
+    }) = .empty,
+    pe_pair_stubs: std.ArrayList(PePairStub) = .empty,
+    inline_code_size: usize = 0,
+    stub_count: usize = 0,
+    checked_appends: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+
+    /// Records an accepted dictionary original using the dictionary's stable storage.
+    pub fn recordKey(self: *Plan, original: []const u8) !void {
+        const coverage = self.coverage orelse return;
+        const entry = coverage.dictionary.entries.getEntry(.{ .original_string = original }) orelse unreachable;
+        try coverage.keys.put(self.allocator, entry.key_ptr.original_string, {});
+    }
+
+    /// Releases the planned translations and their code edits.
+    pub fn deinit(self: *Plan) void {
+        for (self.replacements.items) |replacement| self.allocator.free(replacement.edits);
+        self.replacements.deinit(self.allocator);
+        self.payload.deinit(self.allocator);
+        self.inline_copies.deinit(self.allocator);
+        self.allocated_copies.deinit(self.allocator);
+        self.mutation_copies.deinit(self.allocator);
+        self.pe_heap_copies.deinit(self.allocator);
+        self.pe_inline_copies.deinit(self.allocator);
+        self.pe_menu_copies.deinit(self.allocator);
+        self.pe_append_stubs.deinit(self.allocator);
+        self.switch_arms.deinit(self.allocator);
+        self.pe_pair_stubs.deinit(self.allocator);
+        self.checked_appends.deinit(self.allocator);
+    }
+
+    /// Records a move only when every reference uses a recognized consumer.
+    pub fn record(
+        self: *Plan,
+        executable: []const u8,
+        refs: []const padding.Reference,
+        index: *const intersections.Index,
+        owner: u64,
+        address: u64,
+        old_length: usize,
+        translation: []const u8,
+    ) !bool {
+        return self.recordReferences(
+            executable,
+            refs,
+            index,
+            owner,
+            address,
+            old_length,
+            translation,
+            .all,
+            null,
+        );
+    }
+
+    /// Redirects confirmed references to one shorter shared ELF literal or suffix.
+    pub fn recordShortElfReferences(
+        self: *Plan,
+        executable: []const u8,
+        refs: []const padding.Reference,
+        index: *const intersections.Index,
+        owner: u64,
+        old_length: usize,
+        translation: []const u8,
+        imports: elf_consumer.CStringImports,
+    ) !bool {
+        if (refs.len == 0 or translation.len >= old_length or
+            std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        return self.recordReferences(
+            executable,
+            refs,
+            index,
+            owner,
+            refs[0].target,
+            old_length,
+            translation,
+            .{
+                .independent = imports,
+            },
+            null,
+        );
+    }
+
+    /// Moves verified uses of one target while leaving the source literal in place.
+    pub fn recordLongIndependentReferences(
+        self: *Plan,
+        executable: []const u8,
+        refs: []const padding.Reference,
+        index: *const intersections.Index,
+        owner: u64,
+        old_length: usize,
+        translation: []const u8,
+    ) !bool {
+        if (refs.len == 0 or refs[0].target < owner or translation.len <= old_length or
+            std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        return self.recordReferences(
+            executable,
+            refs,
+            index,
+            owner,
+            refs[0].target,
+            old_length,
+            translation,
+            .{
+                .independent = self.elf_relocation_imports,
+            },
+            null,
+        );
+    }
+
+    /// Moves only suffix references that consume exactly the suffix via ELF _M_replace.
+    pub fn recordElfReplaceSuffix(
+        self: *Plan,
+        executable: []const u8,
+        refs: []const padding.Reference,
+        index: *const intersections.Index,
+        owner: u64,
+        old_length: usize,
+        translation: []const u8,
+    ) !bool {
+        if (refs.len == 0 or refs[0].target <= owner or self.pe_layout != null or
+            std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        return self.recordReferences(
+            executable,
+            refs,
+            index,
+            owner,
+            refs[0].target,
+            old_length,
+            translation,
+            .elf_replace_suffix,
+            null,
+        );
+    }
+
+    /// Redirects confirmed assignment uses without moving the source literal.
+    pub fn recordElfAssignments(
+        self: *Plan,
+        executable: []const u8,
+        refs: []const padding.Reference,
+        index: *const intersections.Index,
+        owner: u64,
+        old_length: usize,
+        translation: []const u8,
+    ) !bool {
+        if (self.pe_layout != null or std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        return self.recordReferences(
+            executable,
+            refs,
+            index,
+            owner,
+            owner,
+            old_length,
+            translation,
+            .elf_assign,
+            null,
+        );
+    }
+
+    /// Returns whether the ELF writer can add a separate executable segment.
+    pub fn allowsElfCode(self: Plan) bool {
+        return if (self.elf_payload) |payload| payload.with_code != null else true;
+    }
+
+    /// Captures both ELF payload addresses before planning any references.
+    pub fn setElfPayload(self: *Plan, bytes: []const u8) void {
+        self.elf_payload = elf_translation_section.payloadAddresses(bytes) catch .{};
+    }
+
+    /// Validates pointer and length edits before staging a replacement.
+    fn recordReferences(
+        self: *Plan,
+        executable: []const u8,
+        refs: []const padding.Reference,
+        index: *const intersections.Index,
+        owner: u64,
+        address: u64,
+        old_length: usize,
+        translation: []const u8,
+        selection: ReferenceSelection,
+        switch_source: ?u64,
+    ) !bool {
+        if (refs.len == 0 or translation.len > std.math.maxInt(u32)) return false;
+        const offset = self.payload.items.len;
+        var edits = try self.allocator.alloc(ReferenceEdit, refs.len);
+        var keep = false;
+        defer if (!keep) self.allocator.free(edits);
+
+        var count: usize = 0;
+        for (refs) |ref| {
+            if (switch_source == ref.source) continue;
+            const lengths = try self.referenceLengths(
+                executable,
+                ref,
+                index,
+                owner,
+                address,
+                old_length,
+                translation.len,
+                offset,
+                refs.len == 1,
+                selection,
+            );
+            if (lengths) |fields| {
+                edits[count] = .{ .reference = ref, .lengths = fields };
+                count += 1;
+            } else if (selection == .all) return false;
+        }
+        if (count == 0 and switch_source == null) return false;
+        if (count < edits.len) edits = try self.allocator.realloc(edits, count);
+
+        try self.payload.ensureUnusedCapacity(self.allocator, translation.len + 1);
+        try self.replacements.ensureUnusedCapacity(self.allocator, 1);
+        self.payload.appendSliceAssumeCapacity(translation);
+        self.payload.appendAssumeCapacity(0);
+        self.replacements.appendAssumeCapacity(.{
+            .payload_offset = offset,
+            .length = @intCast(translation.len),
+            .edits = edits,
+        });
+        keep = true;
+        return true;
+    }
+
+    /// Validates an individual LEA and resolves its consumer's length requirements.
+    fn referenceLengths(
+        self: *Plan,
+        executable: []const u8,
+        ref: padding.Reference,
+        index: *const intersections.Index,
+        owner: u64,
+        address: u64,
+        old_length: usize,
+        new_length: usize,
+        offset: usize,
+        unique: bool,
+        selection: ReferenceSelection,
+    ) !?padding.RelocationLengths {
+        if (ref.target != address or ref.kind != .rip_relative or
+            ref.instruction_length != encoding.RIP_LEA_SIZE or ref.code_remaining < encoding.RIP_LEA_SIZE)
+            return null;
+        if (index.touchesOtherOwner(ref.source, encoding.RIP_LEA_SIZE, owner)) return null;
+        const code = executable[ref.file_offset..][0..ref.code_remaining];
+        if (!encoding.isRipLea(code)) return null;
+
+        if (self.pe_layout) |layout| {
+            const target = try std.math.add(u64, layout.address, offset);
+            if (encoder.ripLeaDisplacement(ref.source, target) == null) return null;
+            const assessment = try assessPeTarget(
+                executable,
+                ref,
+                index,
+                owner,
+                address,
+                old_length,
+            );
+            if (assessment != .supported) return null;
+            if (selection == .independent) {
+                // For a shared literal, change a length only when the full-string LEA
+                // precedes it on the guarded path. A preceding load may serve other entries.
+                if (assessment.supported.argument) |argument| {
+                    if (argument < ref.file_offset + encoding.RIP_LEA_SIZE) return null;
+                }
+            }
+            return assessment.supported;
+        }
+        if (self.elf_payload) |payload| {
+            const base = payload.data_only orelse return null;
+            const data_only = std.math.add(u64, base, offset) catch return null;
+            if (encoder.ripLeaDisplacement(ref.source, data_only) == null) return null;
+            if (payload.with_code) |with_code| {
+                const target = std.math.add(u64, with_code, offset) catch return null;
+                if (encoder.ripLeaDisplacement(ref.source, target) == null) return null;
+            }
+        }
+        if (address > owner and (selection == .elf_replace_suffix or selection == .all)) {
+            if (try padding.elfReplaceLengthOperand(executable, ref, old_length, self.elf_branches)) |operand| {
+                if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
+                return if (new_length == old_length) .{} else .{ .argument = operand.file_offset };
+            }
+            if (selection == .elf_replace_suffix) return null;
+        }
+        if (selection == .elf_assign)
+            return if (try elf_consumer.usesWideCStringAssign(
+                executable,
+                ref,
+                self.elf_relocation_imports,
+                self.elf_branches,
+            )) .{} else null;
+        if (self.checked_appends.get(ref.source)) |limit|
+            return if (new_length <= limit and std.mem.startsWith(
+                u8,
+                code,
+                x86_constants.LEA_RSI_RIP_PREFIX,
+            )) .{} else null;
+        if (self.elf_relocation_imports.counted_ostream_insert) |slot| {
+            if (try elf_consumer.ostreamLengthOperand(
+                executable,
+                ref,
+                old_length,
+                slot,
+                self.elf_branches,
+            )) |operand| {
+                if (index.touchesOtherOwner(operand.address, 4, owner)) return null;
+                return .{ .argument = operand.file_offset };
+            }
+        }
+        if (selection == .all and unique and owner == address) {
+            if (try elf_consumer.heapMutationLengths(
+                executable,
+                ref,
+                index,
+                old_length,
+                new_length,
+                self.elf_branches,
+            )) |fields| return fields;
+        }
+        if (selection == .independent) {
+            if (try elf_consumer.usesNullTerminatorWithImports(executable, ref, selection.independent)) return .{};
+        } else if (try elf_consumer.relocationLengths(
+            executable,
+            ref,
+            index,
+            owner,
+            old_length,
+            new_length,
+            self.elf_branches,
+            unique and owner == address,
+            self.elf_relocation_imports,
+        )) |lengths| {
+            return lengths;
+        }
+        if (self.elf_relocation_imports.memcpy) |slot| {
+            if (try elf_consumer.countedAppendLengthOperand(
+                executable,
+                ref,
+                old_length,
+                slot,
+                self.elf_relocation_imports.allocate,
+                self.elf_branches,
+            )) |operand| {
+                if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
+                return .{ .argument = operand.file_offset };
+            }
+        }
+        return if (try elf_consumer.usesSettingsAssignment(
+            executable,
+            ref,
+            self.elf_relocation_imports,
+            self.elf_branches,
+        )) .{} else null;
+    }
+
+    /// Reserves a NUL-terminated translation for a verified switch arm.
+    pub fn recordSwitchArm(
+        self: *Plan,
+        candidate: switch_length.Candidate,
+        executable: []const u8,
+        refs: []const padding.Reference,
+        index: *const intersections.Index,
+        old_length: usize,
+        translation: []const u8,
+    ) !bool {
+        const layout = self.pe_layout orelse return false;
+        const needs_stub = candidate.continuation != null;
+        if (candidate.blocked or translation.len > std.math.maxInt(u32) or
+            std.mem.indexOfScalar(u8, translation, 0) != null or
+            (needs_stub and (!layout.has_code_header or
+                !try self.canRecordPeStub(candidate.ref.source - candidate.prefix_size, null))) or
+            (!needs_stub and encoder.ripLeaDisplacement(candidate.ref.source +
+                3, layout.address + self.payload.items.len) == null)) return false;
+        const code_size = if (needs_stub)
+            try std.math.add(usize, self.inline_code_size, candidate.sharedStubSize())
+        else
+            self.inline_code_size;
+        const offset = self.payload.items.len;
+        try self.switch_arms.ensureUnusedCapacity(self.allocator, 1);
+        const address = candidate.ref.target;
+        const recorded = try self.recordReferences(
+            executable,
+            refs,
+            index,
+            address,
+            address,
+            old_length,
+            translation,
+            .all,
+            candidate.ref.source,
+        );
+        if (!recorded) {
+            if (candidate.continuation == null or candidate.preserved_length != null) return false;
+            // The verified arm gets its own arguments. Other users retain the source bytes.
+            if (!try self.recordReferences(
+                executable,
+                (&candidate.ref)[0..1],
+                index,
+                address,
+                address,
+                old_length,
+                translation,
+                .all,
+                candidate.ref.source,
+            )) return false;
+        }
+
+        self.switch_arms.appendAssumeCapacity(.{
+            .candidate = candidate,
+            .offset = offset,
+            .length = @intCast(translation.len),
+            .stub_offset = if (needs_stub) self.inline_code_size else null,
+        });
+        self.inline_code_size = code_size;
+        return true;
+    }
+
+    /// Stages the two selected literals and their common length as one operation.
+    pub fn recordPePair(self: *Plan, candidate: pe_pair.Candidate, first: []const u8, second: []const u8) !bool {
+        const layout = self.pe_layout orelse return false;
+        if (candidate.blocked or @max(first.len, second.len) > std.math.maxInt(u32) or
+            std.mem.indexOfScalar(u8, first, 0) != null or std.mem.indexOfScalar(u8, second, 0) != null) return false;
+        const first_offset = self.payload.items.len;
+        const second_offset = first_offset + first.len + 1;
+        if (first.len != second.len) return self.recordPePairStub(.{ .branch = candidate }, first, second);
+        if (encoder.ripLeaDisplacement(candidate.first.source, @as(u64, layout.address) + first_offset) == null or
+            encoder.ripLeaDisplacement(candidate.second.source, @as(u64, layout.address) +
+                second_offset) == null) return false;
+        const first_edits = try self.allocator.dupe(ReferenceEdit, &.{.{
+            .reference = candidate.first,
+            .lengths = .{ .argument = candidate.operand.file_offset },
+        }});
+        errdefer self.allocator.free(first_edits);
+        const second_edits = try self.allocator.dupe(
+            ReferenceEdit,
+            &.{.{ .reference = candidate.second, .lengths = .{} }},
+        );
+        errdefer self.allocator.free(second_edits);
+        try self.payload.ensureUnusedCapacity(self.allocator, first.len + second.len + 2);
+        try self.replacements.ensureUnusedCapacity(self.allocator, 2);
+        self.appendPePairPayload(first, second);
+        self.replacements.appendAssumeCapacity(.{
+            .payload_offset = first_offset,
+            .length = @intCast(first.len),
+            .edits = first_edits,
+        });
+        self.replacements.appendAssumeCapacity(.{
+            .payload_offset = second_offset,
+            .length = @intCast(second.len),
+            .edits = second_edits,
+        });
+        return true;
+    }
+
+    /// Stages both translated values for a verified conditional move.
+    pub fn recordPeCmovPair(self: *Plan, candidate: pe_cmov.Candidate, first: []const u8, second: []const u8) !bool {
+        if (candidate.blocked or @max(first.len, second.len) > std.math.maxInt(u32) or
+            std.mem.indexOfScalar(u8, first, 0) != null or std.mem.indexOfScalar(u8, second, 0) != null) return false;
+        return self.recordPePairStub(.{ .cmov = candidate }, first, second);
+    }
+
+    /// Reserves both translations and the executable block together.
+    fn recordPePairStub(self: *Plan, selection: PePairSelection, first: []const u8, second: []const u8) !bool {
+        const layout = self.pe_layout orelse return false;
+        if (!layout.has_code_header) return false;
+        if (!switch (selection) {
+            .branch => |candidate| try self.canRecordPeStub(candidate.first.source, candidate.second.source),
+            .cmov => |candidate| try self.canRecordPeStub(candidate.first.source, null),
+        }) return false;
+        const first_offset = self.payload.items.len;
+        const second_offset = first_offset + first.len + 1;
+        const code_size = try std.math.add(usize, self.inline_code_size, selection.stubSize());
+        try self.payload.ensureUnusedCapacity(self.allocator, first.len + second.len + 2);
+        try self.pe_pair_stubs.append(self.allocator, .{
+            .selection = selection,
+            .offsets = .{ first_offset, second_offset },
+            .lengths = .{ @intCast(first.len), @intCast(second.len) },
+            .stub_offset = self.inline_code_size,
+        });
+        self.appendPePairPayload(first, second);
+        self.inline_code_size = code_size;
+        return true;
+    }
+
+    /// Appends the reserved space for two independent NUL-terminated translations.
+    fn appendPePairPayload(self: *Plan, first: []const u8, second: []const u8) void {
+        self.payload.appendSliceAssumeCapacity(first);
+        self.payload.appendAssumeCapacity(0);
+        self.payload.appendSliceAssumeCapacity(second);
+        self.payload.appendAssumeCapacity(0);
+    }
+
+    /// Stages the padded payload and the code patch for a verified inline copy.
+    pub fn recordInlineCopy(self: *Plan, candidate: inline_copy.Candidate, raw_translation: []const u8) !bool {
+        const translation = if (candidate.center_operand != null)
+            trimLegacyCenterPadding(raw_translation)
+        else
+            raw_translation;
+        if (std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        const width = inline_copy.payloadWidth(candidate, translation.len) orelse return false;
+        const out_of_line = inline_copy.copyWidth(candidate, translation.len) == null;
+        if (out_of_line and !self.allowsElfCode()) return false;
+        const code_size = if (out_of_line)
+            try std.math.add(usize, self.inline_code_size, inline_copy.stubSize(candidate, width))
+        else
+            self.inline_code_size;
+        const offset = self.payload.items.len;
+        try self.payload.ensureUnusedCapacity(self.allocator, width);
+        try self.inline_copies.ensureUnusedCapacity(self.allocator, 1);
+        self.payload.appendSliceAssumeCapacity(translation);
+        self.payload.appendNTimesAssumeCapacity(0, width - translation.len);
+        var centered_candidate = candidate;
+        centered_candidate.centerOnTranslation(translation.len);
+        self.inline_copies.appendAssumeCapacity(.{
+            .candidate = centered_candidate,
+            .payload_offset = offset,
+            .width = width,
+            .stub_offset = if (out_of_line) self.inline_code_size else null,
+        });
+        self.inline_code_size = code_size;
+        self.stub_count += @intFromBool(out_of_line);
+        try self.recordKey(candidate.original[0..candidate.original_len]);
+        return true;
+    }
+
+    /// Records an ELF translation with a bounded copy or a verified allocation resize.
+    pub fn recordAllocatedCopy(self: *Plan, candidate: allocated_copy.Candidate, raw_translation: []const u8) !bool {
+        const translation = if (candidate.menu != null) trimLegacyCenterPadding(raw_translation) else raw_translation;
+        if (candidate.blocked or translation.len == 0 or (if (candidate.inline_object != null)
+            translation.len >= allocated_copy.PAYLOAD_SIZE
+        else if (candidate.rep_copy or
+            candidate.sso_allocator != null or candidate.growable) translation.len >= std.math.maxInt(
+            i32,
+        ) else translation.len > candidate.original.len) or
+            std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        const out_of_line = candidate.inline_object != null or candidate.inline_paragraph != null or
+            (!candidate.rep_copy and candidate.menu == null and translation.len >= allocated_copy.PAYLOAD_SIZE);
+        const minimum_width: usize = if (candidate.rep_copy) 0 else allocated_copy.PAYLOAD_SIZE;
+        const width = @max(translation.len + 1, minimum_width);
+        if (out_of_line and !self.allowsElfCode()) return false;
+        const code_size = if (out_of_line)
+            try std.math.add(usize, self.inline_code_size, if (candidate.sso_allocator != null)
+                allocated_copy.paragraphStubSize(candidate, translation.len)
+            else
+                allocated_copy.stubSize(candidate, translation.len))
+        else
+            self.inline_code_size;
+        const offset = self.payload.items.len;
+        try self.payload.ensureUnusedCapacity(self.allocator, width);
+        try self.allocated_copies.ensureUnusedCapacity(self.allocator, 1);
+        self.payload.appendSliceAssumeCapacity(translation);
+        self.payload.appendNTimesAssumeCapacity(0, width - translation.len);
+        self.allocated_copies.appendAssumeCapacity(.{
+            .candidate = candidate,
+            .payload_offset = offset,
+            .length = @intCast(translation.len),
+            .stub_offset = if (out_of_line) self.inline_code_size else null,
+        });
+        self.inline_code_size = code_size;
+        self.stub_count += @intFromBool(out_of_line);
+        try self.recordKey(candidate.original);
+        return true;
+    }
+
+    /// Stages a translation used by both paths of a verified append.
+    pub fn recordMutationCopy(self: *Plan, candidate: mutation_copy.Candidate, translation: []const u8) !void {
+        const offset = self.payload.items.len;
+        const code_size = try std.math.add(usize, self.inline_code_size, candidate.stubSize(translation.len));
+        try self.payload.ensureUnusedCapacity(self.allocator, translation.len + 1);
+        try self.mutation_copies.ensureUnusedCapacity(self.allocator, 1);
+        self.payload.appendSliceAssumeCapacity(translation);
+        self.payload.appendAssumeCapacity(0);
+        self.mutation_copies.appendAssumeCapacity(.{
+            .candidate = candidate,
+            .payload_offset = offset,
+            .length = @intCast(translation.len),
+            .stub_offset = self.inline_code_size,
+        });
+        self.inline_code_size = code_size;
+        self.stub_count += 1;
+    }
+
+    /// Stages a complete heap-text copy and its code block.
+    pub fn recordPeHeapCopy(self: *Plan, candidate: pe_heap.Candidate, translation: []const u8) !void {
+        const layout = self.pe_layout orelse return;
+        if (candidate.blocked or translation.len == 0 or translation.len >= 4096 or
+            std.mem.indexOfScalar(u8, translation, 0) != null) return;
+        const in_place = pe_heap.canWriteInline(candidate, translation.len);
+        if (!in_place and (!layout.has_code_header or !try self.canRecordPeStub(candidate.address, null) or
+            (candidate.render_slot != null and translation.len > candidate.original_capacity))) return;
+
+        const offset = self.payload.items.len;
+        const code_size = if (in_place)
+            self.inline_code_size
+        else
+            try std.math.add(usize, self.inline_code_size, pe_heap.stubSize(candidate));
+        try self.payload.ensureUnusedCapacity(self.allocator, translation.len + 1);
+        try self.pe_heap_copies.append(self.allocator, .{
+            .candidate = candidate,
+            .payload_offset = offset,
+            .length = @intCast(translation.len),
+            .stub_offset = if (in_place) null else self.inline_code_size,
+        });
+        self.payload.appendSliceAssumeCapacity(translation);
+        self.payload.appendAssumeCapacity(0);
+        self.inline_code_size = code_size;
+        self.stub_count += @intFromBool(!in_place);
+        try self.recordKey(candidate.original);
+    }
+
+    /// Records a PE copy whose translation fits in the original inline object.
+    pub fn recordPeInlineCopy(self: *Plan, candidate: pe_inline.Candidate, translation: []const u8) !bool {
+        const layout = self.pe_layout orelse return false;
+        if (candidate.blocked or translation.len == 0 or translation.len >= 4096 or
+            (translation.len >= pe_inline.PAYLOAD_SIZE and candidate.heap_constructor == null) or
+            std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        const offset = self.payload.items.len;
+        if (encoder.ripLeaDisplacement(candidate.address, @as(u64, layout.address) + offset) == null) return false;
+        const width = @max(pe_inline.PAYLOAD_SIZE, translation.len + 1);
+        try self.payload.ensureUnusedCapacity(self.allocator, width);
+        try self.pe_inline_copies.ensureUnusedCapacity(self.allocator, 1);
+        self.payload.appendSliceAssumeCapacity(translation);
+        self.payload.appendNTimesAssumeCapacity(0, width - translation.len);
+        self.pe_inline_copies.appendAssumeCapacity(.{
+            .candidate = candidate,
+            .payload_offset = offset,
+            .length = @intCast(translation.len),
+        });
+        try self.recordKey(candidate.original[0..candidate.original_len]);
+        return true;
+    }
+
+    /// Records a menu translation that fits the original scratch buffer and code span.
+    pub fn recordPeMenuCopy(self: *Plan, candidate: pe_menu.Candidate, raw_translation: []const u8) !void {
+        const translation = trimLegacyCenterPadding(raw_translation);
+        if (candidate.blocked or std.mem.indexOfScalar(u8, translation, 0) != null) return;
+        const width = pe_menu.payloadWidth(candidate, translation.len) orelse return;
+        const offset = self.payload.items.len;
+        try self.payload.ensureUnusedCapacity(self.allocator, width);
+        try self.pe_menu_copies.append(
+            self.allocator,
+            .{ .candidate = candidate, .payload_offset = offset, .width = width },
+        );
+        self.payload.appendSliceAssumeCapacity(translation);
+        self.payload.appendNTimesAssumeCapacity(0, width - translation.len);
+        try self.recordKey(candidate.original[0..candidate.original_len]);
+    }
+
+    /// Verifies the frame inherited by a proposed PE out-of-line block.
+    pub fn canRecordPeStub(self: Plan, origin: u64, second_entry: ?u64) !bool {
+        const bytes = self.pe_source orelse return true;
+        return pe.supportsStubFrame(bytes, origin, second_entry);
+    }
+
+    /// Reserves executable space for an append fragment that outgrows its instructions.
+    pub fn recordPeAppendStub(self: *Plan, edit: pe_append.Edit) !void {
+        const code_size = try std.math.add(usize, self.inline_code_size, pe_append.stubSize(edit));
+        try self.pe_append_stubs.ensureUnusedCapacity(self.allocator, 1);
+        // The PE section writer requires a nonempty read-only payload even for code-only edits.
+        if (self.payload.items.len == 0) try self.payload.append(self.allocator, 0);
+        self.pe_append_stubs.appendAssumeCapacity(.{ .edit = edit, .offset = self.inline_code_size });
+        self.inline_code_size = code_size;
+    }
+
+    /// Collects out-of-line PE ranges and the instruction sites whose frames they inherit.
+    fn peStubRanges(self: Plan) ![]pe.StubRange {
+        var stubs: std.ArrayList(pe.StubRange) = .empty;
+        defer stubs.deinit(self.allocator);
+        for (self.pe_heap_copies.items) |copy| if (copy.stub_offset) |offset| try stubs.append(self.allocator, .{
+            .origin = copy.candidate.address,
+            .offset = offset,
+            .size = pe_heap.stubSize(copy.candidate),
+        });
+        for (self.pe_append_stubs.items) |stub| try stubs.append(self.allocator, .{
+            .origin = stub.edit.address,
+            .offset = stub.offset,
+            .size = pe_append.stubSize(stub.edit),
+        });
+        for (self.pe_pair_stubs.items) |stub| try stubs.append(self.allocator, .{
+            .origin = switch (stub.selection) {
+                .branch => |candidate| candidate.first.source,
+                .cmov => |candidate| candidate.first.source,
+            },
+            .second_entry = switch (stub.selection) {
+                .branch => |candidate| candidate.second.source,
+                .cmov => null,
+            },
+            .offset = stub.stub_offset,
+            .size = stub.selection.stubSize(),
+        });
+        for (self.switch_arms.items) |arm| {
+            if (arm.stub_offset) |offset| try stubs.append(self.allocator, .{
+                .origin = arm.candidate.ref.source - arm.candidate.prefix_size,
+                .offset = offset,
+                .size = arm.candidate.sharedStubSize(),
+            });
+        }
+        std.mem.sort(pe.StubRange, stubs.items, {}, pe.StubRange.lessThan);
+        return stubs.toOwnedSlice(self.allocator);
+    }
+
+    /// Creates the format-specific section and applies the confirmed edits.
+    pub fn apply(self: Plan, bytes: []const u8) !?[]u8 {
+        if (self.payload.items.len == 0) return null;
+        const image: struct {
+            bytes: []u8,
+            address: u64,
+            code: ?executable_layout.Section = null,
+        } = if (self.pe_layout) |layout| image: {
+            const stubs = try self.peStubRanges();
+            defer self.allocator.free(stubs);
+            const result = try pe.addTranslationSectionsWithUnwind(
+                self.allocator,
+                bytes,
+                layout,
+                self.payload.items,
+                self.inline_code_size,
+                stubs,
+            );
+            break :image .{ .bytes = result.bytes, .address = layout.address, .code = result.code };
+        } else image: {
+            const result = try elf.addTranslationSections(
+                self.allocator,
+                bytes,
+                self.payload.items,
+                self.inline_code_size,
+            );
+            break :image .{ .bytes = result.bytes, .address = result.section.address, .code = result.code };
+        };
+        errdefer self.allocator.free(image.bytes);
+        const codeAt = if (self.pe_layout != null) &pe.codeAt else &elf.codeAt;
+        for (self.replacements.items) |replacement| {
+            const address = try std.math.add(u64, image.address, replacement.payload_offset);
+            for (replacement.edits) |edit| {
+                const ref = edit.reference;
+                const mapped = (try codeAt(image.bytes, ref.source)) orelse return error.InvalidStringReference;
+                try encoder.redirectRipLea(
+                    image.bytes,
+                    mapped,
+                    ref.source,
+                    ref.file_offset,
+                    ref.target,
+                    address,
+                );
+                edit.lengths.apply(image.bytes, replacement.length);
+            }
+        }
+        for (self.inline_copies.items) |copy| {
+            const address = try std.math.add(u64, image.address, copy.payload_offset);
+            if (copy.stub_offset) |offset| {
+                const code = image.code.?;
+                try inline_copy.writeStub(
+                    image.bytes,
+                    copy.candidate,
+                    address,
+                    copy.width,
+                    .{
+                        .address = code.address + offset,
+                        .offset = code.offset + offset,
+                        .size = inline_copy.stubSize(copy.candidate, copy.width),
+                    },
+                );
+            } else {
+                try inline_copy.write(image.bytes, copy.candidate, address, copy.width);
+            }
+        }
+        for (self.pe_heap_copies.items) |copy| {
+            const address = image.address + copy.payload_offset;
+            if (copy.stub_offset) |offset| {
+                const code = image.code.?;
+                try pe_heap.write(
+                    image.bytes,
+                    copy.candidate,
+                    address,
+                    copy.length,
+                    .{
+                        .address = code.address + offset,
+                        .offset = code.offset + offset,
+                        .size = pe_heap.stubSize(copy.candidate),
+                    },
+                );
+            } else try pe_heap.writeInline(image.bytes, copy.candidate, address, copy.length);
+        }
+        for (self.pe_inline_copies.items) |copy| {
+            const address = try std.math.add(u64, image.address, copy.payload_offset);
+            try pe_inline.write(image.bytes, copy.candidate, address, copy.length);
+        }
+        for (self.pe_menu_copies.items) |copy| {
+            const address = try std.math.add(u64, image.address, copy.payload_offset);
+            try pe_menu.write(image.bytes, copy.candidate, address, copy.width);
+        }
+        for (self.pe_append_stubs.items) |stub| {
+            const code = image.code.?;
+            try pe_append.writeStub(image.bytes, stub.edit, .{
+                .address = code.address + stub.offset,
+                .offset = code.offset + stub.offset,
+                .size = pe_append.stubSize(stub.edit),
+            });
+        }
+        for (self.allocated_copies.items) |copy| {
+            const address = try std.math.add(u64, image.address, copy.payload_offset);
+            if (copy.stub_offset) |offset| {
+                const code = image.code.?;
+                if (copy.candidate.sso_allocator != null) {
+                    try allocated_copy.writeParagraphStub(
+                        image.bytes,
+                        copy.candidate,
+                        address,
+                        copy.length,
+                        .{
+                            .address = code.address + offset,
+                            .offset = code.offset + offset,
+                            .size = allocated_copy.paragraphStubSize(copy.candidate, copy.length),
+                        },
+                    );
+                } else {
+                    try allocated_copy.writeStub(
+                        image.bytes,
+                        copy.candidate,
+                        address,
+                        copy.length,
+                        .{
+                            .address = code.address + offset,
+                            .offset = code.offset + offset,
+                            .size = allocated_copy.stubSize(copy.candidate, copy.length),
+                        },
+                    );
+                }
+            } else if (copy.candidate.sso_immediate) {
+                try allocated_copy.writeImmediateSso(
+                    image.bytes,
+                    copy.candidate,
+                    self.payload.items[copy.payload_offset..][0..copy.length],
+                );
+            } else {
+                try allocated_copy.write(image.bytes, copy.candidate, address, copy.length);
+                allocated_copy.writeMenuOperands(
+                    image.bytes,
+                    copy.candidate,
+                    self.payload.items[copy.payload_offset..][0..copy.length],
+                );
+            }
+        }
+        for (self.mutation_copies.items) |copy| {
+            const code = image.code.?;
+            const address = try std.math.add(u64, image.address, copy.payload_offset);
+            try mutation_copy.write(
+                image.bytes,
+                copy.candidate,
+                address,
+                copy.length,
+                .{
+                    .address = code.address + copy.stub_offset,
+                    .offset = code.offset + copy.stub_offset,
+                    .size = copy.candidate.stubSize(copy.length),
+                },
+            );
+        }
+        for (self.pe_pair_stubs.items) |copy| {
+            const code = image.code.?;
+            const targets = [2]u64{
+                try std.math.add(u64, image.address, copy.offsets[0]),
+                try std.math.add(u64, image.address, copy.offsets[1]),
+            };
+            const stub: executable_layout.Section = .{
+                .address = code.address + copy.stub_offset,
+                .offset = code.offset + copy.stub_offset,
+                .size = copy.selection.stubSize(),
+            };
+            switch (copy.selection) {
+                .branch => |candidate| try pe_pair.writeStub(
+                    image.bytes,
+                    candidate,
+                    targets,
+                    copy.lengths,
+                    stub,
+                ),
+                .cmov => |candidate| try pe_cmov.writeStub(
+                    image.bytes,
+                    candidate,
+                    targets,
+                    copy.lengths,
+                    stub,
+                ),
+            }
+        }
+        for (self.switch_arms.items) |arm| {
+            const target = image.address + arm.offset;
+            if (arm.stub_offset) |offset| {
+                const code = image.code.?;
+                try arm.candidate.writeSharedLengthStub(image.bytes, target, arm.length, .{
+                    .address = code.address + offset,
+                    .offset = code.offset + offset,
+                    .size = arm.candidate.sharedStubSize(),
+                });
+            } else {
+                try arm.candidate.write(image.bytes, target, arm.length);
+            }
+        }
+        return image.bytes;
+    }
+};
+
+pub const PeReferenceAssessment = union(enum) {
+    supported: padding.RelocationLengths,
+    pointer_table,
+    absolute_pointer,
+    interior_reference,
+    unsupported_pointer,
+    shared_pointer_instruction,
+    shared_length_operand,
+    unsupported_consumer,
+    rdx_access,
+    r8_access,
+    control_flow,
+};
+
+/// Describes whether this PE reference has a usable relocation, or why it was rejected.
+pub fn assessPeReference(
+    executable: []const u8,
+    ref: padding.Reference,
+    index: *const intersections.Index,
+    owner: u64,
+    old_length: usize,
+) !PeReferenceAssessment {
+    return assessPeTarget(
+        executable,
+        ref,
+        index,
+        owner,
+        owner,
+        old_length,
+    );
+}
+
+/// Checks an exact PE target while retaining the enclosing literal as trace owner.
+fn assessPeTarget(
+    executable: []const u8,
+    ref: padding.Reference,
+    index: *const intersections.Index,
+    owner: u64,
+    target: u64,
+    old_length: usize,
+) !PeReferenceAssessment {
+    if (ref.pointer_table) return .pointer_table;
+    if (ref.kind != .rip_relative) return .absolute_pointer;
+    if (ref.target != target) return .interior_reference;
+    if (ref.instruction_length != encoding.RIP_LEA_SIZE or
+        ref.code_remaining < encoding.RIP_LEA_SIZE) return .unsupported_pointer;
+    const code = executable[ref.file_offset..][0..ref.code_remaining];
+    if (!encoding.isRipLea(code)) return .unsupported_pointer;
+    if (index.touchesOtherOwner(ref.source, encoding.RIP_LEA_SIZE, owner)) return .shared_pointer_instruction;
+    if (try padding.peLengthOperand(executable, ref, old_length)) |operand| {
+        if (index.touchesOtherOwner(operand.address, 4, owner)) return .shared_length_operand;
+        return .{ .supported = .{ .argument = operand.file_offset } };
+    }
+    return switch (try pe.classifyCStringPath(executable, ref.source, code)) {
+        .recognized => .{ .supported = .{} },
+        .unsupported_pointer => .unsupported_pointer,
+        .unsupported_consumer => .unsupported_consumer,
+        .rdx_access => .rdx_access,
+        .r8_access => .r8_access,
+        .control_flow => .control_flow,
+    };
+}
+
+test "relocation_patch: trims the legacy left padding before sizing centered menu copies" {
+    var plan: Plan = .{ .allocator = std.testing.allocator };
+    defer plan.deinit();
+
+    var elf_label: inline_copy.Candidate = .{
+        .block = 0,
+        .address = 0,
+        .file_offset = 0,
+        .span = 24,
+        .constructor = 0,
+        .original = @splat(0),
+        .original_len = 0,
+        .kept = @splat(0),
+        .kept_len = 1,
+        .center_operand = 0,
+    };
+    try std.testing.expect(try plan.recordInlineCopy(elf_label, "   New  "));
+    try std.testing.expectEqualSlices(u8, "New  \x00\x00\x00", plan.payload.items);
+    try std.testing.expectEqual(@as(u8, 2), plan.inline_copies.items[0].candidate.kept[0]);
+
+    elf_label.center_operand = null;
+    try std.testing.expect(try plan.recordInlineCopy(elf_label, "   New"));
+    try std.testing.expectEqualSlices(u8, "   New\x00\x00", plan.payload.items[8..16]);
+
+    const pe_label: pe_menu.Candidate = .{
+        .address = 0,
+        .file_offset = 0,
+        .span = 10,
+        .original = @splat(0),
+        .original_len = 0,
+        .capacity = 16,
+    };
+    try plan.recordPeMenuCopy(pe_label, "   New world map");
+    try std.testing.expectEqualSlices(u8, "New world map\x00\x00\x00", plan.payload.items[16..]);
+}
+
+test "relocation_patch: maps a translation and rewrites a validated reference" {
+    const elf_fixture = @import("../elf/elf_fixture.zig");
+    const allocator = std.testing.allocator;
+    const Header = std.elf.Elf64.Ehdr;
+    const Program = std.elf.Elf64.Phdr;
+    var original: [768]u8 = undefined;
+    try elf_fixture.buildWithReferences(&original);
+    var header = try executable_layout.read(Header, &original, 0);
+    header.ehsize = @sizeOf(Header);
+    header.phoff = 320;
+    header.phentsize = @sizeOf(Program);
+    header.phnum = 1;
+    executable_layout.writeFixture(Header, &original, 0, header);
+    executable_layout.writeFixture(Program, &original, header.phoff, .{
+        .type = .LOAD,
+        .flags = .{ .R = true, .X = true },
+        .offset = 0,
+        .vaddr = 0,
+        .paddr = 0,
+        .filesz = original.len,
+        .memsz = 0x4000,
+        .@"align" = 4096,
+    });
+
+    var plan: Plan = .{ .allocator = allocator };
+    defer plan.deinit();
+    try plan.payload.appendSlice(allocator, "New text\x00");
+    const edits = try allocator.dupe(ReferenceEdit, &.{
+        .{
+            .reference = .{
+                .source = 0x1000,
+                .file_offset = 544,
+                .target = 0x2000,
+                .instruction_length = 7,
+                .kind = .rip_relative,
+                .code_remaining = 7,
+            },
+            .lengths = .{},
+        },
+    });
+    plan.replacements.append(allocator, .{ .payload_offset = 0, .length = 8, .edits = edits }) catch |err| {
+        allocator.free(edits);
+        return err;
+    };
+    const result = (try plan.apply(&original)).?;
+    defer allocator.free(result);
+    const instruction = try decoder.decode(result[544..], 0x1000);
+    try std.testing.expectEqual(@as(?u64, 0x4070), instruction.rip_relative_address);
+    try std.testing.expectEqualSlices(u8, "New text\x00", result[0x1070..][0..9]);
+    try std.testing.expectEqualSlices(u8, original[512..518], result[512..518]);
+}

@@ -1,0 +1,757 @@
+//! Recognizes GCC append shapes with inline and _M_mutate paths.
+
+const x86 = @import("../x86/x86_constants.zig");
+const std = @import("std");
+const elf = @import("elf.zig");
+const decoder = @import("../x86/x86_decoder.zig");
+const tracer = @import("../x86/x86_trace.zig");
+const registers = @import("../x86/x86_registers.zig");
+const encoding = @import("../x86/x86_encoding_common.zig");
+const encoder = @import("../x86/x86_encoder.zig");
+const Gpr = registers.Gpr;
+const copied = @import("elf_allocated_copy.zig");
+const assembled = @import("../common/assembled_strings.zig");
+const padding = @import("../common/padding_patch.zig");
+const Dictionary = @import("../../Dictionary.zig");
+const executable_layout = @import("../common/executable_layout.zig");
+const intersections = @import("../common/trace_intersections.zig");
+
+const MUTATE_ARGUMENT_SETUP =
+    x86.XOR_EDX_EDX ++ // xor edx, edx
+    "\x48\x89\xde" ++ // mov rsi, rbx
+    x86.MOV_RDI_RBP; // mov rdi, rbp
+const SLOW_SIZE = x86.MOV_R8D_IMM32_PREFIX.len + 4 + MUTATE_ARGUMENT_SETUP.len;
+const CALL_SIZE = 5;
+const JUMP_SIZE = 5;
+const CHECK_HEAD =
+    "\x48\x8b\x45\x00" ++ // mov rax, QWORD PTR [rbp+0x0]
+    "\x48\x8d\x55\x10" ++ // lea rdx, [rbp+0x10]
+    "\x4c\x8d\x63"; // lea r12, [rbx + disp8] (operand follows)
+const CHECK_SSO =
+    "\x48\x39\xd0" ++ // cmp rax, rdx
+    x86.JE_REL32_PREFIX; // je rel32
+const CHECK_CAPACITY =
+    "\x48\x8b\x55\x10" ++ // mov rdx, QWORD PTR [rbp+0x10]
+    "\x49\x39\xd4"; // cmp r12, rdx
+const CMP_OFFSET = CHECK_HEAD.len + 1 + CHECK_SSO.len + 4 + 4;
+const BRANCH_OFFSET = CMP_OFFSET + 3;
+const FINALIZE =
+    "\x48\x8b\x45\x00" ++ // mov rax, QWORD PTR [rbp+0x0]
+    "\x4c\x89\x65\x08" ++ // mov QWORD PTR [rbp+0x8], r12
+    x86.MOV_BYTE_RAX_RBX_DISP8_IMM8_PREFIX; // mov BYTE PTR [rax + rbx + disp8], imm8 (operand follows)
+const ENCODING_WINDOW = 128;
+// The fast path may discard writes to these volatile registers. RAX is kept separately.
+const FAST_COPY_SCRATCH_MASK = Gpr.maskOf(&.{ .rcx, .rdx, .rsi, .rdi, .r8, .r9, .r10, .r11 });
+
+const RBX_SLOW_SETUP =
+    x86.XOR_EDX_EDX ++ // xor edx, edx
+    "\x48\x89\xdf" ++ // mov rdi, rbx
+    "\x48\x89\x74\x24\x08"; // mov QWORD PTR [rsp+0x8], rsi
+const RBX_RESTORE_POSITION = "\x48\x8b\x74\x24\x08";
+const RBX_CHECK_HEAD =
+    "\x48\x8b\x03" ++ // mov rax, QWORD PTR [rbx]
+    "\x48\x8d\x53\x10" ++ // lea rdx, [rbx+0x10]
+    "\x48\x8d\x6e"; // lea rbp, [rsi + disp8] (operand follows)
+const RBX_CHECK_CAPACITY =
+    "\x48\x8b\x53\x10" ++ // mov rdx, QWORD PTR [rbx+0x10]
+    "\x48\x39\xd5"; // cmp rbp, rdx
+const RBX_FINALIZE =
+    "\x48\x8b\x03" ++ // mov rax, QWORD PTR [rbx]
+    "\x48\x89\x6b\x08" ++ // mov QWORD PTR [rbx+0x8], rbp
+    "\xc6\x44\x30"; // mov BYTE PTR [rax + rsi + disp8], imm8 (operand follows)
+
+const RBP_CACHED_CHECK_HEAD =
+    "\x48\x8b\x45\x00" ++ // mov rax, QWORD PTR [rbp+0x0]
+    "\x4c\x8d\x63"; // lea r12, [rbx + disp8] (operand follows)
+const RBP_CACHED_CHECK_SSO =
+    "\x49\x39\xc6" ++ // cmp r14, rax
+    x86.JE_REL32_PREFIX; // je rel32
+const RBP_CACHED_LIMIT =
+    "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f" ++ // movabs rax, 0x7fffffffffffffff
+    "\x48\x8b\x5d\x08" ++ // mov rbx, QWORD PTR [rbp+0x8]
+    "\x48\x29\xd8" ++ // sub rax, rbx
+    "\x48\x83\xf8"; // cmp rax, imm8 (operand follows)
+
+const GuardShape = enum {
+    legacy,
+    rbx,
+    rbp_cached,
+
+    /// Returns the opcode prefix before the new-length operand.
+    fn head(self: GuardShape) []const u8 {
+        return switch (self) {
+            .legacy => CHECK_HEAD,
+            .rbx => RBX_CHECK_HEAD,
+            .rbp_cached => RBP_CACHED_CHECK_HEAD,
+        };
+    }
+
+    /// Returns the compare and branch that select inline capacity.
+    fn ssoCheck(self: GuardShape) []const u8 {
+        return if (self == .rbp_cached) RBP_CACHED_CHECK_SSO else CHECK_SSO;
+    }
+
+    /// Returns the limit check before the capacity calculation, when present.
+    fn limit(self: GuardShape) []const u8 {
+        return switch (self) {
+            .legacy => "",
+            .rbx => x86.CMP_RCX_IMM8_PREFIX,
+            .rbp_cached => RBP_CACHED_LIMIT,
+        };
+    }
+
+    /// Returns the size of the original overflow guard.
+    fn limitSize(self: GuardShape) usize {
+        const prefix = self.limit();
+        if (prefix.len == 0) return 0;
+        return prefix.len + 1 + x86.JBE_REL32_PREFIX.len + @sizeOf(i32);
+    }
+};
+
+const FRAME_SLOW_ARGUMENTS =
+    x86.XOR_EDX_EDX ++ // xor edx, edx
+    "\x48\x89\xde"; // mov rsi, rbx
+const FRAME_SLOW_LENGTH_LOAD = x86.LEA_R13_RBP_DISP8_PREFIX.len + 1;
+const FRAME_SLOW_PREFIX = FRAME_SLOW_LENGTH_LOAD + x86.MOV_R8D_IMM32_PREFIX.len + 4 +
+    FRAME_SLOW_ARGUMENTS.len;
+
+const FRAME_MAX_LENGTH =
+    "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f" ++ // movabs rax, 0x7fffffffffffffff
+    "\x48\x8b\x5d"; // mov rbx, QWORD PTR [rbp + disp8] (operand follows)
+const FRAME_MAX_COMPARE =
+    "\x48\x29\xd8" ++ // sub rax, rbx
+    "\x48\x83\xf8"; // cmp rax, imm8 (operand follows)
+const FRAME_DEFAULT_CAPACITY = "\xb8\x0f\x00\x00\x00";
+const FRAME_COMPARE_CAPACITY =
+    "\x49\x89\xfc" ++ // mov r12, rdi
+    "\x48\x39\xc7"; // cmp rdi, rax
+const FRAME_FINAL_LENGTH_OFFSET = x86.MOV_RAX_RBP_DISP8_PREFIX.len + 1;
+const FRAME_FINAL_NUL_OFFSET = FRAME_FINAL_LENGTH_OFFSET + x86.MOV_RBP_DISP8_R12_PREFIX.len + 1;
+const FRAME_FINAL_SIZE = FRAME_FINAL_NUL_OFFSET + x86.MOV_BYTE_RAX_RBX_DISP8_IMM8_PREFIX.len + 2;
+const FRAME_MAX_OPERAND = FRAME_MAX_LENGTH.len + 1 + FRAME_MAX_COMPARE.len;
+const FRAME_POINTER_OFFSET = FRAME_MAX_OPERAND + 1 + x86.JBE_REL32_PREFIX.len + 4;
+const FRAME_LENGTH_OFFSET = FRAME_POINTER_OFFSET + x86.MOV_RDX_RBP_DISP8_PREFIX.len + 1 + FRAME_DEFAULT_CAPACITY.len +
+    x86.CMP_RDX_RBP_DISP32_PREFIX.len + 4;
+const FRAME_CAPACITY_OFFSET = FRAME_LENGTH_OFFSET + x86.LEA_RDI_RBX_DISP8_PREFIX.len + 1;
+const FRAME_CAPACITY_COMPARE_OFFSET = FRAME_CAPACITY_OFFSET + x86.CMOVNE_RAX_RBP_DISP8_PREFIX.len + 1;
+const FRAME_BRANCH_OFFSET = FRAME_CAPACITY_COMPARE_OFFSET + FRAME_COMPARE_CAPACITY.len;
+
+const FrameEdits = struct {
+    argument_file_offset: usize,
+};
+
+pub const Candidate = struct {
+    ref: padding.Reference,
+    slow: u64,
+    slow_end: u64,
+    guard: u64,
+    guard_file_offset: usize,
+    branch: u64,
+    sso_exit: u64,
+    slow_exit: u64,
+    fast_copy: u64,
+    rejoin: u64,
+    blocked: bool = false,
+    frame: ?FrameEdits = null,
+    shape: GuardShape = .legacy,
+
+    /// Rejects entries that would skip the length calculation or enter a replaced path.
+    pub fn blocksBranch(self: Candidate, source: u64, target: u64) bool {
+        if (self.frame != null) {
+            if (target > self.guard and target < self.rejoin + FRAME_FINAL_SIZE)
+                return target != self.rejoin or source != self.slow_exit;
+            if (target >= self.slow and target < self.slow_end)
+                return target != self.slow or source != self.branch;
+            return false;
+        }
+        const head = self.shape.head();
+        const final = if (self.shape == .rbx) RBX_FINALIZE else FINALIZE;
+        const guard_start = self.guard - self.shape.limitSize();
+        const compare_offset = head.len + 1 + self.shape.ssoCheck().len + 4 + 4;
+        const sso_entry = self.sso_exit - LOAD_SSO_CAPACITY.len;
+        if (target >= sso_entry and target <= self.sso_exit)
+            return target != sso_entry or source != self.guard + head.len + 1 + 3;
+        if (target > guard_start and target < self.rejoin + final.len + 2)
+            return !(target == self.guard + compare_offset and source == self.sso_exit) and
+                !(target == self.rejoin and source == self.slow_exit);
+        if (target >= self.slow and target < self.slow_end)
+            return target != self.slow or source != self.branch;
+        return false;
+    }
+
+    /// Returns the size of the fast-path copy including optional register setup.
+    pub fn stubSize(self: Candidate, length: usize) usize {
+        return copied.copyStubSize(length) + if (self.frame != null) @as(usize, x86.MOV_RAX_RDX.len) else 0;
+    }
+};
+
+/// Matches an append procedure and verifies both copy paths.
+pub fn find(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    strings: executable_layout.Section,
+    ref: padding.Reference,
+    original: []const u8,
+    translation: []const u8,
+    dictionary: *const Dictionary,
+    index: *const intersections.Index,
+    unique: bool,
+) !?Candidate {
+    if (original.len > 127 or translation.len == 0 or translation.len > 127 or
+        std.mem.indexOfScalar(u8, translation, 0) != null or ref.kind != .rip_relative or
+        ref.instruction_length != encoding.RIP_LEA_SIZE or ref.source < SLOW_SIZE or ref.file_offset < SLOW_SIZE)
+        return null;
+
+    if (try findFrameMutation(
+        allocator,
+        executable,
+        strings,
+        ref,
+        original,
+        translation.len,
+        dictionary,
+        index,
+    )) |candidate| return candidate;
+
+    const rbx_slow_size = x86.MOV_R8D_IMM32_PREFIX.len + 4 + RBX_SLOW_SETUP.len;
+    const rbx = ref.file_offset >= rbx_slow_size and ref.source >= rbx_slow_size and
+        std.mem.startsWith(u8, executable[ref.file_offset - RBX_SLOW_SETUP.len ..], RBX_SLOW_SETUP);
+    const slow_size = if (rbx) rbx_slow_size else SLOW_SIZE;
+    const arguments = if (rbx)
+        RBX_SLOW_SETUP ++ x86.LEA_RCX_RIP_PREFIX
+    else
+        MUTATE_ARGUMENT_SETUP ++ x86.LEA_RCX_RIP_PREFIX;
+    const slow = ref.source - slow_size;
+    const code = (try elf.codeAt(executable, slow)) orelse return null;
+    if (code.ptr != executable[ref.file_offset - slow_size ..].ptr or code.len < slow_size +
+        encoding.RIP_LEA_SIZE + CALL_SIZE + 2 or
+        !std.mem.startsWith(u8, code, x86.MOV_R8D_IMM32_PREFIX) or
+        std.mem.readInt(u32, code[x86.MOV_R8D_IMM32_PREFIX.len..][0..4], .little) != original.len or
+        !std.mem.startsWith(u8, code[x86.MOV_R8D_IMM32_PREFIX.len + 4 ..], arguments)) return null;
+    const call_offset = slow_size + encoding.RIP_LEA_SIZE;
+    const call = decoder.decode(code[call_offset..], slow + call_offset) catch return null;
+    if (call.flow != .call or call.length != CALL_SIZE) return null;
+    const body = (try elf.codeAt(executable, call.branch_target orelse return null)) orelse return null;
+    if (!std.mem.startsWith(u8, body, padding.ELF_CONSUMER)) return null;
+    const after_call = call_offset + CALL_SIZE;
+    if (rbx and !std.mem.startsWith(u8, code[after_call..], RBX_RESTORE_POSITION)) return null;
+    const exit_offset = after_call + if (rbx) @as(usize, RBX_RESTORE_POSITION.len) else 0;
+    if (code.len <= exit_offset) return null;
+    const exit = decoder.decode(code[exit_offset..], slow + exit_offset) catch return null;
+    if (exit.flow != .jump) return null;
+    const rejoin = exit.branch_target orelse return null;
+    if (rejoin >= slow or rejoin < ENCODING_WINDOW) return null;
+    const final = (try elf.codeAt(executable, rejoin)) orelse return null;
+    const finalize = if (rbx) RBX_FINALIZE else FINALIZE;
+    if (final.len < finalize.len + 2 or !std.mem.startsWith(u8, final, finalize) or
+        final[finalize.len] != original.len or final[finalize.len + 1] != 0) return null;
+
+    const start_address = rejoin - ENCODING_WINDOW;
+    const window = (try elf.codeAt(executable, start_address)) orelse return null;
+    if (window.len < ENCODING_WINDOW) return null;
+    for ([_]GuardShape{ .legacy, .rbx, .rbp_cached }) |shape| {
+        if ((shape == .rbx) != rbx or (shape == .legacy and !unique)) continue;
+        const head = shape.head();
+        const limit_size = shape.limitSize();
+        var next: usize = limit_size;
+        while (std.mem.indexOfPos(u8, window[0..ENCODING_WINDOW], next, head)) |position| {
+            next = position + 1;
+            const guard = start_address + position;
+            if (limit_size != 0 and !hasLimit(window[position - limit_size .. position], original.len, shape))
+                continue;
+            const candidate = (try matchGuard(
+                executable,
+                window[position..ENCODING_WINDOW],
+                guard,
+                slow,
+                original.len,
+                shape,
+            )) orelse continue;
+            // RIP-relative fragment loads own traces from the fast copy into finalization.
+            // Check the guard and slow call here, and use direct entries to protect the shared tail.
+            if (index.touchesOtherOwner(
+                guard - limit_size,
+                @intCast(candidate.assembly_offset + limit_size),
+                ref.target,
+            ) or
+                index.touchesOtherOwner(slow, @intCast(exit_offset + exit.length), ref.target)) continue;
+            const fast = window[position + candidate.copy_offset .. ENCODING_WINDOW];
+            const assembly = window[position + candidate.assembly_offset .. ENCODING_WINDOW];
+            if (!validFastInstructions(fast, guard + candidate.copy_offset, original.len) or
+                !try fastCopyWritesAreDead(
+                    allocator,
+                    executable,
+                    fast,
+                    rejoin,
+                    ref,
+                    translation.len,
+                    false,
+                )) continue;
+            var matches: std.ArrayList(assembled.Match) = .empty;
+            defer matches.deinit(allocator);
+            try assembled.scanCode(
+                allocator,
+                assembly,
+                guard + candidate.assembly_offset,
+                executable[strings.offset..][0..strings.size],
+                strings.address,
+                dictionary,
+                &matches,
+            );
+            for (matches.items) |match| {
+                if (match.base_register_slot != Gpr.rax.slot() or match.displacement != 0 or
+                    !std.mem.eql(u8, match.text, original)) continue;
+                return .{
+                    .ref = ref,
+                    .slow = slow,
+                    .slow_end = slow + exit_offset + exit.length,
+                    .guard = guard,
+                    .guard_file_offset = @intFromPtr(window.ptr) - @intFromPtr(executable.ptr) + position,
+                    .branch = candidate.branch,
+                    .sso_exit = candidate.sso_exit,
+                    .slow_exit = slow + exit_offset,
+                    .fast_copy = guard + candidate.copy_offset,
+                    .rejoin = rejoin,
+                    .shape = shape,
+                };
+            }
+        }
+    }
+    return null;
+}
+
+/// Verifies the frame slot, length and capacity checks for a CMOV-based branch.
+fn frameGuard(code: []const u8, slot: u8, length: usize) bool {
+    return code.len >= FRAME_BRANCH_OFFSET + 6 and std.mem.startsWith(u8, code, FRAME_MAX_LENGTH) and
+        code[FRAME_MAX_LENGTH.len] == slot +% 8 and
+        std.mem.startsWith(u8, code[FRAME_MAX_LENGTH.len + 1 ..], FRAME_MAX_COMPARE) and
+        code[FRAME_MAX_OPERAND] == length - 1 and
+        std.mem.startsWith(u8, code[FRAME_MAX_OPERAND + 1 ..], x86.JBE_REL32_PREFIX) and
+        std.mem.startsWith(u8, code[FRAME_POINTER_OFFSET..], x86.MOV_RDX_RBP_DISP8_PREFIX) and
+        code[FRAME_POINTER_OFFSET + x86.MOV_RDX_RBP_DISP8_PREFIX.len] == slot and
+        std.mem.startsWith(
+            u8,
+            code[FRAME_POINTER_OFFSET + x86.MOV_RDX_RBP_DISP8_PREFIX.len + 1 ..],
+            FRAME_DEFAULT_CAPACITY ++ x86.CMP_RDX_RBP_DISP32_PREFIX,
+        ) and
+        std.mem.readInt(i32, code[FRAME_LENGTH_OFFSET - 4 ..][0..4], .little) ==
+            @as(i32, @as(i8, @bitCast(slot))) + 16 and
+        std.mem.startsWith(u8, code[FRAME_LENGTH_OFFSET..], x86.LEA_RDI_RBX_DISP8_PREFIX) and
+        code[FRAME_LENGTH_OFFSET + x86.LEA_RDI_RBX_DISP8_PREFIX.len] == length and
+        std.mem.startsWith(u8, code[FRAME_CAPACITY_OFFSET..], x86.CMOVNE_RAX_RBP_DISP8_PREFIX) and
+        code[FRAME_CAPACITY_OFFSET + x86.CMOVNE_RAX_RBP_DISP8_PREFIX.len] == slot +% 16 and
+        std.mem.startsWith(u8, code[FRAME_CAPACITY_COMPARE_OFFSET..], FRAME_COMPARE_CAPACITY);
+}
+
+/// Finds the frame-based variant with a conditional capacity load and a copy through RDX.
+fn findFrameMutation(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    strings: executable_layout.Section,
+    ref: padding.Reference,
+    original: []const u8,
+    translation_len: usize,
+    dictionary: *const Dictionary,
+    index: *const intersections.Index,
+) !?Candidate {
+    if (original.len == 0 or ref.source < FRAME_SLOW_PREFIX or ref.file_offset < FRAME_SLOW_PREFIX) return null;
+    const slow = ref.source - FRAME_SLOW_PREFIX;
+    const offset = ref.file_offset - FRAME_SLOW_PREFIX;
+    const code = executable[offset..];
+    const call_offset = FRAME_SLOW_PREFIX + encoding.RIP_LEA_SIZE + x86.MOV_RDI_R13.len;
+    const exit_offset = call_offset + CALL_SIZE;
+    if (code.len < exit_offset + JUMP_SIZE or !std.mem.startsWith(u8, code, x86.LEA_R13_RBP_DISP8_PREFIX) or
+        !std.mem.startsWith(u8, code[FRAME_SLOW_LENGTH_LOAD..], x86.MOV_R8D_IMM32_PREFIX)) return null;
+    const slot = code[x86.LEA_R13_RBP_DISP8_PREFIX.len];
+    if (slot < 0x80 or slot > 0xef) return null;
+    const argument = FRAME_SLOW_LENGTH_LOAD + x86.MOV_R8D_IMM32_PREFIX.len;
+    if (std.mem.readInt(u32, code[argument..][0..4], .little) != original.len or
+        !std.mem.startsWith(u8, code[argument + 4 ..], FRAME_SLOW_ARGUMENTS ++ x86.LEA_RCX_RIP_PREFIX) or
+        !std.mem.startsWith(u8, code[FRAME_SLOW_PREFIX + encoding.RIP_LEA_SIZE ..], x86.MOV_RDI_R13)) return null;
+    const call = decoder.decode(code[call_offset..], slow + call_offset) catch return null;
+    if (call.flow != .call or call.length != CALL_SIZE) return null;
+    const consumer = (try elf.codeAt(executable, call.branch_target orelse return null)) orelse return null;
+    if (!std.mem.startsWith(u8, consumer, padding.ELF_CONSUMER)) return null;
+    const exit = decoder.decode(code[exit_offset..], slow + exit_offset) catch return null;
+    if (exit.flow != .jump) return null;
+    const rejoin = exit.branch_target orelse return null;
+    if (rejoin >= slow or rejoin < ENCODING_WINDOW) return null;
+    const final = (try elf.codeAt(executable, rejoin)) orelse return null;
+    if (final.len < FRAME_FINAL_SIZE or !std.mem.startsWith(u8, final, x86.MOV_RAX_RBP_DISP8_PREFIX) or
+        final[x86.MOV_RAX_RBP_DISP8_PREFIX.len] != slot or
+        !std.mem.startsWith(u8, final[FRAME_FINAL_LENGTH_OFFSET..], x86.MOV_RBP_DISP8_R12_PREFIX) or
+        final[FRAME_FINAL_NUL_OFFSET - 1] != slot +% 8 or
+        !std.mem.startsWith(u8, final[FRAME_FINAL_NUL_OFFSET..], x86.MOV_BYTE_RAX_RBX_DISP8_IMM8_PREFIX) or
+        final[FRAME_FINAL_SIZE - 2] != original.len or final[FRAME_FINAL_SIZE - 1] != 0) return null;
+
+    const window_start = rejoin - ENCODING_WINDOW;
+    const window = (try elf.codeAt(executable, window_start)) orelse return null;
+    if (window.len < ENCODING_WINDOW) return null;
+    var cursor: usize = 0;
+    while (std.mem.indexOfPos(u8, window[0..ENCODING_WINDOW], cursor, FRAME_MAX_LENGTH)) |position| {
+        cursor = position + 1;
+        const guard = window[position..ENCODING_WINDOW];
+        if (!frameGuard(guard, slot, original.len)) continue;
+        const address = window_start + position;
+        const branch = address + FRAME_BRANCH_OFFSET;
+        if (!std.mem.startsWith(u8, guard[FRAME_BRANCH_OFFSET..], x86.JA_REL32_PREFIX)) continue;
+        const jump = decoder.decode(guard[FRAME_BRANCH_OFFSET..], branch) catch continue;
+        if (jump.branch_target != slow) continue;
+        const after_branch = FRAME_BRANCH_OFFSET + jump.length;
+        if (!std.mem.startsWith(u8, guard[after_branch..], x86.ADD_RDX_RBX)) continue;
+        const fast = after_branch + x86.ADD_RDX_RBX.len;
+        const copy = guard[fast..];
+        if (copy.len < JUMP_SIZE or !validFastCopy(copy, address + fast, original.len, .rdx) or
+            !try fastCopyWritesAreDead(
+                allocator,
+                executable,
+                copy,
+                rejoin,
+                ref,
+                translation_len,
+                true,
+            )) continue;
+        if (index.touchesOtherOwner(address, @intCast(fast), ref.target) or
+            index.touchesOtherOwner(slow, @intCast(exit_offset + exit.length), ref.target)) continue;
+
+        var matches: std.ArrayList(assembled.Match) = .empty;
+        defer matches.deinit(allocator);
+        try assembled.scanCode(
+            allocator,
+            copy,
+            address + fast,
+            executable[strings.offset..][0..strings.size],
+            strings.address,
+            dictionary,
+            &matches,
+        );
+        for (matches.items) |match| {
+            if (match.base_register_slot != Gpr.rdx.slot() or match.displacement != 0 or
+                !std.mem.eql(u8, match.text, original)) continue;
+            return .{
+                .ref = ref,
+                .slow = slow,
+                .slow_end = slow + exit_offset + exit.length,
+                .guard = address,
+                .guard_file_offset = @intFromPtr(guard.ptr) - @intFromPtr(executable.ptr),
+                .branch = branch,
+                .sso_exit = 0,
+                .slow_exit = slow + exit_offset,
+                .fast_copy = address + fast,
+                .rejoin = rejoin,
+                .frame = .{ .argument_file_offset = offset + argument },
+            };
+        }
+    }
+    return null;
+}
+
+const Guard = struct { assembly_offset: usize, copy_offset: usize, sso_exit: u64, branch: u64 };
+const LOAD_SSO_CAPACITY = "\xba\x0f\x00\x00\x00";
+
+/// Verifies the length-limit comparison that precedes this register-based append.
+fn hasLimit(code: []const u8, length: usize, shape: GuardShape) bool {
+    const prefix = shape.limit();
+    return code.len == shape.limitSize() and prefix.len != 0 and length != 0 and
+        std.mem.startsWith(u8, code, prefix) and code[prefix.len] == length - 1 and
+        std.mem.startsWith(u8, code[prefix.len + 1 ..], x86.JBE_REL32_PREFIX);
+}
+
+/// Verifies the heap/SSO capacity join and the branch to the matching slow block.
+fn matchGuard(
+    executable: []const u8,
+    code: []const u8,
+    address: u64,
+    slow: u64,
+    length: usize,
+    shape: GuardShape,
+) !?Guard {
+    const head = shape.head();
+    const sso_compare = shape.ssoCheck();
+    const capacity = if (shape == .rbx) RBX_CHECK_CAPACITY else CHECK_CAPACITY;
+    const destination = if (shape == .rbx) x86.ADD_RAX_RSI else x86.ADD_RAX_RBX;
+    const sso_check = head.len + 1;
+    const compare_offset = sso_check + sso_compare.len + 4 + 4;
+    const branch_offset = compare_offset + 3;
+    if (code.len < branch_offset + 2 + destination.len + JUMP_SIZE or
+        code[head.len] != length or !std.mem.startsWith(u8, code[sso_check..], sso_compare) or
+        !std.mem.startsWith(u8, code[compare_offset - 4 ..], capacity)) return null;
+    const sso_jump = decoder.decode(code[sso_check + 3 ..], address + sso_check + 3) catch return null;
+    const sso = sso_jump.branch_target orelse return null;
+    const sso_code = (try elf.codeAt(executable, sso)) orelse return null;
+    if (!std.mem.startsWith(u8, sso_code, LOAD_SSO_CAPACITY)) return null;
+    const sso_exit = sso + LOAD_SSO_CAPACITY.len;
+    const sso_back = decoder.decode(sso_code[LOAD_SSO_CAPACITY.len..], sso_exit) catch return null;
+    if (sso_back.flow != .jump or sso_back.branch_target != address + compare_offset) return null;
+
+    const branch = code[branch_offset..];
+    if (branch[0] != 0x77 and !std.mem.startsWith(u8, branch, x86.JA_REL32_PREFIX)) return null;
+    const instruction = decoder.decode(branch, address + branch_offset) catch return null;
+    if (instruction.branch_target != slow) return null;
+    const fallthrough_offset = branch_offset + instruction.length;
+    const fallthrough = code[fallthrough_offset..];
+    const destination_offset = fastDestinationOffset(fallthrough, destination) orelse return null;
+    return .{
+        .assembly_offset = fallthrough_offset + (if (destination_offset == 0) destination.len else 0),
+        .copy_offset = fallthrough_offset + destination_offset + destination.len,
+        .sso_exit = sso_exit,
+        .branch = address + branch_offset,
+    };
+}
+
+/// Allows the compiler to load a literal fragment before computing the destination.
+fn fastDestinationOffset(code: []const u8, destination: []const u8) ?usize {
+    const offset: usize = if (std.mem.startsWith(u8, code, x86.MOV_RCX_IMM64_PREFIX))
+        x86.MOV_RCX_IMM64_PREFIX.len + @sizeOf(u64)
+    else if (std.mem.startsWith(u8, code, x86.MOV_RDI_IMM64_PREFIX))
+        x86.MOV_RDI_IMM64_PREFIX.len + @sizeOf(u64)
+    else if (std.mem.startsWith(u8, code, x86.MOVDQA_XMM0_RIP_PREFIX))
+        x86.MOVDQA_XMM0_RIP_PREFIX.len + @sizeOf(i32)
+    else
+        0;
+    if (code.len < offset + destination.len + JUMP_SIZE or
+        !std.mem.startsWith(u8, code[offset..], destination)) return null;
+    return offset;
+}
+
+test "elf_branch_mutation: accepts a fragment load before the destination add" {
+    const tail = x86.ADD_RAX_RBX ++ "\x48\x89\x08\x90\x90";
+    try std.testing.expectEqual(@as(?usize, 0), fastDestinationOffset(tail, x86.ADD_RAX_RBX));
+    try std.testing.expectEqual(
+        @as(?usize, 10),
+        fastDestinationOffset(x86.MOV_RCX_IMM64_PREFIX ++ "fragment" ++ tail, x86.ADD_RAX_RBX),
+    );
+    try std.testing.expectEqual(@as(?usize, 8), fastDestinationOffset(x86.MOVDQA_XMM0_RIP_PREFIX ++
+        "\x00\x00\x00\x00" ++ tail, x86.ADD_RAX_RBX));
+    try std.testing.expect(fastDestinationOffset(x86.MOV_RCX_IMM64_PREFIX ++ "fragment", x86.ADD_RAX_RBX) == null);
+}
+
+const FAST_COPY_PADDING = [_][]const u8{
+    x86.NOP_1_BYTE,
+    x86.NOP_2_BYTES,
+    x86.NOP_3_BYTES,
+    x86.NOP_4_BYTES,
+    x86.NOP_5_BYTES,
+    x86.NOP_6_BYTES,
+};
+
+/// Checks a complete alignment NOP at a decoded instruction boundary.
+fn isFastCopyPadding(code: []const u8) bool {
+    for (FAST_COPY_PADDING) |nop| {
+        if (std.mem.eql(u8, code, nop)) return true;
+    }
+    return false;
+}
+
+/// Limits discarded instructions to data movement into the copy buffer or volatile registers.
+fn validFastInstructions(code: []const u8, address: u64, length: usize) bool {
+    return validFastCopy(code, address, length, .rax);
+}
+
+/// Validates discarded fast-path instructions against the verified destination register.
+fn validFastCopy(code: []const u8, address: u64, length: usize, base_register: Gpr) bool {
+    var cursor: usize = 0;
+    while (cursor < code.len) {
+        const instruction = decoder.decode(code[cursor..], address + cursor) catch return false;
+        if (isFastCopyPadding(code[cursor..][0..instruction.length])) {
+            cursor += instruction.length;
+            continue;
+        }
+        const effects = instruction.effects;
+        if (instruction.flow != .next or
+            effects.registers_written & (~FAST_COPY_SCRATCH_MASK | base_register.mask()) != 0)
+            return false;
+        if (effects.writes_memory) {
+            if (effects.memory_base != base_register.slot() or effects.displacement < 0 or
+                effects.displacement + effects.memory_width > length or
+                !(effects.immediate_source or effects.source_register != 0 or
+                    instruction.vector.store_register != 0)) return false;
+        } else if (instruction.vector.load_register == 0 and !(effects.destination_register != 0 and
+            effects.immediate_source)) return false;
+        cursor += instruction.length;
+    }
+    return true;
+}
+
+/// Requires every continuation to discard the registers changed by the original copy or its replacement.
+fn fastCopyWritesAreDead(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    fast: []const u8,
+    rejoin: u64,
+    ref: padding.Reference,
+    translation_len: usize,
+    frame: bool,
+) !bool {
+    const scalar = translation_len + 1 < copied.PAYLOAD_SIZE;
+    var general: u16 = if (scalar) Gpr.rcx.mask() else 0;
+    var vector: u32 = if (scalar) 0 else registers.Xmm.xmm0.mask();
+    if (frame) general |= Gpr.rax.mask();
+    var offset: usize = 0;
+    while (offset < fast.len) {
+        const step = decoder.decode(fast[offset..], rejoin - fast.len + offset) catch return false;
+        general |= step.effects.registers_written;
+        vector |= step.vector.written;
+        offset += step.length;
+    }
+
+    const section = (try elf.codeSectionAt(executable, rejoin)) orelse return false;
+    // Check the literal and continuation in the same executable section.
+    if (ref.source < section.address or ref.source - section.address >= section.size) return false;
+    const code = executable[section.offset..][0..section.size];
+    const trace = tracer.trace(
+        allocator,
+        code,
+        section.address,
+        rejoin,
+        .{ .max_paths = 8, .max_instructions_per_path = 64 },
+    ) catch |err| switch (err) {
+        error.PathLimitExceeded => return false,
+        else => return err,
+    };
+    defer trace.deinit(allocator);
+    for (trace.paths) |path| {
+        if (!discardsCopyWrites(path, general, vector)) return false;
+    }
+    return true;
+}
+
+/// Rejects a continuation that reads a changed register before fully overwriting it.
+fn discardsCopyWrites(path: tracer.Path, general: u16, vector: u32) bool {
+    var pending = general;
+    var pending_vector = vector;
+    for (path.steps) |step| {
+        if (pending == 0 and pending_vector == 0) return true;
+        const instruction = step.instruction;
+        if (instruction.effects.registers_read & pending != 0 or
+            instruction.vector.read & pending_vector != 0) return false;
+        pending &= ~instruction.effects.registers_fully_written;
+        if (instruction.vector.load_register != 0 and instruction.vector.width == 16)
+            pending_vector &= ~instruction.vector.written;
+    }
+    return pending == 0 and pending_vector == 0;
+}
+
+/// Updates both paths and installs a bounded copy at the fast-path entry.
+pub fn write(
+    executable: []u8,
+    candidate: Candidate,
+    target: u64,
+    length: u32,
+    stub: executable_layout.Section,
+) !void {
+    const offset = candidate.guard_file_offset;
+    const copy_offset = offset + @as(usize, @intCast(candidate.fast_copy - candidate.guard));
+    const rejoin_offset = offset + @as(usize, @intCast(candidate.rejoin - candidate.guard));
+    const copy = executable[copy_offset..rejoin_offset];
+    const register_setup: usize = if (candidate.frame != null) x86.MOV_RAX_RDX.len else 0;
+    @memcpy(executable[stub.offset..][0..register_setup], x86.MOV_RAX_RDX[0..register_setup]);
+    try copied.writePayloadCopy(
+        executable[stub.offset + register_setup ..][0 .. stub.size - register_setup],
+        stub.address + register_setup,
+        target,
+        length,
+        candidate.rejoin,
+    );
+    try copied.writeJump(copy[0..JUMP_SIZE], candidate.fast_copy, stub.address);
+    @memset(copy[JUMP_SIZE..], x86.NOP_OPCODE);
+    const operand = if (candidate.frame) |frame| blk: {
+        executable[offset + FRAME_MAX_OPERAND] = @intCast(length - 1);
+        executable[offset + FRAME_LENGTH_OFFSET + x86.LEA_RDI_RBX_DISP8_PREFIX.len] = @intCast(length);
+        executable[rejoin_offset + FRAME_FINAL_SIZE - 2] = @intCast(length);
+        break :blk frame.argument_file_offset;
+    } else blk: {
+        const limit_size = candidate.shape.limitSize();
+        if (limit_size != 0)
+            executable[offset - limit_size + candidate.shape.limit().len] = @intCast(length - 1);
+        if (candidate.shape == .rbx) {
+            executable[offset + RBX_CHECK_HEAD.len] = @intCast(length);
+            executable[rejoin_offset + RBX_FINALIZE.len] = @intCast(length);
+            break :blk candidate.ref.file_offset - RBX_SLOW_SETUP.len - @sizeOf(u32);
+        }
+        executable[offset + candidate.shape.head().len] = @intCast(length);
+        executable[rejoin_offset + FINALIZE.len] = @intCast(length);
+        break :blk candidate.ref.file_offset - SLOW_SIZE + x86.MOV_R8D_IMM32_PREFIX.len;
+    };
+    std.mem.writeInt(u32, executable[operand..][0..4], length, .little);
+    const ref = candidate.ref;
+    try encoder.redirectRipLea(
+        executable,
+        executable[ref.file_offset..][0..ref.code_remaining],
+        ref.source,
+        ref.file_offset,
+        ref.target,
+        target,
+    );
+}
+
+test "elf_branch_mutation: checks incoming edges to both copy paths" {
+    const candidate: Candidate = .{
+        .ref = undefined,
+        .slow = 0x2000,
+        .slow_end = 0x2020,
+        .guard = 0x1000,
+        .guard_file_offset = 0,
+        .branch = 0x1000 + BRANCH_OFFSET,
+        .sso_exit = 0x2050,
+        .slow_exit = 0x201a,
+        .fast_copy = 0x1020,
+        .rejoin = 0x1040,
+    };
+    try std.testing.expect(!candidate.blocksBranch(candidate.branch, candidate.slow));
+    try std.testing.expect(!candidate.blocksBranch(candidate.slow_exit, candidate.rejoin));
+    try std.testing.expect(!candidate.blocksBranch(candidate.sso_exit, candidate.guard + CMP_OFFSET));
+    try std.testing.expect(candidate.blocksBranch(0x3000, candidate.slow));
+    try std.testing.expect(candidate.blocksBranch(0x3000, candidate.rejoin));
+    try std.testing.expect(candidate.blocksBranch(0x3000, candidate.fast_copy));
+    try std.testing.expect(candidate.blocksBranch(0x3000, candidate.sso_exit - LOAD_SSO_CAPACITY.len));
+}
+
+test "elf_branch_mutation: fast copy rejects modifications outside the destination" {
+    const store = "\xc7\x40\x10tail";
+    try std.testing.expect(validFastInstructions(store, 0, 20));
+    try std.testing.expect(validFastInstructions(store ++ x86.NOP_5_BYTES, 0, 20));
+    try std.testing.expect(!validFastInstructions(store ++ "\x48\x87\xc8", 0, 20));
+    try std.testing.expect(!validFastInstructions(store, 0, 19));
+    try std.testing.expect(!validFastInstructions("\x48\x89\xd0" ++ store, 0, 20));
+    try std.testing.expect(!validFastInstructions("\xb8\x00\x00\x00\x00" ++ store, 0, 20));
+}
+
+test "elf_branch_mutation: cached RBP guard checks the original length limit" {
+    const code = RBP_CACHED_LIMIT ++ "\x06" ++ x86.JBE_REL32_PREFIX ++ "\x00\x00\x00\x00";
+    try std.testing.expect(hasLimit(code, 7, .rbp_cached));
+    try std.testing.expect(!hasLimit(code, 8, .rbp_cached));
+    try std.testing.expect(!hasLimit(code[1..], 7, .rbp_cached));
+    try std.testing.expect(!hasLimit(code, 7, .rbx));
+}
+
+test "elf_branch_mutation: frame guard checks the size and all object offsets" {
+    const code = FRAME_MAX_LENGTH ++ "\x88" ++ FRAME_MAX_COMPARE ++ "\x16" ++
+        x86.JBE_REL32_PREFIX ++ "\x00\x00\x00\x00" ++ x86.MOV_RDX_RBP_DISP8_PREFIX ++ "\x80" ++
+        FRAME_DEFAULT_CAPACITY ++ x86.CMP_RDX_RBP_DISP32_PREFIX ++ "\x90\xff\xff\xff" ++
+        x86.LEA_RDI_RBX_DISP8_PREFIX ++ "\x17" ++ x86.CMOVNE_RAX_RBP_DISP8_PREFIX ++ "\x90" ++ FRAME_COMPARE_CAPACITY ++
+        x86.JA_REL32_PREFIX ++ "\x00\x00\x00\x00";
+    try std.testing.expect(frameGuard(code, 0x80, 23));
+    try std.testing.expect(!frameGuard(code, 0x80, 24));
+    try std.testing.expect(!frameGuard(code, 0x90, 23));
+    var wrong_comparison = code.*;
+    wrong_comparison[FRAME_LENGTH_OFFSET - 4] = 0x08;
+    try std.testing.expect(!frameGuard(&wrong_comparison, 0x80, 23));
+    var wrong_capacity = code.*;
+    wrong_capacity[FRAME_CAPACITY_OFFSET + x86.CMOVNE_RAX_RBP_DISP8_PREFIX.len] ^= 1;
+    try std.testing.expect(!frameGuard(&wrong_capacity, 0x80, 23));
+    try std.testing.expect(!validFastCopy("\x31\xd2", 0, 23, .rdx));
+}
+
+test "elf_branch_mutation: rejects a continuation that observes a discarded register write" {
+    const reads_r10 = try decoder.decode("\x4c\x89\xd0", 0); // mov rax, r10
+    const overwrites_r10 = try decoder.decode("\x41\xba\x01\x00\x00\x00", 0); // mov r10d, 1
+    const live = [_]tracer.Step{.{ .address = 0, .instruction = reads_r10 }};
+    const dead = [_]tracer.Step{
+        .{ .address = 0, .instruction = overwrites_r10 },
+        .{ .address = overwrites_r10.length, .instruction = reads_r10 },
+    };
+    try std.testing.expect(!discardsCopyWrites(.{ .steps = &live, .end = .ret, .end_address = 3 }, Gpr.r10.mask(), 0));
+    const path: tracer.Path = .{ .steps = &dead, .end = .ret, .end_address = 9 };
+    try std.testing.expect(discardsCopyWrites(path, Gpr.r10.mask(), 0));
+}

@@ -1,0 +1,2707 @@
+//! Recognizes short translations of GCC heap-backed std::string assembly.
+
+const x86 = @import("../x86/x86_constants.zig");
+const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
+const std = @import("std");
+const elf = @import("elf.zig");
+const decoder = @import("../x86/x86_decoder.zig");
+const registers = @import("../x86/x86_registers.zig");
+const encoding = @import("../x86/x86_encoding_common.zig");
+const encoder = @import("../x86/x86_encoder.zig");
+const Gpr = registers.Gpr;
+const Xmm = registers.Xmm;
+const assembled = @import("../common/assembled_strings.zig");
+const Dictionary = @import("../../Dictionary.zig");
+const executable_layout = @import("../common/executable_layout.zig");
+
+pub const PAYLOAD_SIZE = 16;
+const MAX_BODY_SIZE = 192;
+const MAX_GUARDED_BODY_SIZE = 256;
+const MAX_ALLOCATION_SIZE = 192;
+const ALLOCATION =
+    "\x48\x89\x1c\x24" ++ // mov QWORD PTR [rsp], rbx
+    x86.CALL_REL32_PREFIX; // call rel32
+const CALL_SIZE = 5;
+const DIRECT_ALLOCATION_END = 2 * CALL_SIZE;
+const LOAD_OFFSET = 14;
+const SIMD_LOAD_INSTRUCTION_SIZE = 8;
+const FIELD_SIZE = 4;
+const JUMP_SIZE = 5;
+const CHUNK_CODE_SIZE = x86.MOVDQU_XMM0_RIP_PREFIX.len + FIELD_SIZE +
+    x86.MOVUPS_RAX_DISP32_XMM0_PREFIX.len + FIELD_SIZE;
+const COMPARE_RDI_SIZE = 3;
+const NOTIFICATION_PROLOGUE =
+    x86.ENDBR64 ++ // endbr64
+    "\x41\x57" ++ // push r15
+    "\x41\x56" ++ // push r14
+    "\x41\x55" ++ // push r13
+    "\x41\x54" ++ // push r12
+    "\x55" ++ // push rbp
+    "\x53" ++ // push rbx
+    "\x48\x81\xec\xb8\x00\x00\x00" ++ // sub rsp, 0xb8
+    "\x44\x0f\xb6\x25"; // movzx r12d, BYTE PTR [rip + disp32] (operand follows)
+const NOTIFICATION_ARGUMENT_CHECKS =
+    "\x64\x48\x8b\x04\x25\x28\x00\x00\x00" ++ // mov rax, QWORD PTR fs:0x28
+    "\x48\x89\x84\x24\xa8\x00\x00\x00" ++ // mov QWORD PTR [rsp+0xa8], rax
+    "\x31\xc0" ++ // xor eax, eax
+    "\x45\x84\xe4" ++ // test r12b, r12b
+    "\x74"; // je rel8
+const NOTIFICATION_READS_EVENT_AND_LENGTH =
+    "\x48\x0f\xbf\x02" ++ // movsx rax, WORD PTR [rdx]
+    "\x48\x89\xd5" ++ // mov rbp, rdx
+    "\x66\x3d\x63\x01" ++ // cmp ax, 0x163
+    "\x77"; // ja rel8
+const NOTIFICATION_STRING_LENGTH =
+    "\x48\x83\x7e\x08\x00" ++ // cmp QWORD PTR [rsi+0x8], 0x0
+    "\x49\x89\xf7" ++ // mov r15, rsi
+    x86.JE_REL32_PREFIX; // je rel32
+const consumers = [_][]const u8{
+    "_ZN17curses_text_boxst13add_paragraphERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEi",
+    "_ZN9graphicst5addstERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE13justificationi",
+    "_ZN9graphicst10addst_flagERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE13justificationij",
+};
+
+const CapacityStore = struct { offset: usize, size: usize };
+
+const DeferredAllocation = struct {
+    call_offset: usize,
+    skip_target: u64,
+    object_displacement: i64,
+    target: u64 = 0,
+};
+
+const MenuTail = struct { offset: usize, width: usize };
+
+pub const Candidate = struct {
+    block: u64,
+    address: u64,
+    span: usize,
+    load_file_offset: usize,
+    length_file_offset: usize,
+    original: []const u8,
+    capacity_store: ?CapacityStore = null,
+    growable: bool = false,
+    deferred_allocation: ?DeferredAllocation = null,
+    rep_copy: bool = false,
+    menu: ?MenuShape = null,
+    sso_allocator: ?u64 = null,
+    inline_paragraph: ?InlineParagraph = null,
+    sso_immediate: bool = false,
+    inline_object: ?i32 = null,
+    inline_frame: bool = false,
+    dialogue_heap: ?DialogueHeap = null,
+    blocked: bool = false,
+};
+
+/// Returns the size of a stub that copies the translation including its NUL.
+pub fn stubSize(candidate: Candidate, length: usize) usize {
+    if (candidate.dialogue_heap != null)
+        return DIALOGUE_STUB_HEAD + DIALOGUE_FIELDS_SIZE + copyStubSize(length) + DIALOGUE_STUB_TAIL;
+    if (candidate.inline_object != null) return inlineFallback(candidate.inline_frame) + candidate.span + JUMP_SIZE;
+    const capacity_size = if (candidate.capacity_store) |store|
+        store.size
+    else
+        x86.MOV_QWORD_RSP_PLUS_16_IMM32_PREFIX.len + FIELD_SIZE;
+    const allocation_size: usize = if (candidate.deferred_allocation != null and length > candidate.original.len)
+        DIRECT_ALLOCATION_END
+    else
+        0;
+    return copyStubSize(length) + capacity_size + allocation_size;
+}
+
+const ScalarChunk = struct {
+    width: usize,
+    load: []const u8,
+    store: []const u8,
+};
+
+const SCALAR_CHUNKS = [_]ScalarChunk{
+    .{ .width = 8, .load = x86.MOV_RCX_RIP_PREFIX, .store = x86.MOV_RAX_DISP8_RCX_PREFIX },
+    .{ .width = 4, .load = x86.MOV_ECX_RIP_PREFIX, .store = x86.MOV_RAX_DISP8_ECX_PREFIX },
+    .{ .width = 2, .load = x86.MOV_CX_RIP_PREFIX, .store = x86.MOV_RAX_DISP8_CX_PREFIX },
+    .{ .width = 1, .load = x86.MOV_CL_RIP_PREFIX, .store = x86.MOV_RAX_DISP8_CL_PREFIX },
+};
+
+/// Returns the size of a bounded copy and its return jump.
+pub fn copyStubSize(length: usize) usize {
+    const count = length + 1;
+    if (count < PAYLOAD_SIZE) {
+        var size: usize = JUMP_SIZE;
+        for (SCALAR_CHUNKS) |chunk| {
+            if (count & chunk.width != 0) size += chunk.load.len + FIELD_SIZE + chunk.store.len + 1;
+        }
+        return size;
+    }
+    const chunks = length / PAYLOAD_SIZE + 1;
+    return chunks * CHUNK_CODE_SIZE + JUMP_SIZE;
+}
+
+const Assembly = struct {
+    end: usize,
+    length_offset: usize,
+    consumer: u64,
+    capacity_store: CapacityStore,
+    object_displacement: i64,
+};
+
+/// Finds the first vector load after bounded tail stores or register setup.
+fn findHeadLoad(
+    code: []const u8,
+    address: u64,
+    original_length: u32,
+    start: usize,
+) ?usize {
+    var cursor = start;
+    for (0..8) |_| {
+        if (cursor >= code.len) return null;
+        const tail = code[cursor..];
+        if (std.mem.startsWith(u8, tail, x86.MOVDQA_XMM0_RIP_PREFIX))
+            return if (tail.len >= SIMD_LOAD_INSTRUCTION_SIZE) cursor else null;
+        const instruction = decoder.decode(tail, address + cursor) catch return null;
+        if (instruction.flow != .next or
+            instruction.effects.registers_written & Gpr.maskOf(&.{ .rax, .rsp }) != 0 or
+            instruction.vector.accessed != 0 or !safeInstruction(instruction, tail, original_length)) return null;
+        cursor += instruction.length;
+    }
+    return null;
+}
+
+/// Verifies the initial vector store and final heap string fields.
+fn matchBody(
+    code: []const u8,
+    address: u64,
+    original_length: u32,
+    load_offset: usize,
+    notification: bool,
+) ?Assembly {
+    var cursor = load_offset + SIMD_LOAD_INSTRUCTION_SIZE;
+    var stores_head = false;
+    var object: ?i64 = null;
+    var pointer_offset: usize = 0;
+    var original_vector_live = true;
+    while (cursor < code.len) {
+        const tail = code[cursor..];
+        if (stackOperand(tail, x86.MOV_REG_TO_RM_OPCODE, Gpr.rax.encoding())) |pointer| {
+            if (object != null or pointer.displacement < 0) return null;
+            object = pointer.displacement;
+            pointer_offset = cursor;
+        } else if (stackOperand(tail, x86.MOV_IMM_TO_RM_OPCODE, 0) != null) {
+            if (!stores_head) return null;
+            const displacement = object orelse return null;
+            var shape = matchObject(tail, address + cursor, cursor, original_length, displacement) orelse return null;
+            const pointer = stackOperand(code[pointer_offset..], x86.MOV_REG_TO_RM_OPCODE, Gpr.rax.encoding()).?;
+            if (pointer_offset + pointer.size == cursor) shape.end = pointer_offset;
+            return shape;
+        }
+
+        const instruction = decoder.decode(tail, address + cursor) catch return null;
+        if (instruction.flow != .next or instruction.effects.registers_written & (Gpr.rax.mask() | Gpr.rsp.mask()) != 0)
+            return null;
+        if (std.mem.startsWith(u8, tail, x86.MOVUPS_AT_RAX_XMM0)) {
+            if (stores_head) return null;
+            stores_head = true;
+        } else {
+            const installs_pointer = stackOperand(tail, x86.MOV_REG_TO_RM_OPCODE, Gpr.rax.encoding()) != null;
+            if (!installs_pointer and !safeInstruction(instruction, tail, original_length) and
+                !(notification and (stackOperand(tail, x86.LEA_OPCODE, Gpr.rsi.encoding()) != null or
+                    stackOperand(tail, x86.LEA_OPCODE, Gpr.rdx.encoding()) != null))) return null;
+            if (original_vector_live and instruction.vector.accessed & Xmm.xmm0.mask() != 0) {
+                // A subsequent independent load can reuse XMM0 once the head was written.
+                if (!stores_head or instruction.vector.load_register != Xmm.xmm0.slot()) return null;
+                original_vector_live = false;
+            }
+        }
+        cursor += instruction.length;
+    }
+    return null;
+}
+
+/// Allows only register bookkeeping, constant loads, and stores beyond the translated head.
+fn safeInstruction(instruction: decoder.Instruction, code: []const u8, original_length: u32) bool {
+    const effects = instruction.effects;
+    if (effects.writes_memory) {
+        return effects.memory_base == Gpr.rax.slot() and effects.displacement >= PAYLOAD_SIZE and
+            effects.displacement + effects.memory_width <= @as(i64, original_length) + 1 and
+            (effects.immediate_source or effects.source_register != 0 or instruction.vector.store_register != 0);
+    }
+    return instruction.vector.load_register != 0 or std.mem.startsWith(u8, code, x86.LEA_RDI_RIP_PREFIX) or
+        (effects.destination_register != 0 and
+            (effects.immediate_source or effects.source_register != 0 or effects.zero_source or
+                stackOperand(code, x86.MOV_RM_TO_REG_OPCODE, Gpr.rsi.encoding()) != null));
+}
+
+const StackStore = struct { displacement: i64, size: usize };
+
+/// Decodes a 64-bit stack operand with no index and the expected ModRM register.
+fn stackOperand(code: []const u8, opcode: u8, register: u8) ?StackStore {
+    return stackOperandWithRex(code, 0x48, opcode, register);
+}
+
+/// Decodes an RSP-relative operand with the specified register extension.
+fn stackOperandWithRex(code: []const u8, rex: u8, opcode: u8, register: u8) ?StackStore {
+    if (code.len < 4 or code[0] != rex or code[1] != opcode or code[3] != x86.RSP_SIB) return null;
+    if ((code[2] >> 3) & 7 != register) return null;
+    const displacement_size: usize = switch (code[2] & 0xc7) {
+        0x04 => 0,
+        0x44 => 1,
+        0x84 => 4,
+        else => return null,
+    };
+    if (code.len < 4 + displacement_size) return null;
+    const displacement: i64 = switch (displacement_size) {
+        0 => 0,
+        1 => @as(i8, @bitCast(code[4])),
+        4 => std.mem.readInt(i32, code[4..8], .little),
+        else => unreachable,
+    };
+    return .{ .displacement = displacement, .size = 4 + displacement_size };
+}
+
+/// Checks the stored pointer, capacity, length, and following direct call.
+fn matchObject(
+    code: []const u8,
+    address: u64,
+    start: usize,
+    original_length: u32,
+    object: i64,
+) ?Assembly {
+    const capacity = stackOperand(code, x86.MOV_IMM_TO_RM_OPCODE, 0) orelse return null;
+    const length_start = capacity.size + FIELD_SIZE;
+    if (capacity.displacement != object + 16 or code.len < length_start or
+        std.mem.readInt(u32, code[capacity.size..][0..FIELD_SIZE], .little) != original_length) return null;
+    const length = stackOperand(code[length_start..], x86.MOV_IMM_TO_RM_OPCODE, 0) orelse return null;
+    const length_operand = length_start + length.size;
+    const call = length_operand + FIELD_SIZE;
+    if (length.displacement != object + 8 or code.len < call + CALL_SIZE or
+        code[call] != x86.CALL_REL32_OPCODE or
+        std.mem.readInt(u32, code[length_operand..][0..FIELD_SIZE], .little) != original_length) return null;
+    const consumer = decoder.decode(code[call..], address + call) catch return null;
+    return .{
+        .end = start,
+        .object_displacement = object,
+        .length_offset = start + length_operand,
+        .consumer = consumer.branch_target orelse return null,
+        .capacity_store = .{ .offset = start, .size = capacity.size + FIELD_SIZE },
+    };
+}
+
+/// Confirms that the sized delete reads the same pointer and computes its size from capacity.
+fn sizedDeleteTarget(code: []const u8, address: u64, object_displacement: i64) ?u64 {
+    return sizedDeleteTargetWithInlineBuffer(
+        code,
+        address,
+        object_displacement,
+        Gpr.rbx.mask(),
+        false,
+    );
+}
+
+/// Verifies a sized delete with a proved inline-buffer register and optional join padding.
+fn sizedDeleteTargetWithInlineBuffer(
+    code: []const u8,
+    address: u64,
+    object_displacement: i64,
+    inline_buffers: u16,
+    allow_padding: bool,
+) ?u64 {
+    const pointer = stackOperand(code, x86.MOV_RM_TO_REG_OPCODE, Gpr.rdi.encoding()) orelse return null;
+    if (pointer.displacement != object_displacement) return null;
+    const compare = code[pointer.size..];
+    if (compare.len < COMPARE_RDI_SIZE or (compare[0] != 0x48 and compare[0] != 0x4c) or
+        compare[1] != x86.CMP_REG_TO_RM_OPCODE or compare[2] & 0xc7 != 0xc7) return null;
+    const inline_slot = ((compare[2] >> 3) & 7) + @as(u8, if (compare[0] == 0x4c) 8 else 0) + 1;
+    if (inline_buffers & registers.registerBit(inline_slot) == 0) return null;
+    const skip = pointer.size + COMPARE_RDI_SIZE;
+    if (code.len < skip + 2 or code[skip] != x86.JE_REL8_OPCODE) return null;
+    const capacity_start = skip + 2;
+    const capacity = stackOperand(code[capacity_start..], x86.MOV_RM_TO_REG_OPCODE, Gpr.rax.encoding()) orelse
+        return null;
+    if (capacity.displacement != object_displacement + 16) return null;
+    const size_setup = capacity_start + capacity.size;
+    if (!std.mem.startsWith(u8, code[size_setup..], x86.LEA_RSI_RAX_PLUS_ONE)) return null;
+    const call = size_setup + x86.LEA_RSI_RAX_PLUS_ONE.len;
+    const after_call = call + CALL_SIZE;
+    if (code.len < after_call or code[call] != x86.CALL_REL32_OPCODE) return null;
+    const skip_target = capacity_start + @as(usize, code[skip + 1]);
+    if (skip_target != after_call and !(allow_padding and skip_target == after_call + 1 and
+        after_call < code.len and code[after_call] == x86.NOP_OPCODE)) return null;
+    const instruction = decoder.decode(code[call..], address + call) catch return null;
+    return instruction.branch_target;
+}
+
+/// Rejects escapes of the allocation and requires register setup for the object argument.
+fn setsObjectArgument(code: []const u8, address: u64, require_rbp: bool) bool {
+    var cursor: usize = 0;
+    var sets_rsi = false;
+    while (cursor < code.len) {
+        const instruction = decoder.decode(code[cursor..], address + cursor) catch return false;
+        const effects = instruction.effects;
+        if (effects.registers_read & Gpr.rax.mask() != 0 and
+            stackOperand(code[cursor..], x86.MOV_REG_TO_RM_OPCODE, Gpr.rax.encoding()) == null and
+            (!effects.writes_memory or effects.memory_base != Gpr.rax.slot() or
+                effects.source_register == Gpr.rax.slot()))
+            return false;
+        if (require_rbp and effects.registers_written & (Gpr.rbp.mask() | Gpr.rbx.mask()) != 0) return false;
+        if (effects.destination_register == Gpr.rsi.slot() or
+            (require_rbp and effects.registers_written & Gpr.rsi.mask() != 0))
+        {
+            sets_rsi = if (require_rbp)
+                std.mem.eql(u8, code[cursor..][0..instruction.length], x86.MOV_RSI_RBP)
+            else
+                (effects.move_width == 8 and effects.source_size == 8 and effects.source_register != 0) or
+                    stackOperand(code[cursor..], x86.MOV_RM_TO_REG_OPCODE, Gpr.rsi.encoding()) != null;
+        }
+        cursor += instruction.length;
+    }
+    return sets_rsi;
+}
+
+const SET_COPY_DESTINATION_AND_SAVE_POINTER =
+    x86.MOV_RDI_RAX ++ // mov rdi, rax
+    x86.MOV_AT_RSP_RAX; // mov QWORD PTR [rsp], rax
+const PARAGRAPH_ARGUMENT_SETUP_PREFIX =
+    x86.MOV_RSI_RBP ++ // mov rsi, rbp
+    x86.LEA_RDI_RIP_PREFIX; // lea rdi, [rip + disp32] (operand follows)
+
+const REP_COUNT_LOAD_OFFSET = LOAD_OFFSET;
+const PARAGRAPH_FLAGS_LOAD_OFFSET = REP_COUNT_LOAD_OFFSET + 1 + FIELD_SIZE;
+const REP_SOURCE_LEA_OFFSET = PARAGRAPH_FLAGS_LOAD_OFFSET + 1 + FIELD_SIZE;
+const COPY_DESTINATION_SETUP_OFFSET = REP_SOURCE_LEA_OFFSET + encoding.RIP_LEA_SIZE;
+const REP_PREFIX_OFFSET = COPY_DESTINATION_SETUP_OFFSET + SET_COPY_DESTINATION_AND_SAVE_POINTER.len;
+const REP_OPCODE_OFFSET = REP_PREFIX_OFFSET + x86.REP_PREFIX.len;
+const REP_NUL_STORE_OFFSET = REP_OPCODE_OFFSET + 1;
+const REP_NUL_DISPLACEMENT_OFFSET = REP_NUL_STORE_OFFSET + x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX.len;
+const REP_NUL_VALUE_OFFSET = REP_NUL_DISPLACEMENT_OFFSET + 1;
+const PARAGRAPH_ARGUMENT_SETUP_OFFSET = REP_NUL_VALUE_OFFSET + 1;
+const REP_CAPACITY_STORE_OFFSET = PARAGRAPH_ARGUMENT_SETUP_OFFSET + PARAGRAPH_ARGUMENT_SETUP_PREFIX.len + FIELD_SIZE;
+const REP_CAPACITY_OFFSET = REP_CAPACITY_STORE_OFFSET + x86.MOV_QWORD_RSP_PLUS_16_IMM32_PREFIX.len;
+const REP_LENGTH_STORE_OFFSET = REP_CAPACITY_OFFSET + FIELD_SIZE;
+const REP_LENGTH_OFFSET = REP_LENGTH_STORE_OFFSET + x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX.len;
+const PARAGRAPH_CALL_OFFSET = REP_LENGTH_OFFSET + FIELD_SIZE;
+
+/// Matches a heap string fully copied by REP MOVSB or REP MOVSD before add_paragraph.
+fn matchRepCopy(
+    body: []const u8,
+    address: u64,
+    file_offset: usize,
+    length: u32,
+    literals: []const u8,
+    strings: executable_layout.Section,
+) ?Candidate {
+    if (body.len < PARAGRAPH_CALL_OFFSET + CALL_SIZE or length > 127 or
+        body[REP_COUNT_LOAD_OFFSET] != x86.MOV_ECX_IMM32_OPCODE or
+        body[PARAGRAPH_FLAGS_LOAD_OFFSET] != x86.MOV_EDX_IMM32_OPCODE or
+        !std.mem.startsWith(u8, body[REP_SOURCE_LEA_OFFSET..], x86.LEA_RSI_RIP_PREFIX) or
+        !std.mem.startsWith(u8, body[COPY_DESTINATION_SETUP_OFFSET..], SET_COPY_DESTINATION_AND_SAVE_POINTER ++
+            x86.REP_PREFIX) or
+        !std.mem.startsWith(u8, body[REP_NUL_STORE_OFFSET..], x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX) or
+        body[REP_NUL_DISPLACEMENT_OFFSET] != length or body[REP_NUL_VALUE_OFFSET] != 0 or
+        !std.mem.startsWith(u8, body[PARAGRAPH_ARGUMENT_SETUP_OFFSET..], PARAGRAPH_ARGUMENT_SETUP_PREFIX) or
+        !std.mem.startsWith(u8, body[REP_CAPACITY_STORE_OFFSET..], x86.MOV_QWORD_RSP_PLUS_16_IMM32_PREFIX) or
+        !std.mem.startsWith(u8, body[REP_LENGTH_STORE_OFFSET..], x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX) or
+        std.mem.readInt(u32, body[REP_CAPACITY_OFFSET..][0..FIELD_SIZE], .little) != length or
+        std.mem.readInt(u32, body[REP_LENGTH_OFFSET..][0..FIELD_SIZE], .little) != length) return null;
+    const count = switch (body[REP_OPCODE_OFFSET]) {
+        x86.MOVSB_OPCODE => length,
+        x86.MOVSD_OPCODE => if (length % 4 == 0) length / 4 else return null,
+        else => return null,
+    };
+    if (std.mem.readInt(u32, body[REP_COUNT_LOAD_OFFSET + 1 ..][0..FIELD_SIZE], .little) != count) return null;
+    const lea = decoder.decode(body[REP_SOURCE_LEA_OFFSET..], address + REP_SOURCE_LEA_OFFSET) catch return null;
+    const source = lea.rip_relative_address orelse return null;
+    if (source < strings.address or source - strings.address >= literals.len) return null;
+    const text = literals[@intCast(source - strings.address)..];
+    if (text.len <= length or text[length] != 0 or std.mem.indexOfScalar(u8, text[0..length], 0) != null) return null;
+    return .{
+        .block = address,
+        .address = address,
+        .span = PARAGRAPH_CALL_OFFSET,
+        .load_file_offset = file_offset + REP_SOURCE_LEA_OFFSET,
+        .length_file_offset = file_offset + REP_LENGTH_OFFSET,
+        .original = text[0..length],
+        .rep_copy = true,
+    };
+}
+
+const SSO_POINTER_INIT = "\x48\x89\x1c\x24"; // mov QWORD PTR [rsp], rbx
+const SSO_COPY_COUNT = SSO_POINTER_INIT ++ x86.MOV_ECX_IMM32_PREFIX;
+const SSO_COPY_ARGUMENTS =
+    "\x48\x89\xdf" ++ // mov rdi, rbx
+    x86.MOV_EDX_IMM32_PREFIX; // mov edx, imm32 (operand follows)
+const SSO_CLEANUP =
+    "\x48\x8b\x3c\x24" ++ // mov rdi, QWORD PTR [rsp]
+    "\x48\x39\xdf" ++ // cmp rdi, rbx
+    "\x74\x0e" ++ // je rel8 +0xe
+    "\x48\x8b\x44\x24\x10" ++ // mov rax, QWORD PTR [rsp+0x10]
+    "\x48\x8d\x70\x01"; // lea rsi, [rax+0x1]
+const SSO_FLAGS = SSO_COPY_COUNT.len + FIELD_SIZE + SSO_COPY_ARGUMENTS.len;
+const SSO_LOAD = SSO_FLAGS + FIELD_SIZE;
+const SSO_DRAW = SSO_LOAD + encoding.RIP_LEA_SIZE + x86.REP_MOVSB.len;
+const SSO_LENGTH_STORE = SSO_DRAW + PARAGRAPH_ARGUMENT_SETUP_PREFIX.len + FIELD_SIZE;
+const SSO_LENGTH = SSO_LENGTH_STORE + x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX.len;
+const SSO_NUL = SSO_LENGTH + FIELD_SIZE;
+const SSO_CALL = SSO_NUL + x86.MOV_BYTE_RSP_DISP8_IMM8_PREFIX.len + 2;
+
+/// Locates the executable import thunk for requests made by the copy stub.
+fn findAllocationThunk(executable: []const u8, slot: u64) !?u64 {
+    for ([_][]const u8{ ".plt.sec", ".plt" }) |name| {
+        const section = (try elf.namedCodeSection(executable, name)) orelse continue;
+        const code = executable[section.offset..][0..section.size];
+        var cursor: usize = 0;
+        while (std.mem.indexOfPos(u8, code, cursor, x86.JMP_INDIRECT_RIP_PREFIX)) |offset| {
+            const address = section.address + offset;
+            if (try elf.isImportThunk(executable, address, slot)) return address;
+            cursor = offset + x86.JMP_INDIRECT_RIP_PREFIX.len;
+        }
+    }
+    return null;
+}
+
+/// Validates the inline copy, explicit string length, and conditional sized deletion.
+fn matchParagraphSso(
+    executable: []const u8,
+    code: []const u8,
+    address: u64,
+    file_offset: usize,
+    strings: executable_layout.Section,
+    allocator_thunk: u64,
+    paragraph_slot: u64,
+    delete_slot: u64,
+) !?Candidate {
+    const cleanup = SSO_CALL + CALL_SIZE;
+    const deletion = cleanup + SSO_CLEANUP.len;
+    if (code.len < deletion + CALL_SIZE or
+        !std.mem.startsWith(u8, code, SSO_COPY_COUNT) or
+        !std.mem.startsWith(u8, code[SSO_COPY_COUNT.len + FIELD_SIZE ..], SSO_COPY_ARGUMENTS) or
+        !std.mem.startsWith(u8, code[SSO_LOAD..], x86.LEA_RSI_RIP_PREFIX) or
+        !std.mem.startsWith(
+            u8,
+            code[SSO_DRAW - x86.REP_MOVSB.len ..],
+            x86.REP_MOVSB ++ PARAGRAPH_ARGUMENT_SETUP_PREFIX,
+        ) or
+        !std.mem.startsWith(u8, code[SSO_LENGTH_STORE..], x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX) or
+        !std.mem.startsWith(u8, code[SSO_NUL..], x86.MOV_BYTE_RSP_DISP8_IMM8_PREFIX) or
+        !std.mem.startsWith(u8, code[cleanup..], SSO_CLEANUP)) return null;
+    const length = std.mem.readInt(u32, code[SSO_LENGTH..][0..4], .little);
+    if (length == 0 or length >= PAYLOAD_SIZE or
+        std.mem.readInt(u32, code[SSO_COPY_COUNT.len..][0..4], .little) != length or
+        code[SSO_NUL + x86.MOV_BYTE_RSP_DISP8_IMM8_PREFIX.len] != PAYLOAD_SIZE + length or
+        code[SSO_CALL - 1] != 0) return null;
+
+    for ([_]usize{ SSO_CALL, deletion }, [_]u64{ paragraph_slot, delete_slot }) |offset, slot| {
+        const call = decoder.decode(code[offset..], address + offset) catch return null;
+        if (call.flow != .call or call.length != CALL_SIZE or
+            !try elf.isImportThunk(executable, call.branch_target orelse return null, slot)) return null;
+    }
+    const lea = decoder.decode(code[SSO_LOAD..], address + SSO_LOAD) catch return null;
+    const source = lea.rip_relative_address orelse return null;
+    if (source < strings.address or source - strings.address >= strings.size) return null;
+    const offset: usize = @intCast(source - strings.address);
+    const text = executable[strings.offset + offset ..][0 .. strings.size - offset];
+    if (text.len <= length or text[length] != 0 or std.mem.indexOfScalar(u8, text[0..length], 0) != null) return null;
+    return .{
+        .block = address,
+        .address = address,
+        .span = SSO_CALL,
+        .load_file_offset = file_offset + SSO_LOAD,
+        .length_file_offset = file_offset + SSO_LENGTH,
+        .original = text[0..length],
+        .sso_allocator = allocator_thunk,
+    };
+}
+
+const InlineParagraph = struct {
+    receiver: u64,
+    flags: u32,
+};
+
+const INLINE_PARAGRAPH_SETUP_SIZE = CALL_SIZE + x86.MOV_RSI_RBP.len;
+const INLINE_PARAGRAPH_GUARD =
+    "\x48\x39\xe5" ++ // cmp rbp, rsp
+    "\x75\x0c" ++ // jne fallback
+    "\x48\x8d\x44\x24\x10" ++ // lea rax, [rsp+0x10]
+    "\x48\x39\xc3" ++ // cmp rbx, rax
+    "\x75\x02" ++ // jne fallback
+    "\xeb\x0a"; // jmp allocation
+const INLINE_PARAGRAPH_ALLOCATION = INLINE_PARAGRAPH_GUARD.len + CALL_SIZE + JUMP_SIZE;
+const INLINE_PARAGRAPH_COPY = INLINE_PARAGRAPH_ALLOCATION + SSO_STUB_COPY +
+    x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX.len + FIELD_SIZE + PARAGRAPH_ARGUMENT_SETUP_PREFIX.len + FIELD_SIZE;
+
+const InlineParagraphMatch = struct {
+    receiver: u64,
+    length: usize,
+    end: usize,
+};
+
+/// Recognizes immediate assembly of the stack string passed to the paragraph consumer.
+fn inlineParagraphSetup(code: []const u8, address: u64) ?InlineParagraphMatch {
+    if (code.len < INLINE_PARAGRAPH_SETUP_SIZE or !std.mem.startsWith(u8, code, x86.MOV_EDX_IMM32_PREFIX) or
+        !std.mem.startsWith(u8, code[CALL_SIZE..], x86.MOV_RSI_RBP)) return null;
+    var cursor: usize = INLINE_PARAGRAPH_SETUP_SIZE;
+    var receiver: ?u64 = null;
+    var pointer_installed = false;
+    while (cursor < code.len) {
+        const tail = code[cursor..];
+        const instruction = decoder.decode(tail, address + cursor) catch return null;
+        if (std.mem.startsWith(u8, tail, x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX)) {
+            const length = std.mem.readInt(u32, tail[x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX.len..][0..4], .little);
+            const nul = tail[instruction.length..];
+            if (!pointer_installed or length == 0 or length >= PAYLOAD_SIZE or nul.len < 5 or
+                !std.mem.startsWith(u8, nul, x86.MOV_BYTE_RSP_DISP8_IMM8_PREFIX) or
+                nul[x86.MOV_BYTE_RSP_DISP8_IMM8_PREFIX.len] != PAYLOAD_SIZE + length or
+                nul[x86.MOV_BYTE_RSP_DISP8_IMM8_PREFIX.len + 1] != 0) return null;
+            return .{
+                .receiver = receiver orelse return null,
+                .length = length,
+                .end = cursor + instruction.length + x86.MOV_BYTE_RSP_DISP8_IMM8_PREFIX.len + 2,
+            };
+        }
+        const effects = instruction.effects;
+        if (instruction.flow != .next) return null;
+        if (std.mem.startsWith(u8, tail, x86.LEA_RDI_RIP_PREFIX)) {
+            if (receiver != null) return null;
+            receiver = instruction.rip_relative_address orelse return null;
+        } else if (std.mem.startsWith(u8, tail, SSO_POINTER_INIT)) {
+            if (pointer_installed) return null;
+            pointer_installed = true;
+        } else if (!std.mem.startsWith(u8, tail, x86.MOV_RAX_IMM64_PREFIX)) {
+            if (!effects.writes_memory or effects.memory_base != Gpr.rsp.slot() or
+                effects.displacement < PAYLOAD_SIZE or effects.displacement + effects.memory_width > 2 * PAYLOAD_SIZE or
+                !(effects.immediate_source or effects.source_register == Gpr.rax.slot() or
+                    effects.source_register == Gpr.rcx.slot())) return null;
+        }
+        cursor += instruction.length;
+    }
+    return null;
+}
+
+/// Finds short immediate strings with a verified paragraph call and ownership cleanup.
+fn collectInlineParagraphs(
+    executable: []const u8,
+    text: executable_layout.Section,
+    dictionary: *const Dictionary,
+    imports: struct { allocate: u64, delete: u64, paragraph: u64 },
+    recovered: *std.ArrayList(assembled.Match),
+    candidates: *std.ArrayList(Candidate),
+    allocator: std.mem.Allocator,
+) !void {
+    const code = executable[text.offset..][0..text.size];
+    var cursor: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, code, cursor, x86.MOV_EDX_IMM32_OPCODE)) |start| {
+        cursor = start + 1;
+        const body = code[start..][0..@min(code.len - start, STACK_SSO_LOOKBACK)];
+        const address = text.address + start;
+        const shape = inlineParagraphSetup(body, address) orelse continue;
+        const call = decoder.decode(body[shape.end..], address + shape.end) catch continue;
+        if (call.flow != .call or call.length != CALL_SIZE or
+            !try elf.isImportThunk(executable, call.branch_target orelse continue, imports.paragraph)) continue;
+        const cleanup = shape.end + CALL_SIZE;
+        const delete = sizedDeleteTarget(body[cleanup..], address + cleanup, 0) orelse continue;
+        if (!try elf.isImportThunk(executable, delete, imports.delete)) continue;
+        const block = if (start >= CALL_SIZE and
+            std.mem.startsWith(u8, code[start - CALL_SIZE .. start], x86.MOV_ECX_IMM32_PREFIX))
+            start - CALL_SIZE
+        else
+            start;
+        recovered.clearRetainingCapacity();
+        try assembled.scanCode(
+            allocator,
+            code[block .. start + shape.end],
+            text.address + block,
+            "",
+            0,
+            dictionary,
+            recovered,
+        );
+        for (recovered.items) |match| {
+            if (match.base_register_slot != Gpr.rsp.slot() or match.displacement != PAYLOAD_SIZE or
+                match.text.len != shape.length or !match.terminated) continue;
+            try candidates.append(allocator, .{
+                .block = text.address + block,
+                .address = address,
+                .span = shape.end,
+                .load_file_offset = text.offset + start,
+                .length_file_offset = 0,
+                .original = match.text,
+                .sso_allocator = imports.allocate,
+                .inline_paragraph = .{
+                    .receiver = shape.receiver,
+                    .flags = std.mem.readInt(u32, body[x86.MOV_EDX_IMM32_PREFIX.len..][0..4], .little),
+                },
+            });
+            break;
+        }
+    }
+}
+
+const MenuInstructionBytes = struct { offset: usize, bytes: []const u8 };
+const MenuShape = struct {
+    instructions: []const MenuInstructionBytes,
+    span: usize,
+    load: usize,
+    allocate: usize,
+    render: usize,
+    capacity: usize,
+    length: usize,
+    object_slot: usize,
+    pointer_slot: usize,
+    capacity_slot: usize,
+    length_slot: usize,
+    terminator: usize,
+    center_operand: usize,
+    tails: []const MenuTail,
+};
+
+// The relative offsets locate operands within each checked instruction sequence.
+const prompt_instructions = [_]MenuInstructionBytes{
+    .{ .offset = 0, .bytes = "\xbf" },
+    .{ .offset = 5, .bytes = "\x48\x8d\xac\x24" },
+    .{ .offset = 13, .bytes = "\x89\xd0\x4c\x8d\xb4\x24" },
+    .{ .offset = 23, .bytes = "\x48\x89\x6c\x24" },
+    .{ .offset = 28, .bytes = "\xc1\xe8\x1f\x4c\x89\x74\x24" },
+    .{ .offset = 36, .bytes = "\x01\xd0\x4c\x89\xb4\x24" },
+    .{ .offset = 46, .bytes = "\xc7\x05" },
+    .{ .offset = 52, .bytes = "\x07\x00\x01\x01\xd1\xf8\x89\x44\x24" },
+    .{ .offset = 62, .bytes = "\x83\xe8" },
+    .{ .offset = 65, .bytes = "\x89\x05" },
+    .{ .offset = 71, .bytes = "\x8b\x44\x24" },
+    .{ .offset = 75, .bytes = "\x83\xe8\x02\x89\x05" },
+    .{ .offset = 84, .bytes = "\xe8" },
+    .{ .offset = 89, .bytes = "\x31\xc9\x31\xd2\x48\x89\xee\x48\xbf" },
+    .{ .offset = 106, .bytes = x86.MOVDQA_XMM0_RIP_PREFIX },
+    .{ .offset = 114, .bytes = "\xc6\x40" },
+    .{ .offset = 117, .bytes = "\x00\x48\x89\x78\x10\x4c\x89\xff\xc7\x40\x18" },
+    .{ .offset = 132, .bytes = "\x0f\x11\x00\x48\x89\x84\x24" },
+    .{ .offset = 143, .bytes = "\x48\xc7\x84\x24" },
+    .{ .offset = 155, .bytes = "\x48\xc7\x84\x24" },
+    .{ .offset = 167, .bytes = "\xe8" },
+};
+const prompt_shape: MenuShape = .{
+    .instructions = &prompt_instructions,
+    .span = 172,
+    .load = 106,
+    .allocate = 84,
+    .render = 167,
+    .capacity = 151,
+    .length = 163,
+    .object_slot = 9,
+    .pointer_slot = 139,
+    .capacity_slot = 147,
+    .length_slot = 159,
+    .terminator = 116,
+    .center_operand = 64,
+    .tails = &.{ .{ .offset = 98, .width = 8 }, .{ .offset = 128, .width = 4 } },
+};
+
+const back_instructions = [_]MenuInstructionBytes{
+    .{ .offset = 0, .bytes = "\xbf" },
+    .{ .offset = 5, .bytes = "\x4c\x89\xb4\x24" },
+    .{ .offset = 13, .bytes = "\xe8" },
+    .{ .offset = 18, .bytes = "\x41\xb8" },
+    .{ .offset = 22, .bytes = "\x00\x00\x31\xc9\x31\xd2\x66\x0f\x6f\x05" },
+    .{ .offset = 36, .bytes = "\x48\x8b\x74\x24" },
+    .{ .offset = 41, .bytes = "\xc6\x40" },
+    .{ .offset = 44, .bytes = "\x00\x4c\x89\xff\x48\x89\x84\x24" },
+    .{ .offset = 56, .bytes = "\x66\x44\x89\x40\x10\x0f\x11\x00\x8b\x44\x24" },
+    .{ .offset = 68, .bytes = "\x48\xc7\x84\x24" },
+    .{ .offset = 80, .bytes = "\x48\xc7\x84\x24" },
+    .{ .offset = 92, .bytes = "\x83\xe8" },
+    .{ .offset = 95, .bytes = "\x89\x05" },
+    .{ .offset = 101, .bytes = "\x41\x8d\x44\x24\xff\x89\x05" },
+    .{ .offset = 112, .bytes = "\xe8" },
+};
+const back_shape: MenuShape = .{
+    .instructions = &back_instructions,
+    .span = 117,
+    .load = 28,
+    .allocate = 13,
+    .render = 112,
+    .capacity = 76,
+    .length = 88,
+    .object_slot = 9,
+    .pointer_slot = 52,
+    .capacity_slot = 72,
+    .length_slot = 84,
+    .terminator = 43,
+    .center_operand = 94,
+    .tails = &.{.{ .offset = 20, .width = 2 }},
+};
+
+/// Recognizes a heap-backed menu label passed to graphicst::addst.
+fn matchMenuLabel(
+    executable: []const u8,
+    code: []const u8,
+    address: u64,
+    shape: MenuShape,
+    new_slot: u64,
+    render_slot: u64,
+) !bool {
+    if (code.len < shape.span) return false;
+    for (shape.instructions) |part| {
+        if (!std.mem.startsWith(u8, code[part.offset..], part.bytes)) return false;
+    }
+
+    const capacity = std.mem.readInt(u32, code[1..5], .little);
+    var original_length: usize = PAYLOAD_SIZE;
+    for (shape.tails) |tail| original_length += tail.width;
+    if (capacity != original_length + 1 or code[shape.terminator] != original_length or
+        code[shape.center_operand] != original_length / 2 or
+        std.mem.readInt(u32, code[shape.capacity..][0..4], .little) != original_length or
+        std.mem.readInt(u32, code[shape.length..][0..4], .little) != original_length) return false;
+    const slot: i64 = std.mem.readInt(i32, code[shape.pointer_slot..][0..4], .little);
+    if (std.mem.readInt(i32, code[shape.object_slot..][0..4], .little) != slot or
+        std.mem.readInt(i32, code[shape.capacity_slot..][0..4], .little) != slot + 16 or
+        std.mem.readInt(i32, code[shape.length_slot..][0..4], .little) != slot + 8) return false;
+
+    const allocation = decoder.decode(code[shape.allocate..], address + shape.allocate) catch return false;
+    const render = decoder.decode(code[shape.render..], address + shape.render) catch return false;
+    return (try elf.isImportThunk(executable, allocation.branch_target orelse return false, new_slot)) and
+        try elf.isImportThunk(executable, render.branch_target orelse return false, render_slot);
+}
+
+/// Discovers the stack-field layout variants used by the mode-selection screen.
+fn collectMenuLabels(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    section: executable_layout.Section,
+    strings: executable_layout.Section,
+    dictionary: *const Dictionary,
+    new_slot: u64,
+    render_slot: u64,
+    candidates: *std.ArrayList(Candidate),
+) !void {
+    const code = executable[section.offset..][0..section.size];
+    const literals = executable[strings.offset..][0..strings.size];
+    var cursor: usize = 0;
+    var recovered: std.ArrayList(assembled.Match) = .empty;
+    defer recovered.deinit(allocator);
+    while (std.mem.indexOfPos(u8, code, cursor, x86.MOVDQA_XMM0_RIP_PREFIX)) |load| {
+        cursor = load + x86.MOVDQA_XMM0_RIP_PREFIX.len;
+        for ([_]MenuShape{ prompt_shape, back_shape }) |shape| {
+            if (load < shape.load) continue;
+            const start = load - shape.load;
+            const address = section.address + start;
+            const body = code[start..];
+            if (!try matchMenuLabel(
+                executable,
+                body,
+                address,
+                shape,
+                new_slot,
+                render_slot,
+            )) continue;
+
+            recovered.clearRetainingCapacity();
+            const after_allocate = shape.allocate + CALL_SIZE;
+            try assembled.scanCode(
+                allocator,
+                body[after_allocate..shape.render],
+                address +
+                    after_allocate,
+                literals,
+                strings.address,
+                dictionary,
+                &recovered,
+            );
+            for (recovered.items) |match| {
+                if (match.base_register_slot != Gpr.rax.slot() or match.displacement != 0 or !match.terminated or
+                    match.text.len + 1 != std.mem.readInt(u32, body[1..5], .little)) continue;
+                try candidates.append(allocator, .{
+                    .block = address,
+                    .address = address,
+                    .span = shape.span,
+                    .load_file_offset = section.offset + load,
+                    .length_file_offset = section.offset + start + shape.length,
+                    .original = match.text,
+                    .menu = shape,
+                });
+            }
+        }
+    }
+}
+
+/// Locates a call after the size load and an optional stack initialization.
+fn allocationCallOffset(body: []const u8) ?usize {
+    if (body.len < DIRECT_ALLOCATION_END) return null;
+    if (body[CALL_SIZE] == x86.CALL_REL32_OPCODE) return CALL_SIZE;
+    const store = stackOperand(body[CALL_SIZE..], x86.MOV_REG_TO_RM_OPCODE, Gpr.rbx.encoding()) orelse return null;
+    const call_offset = CALL_SIZE + store.size;
+    if (body.len < call_offset + CALL_SIZE or body[call_offset] != x86.CALL_REL32_OPCODE) return null;
+    return call_offset;
+}
+
+const SYSV_CALLEE_SAVED_GPRS = [_]Gpr{ .rbx, .rbp, .r12, .r13, .r14, .r15 };
+
+const NotificationAllocation = struct {
+    call: usize,
+    stack_addresses: [16]?i64,
+};
+
+/// Finds an allocator call after straight-line setup that cannot observe its size argument.
+fn notificationAllocation(body: []const u8, address: u64) ?NotificationAllocation {
+    var cursor: usize = CALL_SIZE;
+    var stack_addresses: [16]?i64 = @splat(null);
+    while (cursor < body.len) {
+        const tail = body[cursor..];
+        const instruction = decoder.decode(tail, address + cursor) catch return null;
+        if (instruction.flow == .call and tail[0] == x86.CALL_REL32_OPCODE)
+            return .{ .call = cursor, .stack_addresses = stack_addresses };
+        const effects = instruction.effects;
+        if (instruction.flow != .next or effects.registers_accessed & Gpr.rdi.mask() != 0 or
+            effects.registers_written & Gpr.rsp.mask() != 0) return null;
+        for (SYSV_CALLEE_SAVED_GPRS) |register| {
+            if (effects.registers_written & register.mask() == 0) continue;
+            const operand = stackAddress(tail, register);
+            stack_addresses[register.encoding()] = if (operand) |field| field.displacement else null;
+        }
+        cursor += instruction.length;
+    }
+    return null;
+}
+
+/// Decodes an RSP-relative LEA, including the REX.R extension for a high register.
+fn stackAddress(code: []const u8, register: Gpr) ?StackStore {
+    const rex: u8 = if (register.encoding() < 8) 0x48 else 0x4c;
+    return stackOperandWithRex(code, rex, x86.LEA_OPCODE, register.encoding() & 7);
+}
+
+/// Verifies that the notification function reads the event and the string in its original argument slots.
+fn isNotificationConsumer(code: []const u8) bool {
+    if (!std.mem.startsWith(u8, code, NOTIFICATION_PROLOGUE)) return false;
+    const checks = NOTIFICATION_PROLOGUE.len + FIELD_SIZE;
+    if (checks >= code.len or !std.mem.startsWith(u8, code[checks..], NOTIFICATION_ARGUMENT_CHECKS)) return false;
+    const event = checks + NOTIFICATION_ARGUMENT_CHECKS.len + 1;
+    if (event >= code.len or !std.mem.startsWith(u8, code[event..], NOTIFICATION_READS_EVENT_AND_LENGTH)) return false;
+    const length = event + NOTIFICATION_READS_EVENT_AND_LENGTH.len + 1;
+    return length < code.len and std.mem.startsWith(u8, code[length..], NOTIFICATION_STRING_LENGTH);
+}
+
+/// Confirms that RSI contains the stack object that receives the allocated pointer.
+fn notificationObjectArgument(
+    code: []const u8,
+    address: u64,
+    slot: i64,
+    stack_addresses: [16]?i64,
+) bool {
+    var cursor: usize = 0;
+    var matches = false;
+    var intact: u16 = 0xffff;
+    while (cursor < code.len) {
+        const tail = code[cursor..];
+        const instruction = decoder.decode(tail, address + cursor) catch return false;
+        const effects = instruction.effects;
+        if (effects.registers_read & Gpr.rax.mask() != 0 and
+            (!effects.writes_memory or effects.memory_base != Gpr.rax.slot() or
+                effects.source_register == Gpr.rax.slot()))
+            return false;
+        if (effects.registers_written & Gpr.rsi.mask() != 0) {
+            const object = stackAddress(tail, .rsi);
+            const source = effects.source_register;
+            matches = if (object) |field|
+                field.displacement == slot
+            else
+                effects.move_width == 8 and effects.source_size == 8 and source != 0 and
+                    intact & registers.registerBit(source) != 0 and
+                    stack_addresses[source - 1] == slot;
+        }
+        intact &= ~effects.registers_written;
+        cursor += instruction.length;
+    }
+    return matches;
+}
+
+/// Finds the sized-delete import reached after notification rendering.
+fn notificationDeleteTarget(
+    executable: []const u8,
+    body: []const u8,
+    address: u64,
+    assembly: Assembly,
+    allocation: NotificationAllocation,
+) !?u64 {
+    var live_inline_buffers: u16 = 0;
+    for (SYSV_CALLEE_SAVED_GPRS) |register| {
+        if (allocation.stack_addresses[register.encoding()] == assembly.object_displacement + 16)
+            live_inline_buffers |= register.mask();
+    }
+    if (live_inline_buffers == 0) return null;
+    const consumer_call = assembly.length_offset + FIELD_SIZE;
+    var cursor = allocation.call + CALL_SIZE;
+    while (cursor < consumer_call) {
+        const instruction = decoder.decode(body[cursor..consumer_call], address + cursor) catch return null;
+        live_inline_buffers &= ~instruction.effects.registers_written;
+        cursor += instruction.length;
+    }
+    if (live_inline_buffers == 0) return null;
+    cursor = consumer_call + CALL_SIZE;
+    const cleanup = body[cursor..];
+    const step = decoder.decode(cleanup, address + cursor) catch return null;
+    const target = if (step.flow == .jump) step.branch_target orelse return null else address + cursor;
+    const code = if (step.flow == .jump) (try elf.codeAt(executable, target)) orelse return null else cleanup;
+    return sizedDeleteTargetWithInlineBuffer(
+        code,
+        target,
+        assembly.object_displacement,
+        live_inline_buffers,
+        true,
+    );
+}
+
+/// Finds a guarded allocation with a stack string in RBP and its inline buffer in RBX.
+fn deferredAllocation(body: []const u8, address: u64) ?DeferredAllocation {
+    var cursor: usize = CALL_SIZE;
+    var object: ?i64 = null;
+    var inline_buffer: ?i64 = null;
+    var skip_target: ?u64 = null;
+    while (cursor < body.len) {
+        const tail = body[cursor..];
+        const instruction = decoder.decode(tail, address + cursor) catch return null;
+        const writes = instruction.effects.registers_written;
+        switch (instruction.flow) {
+            .call => {
+                const object_displacement = object orelse return null;
+                if (tail[0] != x86.CALL_REL32_OPCODE or inline_buffer != object_displacement + 16)
+                    return null;
+                return .{
+                    .call_offset = cursor,
+                    .skip_target = skip_target orelse return null,
+                    .object_displacement = object_displacement,
+                };
+            },
+            .conditional => {
+                if (skip_target != null) return null;
+                skip_target = instruction.branch_target orelse return null;
+                if (skip_target.? <= address + cursor) return null;
+            },
+            .next => {
+                if (writes & (Gpr.rsp.mask() | Gpr.rdi.mask()) != 0) return null;
+                if (writes & Gpr.rbp.mask() != 0) {
+                    const field = stackOperand(tail, x86.LEA_OPCODE, Gpr.rbp.encoding()) orelse return null;
+                    object = field.displacement;
+                }
+                if (writes & Gpr.rbx.mask() != 0) {
+                    const field = stackOperand(tail, x86.LEA_OPCODE, Gpr.rbx.encoding()) orelse return null;
+                    inline_buffer = field.displacement;
+                }
+            },
+            else => return null,
+        }
+        cursor += instruction.length;
+    }
+    return null;
+}
+
+const SSO_IMMEDIATE_HEAD_SIZE = @sizeOf(u64);
+const SSO_IMMEDIATE_LENGTH = SSO_IMMEDIATE_HEAD_SIZE + 1;
+const SSO_TAIL_BYTE = x86.MOV_RAX_IMM64_PREFIX.len + SSO_IMMEDIATE_HEAD_SIZE;
+const SSO_POINTER_STORE = SSO_TAIL_BYTE + x86.MOV_BYTE_RSP_DISP32_IMM8_PREFIX.len + FIELD_SIZE + 1;
+const SSO_HEAD_STORE = SSO_POINTER_STORE + 8;
+const SSO_IMMEDIATE_LENGTH_STORE = SSO_HEAD_STORE + 8;
+const SSO_IMMEDIATE_LENGTH_OPERAND = SSO_IMMEDIATE_LENGTH_STORE + 8;
+const SSO_IMMEDIATE_NUL = SSO_IMMEDIATE_LENGTH_OPERAND + FIELD_SIZE;
+const SSO_IMMEDIATE_CALL = SSO_IMMEDIATE_NUL + x86.MOV_BYTE_RSP_DISP32_IMM8_PREFIX.len + FIELD_SIZE + 1;
+
+/// Recovers a nine-byte inline string whose stores all address the same stack object.
+fn matchImmediateSso(code: []const u8) ?[SSO_IMMEDIATE_LENGTH]u8 {
+    if (code.len < SSO_IMMEDIATE_CALL + CALL_SIZE or
+        !std.mem.startsWith(u8, code, x86.MOV_RAX_IMM64_PREFIX) or
+        !std.mem.startsWith(u8, code[SSO_TAIL_BYTE..], x86.MOV_BYTE_RSP_DISP32_IMM8_PREFIX) or
+        !std.mem.startsWith(u8, code[SSO_IMMEDIATE_NUL..], x86.MOV_BYTE_RSP_DISP32_IMM8_PREFIX) or
+        code[SSO_IMMEDIATE_CALL - 1] != 0 or code[SSO_IMMEDIATE_CALL] != x86.CALL_REL32_OPCODE) return null;
+    const pointer = stackOperand(code[SSO_POINTER_STORE..], x86.MOV_REG_TO_RM_OPCODE, Gpr.rbx.encoding()) orelse
+        return null;
+    const head = stackOperand(code[SSO_HEAD_STORE..], x86.MOV_REG_TO_RM_OPCODE, Gpr.rax.encoding()) orelse return null;
+    const length = stackOperand(code[SSO_IMMEDIATE_LENGTH_STORE..], x86.MOV_IMM_TO_RM_OPCODE, 0) orelse return null;
+    const tail_offset = SSO_TAIL_BYTE + x86.MOV_BYTE_RSP_DISP32_IMM8_PREFIX.len;
+    const tail = std.mem.readInt(i32, code[tail_offset..][0..FIELD_SIZE], .little);
+    const nul_offset = SSO_IMMEDIATE_NUL + x86.MOV_BYTE_RSP_DISP32_IMM8_PREFIX.len;
+    const nul = std.mem.readInt(i32, code[nul_offset..][0..FIELD_SIZE], .little);
+    if (pointer.size != 8 or head.size != 8 or length.size != 8 or pointer.displacement < 0 or
+        head.displacement != pointer.displacement + 16 or length.displacement != pointer.displacement + 8 or
+        tail != pointer.displacement + 16 + SSO_IMMEDIATE_HEAD_SIZE or nul != tail + 1 or
+        std.mem.readInt(u32, code[SSO_IMMEDIATE_LENGTH_OPERAND..][0..FIELD_SIZE], .little) != SSO_IMMEDIATE_LENGTH)
+        return null;
+    var original: [SSO_IMMEDIATE_LENGTH]u8 = undefined;
+    const head_bytes = code[x86.MOV_RAX_IMM64_PREFIX.len..][0..SSO_IMMEDIATE_HEAD_SIZE];
+    @memcpy(original[0..SSO_IMMEDIATE_HEAD_SIZE], head_bytes);
+    original[SSO_IMMEDIATE_HEAD_SIZE] = code[SSO_POINTER_STORE - 1];
+    if (std.mem.indexOfScalar(u8, &original, 0) != null) return null;
+    return original;
+}
+
+/// Finds verified inline strings consumed by graphicst::addst.
+fn collectImmediateSso(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    text: executable_layout.Section,
+    dictionary: *const Dictionary,
+    render_slot: u64,
+    delete_slot: u64,
+    candidates: *std.ArrayList(Candidate),
+) !void {
+    const code = executable[text.offset..][0..text.size];
+    var cursor: usize = 0;
+    while (std.mem.indexOfPos(u8, code, cursor, x86.MOV_RAX_IMM64_PREFIX)) |start| {
+        cursor = start + x86.MOV_RAX_IMM64_PREFIX.len;
+        const body = code[start..];
+        const original = matchImmediateSso(body) orelse continue;
+        const entry = dictionary.entries.getEntry(.{ .original_string = &original }) orelse continue;
+        if (entry.value_ptr.len > original.len) continue;
+        const address = text.address + start;
+        const call = decoder.decode(body[SSO_IMMEDIATE_CALL..], address + SSO_IMMEDIATE_CALL) catch continue;
+        if (!try elf.isImportThunk(executable, call.branch_target orelse continue, render_slot)) continue;
+        const pointer = stackOperand(body[SSO_POINTER_STORE..], x86.MOV_REG_TO_RM_OPCODE, Gpr.rbx.encoding()).?;
+        const cleanup = SSO_IMMEDIATE_CALL + CALL_SIZE;
+        const delete = sizedDeleteTarget(body[cleanup..], address + cleanup, pointer.displacement) orelse continue;
+        if (!try elf.isImportThunk(executable, delete, delete_slot)) continue;
+        try candidates.append(allocator, .{
+            .block = address,
+            .address = address,
+            .span = SSO_IMMEDIATE_CALL,
+            .load_file_offset = text.offset + start,
+            .length_file_offset = text.offset + start + SSO_IMMEDIATE_LENGTH_OPERAND,
+            .original = entry.key_ptr.original_string,
+            .sso_immediate = true,
+        });
+    }
+}
+
+/// Updates the immediate bytes and length while leaving the verified stack object inline.
+pub fn writeImmediateSso(executable: []u8, candidate: Candidate, translation: []const u8) !void {
+    const body = executable[candidate.load_file_offset..];
+    if (translation.len > SSO_IMMEDIATE_LENGTH or matchImmediateSso(body) == null)
+        return error.InvalidStringReference;
+    var content: [SSO_IMMEDIATE_LENGTH]u8 = @splat(0);
+    @memcpy(content[0..translation.len], translation);
+    const head = body[x86.MOV_RAX_IMM64_PREFIX.len..][0..SSO_IMMEDIATE_HEAD_SIZE];
+    @memcpy(head, content[0..SSO_IMMEDIATE_HEAD_SIZE]);
+    body[SSO_POINTER_STORE - 1] = content[SSO_IMMEDIATE_HEAD_SIZE];
+    const length = executable[candidate.length_file_offset..][0..FIELD_SIZE];
+    std.mem.writeInt(u32, length, @intCast(translation.len), .little);
+}
+
+const STACK_SSO_LOOKBACK = 96;
+const INLINE_VECTOR_LOAD_SIZE = x86.MOVDQU_XMM0_RIP_PREFIX.len + FIELD_SIZE;
+
+const DIALOGUE_PROLOGUE =
+    x86.ENDBR64 ++ // endbr64
+    "\x55" ++ // push rbp
+    "\x48\x89\xe5" ++ // mov rbp, rsp
+    "\x41\x57" ++ // push r15
+    "\x49\x89\xff" ++ // mov r15, rdi
+    "\x41\x56" ++ // push r14
+    "\x49\x89\xce" ++ // mov r14, rcx
+    "\x41\x55" ++ // push r13
+    "\x41\x54" ++ // push r12
+    "\x49\x89\xf4"; // mov r12, rsi
+const DIALOGUE_READS_STRING =
+    "\x4d\x8b\x46\x08" ++ // mov r8, [r14 + 8]
+    "\x49\x8b\x36"; // mov rsi, [r14]
+const DIALOGUE_PROBE_SIZE = 512;
+
+/// Checks the dialogue consumer's argument save and subsequent string length and pointer loads.
+fn isDialogueConsumer(code: []const u8) bool {
+    return std.mem.startsWith(u8, code, DIALOGUE_PROLOGUE) and
+        std.mem.indexOf(u8, code[0..@min(code.len, DIALOGUE_PROBE_SIZE)], DIALOGUE_READS_STRING) != null;
+}
+
+/// Returns the operand prefix for writing the object's size.
+fn inlineLengthPrefix(frame: bool) []const u8 {
+    return if (frame) x86.MOV_QWORD_RBP_DISP32_IMM32_PREFIX else x86.MOV_QWORD_RSP_DISP32_IMM32_PREFIX;
+}
+
+/// Returns the operand prefix for writing the original terminator.
+fn inlineNulPrefix(frame: bool) []const u8 {
+    return if (frame) x86.MOV_BYTE_RBP_DISP32_IMM8_PREFIX else x86.MOV_BYTE_RSP_DISP32_IMM8_PREFIX;
+}
+
+/// Returns the total size of the original size and terminator stores.
+fn inlineSpan(frame: bool) usize {
+    return inlineLengthPrefix(frame).len + inlineNulPrefix(frame).len + 3 * FIELD_SIZE + 1;
+}
+
+/// Returns the displacement-based address calculation for the frame or stack.
+fn inlineAddressPrefix(frame: bool) []const u8 {
+    return if (frame) x86.LEA_R11_RBP_DISP32_PREFIX else x86.LEA_R11_RSP_DISP32_PREFIX;
+}
+
+/// Returns the pointer comparison for the frame or stack object.
+fn inlineComparePrefix(frame: bool) []const u8 {
+    return if (frame) x86.CMP_RBP_DISP32_R11_PREFIX else x86.CMP_RSP_DISP32_R11_PREFIX;
+}
+
+/// Returns the vector store for the frame or stack buffer.
+fn inlineVectorStorePrefix(frame: bool) []const u8 {
+    return if (frame) x86.MOVUPS_RBP_DISP32_XMM0_PREFIX else x86.MOVUPS_RSP_DISP32_XMM0_PREFIX;
+}
+
+/// Returns the fallback offset after both checks, the copy and the translated length store.
+fn inlineFallback(frame: bool) usize {
+    return 2 * inlineAddressPrefix(frame).len + inlineComparePrefix(frame).len + 3 * FIELD_SIZE +
+        x86.CMP_RSI_R11.len + 4 + INLINE_VECTOR_LOAD_SIZE + inlineVectorStorePrefix(frame).len +
+        FIELD_SIZE + inlineLengthPrefix(frame).len + 2 * FIELD_SIZE + JUMP_SIZE;
+}
+
+const InlineSso = struct { object: i32, length: usize };
+const RecoveredSso = struct { block: u64, original: []const u8 };
+
+/// Locates adjacent stack stores of a short string's length and terminator.
+fn inlineSsoFields(code: []const u8, frame: bool) ?InlineSso {
+    const span = inlineSpan(frame);
+    const length_prefix = inlineLengthPrefix(frame);
+    const length_size = length_prefix.len + 2 * FIELD_SIZE;
+    const nul_prefix = inlineNulPrefix(frame);
+    if (code.len < span + CALL_SIZE or
+        !std.mem.startsWith(u8, code, length_prefix) or
+        !std.mem.startsWith(u8, code[length_size..], nul_prefix) or
+        code[span - 1] != 0 or code[span] != x86.CALL_REL32_OPCODE) return null;
+    const field = std.mem.readInt(i32, code[length_prefix.len..][0..FIELD_SIZE], .little);
+    const length = std.mem.readInt(u32, code[length_size - FIELD_SIZE ..][0..FIELD_SIZE], .little);
+    if (field < std.math.minInt(i32) + 8 or (if (frame) field >= 0 else field < 8) or
+        length == 0 or length >= PAYLOAD_SIZE) return null;
+    const object = field - 8;
+    const nul_offset = length_size + nul_prefix.len;
+    const terminator = std.mem.readInt(i32, code[nul_offset..][0..FIELD_SIZE], .little);
+    if (@as(i64, object) + PAYLOAD_SIZE + length != terminator) return null;
+    return .{ .object = object, .length = length };
+}
+
+/// Confirms the write sequence preserves its buffer base and reaches the length store directly.
+fn straightLineToSsoLength(code: []const u8, address: u64, base: Gpr) bool {
+    var cursor: usize = 0;
+    while (cursor < code.len) {
+        const instruction = decoder.decode(code[cursor..], address + cursor) catch return false;
+        if (instruction.flow != .next or instruction.effects.registers_written & base.mask() != 0) return false;
+        cursor += instruction.length;
+    }
+    return true;
+}
+
+/// Recovers a dictionary key assembled immediately before the verified short string fields.
+fn recoverSplitSso(
+    code: []const u8,
+    field: usize,
+    address: u64,
+    fields: InlineSso,
+    frame: bool,
+    dictionary: *const Dictionary,
+    recovered: *std.ArrayList(assembled.Match),
+    allocator: std.mem.Allocator,
+) !?RecoveredSso {
+    const base: Gpr = if (frame) .rbp else .rsp;
+    var start = field;
+    while (start > field -| STACK_SSO_LOOKBACK) {
+        start -= 1;
+        const setup = code[start..field];
+        if (setup[0] != x86.MOV_EDX_IMM32_OPCODE and
+            !std.mem.startsWith(u8, setup, x86.MOV_RAX_IMM64_PREFIX) and
+            !(frame and std.mem.startsWith(u8, setup, x86.MOV_R13D_IMM32_PREFIX))) continue;
+        const block = address - (field - start);
+        if (!straightLineToSsoLength(setup, block, base)) continue;
+        recovered.clearRetainingCapacity();
+        try assembled.scanCode(
+            allocator,
+            code[start .. field + inlineSpan(frame)],
+            block,
+            "",
+            0,
+            dictionary,
+            recovered,
+        );
+        for (recovered.items) |match| {
+            if (match.terminated and match.text.len == fields.length and
+                match.base_register_slot == base.slot() and match.displacement == @as(i64, fields.object) + 16 and
+                match.translation_bytes < PAYLOAD_SIZE) return .{ .block = block, .original = match.text };
+        }
+    }
+    return null;
+}
+
+/// Finds split short string constructions passed to a verified renderer or dialogue consumer.
+fn collectSplitSso(
+    executable: []const u8,
+    text: executable_layout.Section,
+    dictionary: *const Dictionary,
+    render_slot: ?u64,
+    recovered: *std.ArrayList(assembled.Match),
+    candidates: *std.ArrayList(Candidate),
+    allocator: std.mem.Allocator,
+) !void {
+    const code = executable[text.offset..][0..text.size];
+    const frame = render_slot == null;
+    const span = inlineSpan(frame);
+    const existing = candidates.items.len;
+    var cursor: usize = 0;
+    while (std.mem.indexOfPos(u8, code, cursor, inlineLengthPrefix(frame))) |field| {
+        cursor = field + 1;
+        const fields = inlineSsoFields(code[field..], frame) orelse continue;
+        const address = text.address + field;
+        const call = decoder.decode(code[field + span ..], address + span) catch continue;
+        const target = call.branch_target orelse continue;
+        if (render_slot) |slot| {
+            if (!try elf.isImportThunk(executable, target, slot)) continue;
+        } else {
+            const body = (try elf.codeAt(executable, target)) orelse continue;
+            if (!isDialogueConsumer(body)) continue;
+        }
+        for (candidates.items[0..existing]) |candidate| {
+            if (candidate.sso_immediate and candidate.address + candidate.span == address + span) break;
+        } else {
+            const match = (try recoverSplitSso(
+                code,
+                field,
+                address,
+                fields,
+                frame,
+                dictionary,
+                recovered,
+                allocator,
+            )) orelse continue;
+            try candidates.append(allocator, .{
+                .block = match.block,
+                .address = address,
+                .span = span,
+                .load_file_offset = text.offset + field,
+                .length_file_offset = text.offset + field + inlineLengthPrefix(frame).len + FIELD_SIZE,
+                .original = match.original,
+                .inline_object = fields.object,
+                .inline_frame = frame,
+            });
+        }
+    }
+}
+
+const DIALOGUE_FIELD_SIZE = x86.MOV_QWORD_RBP_DISP32_IMM32_PREFIX.len + 2 * FIELD_SIZE;
+const DIALOGUE_FIELDS_SIZE = 2 * DIALOGUE_FIELD_SIZE;
+const DIALOGUE_CALL_WINDOW = 160;
+const DIALOGUE_DELETE_WINDOW = 96;
+const DIALOGUE_ALLOCATION_SETUP = 2 * (x86.MOV_RBP_DISP32_RAX_PREFIX.len + FIELD_SIZE);
+const DIALOGUE_STUB_HEAD = x86.MOV_R11_RAX.len + x86.MOV_RAX_RBP_DISP32_PREFIX.len + FIELD_SIZE;
+const DIALOGUE_STUB_TAIL = x86.MOV_RAX_R11.len + JUMP_SIZE;
+
+const DialogueHeap = struct { object: i32, allocation: usize };
+
+const DialogueAssembly = struct { copy_end: usize, fields: usize, call: usize };
+
+/// Reads a signed frame displacement from the specified instruction prefix.
+fn frameDisplacement(code: []const u8, prefix: []const u8) ?i32 {
+    if (code.len < prefix.len + FIELD_SIZE or !std.mem.startsWith(u8, code, prefix)) return null;
+    return std.mem.readInt(i32, code[prefix.len..][0..FIELD_SIZE], .little);
+}
+
+/// Reads a verified immediate field of a heap string in the frame.
+fn dialogueField(code: []const u8, slot: i32, length: usize) bool {
+    if (code.len < DIALOGUE_FIELD_SIZE or
+        frameDisplacement(code, x86.MOV_QWORD_RBP_DISP32_IMM32_PREFIX) != slot) return false;
+    return std.mem.readInt(u32, code[DIALOGUE_FIELD_SIZE - FIELD_SIZE ..][0..FIELD_SIZE], .little) == length;
+}
+
+/// Checks the pointer store, both size fields and passage of the same frame object in RCX.
+fn matchDialogueAssembly(code: []const u8, address: u64, object: i32, length: usize) ?DialogueAssembly {
+    var cursor: usize = 0;
+    var fields: ?usize = null;
+    var copy_end: ?usize = null;
+    var arg_matches = false;
+    var rax_is_allocation = true;
+    var pointer_installed = false;
+    while (cursor < code.len) {
+        const tail = code[cursor..];
+        const step = decoder.decode(tail, address + cursor) catch return null;
+        if (step.flow == .call and tail[0] == x86.CALL_REL32_OPCODE) {
+            if (!arg_matches) return null;
+            return .{ .copy_end = copy_end orelse return null, .fields = fields orelse return null, .call = cursor };
+        }
+        const effects = step.effects;
+        if (step.flow != .next or effects.registers_written & Gpr.rbp.mask() != 0) return null;
+        if (effects.registers_written & Gpr.rcx.mask() != 0)
+            arg_matches = frameDisplacement(tail, x86.LEA_RCX_RBP_DISP32_PREFIX) == object;
+        if (effects.registers_written & Gpr.rax.mask() != 0 and rax_is_allocation) {
+            rax_is_allocation = false;
+            copy_end = cursor;
+        }
+
+        if (dialogueField(tail, object + 16, length)) {
+            if (!pointer_installed or fields != null or
+                !dialogueField(tail[DIALOGUE_FIELD_SIZE..], object + 8, length)) return null;
+            fields = cursor;
+            cursor += DIALOGUE_FIELDS_SIZE;
+            continue;
+        }
+        if (fields != null and (effects.registers_accessed & Gpr.r11.mask() != 0 or
+            step.vector.accessed & Xmm.xmm0.mask() != 0)) return null;
+        if (effects.writes_memory) {
+            if (effects.memory_base == Gpr.rbp.slot()) {
+                const start = effects.displacement;
+                const end = start + effects.memory_width;
+                if (start < object + 32 and end > object) {
+                    if (!rax_is_allocation or fields != null or pointer_installed or
+                        frameDisplacement(tail, x86.MOV_RBP_DISP32_RAX_PREFIX) != object) return null;
+                    pointer_installed = true;
+                }
+            } else if (effects.memory_base == Gpr.rax.slot()) {
+                if (!rax_is_allocation or fields != null or effects.displacement < 0 or
+                    effects.displacement + effects.memory_width > length + 1) return null;
+            } else if (effects.memory_base != Gpr.rsp.slot()) return null;
+        }
+        cursor += step.length;
+    }
+    return null;
+}
+
+/// Verifies that cleanup of the same object uses its capacity plus one for sized deletion.
+fn dialogueDeleteTarget(code: []const u8, address: u64, object: i32, inline_slot: i32) ?u64 {
+    var cursor: usize = 0;
+    var same_pointer = false;
+    while (cursor < code.len) {
+        const tail = code[cursor..];
+        const step = decoder.decode(tail, address + cursor) catch return null;
+        if (step.flow != .next or step.effects.registers_written & Gpr.rbp.mask() != 0) return null;
+        if (step.effects.registers_written & Gpr.rdi.mask() != 0)
+            same_pointer = frameDisplacement(tail, x86.MOV_RDI_RBP_DISP32_PREFIX) == object;
+        if (step.effects.writes_memory and step.effects.memory_base == Gpr.rbp.slot() and
+            step.effects.displacement < object + 32 and
+            step.effects.displacement + step.effects.memory_width > object) return null;
+        cursor += step.length;
+        if (!same_pointer or frameDisplacement(tail, x86.CMP_RDI_RBP_DISP32_PREFIX) != inline_slot) continue;
+        const skip = decoder.decode(code[cursor..], address + cursor) catch return null;
+        if (!std.mem.startsWith(u8, code[cursor..], x86.JE_REL32_PREFIX) and
+            code[cursor] != x86.JE_REL8_OPCODE) return null;
+        cursor += skip.length;
+        if (frameDisplacement(code[cursor..], x86.MOV_RAX_RBP_DISP32_PREFIX) != object + 16) return null;
+        cursor += x86.MOV_RAX_RBP_DISP32_PREFIX.len + FIELD_SIZE;
+        if (!std.mem.startsWith(u8, code[cursor..], x86.LEA_RSI_RAX_PLUS_ONE)) return null;
+        cursor += x86.LEA_RSI_RAX_PLUS_ONE.len;
+        if (cursor >= code.len or code[cursor] != x86.CALL_REL32_OPCODE) return null;
+        const destination = skip.branch_target orelse return null;
+        if (destination >= address and destination < address + cursor + CALL_SIZE) return null;
+        const call = decoder.decode(code[cursor..], address + cursor) catch return null;
+        return call.branch_target;
+    }
+    return null;
+}
+
+/// Locates heap strings built in an RBP frame and passed to the verified dialogue consumer.
+fn collectDialogueHeap(
+    executable: []const u8,
+    text: executable_layout.Section,
+    dictionary: *const Dictionary,
+    imports: struct { allocate: u64, delete: u64, strings: executable_layout.Section },
+    recovered: *std.ArrayList(assembled.Match),
+    candidates: *std.ArrayList(Candidate),
+    allocator: std.mem.Allocator,
+) !void {
+    const code = executable[text.offset..][0..text.size];
+    const lea_size = x86.LEA_RAX_RBP_DISP32_PREFIX.len + FIELD_SIZE;
+    const store_size = x86.MOV_RBP_DISP32_RAX_PREFIX.len + FIELD_SIZE;
+    const size_load = x86.MOV_EDI_IMM32_PREFIX.len + FIELD_SIZE;
+    var cursor: usize = 0;
+    while (std.mem.indexOfPos(u8, code, cursor, x86.MOV_EDI_IMM32_PREFIX)) |start| {
+        cursor = start + 1;
+        if (start < lea_size or code.len - start < size_load + DIALOGUE_ALLOCATION_SETUP + CALL_SIZE) continue;
+        const request = std.mem.readInt(u32, code[start + 1 ..][0..FIELD_SIZE], .little);
+        if (request <= PAYLOAD_SIZE or request > MAX_ALLOCATION_SIZE) continue;
+        const inline_address = frameDisplacement(code[start - lea_size .. start], x86.LEA_RAX_RBP_DISP32_PREFIX) orelse
+            continue;
+        const inline_slot = frameDisplacement(code[start + size_load ..], x86.MOV_RBP_DISP32_RAX_PREFIX) orelse
+            continue;
+        const object = frameDisplacement(code[start + size_load + store_size ..], x86.MOV_RBP_DISP32_RAX_PREFIX) orelse
+            continue;
+        if (object >= -32 or inline_address != object + 16 or inline_slot >= object and inline_slot < object + 32)
+            continue;
+        const allocate_call = start + size_load + DIALOGUE_ALLOCATION_SETUP;
+        if (code[allocate_call] != x86.CALL_REL32_OPCODE) continue;
+        const allocate = decoder.decode(code[allocate_call..], text.address + allocate_call) catch continue;
+        if (!try elf.isImportThunk(executable, allocate.branch_target orelse continue, imports.allocate)) continue;
+        const body_start = allocate_call + CALL_SIZE;
+        const body = code[body_start..][0..@min(DIALOGUE_CALL_WINDOW, code.len - body_start)];
+        const address = text.address + body_start;
+        const shape = matchDialogueAssembly(body, address, object, request - 1) orelse continue;
+        const call = decoder.decode(body[shape.call..], address + shape.call) catch continue;
+        const consumer = (try elf.codeAt(executable, call.branch_target orelse continue)) orelse continue;
+        if (!isDialogueConsumer(consumer)) continue;
+        const cleanup_start = body_start + shape.call + CALL_SIZE;
+        const cleanup = code[cleanup_start..][0..@min(DIALOGUE_DELETE_WINDOW, code.len - cleanup_start)];
+        const delete = dialogueDeleteTarget(cleanup, text.address + cleanup_start, object, inline_slot) orelse continue;
+        if (!try elf.isImportThunk(executable, delete, imports.delete)) continue;
+        recovered.clearRetainingCapacity();
+        try assembled.scanCode(
+            allocator,
+            body[0..shape.copy_end],
+            address,
+            executable[imports.strings.offset..][0..imports.strings.size],
+            imports.strings.address,
+            dictionary,
+            recovered,
+        );
+        for (recovered.items) |match| {
+            if (!match.terminated or match.base_register_slot != Gpr.rax.slot() or match.displacement != 0 or
+                match.text.len != request - 1 or match.translation_bytes < PAYLOAD_SIZE) continue;
+            try candidates.append(allocator, .{
+                .block = text.address + start - lea_size,
+                .address = address + shape.fields,
+                .span = DIALOGUE_FIELDS_SIZE,
+                .load_file_offset = text.offset + body_start + shape.fields,
+                .length_file_offset = text.offset + body_start + shape.fields + DIALOGUE_FIELDS_SIZE - FIELD_SIZE,
+                .original = match.text,
+                .growable = true,
+                .dialogue_heap = .{ .object = object, .allocation = text.offset + start + 1 },
+            });
+        }
+    }
+}
+
+/// Copies the dialogue translation into the resized buffer and restores RAX before continuing.
+fn writeDialogueHeap(
+    executable: []u8,
+    candidate: Candidate,
+    target: u64,
+    length: u32,
+    stub: executable_layout.Section,
+    dialogue: DialogueHeap,
+) !void {
+    const original = executable[candidate.load_file_offset..][0..DIALOGUE_FIELDS_SIZE];
+    const code = executable[stub.offset..][0..stub.size];
+    const capacity = @max(length, candidate.original.len);
+    std.mem.writeInt(u32, executable[dialogue.allocation..][0..FIELD_SIZE], @intCast(capacity + 1), .little);
+    // mov r11, rax; mov rax, [rbp + object]
+    @memcpy(code[0..x86.MOV_R11_RAX.len], x86.MOV_R11_RAX);
+    const fields = x86.MOV_R11_RAX.len + writeDisplacement(
+        code[x86.MOV_R11_RAX.len..],
+        x86.MOV_RAX_RBP_DISP32_PREFIX,
+        dialogue.object,
+    );
+    @memcpy(code[fields..][0..original.len], original);
+    const capacity_operand = fields + DIALOGUE_FIELD_SIZE - FIELD_SIZE;
+    std.mem.writeInt(u32, code[capacity_operand..][0..FIELD_SIZE], @intCast(capacity), .little);
+    const copy_start = fields + DIALOGUE_FIELDS_SIZE;
+    std.mem.writeInt(u32, code[copy_start - FIELD_SIZE ..][0..FIELD_SIZE], length, .little);
+    const restore = copy_start + copyStubSize(length);
+    try writePayloadCopy(
+        code[copy_start..],
+        stub.address + copy_start,
+        target,
+        length,
+        stub.address + restore,
+    );
+    // mov rax, r11; jmp continuation
+    @memcpy(code[restore..][0..x86.MOV_RAX_R11.len], x86.MOV_RAX_R11);
+    const jump = restore + x86.MOV_RAX_R11.len;
+    try writeJump(code[jump..], stub.address + jump, candidate.address + candidate.span);
+    try writeJump(original[0..JUMP_SIZE], candidate.address, stub.address);
+    @memset(original[JUMP_SIZE..], x86.NOP_OPCODE);
+}
+
+/// Finds verified heap-backed constructions containing a dictionary original.
+pub fn find(
+    allocator: std.mem.Allocator,
+    branches: *BranchIndex,
+    executable: []const u8,
+    strings: executable_layout.Section,
+    dictionary: *const Dictionary,
+) ![]Candidate {
+    const new_slot = try elf.findImportSlot(executable, "_Znwm");
+    const delete_import = try elf.findImportSlot(executable, "_ZdlPvm");
+    const code_section = (try elf.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
+    var slots: [consumers.len]?u64 = undefined;
+    for (consumers, &slots) |name, *slot| slot.* = try elf.findImportSlot(executable, name);
+
+    const code = executable[code_section.offset..][0..code_section.size];
+    const literals = executable[strings.offset..][0..strings.size];
+    var candidates: std.ArrayList(Candidate) = .empty;
+    defer candidates.deinit(allocator);
+    var recovered: std.ArrayList(assembled.Match) = .empty;
+    defer recovered.deinit(allocator);
+
+    var cursor: usize = 0;
+    while (new_slot != null) {
+        const start = std.mem.indexOfScalarPos(u8, code, cursor, x86.MOV_EDI_IMM32_OPCODE) orelse break;
+        cursor = start + 1;
+        const available = code[start..];
+        const address = code_section.address + start;
+        if (available.len < LOAD_OFFSET + SIMD_LOAD_INSTRUCTION_SIZE) continue;
+        const capacity = std.mem.readInt(u32, available[1..][0..FIELD_SIZE], .little);
+        if (capacity <= PAYLOAD_SIZE or capacity > MAX_ALLOCATION_SIZE) continue;
+        const direct_call = allocationCallOffset(available);
+        const limit: usize = if (direct_call == null) MAX_GUARDED_BODY_SIZE else MAX_BODY_SIZE;
+        const body = available[0..@min(limit, available.len)];
+        var deferred = if (direct_call == null) deferredAllocation(body, address) else null;
+        const notification = if (direct_call == null and deferred == null)
+            notificationAllocation(body, address)
+        else
+            null;
+        const notification_call = notification != null;
+        const call_offset = direct_call orelse if (deferred) |site|
+            site.call_offset
+        else if (notification) |site| site.call else continue;
+        const allocation_end = call_offset + CALL_SIZE;
+        const legacy = std.mem.startsWith(u8, body[CALL_SIZE..], ALLOCATION);
+        const original_length = capacity - 1;
+        const allocation = decoder.decode(body[call_offset..], address + call_offset) catch continue;
+        const allocation_target = allocation.branch_target orelse continue;
+        if (!try elf.isImportThunk(executable, allocation_target, new_slot.?)) continue;
+        if (deferred) |*site| site.target = allocation_target;
+
+        const rep_candidate = if (!legacy) null else matchRepCopy(
+            body,
+            address,
+            code_section.offset + start,
+            original_length,
+            literals,
+            strings,
+        );
+        if (rep_candidate) |candidate| {
+            const call = decoder.decode(body[candidate.span..], address + candidate.span) catch continue;
+            const slot = slots[0] orelse continue;
+            if (call.flow != .call or !try elf.isImportThunk(executable, call.branch_target orelse
+                continue, slot)) continue;
+            if (try dictionary.get(.{ .original_string = candidate.original }) != null) try candidates.append(
+                allocator,
+                candidate,
+            );
+            continue;
+        }
+        const load_offset = findHeadLoad(body, address, original_length, allocation_end) orelse continue;
+        const shape = matchBody(
+            body,
+            address,
+            original_length,
+            load_offset,
+            notification_call,
+        ) orelse continue;
+        if (notification_call) {
+            const target = (try elf.codeAt(executable, shape.consumer)) orelse continue;
+            if (!isNotificationConsumer(target) or !notificationObjectArgument(
+                body[allocation_end..shape.end],
+                address + allocation_end,
+                shape.object_displacement,
+                notification.?.stack_addresses,
+            )) continue;
+        } else if (!try isConsumer(executable, shape.consumer, &slots)) continue;
+        const sets_object = setsObjectArgument(
+            body[allocation_end..shape.end],
+            address + allocation_end,
+            deferred != null,
+        );
+        if (!legacy and !notification_call) {
+            if (!sets_object) continue;
+            if (deferred == null and call_offset != CALL_SIZE) {
+                const init = stackOperand(body[CALL_SIZE..], x86.MOV_REG_TO_RM_OPCODE, Gpr.rbx.encoding()).?;
+                if (init.displacement != shape.object_displacement) continue;
+            }
+        }
+        const cleanup = shape.length_offset + FIELD_SIZE + CALL_SIZE;
+        const delete_target = if (delete_import == null)
+            null
+        else if (notification) |site|
+            try notificationDeleteTarget(
+                executable,
+                body,
+                address,
+                shape,
+                site,
+            )
+        else if (sets_object)
+            sizedDeleteTarget(body[cleanup..], address + cleanup, shape.object_displacement)
+        else
+            null;
+        const growable = if (delete_target) |target|
+            try elf.isImportThunk(executable, target, delete_import.?)
+        else
+            false;
+        if (deferred) |site| {
+            if (!growable or site.object_displacement != shape.object_displacement or
+                site.skip_target < address + cleanup) continue;
+        }
+        recovered.clearRetainingCapacity();
+        try assembled.scanCode(
+            allocator,
+            body[allocation_end..shape.end],
+            address + allocation_end,
+            literals,
+            strings.address,
+            dictionary,
+            &recovered,
+        );
+        for (recovered.items) |match| {
+            if (match.base_register_slot != Gpr.rax.slot() or match.displacement != 0 or
+                match.text.len != original_length or !match.terminated) continue;
+            try candidates.append(allocator, .{
+                .block = address,
+                .address = address,
+                .span = shape.length_offset + FIELD_SIZE,
+                .load_file_offset = code_section.offset + start + load_offset,
+                .length_file_offset = code_section.offset + start + shape.length_offset,
+                .original = match.text,
+                .capacity_store = shape.capacity_store,
+                .growable = growable,
+                .deferred_allocation = deferred,
+            });
+        }
+    }
+
+    if (slots[0]) |paragraph_slot| {
+        if (delete_import) |delete_slot| {
+            if (new_slot) |slot| if (try findAllocationThunk(executable, slot)) |allocator_thunk| {
+                try collectInlineParagraphs(
+                    executable,
+                    code_section,
+                    dictionary,
+                    .{ .allocate = allocator_thunk, .delete = delete_slot, .paragraph = paragraph_slot },
+                    &recovered,
+                    &candidates,
+                    allocator,
+                );
+                cursor = 0;
+                while (std.mem.indexOfPos(u8, code, cursor, SSO_COPY_COUNT)) |start| {
+                    cursor = start + SSO_COPY_COUNT.len;
+                    const candidate = (try matchParagraphSso(
+                        executable,
+                        code[start..],
+                        code_section.address + start,
+                        code_section.offset + start,
+                        strings,
+                        allocator_thunk,
+                        paragraph_slot,
+                        delete_slot,
+                    )) orelse continue;
+                    if (try dictionary.get(.{ .original_string = candidate.original }) != null) try candidates.append(
+                        allocator,
+                        candidate,
+                    );
+                }
+            };
+        }
+    }
+
+    if (new_slot) |slot| if (slots[1]) |render_slot|
+        try collectMenuLabels(
+            allocator,
+            executable,
+            code_section,
+            strings,
+            dictionary,
+            slot,
+            render_slot,
+            &candidates,
+        );
+
+    if (slots[1]) |render_slot| {
+        if (delete_import) |delete_slot| try collectImmediateSso(
+            allocator,
+            executable,
+            code_section,
+            dictionary,
+            render_slot,
+            delete_slot,
+            &candidates,
+        );
+    }
+
+    if (slots[1]) |render_slot| try collectSplitSso(
+        executable,
+        code_section,
+        dictionary,
+        render_slot,
+        &recovered,
+        &candidates,
+        allocator,
+    );
+
+    try collectSplitSso(
+        executable,
+        code_section,
+        dictionary,
+        null,
+        &recovered,
+        &candidates,
+        allocator,
+    );
+
+    if (new_slot) |allocate_slot| if (delete_import) |delete_slot| try collectDialogueHeap(
+        executable,
+        code_section,
+        dictionary,
+        .{ .allocate = allocate_slot, .delete = delete_slot, .strings = strings },
+        &recovered,
+        &candidates,
+        allocator,
+    );
+
+    if (candidates.items.len != 0)
+        try branches.markInlineBranchEntries(allocator, executable, Candidate, candidates.items);
+    return candidates.toOwnedSlice(allocator);
+}
+
+/// Checks the consumer against imports with a known std::string ABI.
+fn isConsumer(executable: []const u8, target: u64, slots: []const ?u64) !bool {
+    for (slots) |maybe_slot| {
+        const slot = maybe_slot orelse continue;
+        if (try elf.isImportThunk(executable, target, slot)) return true;
+    }
+    return false;
+}
+
+/// Redirects the first load to a NUL-padded replacement and updates only string length.
+pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32) !void {
+    if (candidate.sso_allocator != null) {
+        const start = candidate.load_file_offset - SSO_LOAD;
+        const displacement = encoder.ripLeaDisplacement(candidate.address + SSO_LOAD, target) orelse
+            return error.InvalidStringReference;
+        std.mem.writeInt(u32, executable[start + SSO_COPY_COUNT.len ..][0..4], length + 1, .little);
+        std.mem.writeInt(i32, executable[candidate.load_file_offset +
+            x86.LEA_RSI_RIP_PREFIX.len ..][0..4], displacement, .little);
+        std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..4], length, .little);
+        @memset(executable[start + SSO_NUL .. start + SSO_CALL], x86.NOP_OPCODE);
+        return;
+    }
+    if (candidate.rep_copy) {
+        const start = candidate.load_file_offset - REP_SOURCE_LEA_OFFSET;
+        const displacement = encoder.ripLeaDisplacement(candidate.address +
+            REP_SOURCE_LEA_OFFSET, target) orelse return error.InvalidStringReference;
+        std.mem.writeInt(u32, executable[start + 1 ..][0..4], length + 1, .little);
+        std.mem.writeInt(u32, executable[start + REP_COUNT_LOAD_OFFSET + 1 ..][0..4], length + 1, .little);
+        std.mem.writeInt(i32, executable[candidate.load_file_offset +
+            x86.LEA_RSI_RIP_PREFIX.len ..][0..4], displacement, .little);
+        executable[start + REP_OPCODE_OFFSET] = x86.MOVSB_OPCODE;
+        const tail = executable[start + REP_NUL_STORE_OFFSET .. start + PARAGRAPH_ARGUMENT_SETUP_OFFSET];
+        @memset(tail, x86.NOP_OPCODE);
+        std.mem.writeInt(u32, executable[start + REP_CAPACITY_OFFSET ..][0..4], length, .little);
+        std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..4], length, .little);
+        return;
+    }
+    const load_offset = if (candidate.menu) |shape|
+        shape.load
+    else
+        candidate.load_file_offset - (candidate.length_file_offset - (candidate.span - FIELD_SIZE));
+    const displacement = std.math.cast(
+        i32,
+        @as(i128, target) - candidate.address - load_offset - SIMD_LOAD_INSTRUCTION_SIZE,
+    ) orelse
+        return error.InvalidStringReference;
+    const load = executable[candidate.load_file_offset..][0..SIMD_LOAD_INSTRUCTION_SIZE];
+    if (!std.mem.startsWith(u8, load, x86.MOVDQA_XMM0_RIP_PREFIX)) return error.InvalidStringReference;
+    // MOVDQU has the same length and operands as MOVDQA and supports unaligned payloads.
+    load[0] = x86.MOVDQU_XMM0_RIP_PREFIX[0];
+    std.mem.writeInt(i32, load[x86.MOVDQA_XMM0_RIP_PREFIX.len..][0..FIELD_SIZE], displacement, .little);
+    std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..FIELD_SIZE], length, .little);
+}
+
+/// Updates the immediate tail bytes and horizontal centering of a verified menu label.
+pub fn writeMenuOperands(executable: []u8, candidate: Candidate, translation: []const u8) void {
+    const shape = candidate.menu orelse return;
+    const start = candidate.load_file_offset - shape.load;
+    executable[start + shape.center_operand] = @intCast(translation.len / 2);
+    var text_offset: usize = PAYLOAD_SIZE;
+    for (shape.tails) |tail| {
+        const dest = executable[start + tail.offset ..][0..tail.width];
+        const end = @min(translation.len, text_offset + tail.width);
+        if (end > text_offset) @memcpy(dest[0 .. end - text_offset], translation[text_offset..end]);
+        @memset(dest[end -| text_offset..], 0);
+        text_offset += tail.width;
+    }
+}
+
+const SSO_STUB_CAPACITY =
+    x86.MOV_AT_RSP_RAX ++ // mov QWORD PTR [rsp], rax
+    x86.MOV_QWORD_RSP_PLUS_16_IMM32_PREFIX; // mov QWORD PTR [rsp + 0x10], imm32 (operand follows)
+const SSO_STUB_COPY = x86.MOV_EDI_IMM32_PREFIX.len + FIELD_SIZE + CALL_SIZE + SSO_STUB_CAPACITY.len +
+    FIELD_SIZE + x86.MOV_EDX_IMM32_PREFIX.len + FIELD_SIZE;
+
+/// Reserves room for an inline-to-heap promotion and the bounded payload copy.
+pub fn paragraphStubSize(candidate: Candidate, length: usize) usize {
+    const copy = if (candidate.inline_paragraph != null) INLINE_PARAGRAPH_COPY else SSO_STUB_COPY;
+    return copy + copyStubSize(length);
+}
+
+/// Promotes a scalar-assembled stack string while keeping the original setup as a guarded fallback.
+fn writeInlineParagraph(
+    executable: []u8,
+    candidate: Candidate,
+    target: u64,
+    length: u32,
+    stub: executable_layout.Section,
+) !void {
+    const paragraph = candidate.inline_paragraph.?;
+    const allocate = candidate.sso_allocator orelse return error.InvalidStringReference;
+    const code = executable[stub.offset..][0..stub.size];
+    @memcpy(code[0..INLINE_PARAGRAPH_GUARD.len], INLINE_PARAGRAPH_GUARD);
+    const fallback = INLINE_PARAGRAPH_GUARD.len;
+    const original = executable[candidate.load_file_offset..][0..CALL_SIZE];
+    @memcpy(code[fallback..][0..CALL_SIZE], original);
+    try writeJump(code[fallback + CALL_SIZE ..], stub.address + fallback + CALL_SIZE, candidate.address + CALL_SIZE);
+
+    const start = INLINE_PARAGRAPH_ALLOCATION;
+    _ = writeDisplacement(code[start..], x86.MOV_EDI_IMM32_PREFIX, @intCast(length + 1));
+    const call = start + CALL_SIZE;
+    try writeJump(code[call..], stub.address + call, allocate);
+    code[call] = x86.CALL_REL32_OPCODE;
+    const capacity = call + CALL_SIZE;
+    const capacity_size = writeDisplacement(code[capacity..], SSO_STUB_CAPACITY, @intCast(length));
+    const flags = capacity + capacity_size;
+    const flags_size = writeDisplacement(code[flags..], x86.MOV_EDX_IMM32_PREFIX, @bitCast(paragraph.flags));
+    const field = flags + flags_size;
+    const field_size = writeDisplacement(code[field..], x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX, @intCast(length));
+    const arguments = field + field_size;
+    const lea_address = stub.address + arguments + x86.MOV_RSI_RBP.len;
+    const displacement = encoder.ripLeaDisplacement(lea_address, paragraph.receiver) orelse
+        return error.InvalidStringReference;
+    _ = writeDisplacement(code[arguments..], PARAGRAPH_ARGUMENT_SETUP_PREFIX, displacement);
+    try writePayloadCopy(
+        code[INLINE_PARAGRAPH_COPY..],
+        stub.address + INLINE_PARAGRAPH_COPY,
+        target,
+        length,
+        candidate.address + candidate.span,
+    );
+    try writeJump(original, candidate.address, stub.address);
+}
+
+/// Promotes an inline string to owned heap storage before the original render and cleanup.
+pub fn writeParagraphStub(
+    executable: []u8,
+    candidate: Candidate,
+    target: u64,
+    length: u32,
+    stub: executable_layout.Section,
+) !void {
+    if (candidate.inline_paragraph != null) return writeInlineParagraph(
+        executable,
+        candidate,
+        target,
+        length,
+        stub,
+    );
+    const allocate = candidate.sso_allocator orelse return error.InvalidStringReference;
+    const start = candidate.load_file_offset - SSO_LOAD;
+    const code = executable[stub.offset..][0..stub.size];
+    @memcpy(code[0..x86.MOV_EDI_IMM32_PREFIX.len], x86.MOV_EDI_IMM32_PREFIX);
+    std.mem.writeInt(u32, code[x86.MOV_EDI_IMM32_PREFIX.len..][0..4], length + 1, .little);
+    const call = x86.MOV_EDI_IMM32_PREFIX.len + FIELD_SIZE;
+    try writeJump(code[call..][0..CALL_SIZE], stub.address + call, allocate);
+    code[call] = x86.CALL_REL32_OPCODE;
+    const capacity = call + CALL_SIZE;
+    @memcpy(code[capacity..][0..SSO_STUB_CAPACITY.len], SSO_STUB_CAPACITY);
+    std.mem.writeInt(u32, code[capacity + SSO_STUB_CAPACITY.len ..][0..4], length, .little);
+    const flags = SSO_STUB_COPY - FIELD_SIZE - x86.MOV_EDX_IMM32_PREFIX.len;
+    @memcpy(code[flags..][0..x86.MOV_EDX_IMM32_PREFIX.len], x86.MOV_EDX_IMM32_PREFIX);
+    const flags_operand = flags + x86.MOV_EDX_IMM32_PREFIX.len;
+    @memcpy(code[flags_operand..][0..FIELD_SIZE], executable[start + SSO_FLAGS ..][0..FIELD_SIZE]);
+    try writePayloadCopy(
+        code[SSO_STUB_COPY..],
+        stub.address + SSO_STUB_COPY,
+        target,
+        length,
+        candidate.address +
+            SSO_DRAW,
+    );
+    try writeJump(executable[start..][0..JUMP_SIZE], candidate.address, stub.address);
+    @memset(executable[start + JUMP_SIZE .. start + SSO_DRAW], x86.NOP_OPCODE);
+    @memset(executable[start + SSO_NUL .. start + SSO_CALL], x86.NOP_OPCODE);
+    std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..4], length, .little);
+}
+
+/// Copies a longer translation after the original stores and before setting the string length.
+pub fn writeStub(
+    executable: []u8,
+    candidate: Candidate,
+    target: u64,
+    length: u32,
+    stub: executable_layout.Section,
+) !void {
+    if (candidate.dialogue_heap) |dialogue| {
+        return writeDialogueHeap(
+            executable,
+            candidate,
+            target,
+            length,
+            stub,
+            dialogue,
+        );
+    }
+    if (candidate.inline_object) |object| {
+        return writeSplitSso(
+            executable,
+            candidate,
+            target,
+            length,
+            stub,
+            object,
+        );
+    }
+    const store = candidate.capacity_store orelse CapacityStore{
+        .offset = candidate.span - x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX.len -
+            x86.MOV_QWORD_RSP_PLUS_16_IMM32_PREFIX.len - 2 * FIELD_SIZE,
+        .size = x86.MOV_QWORD_RSP_PLUS_16_IMM32_PREFIX.len + FIELD_SIZE,
+    };
+    const capacity_size = store.size;
+    const offset = candidate.length_file_offset + FIELD_SIZE - candidate.span + store.offset;
+    const address = candidate.address + store.offset;
+    const capacity = executable[offset..][0..capacity_size];
+    const instruction = stackOperand(capacity, x86.MOV_IMM_TO_RM_OPCODE, 0) orelse
+        return error.InvalidStringReference;
+    if (instruction.size + FIELD_SIZE != capacity_size) return error.InvalidStringReference;
+
+    const stub_code = executable[stub.offset..][0..stub.size];
+    const grow = length > candidate.original.len;
+    const allocation_size: usize = if (grow and candidate.deferred_allocation != null) DIRECT_ALLOCATION_END else 0;
+    const code = stub_code[allocation_size..];
+    const copy_address = stub.address + allocation_size;
+    @memcpy(code[0..capacity_size], capacity);
+    if (length > candidate.original.len) {
+        if (!candidate.growable or length >= std.math.maxInt(i32)) return error.InvalidStringReference;
+        const allocation_offset = candidate.length_file_offset + FIELD_SIZE - candidate.span;
+        if (candidate.deferred_allocation) |site| {
+            try writeAllocationStub(
+                executable,
+                candidate.address,
+                allocation_offset,
+                site,
+                stub,
+                length,
+            );
+        } else {
+            if (executable[allocation_offset] != x86.MOV_EDI_IMM32_OPCODE) return error.InvalidStringReference;
+            const size_operand = executable[allocation_offset + 1 ..][0..FIELD_SIZE];
+            std.mem.writeInt(u32, size_operand, length + 1, .little);
+        }
+        std.mem.writeInt(u32, code[capacity_size - FIELD_SIZE ..][0..FIELD_SIZE], length, .little);
+    }
+    // The following known consumer takes no vector arguments, so XMM0 is dead here.
+    try writePayloadCopy(
+        code[capacity_size..],
+        copy_address + capacity_size,
+        target,
+        length,
+        address + capacity_size,
+    );
+    try writeJump(capacity[0..JUMP_SIZE], address, copy_address);
+    @memset(capacity[JUMP_SIZE..], x86.NOP_OPCODE);
+    std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..FIELD_SIZE], length, .little);
+}
+
+/// Emits an instruction prefix and its 32-bit displacement.
+fn writeDisplacement(code: []u8, prefix: []const u8, offset: i32) usize {
+    @memcpy(code[0..prefix.len], prefix);
+    std.mem.writeInt(i32, code[prefix.len..][0..FIELD_SIZE], offset, .little);
+    return prefix.len + FIELD_SIZE;
+}
+
+/// Replays the original fields if the renderer's argument or inline pointer differs.
+fn writeSplitSso(
+    executable: []u8,
+    candidate: Candidate,
+    target: u64,
+    length: u32,
+    stub: executable_layout.Section,
+    object: i32,
+) !void {
+    if (length >= PAYLOAD_SIZE or object > std.math.maxInt(i32) - PAYLOAD_SIZE)
+        return error.InvalidStringReference;
+    const frame = candidate.inline_frame;
+    const span = inlineSpan(frame);
+    const length_size = inlineLengthPrefix(frame).len + 2 * FIELD_SIZE;
+    const fallback = inlineFallback(frame);
+    const original = executable[candidate.load_file_offset..][0..span];
+    const code = executable[stub.offset..][0..stubSize(candidate, length)];
+    const buffer = object + PAYLOAD_SIZE;
+    const continuation = candidate.address + span;
+    // lea r11, [base + buffer]; cmp [base + object], r11; jne fallback
+    var cursor = writeDisplacement(code, inlineAddressPrefix(frame), buffer);
+    cursor += writeDisplacement(code[cursor..], inlineComparePrefix(frame), object);
+    code[cursor] = x86.JNZ_REL8_OPCODE;
+    code[cursor + 1] = @intCast(fallback - cursor - 2);
+    cursor += 2;
+    // lea r11, [base + object]; cmp argument, r11; jne fallback
+    const compare_argument = if (frame) x86.CMP_RCX_R11 else x86.CMP_RSI_R11;
+    cursor += writeDisplacement(code[cursor..], inlineAddressPrefix(frame), object);
+    @memcpy(code[cursor..][0..compare_argument.len], compare_argument);
+    cursor += compare_argument.len;
+    code[cursor] = x86.JNZ_REL8_OPCODE;
+    code[cursor + 1] = @intCast(fallback - cursor - 2);
+    cursor += 2;
+    // movdqu xmm0, [rip + translation]; movups [base + buffer], xmm0
+    const displacement = std.math.cast(i32, @as(i128, target) - stub.address - cursor - INLINE_VECTOR_LOAD_SIZE) orelse
+        return error.InvalidStringReference;
+    cursor += writeDisplacement(code[cursor..], x86.MOVDQU_XMM0_RIP_PREFIX, displacement);
+    cursor += writeDisplacement(code[cursor..], inlineVectorStorePrefix(frame), buffer);
+    // mov QWORD PTR [base + object + 8], length; jmp continuation
+    @memcpy(code[cursor..][0..length_size], original[0..length_size]);
+    std.mem.writeInt(u32, code[cursor + length_size - FIELD_SIZE ..][0..FIELD_SIZE], length, .little);
+    cursor += length_size;
+    try writeJump(code[cursor..][0..JUMP_SIZE], stub.address + cursor, continuation);
+    @memcpy(code[fallback..][0..span], original);
+    const fallback_exit = fallback + span;
+    try writeJump(code[fallback_exit..], stub.address + fallback_exit, continuation);
+    try writeJump(original[0..JUMP_SIZE], candidate.address, stub.address);
+    @memset(original[JUMP_SIZE..], x86.NOP_OPCODE);
+}
+
+/// Overrides the allocation size on the selected path and tail-jumps to the original allocator.
+fn writeAllocationStub(
+    executable: []u8,
+    address: u64,
+    offset: usize,
+    site: DeferredAllocation,
+    stub: executable_layout.Section,
+    length: u32,
+) !void {
+    const call = executable[offset + site.call_offset ..][0..CALL_SIZE];
+    if (call[0] != x86.CALL_REL32_OPCODE) return error.InvalidStringReference;
+    const code = executable[stub.offset..][0..DIRECT_ALLOCATION_END];
+    code[0] = x86.MOV_EDI_IMM32_OPCODE;
+    std.mem.writeInt(u32, code[1..][0..FIELD_SIZE], length + 1, .little);
+    try writeJump(code[CALL_SIZE..], stub.address + CALL_SIZE, site.target);
+    const call_address = address + site.call_offset;
+    const displacement = std.math.cast(i32, @as(i128, stub.address) - call_address - CALL_SIZE) orelse
+        return error.InvalidStringReference;
+    std.mem.writeInt(i32, call[1..][0..FIELD_SIZE], displacement, .little);
+}
+
+/// Copies through RAX using volatile RCX or XMM0 and jumps to the continuation.
+pub fn writePayloadCopy(
+    code: []u8,
+    address: u64,
+    target: u64,
+    length: u32,
+    continuation: u64,
+) !void {
+    const count: usize = @as(usize, length) + 1;
+    if (count < PAYLOAD_SIZE) return writeScalarCopy(
+        code,
+        address,
+        target,
+        count,
+        continuation,
+    );
+    var cursor: usize = 0;
+    var copied: usize = 0;
+    while (copied < count) : (copied += PAYLOAD_SIZE) {
+        // Overlap the last chunk so every store stays within the original buffer.
+        const start = @min(copied, count - PAYLOAD_SIZE);
+        const load = code[cursor..][0 .. x86.MOVDQU_XMM0_RIP_PREFIX.len + FIELD_SIZE];
+        @memcpy(load[0..x86.MOVDQU_XMM0_RIP_PREFIX.len], x86.MOVDQU_XMM0_RIP_PREFIX);
+        const relative = std.math.cast(i32, @as(i128, target) + start - address - cursor - load.len) orelse
+            return error.InvalidStringReference;
+        std.mem.writeInt(i32, load[x86.MOVDQU_XMM0_RIP_PREFIX.len..][0..FIELD_SIZE], relative, .little);
+        cursor += load.len;
+        @memcpy(code[cursor..][0..x86.MOVUPS_RAX_DISP32_XMM0_PREFIX.len], x86.MOVUPS_RAX_DISP32_XMM0_PREFIX);
+        const destination_operand = cursor + x86.MOVUPS_RAX_DISP32_XMM0_PREFIX.len;
+        std.mem.writeInt(u32, code[destination_operand..][0..FIELD_SIZE], @intCast(start), .little);
+        cursor += x86.MOVUPS_RAX_DISP32_XMM0_PREFIX.len + FIELD_SIZE;
+    }
+    try writeJump(code[cursor..][0..JUMP_SIZE], address + cursor, continuation);
+}
+
+/// Copies exactly the selected bytes in descending scalar widths without changing flags.
+fn writeScalarCopy(
+    code: []u8,
+    address: u64,
+    target: u64,
+    count: usize,
+    continuation: u64,
+) !void {
+    var cursor: usize = 0;
+    var offset: usize = 0;
+    for (SCALAR_CHUNKS) |chunk| {
+        if (count & chunk.width == 0) continue;
+        const end = cursor + chunk.load.len + FIELD_SIZE;
+        const relative = std.math.cast(i32, @as(i128, target) + offset - address - end) orelse
+            return error.InvalidStringReference;
+        @memcpy(code[cursor..][0..chunk.load.len], chunk.load);
+        std.mem.writeInt(i32, code[end - FIELD_SIZE ..][0..FIELD_SIZE], relative, .little);
+        @memcpy(code[end..][0..chunk.store.len], chunk.store);
+        cursor = end + chunk.store.len;
+        code[cursor] = @intCast(offset);
+        cursor += 1;
+        offset += chunk.width;
+    }
+    try writeJump(code[cursor..][0..JUMP_SIZE], address + cursor, continuation);
+}
+
+/// Writes a direct near jump without changing registers or flags.
+pub fn writeJump(code: []u8, address: u64, target: u64) !void {
+    const displacement = std.math.cast(i32, @as(i128, target) - address - JUMP_SIZE) orelse
+        return error.InvalidStringReference;
+    code[0] = x86.JMP_REL32_OPCODE;
+    std.mem.writeInt(i32, code[1..][0..FIELD_SIZE], displacement, .little);
+}
+
+test "elf_allocated_copy: verifies dialogue cleanup uses capacity from the same frame" {
+    const pointer = x86.MOV_RDI_RBP_DISP32_PREFIX ++ "\xb0\xfd\xff\xff";
+    const compare = x86.CMP_RDI_RBP_DISP32_PREFIX ++ "\xb0\xf8\xff\xff";
+    const skip = "\x74\x10";
+    const capacity = x86.MOV_RAX_RBP_DISP32_PREFIX ++ "\xc0\xfd\xff\xff";
+    const call = x86.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
+    const cleanup = pointer ++ compare ++ skip ++ capacity ++ x86.LEA_RSI_RAX_PLUS_ONE ++ call ++ x86.NOP_1_BYTE;
+    const target: ?u64 = 0x1000 + cleanup.len - 1;
+    try std.testing.expectEqual(target, dialogueDeleteTarget(cleanup, 0x1000, -0x250, -0x750));
+    try std.testing.expectEqual(@as(?u64, null), dialogueDeleteTarget(cleanup, 0x1000, -0x250, -0x758));
+    try std.testing.expectEqual(@as(?u64, null), dialogueDeleteTarget(cleanup, 0x1000, -0x258, -0x750));
+}
+
+test "elf_allocated_copy: guards the split inline copy and retains the original fallback" {
+    const length = x86.MOV_QWORD_RSP_DISP32_IMM32_PREFIX ++ "\xa8\x00\x00\x00\x0b\x00\x00\x00";
+    const nul = x86.MOV_BYTE_RSP_DISP32_IMM8_PREFIX ++ "\xbb\x00\x00\x00\x00";
+    const call = x86.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
+    const original = length ++ nul ++ call;
+    const fields = inlineSsoFields(original, false).?;
+    try std.testing.expectEqual(@as(i32, 0xa0), fields.object);
+    try std.testing.expectEqual(@as(usize, 11), fields.length);
+
+    const candidate: Candidate = .{
+        .block = 0x1000,
+        .address = 0x1000,
+        .span = inlineSpan(false),
+        .load_file_offset = 0,
+        .length_file_offset = inlineLengthPrefix(false).len + FIELD_SIZE,
+        .original = " Until dawn",
+        .inline_object = fields.object,
+    };
+    var bytes: [192]u8 = @splat(0);
+    @memcpy(bytes[0..original.len], original);
+    const stub: executable_layout.Section = .{ .offset = 64, .address = 0x2000, .size = stubSize(candidate, 12) };
+    try writeSplitSso(
+        &bytes,
+        candidate,
+        0x3000,
+        12,
+        stub,
+        fields.object,
+    );
+    const code = bytes[stub.offset..][0..stub.size];
+    const branch_offset = inlineAddressPrefix(false).len + inlineComparePrefix(false).len + 2 * FIELD_SIZE;
+    const branch = try decoder.decode(code[branch_offset..], stub.address + branch_offset);
+    try std.testing.expectEqual(@as(?u64, stub.address + inlineFallback(false)), branch.branch_target);
+    try std.testing.expectEqualSlices(
+        u8,
+        original[0..inlineSpan(false)],
+        code[inlineFallback(false)..][0..inlineSpan(false)],
+    );
+    try std.testing.expectEqualSlices(u8, call, bytes[inlineSpan(false)..][0..CALL_SIZE]);
+}
+
+test "elf_allocated_copy: notifications receive the stack string in RSI" {
+    const receiver = "\x48\x8d\x74\x24\x70";
+    try std.testing.expect(notificationObjectArgument(receiver, 0x1000, 0x70, @splat(null)));
+    try std.testing.expect(!notificationObjectArgument(receiver, 0x1000, 0x78, @splat(null)));
+    try std.testing.expect(!notificationObjectArgument(receiver ++ x86.MOV_RSI_RBP, 0x1000, 0x70, @splat(null)));
+    const saved = "\x4c\x8d\x6c\x24\x70";
+    const move_saved = "\x4c\x89\xee";
+    const call = x86.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
+    const site = notificationAllocation("\xbf\x15\x00\x00\x00" ++ saved ++ call, 0x1000).?;
+    try std.testing.expect(notificationObjectArgument(move_saved, 0x1000, 0x70, site.stack_addresses));
+    const clobber_saved = "\x45\x31\xed";
+    try std.testing.expect(!notificationObjectArgument(
+        clobber_saved ++ move_saved,
+        0x1000,
+        0x70,
+        site.stack_addresses,
+    ));
+    const escape = x86.MOV_RDI_RAX;
+    try std.testing.expect(!notificationObjectArgument(receiver ++ escape, 0x1000, 0x70, @splat(null)));
+}
+
+test "elf_allocated_copy: guarded allocation ties the object to its inline buffer" {
+    const allocation_size = "\xbf\x15\x00\x00\x00";
+    const inline_buffer = "\x48\x8d\x5c\x24\x30";
+    const object = "\x48\x8d\x6c\x24\x20";
+    const conditional_skip = "\x7e\x10";
+    const allocation_call = x86.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
+    const body = allocation_size ++ inline_buffer ++ object ++ conditional_skip ++ allocation_call;
+    const address = 0x1000;
+    const site = deferredAllocation(body, address).?;
+    try std.testing.expectEqual(body.len - CALL_SIZE, site.call_offset);
+    try std.testing.expectEqual(@as(i64, 0x20), site.object_displacement);
+    try std.testing.expectEqual(address + site.call_offset + 0x10, site.skip_target);
+
+    var wrong_buffer = body.*;
+    wrong_buffer[allocation_size.len + inline_buffer.len - 1] += 1;
+    try std.testing.expect(deferredAllocation(&wrong_buffer, address) == null);
+    const write_size = "\x31\xff";
+    const overwritten = allocation_size ++ inline_buffer ++ object ++ write_size ++ conditional_skip ++ allocation_call;
+    try std.testing.expect(deferredAllocation(overwritten, address) == null);
+    try std.testing.expect(setsObjectArgument(x86.MOV_RSI_RBP, address, true));
+    try std.testing.expect(!setsObjectArgument(x86.MOV_RSI_RBP ++ "\x31\xf6", address, true));
+}
+
+test "elf_allocated_copy: verifies object bookkeeping after the vector and tail stores" {
+    const prefix = "\xbf\x13\x00\x00\x00" ++ ALLOCATION ++ "\x00\x00\x00\x00" ++
+        x86.MOVDQA_XMM0_RIP_PREFIX ++ "\x00\x00\x00\x00";
+    const tail_stores = "\x66\xc7\x40\x10d.\xc6\x40\x12\x00";
+    const fields = x86.MOV_AT_RSP_RAX ++ x86.MOV_QWORD_RSP_PLUS_16_IMM32_PREFIX ++ "\x12\x00\x00\x00" ++
+        x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX ++ "\x12\x00\x00\x00\xe8\x00\x00\x00\x00";
+    const body = prefix ++ tail_stores ++ x86.MOVUPS_AT_RAX_XMM0 ++ fields;
+    const shape = matchBody(
+        body,
+        0,
+        18,
+        LOAD_OFFSET,
+        false,
+    ).?;
+    try std.testing.expectEqual(prefix.len + tail_stores.len + x86.MOVUPS_AT_RAX_XMM0.len, shape.end);
+    try std.testing.expectEqual(body.len - CALL_SIZE - FIELD_SIZE, shape.length_offset);
+    try std.testing.expect(matchBody(
+        body,
+        0,
+        19,
+        LOAD_OFFSET,
+        false,
+    ) == null);
+    const split = prefix ++ tail_stores ++ x86.MOV_AT_RSP_RAX ++ x86.MOVUPS_AT_RAX_XMM0 ++
+        fields[x86.MOV_AT_RSP_RAX.len..];
+    const split_shape = matchBody(split, 0, 18, LOAD_OFFSET, false).?;
+    try std.testing.expectEqual(@as(i64, 0), split_shape.object_displacement);
+    try std.testing.expectEqual(split.len - CALL_SIZE - FIELD_SIZE, split_shape.length_offset);
+    const repeated = prefix ++ x86.MOV_AT_RSP_RAX ++ x86.MOV_AT_RSP_RAX ++
+        tail_stores ++ x86.MOVUPS_AT_RAX_XMM0 ++ fields[x86.MOV_AT_RSP_RAX.len..];
+    try std.testing.expect(matchBody(repeated, 0, 18, LOAD_OFFSET, false) == null);
+    // Reject a second use of the vector whose bytes are going to change.
+    try std.testing.expect(matchBody(
+        prefix ++ tail_stores ++ "\x0f\x11\x40\x10" ++
+            x86.MOVUPS_AT_RAX_XMM0 ++ fields,
+        0,
+        18,
+        LOAD_OFFSET,
+        false,
+    ) == null);
+}
+
+test "elf_allocated_copy: changes vector source and size while retaining heap capacity" {
+    const original = x86.MOVDQA_XMM0_RIP_PREFIX ++ "\x00\x00\x00\x00" ++ x86.MOV_QWORD_RSP_PLUS_16_IMM32_PREFIX ++
+        "\x12\x00\x00\x00" ++
+        x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX ++ "\x12\x00\x00\x00";
+    var bytes = original.*;
+    const patch: Candidate = .{
+        .block = 0x1000,
+        .address = 0x1000,
+        .span = bytes.len,
+        .load_file_offset = 0,
+        .length_file_offset = bytes.len - FIELD_SIZE,
+        .original = "You are terrified.",
+    };
+    const target = 0x2345;
+    try write(&bytes, patch, target, 11);
+    const instruction = try decoder.decode(&bytes, patch.address);
+    try std.testing.expectEqual(@as(?u64, target), instruction.rip_relative_address);
+    try std.testing.expectEqual(x86.MOVDQU_XMM0_RIP_PREFIX[0], bytes[0]);
+    try std.testing.expectEqualSlices(
+        u8,
+        original[SIMD_LOAD_INSTRUCTION_SIZE .. bytes.len - FIELD_SIZE],
+        bytes[SIMD_LOAD_INSTRUCTION_SIZE .. bytes.len - FIELD_SIZE],
+    );
+    try std.testing.expectEqual(
+        @as(u32, 11),
+        std.mem.readInt(u32, bytes[bytes.len - FIELD_SIZE ..][0..FIELD_SIZE], .little),
+    );
+}
+
+test "elf_allocated_copy: stub preserves capacity and bounds its final overlapping store" {
+    const original = x86.MOV_QWORD_RSP_PLUS_16_IMM32_PREFIX ++ "\x12\x00\x00\x00" ++
+        x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX ++ "\x12\x00\x00\x00";
+    const length = 17;
+    const code_size = comptime copyStubSize(length) + x86.MOV_QWORD_RSP_PLUS_16_IMM32_PREFIX.len + FIELD_SIZE;
+    var bytes: [original.len + code_size]u8 = undefined;
+    @memcpy(bytes[0..original.len], original);
+    const candidate: Candidate = .{
+        .block = 0x1000,
+        .address = 0x1000,
+        .span = original.len,
+        .load_file_offset = 0,
+        .length_file_offset = original.len - FIELD_SIZE,
+        .original = "You are terrified.",
+    };
+    const stub: executable_layout.Section = .{ .offset = original.len, .address = 0x2000, .size = code_size };
+    const target = 0x3000;
+    try writeStub(
+        &bytes,
+        candidate,
+        target,
+        length,
+        stub,
+    );
+
+    const entry = try decoder.decode(&bytes, candidate.address);
+    try std.testing.expectEqual(@as(?u64, stub.address), entry.branch_target);
+    try std.testing.expectEqual(
+        @as(u32, length),
+        std.mem.readInt(u32, bytes[candidate.length_file_offset..][0..FIELD_SIZE], .little),
+    );
+    const code = bytes[stub.offset..];
+    const capacity_size = x86.MOV_QWORD_RSP_PLUS_16_IMM32_PREFIX.len + FIELD_SIZE;
+    try std.testing.expectEqualSlices(u8, original[0..capacity_size], code[0..capacity_size]);
+    for ([_]u64{ 0, 2 }, 0..) |displacement, index| {
+        const cursor = capacity_size + index * CHUNK_CODE_SIZE;
+        const load = try decoder.decode(code[cursor..], stub.address + cursor);
+        try std.testing.expectEqual(@as(?u64, target + displacement), load.rip_relative_address);
+        const store = try decoder.decode(code[cursor + load.length ..], stub.address + cursor + load.length);
+        try std.testing.expectEqual(@as(i64, @intCast(displacement)), store.effects.displacement);
+        try std.testing.expectEqual(@as(u16, PAYLOAD_SIZE), store.effects.memory_width);
+    }
+    const return_offset = code.len - JUMP_SIZE;
+    const back = try decoder.decode(code[return_offset..], stub.address + return_offset);
+    try std.testing.expectEqual(@as(?u64, candidate.address + capacity_size), back.branch_target);
+}
+
+test "elf_allocated_copy: rep copy grows allocation and copies the terminator" {
+    var body = ("\xbf\x1d\x00\x00\x00\x48\x89\x1c\x24\xe8\x00\x00\x00\x00" ++
+        "\xb9\x07\x00\x00\x00\xba\x18\x00\x00\x00\x48\x8d\x35\xe1\x0f\x00\x00" ++
+        "\x48\x89\xc7\x48\x89\x04\x24\xf3\xa5\xc6\x40\x1c\x00" ++
+        "\x48\x89\xee\x48\x8d\x3d\x00\x00\x00\x00" ++
+        "\x48\xc7\x44\x24\x10\x1c\x00\x00\x00\x48\xc7\x44\x24\x08\x1c\x00\x00\x00\xe8\x00\x00\x00\x00").*;
+    const original = "Cancel this scheduled order.";
+    const strings: executable_layout.Section = .{ .offset = 0, .address = 0x2000, .size = original.len + 1 };
+    const candidate = matchRepCopy(
+        &body,
+        0x1000,
+        0,
+        original.len,
+        original ++ "\x00",
+        strings,
+    ).?;
+    body[15] = 6;
+    try std.testing.expect(matchRepCopy(
+        &body,
+        0x1000,
+        0,
+        original.len,
+        original ++ "\x00",
+        strings,
+    ) == null);
+    body[39] = x86.MOVSB_OPCODE;
+    body[15] = original.len / 4;
+    try std.testing.expect(matchRepCopy(
+        &body,
+        0x1000,
+        0,
+        original.len,
+        original ++ "\x00",
+        strings,
+    ) == null);
+    body[15] = original.len;
+    try std.testing.expect(matchRepCopy(
+        &body,
+        0x1000,
+        0,
+        original.len,
+        original ++ "\x00",
+        strings,
+    ) != null);
+    try write(&body, candidate, 0x3000, 45);
+    try std.testing.expectEqual(@as(u32, 46), std.mem.readInt(u32, body[1..5], .little));
+    try std.testing.expectEqual(@as(u32, 46), std.mem.readInt(u32, body[15..19], .little));
+    try std.testing.expectEqualSlices(u8, "\xf3\xa4\x90\x90\x90\x90", body[38..44]);
+    try std.testing.expectEqual(@as(u32, 45), std.mem.readInt(u32, body[59..63], .little));
+    try std.testing.expectEqual(@as(u32, 45), std.mem.readInt(u32, body[68..72], .little));
+}
+
+test "elf_allocated_copy: finds the vector load after an early terminator store" {
+    const prefix: [LOAD_OFFSET]u8 = @splat(0);
+    const load = x86.MOVDQA_XMM0_RIP_PREFIX ++ "\x00\x00\x00\x00";
+    const early_nul = "\xc6\x40\x18\x00";
+    try std.testing.expectEqual(@as(?usize, LOAD_OFFSET + early_nul.len), findHeadLoad(&(prefix ++
+        early_nul.* ++ load.*), 0, 24, LOAD_OFFSET));
+    const head_overwrite = prefix ++ "\xc6\x40\x08\x00".* ++ load.*;
+    try std.testing.expectEqual(@as(?usize, null), findHeadLoad(&head_overwrite, 0, 24, LOAD_OFFSET));
+}
+
+test "elf_allocated_copy: menu tails preserve instruction widths and terminate shorter payloads" {
+    var bytes: [prompt_shape.span]u8 = @splat(0xff);
+    const candidate: Candidate = .{
+        .block = 0,
+        .address = 0,
+        .span = prompt_shape.span,
+        .load_file_offset = prompt_shape.load,
+        .length_file_offset = prompt_shape.length,
+        .original = "Select a game type to begin!",
+        .menu = prompt_shape,
+    };
+    writeMenuOperands(&bytes, candidate, "0123456789abcdefTAIL");
+    try std.testing.expectEqual(@as(u8, 10), bytes[prompt_shape.center_operand]);
+    const first = prompt_shape.tails[0];
+    const second = prompt_shape.tails[1];
+    try std.testing.expectEqualSlices(u8, "TAIL\x00\x00\x00\x00", bytes[first.offset..][0..first.width]);
+    try std.testing.expectEqualSlices(u8, "\x00\x00\x00\x00", bytes[second.offset..][0..second.width]);
+    try std.testing.expectEqual(@as(u8, 0xff), bytes[first.offset - 1]);
+    try std.testing.expectEqual(@as(u8, 0xff), bytes[second.offset + second.width]);
+}
+
+test "elf_allocated_copy: a longer paragraph copy installs heap fields and resumes rendering" {
+    var bytes: [512]u8 = @splat(0);
+    const candidate: Candidate = .{
+        .block = 0x1000,
+        .address = 0x1000,
+        .span = SSO_CALL,
+        .load_file_offset = SSO_LOAD,
+        .length_file_offset = SSO_LENGTH,
+        .original = "Travel.",
+        .sso_allocator = 0x2000,
+    };
+    const length = 24;
+    const stub: executable_layout.Section = .{
+        .address = 0x3000,
+        .offset = 128,
+        .size = paragraphStubSize(candidate, length),
+    };
+    std.mem.writeInt(u32, bytes[SSO_FLAGS..][0..4], 24, .little);
+    try writeParagraphStub(
+        &bytes,
+        candidate,
+        0x4000,
+        length,
+        stub,
+    );
+    const entry = try decoder.decode(&bytes, candidate.address);
+    try std.testing.expectEqual(@as(?u64, stub.address), entry.branch_target);
+    const body = bytes[stub.offset..][0..stub.size];
+    const call = try decoder.decode(body[5..], stub.address + 5);
+    try std.testing.expectEqual(@as(?u64, 0x2000), call.branch_target);
+    try std.testing.expectEqual(@as(u32, length + 1), std.mem.readInt(u32, body[1..5], .little));
+    try std.testing.expectEqual(@as(u32, length), std.mem.readInt(u32, bytes[SSO_LENGTH..][0..4], .little));
+    const jump = try decoder.decode(body[body.len - JUMP_SIZE ..], stub.address + body.len - JUMP_SIZE);
+    try std.testing.expectEqual(@as(?u64, candidate.address + SSO_DRAW), jump.branch_target);
+}
+
+test "elf_allocated_copy: grows a direct allocation and replays a displaced capacity store" {
+    const body = "\xbf\x17\x00\x00\x00\xe8\x00\x00\x00\x00" ++
+        "\x4c\x89\xe6" ++ x86.MOVDQA_XMM0_RIP_PREFIX ++ "\x00\x00\x00\x00" ++
+        "\xc7\x40\x10ts..\xc6\x40\x16\x00" ++ x86.MOVUPS_AT_RAX_XMM0 ++
+        "\x48\x89\x84\x24\xf0\x00\x00\x00" ++
+        "\x48\xc7\x84\x24\x00\x01\x00\x00\x16\x00\x00\x00" ++
+        "\x48\xc7\x84\x24\xf8\x00\x00\x00\x16\x00\x00\x00" ++
+        x86.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
+    const address = 0x1000;
+    const load = findHeadLoad(body, address, 22, DIRECT_ALLOCATION_END).?;
+    const shape = matchBody(
+        body,
+        address,
+        22,
+        load,
+        false,
+    ).?;
+    try std.testing.expect(setsObjectArgument(
+        body[DIRECT_ALLOCATION_END..shape.end],
+        address + DIRECT_ALLOCATION_END,
+        false,
+    ));
+    try std.testing.expectEqual(@as(usize, 12), shape.capacity_store.size);
+    var invalid = body.*;
+    invalid[shape.capacity_store.offset + 4] = 8;
+    try std.testing.expect(matchBody(
+        &invalid,
+        address,
+        22,
+        load,
+        false,
+    ) == null);
+
+    const candidate: Candidate = .{
+        .block = address,
+        .address = address,
+        .span = shape.length_offset + FIELD_SIZE,
+        .load_file_offset = load,
+        .length_file_offset = shape.length_offset,
+        .original = "  Offloading units... ",
+        .capacity_store = shape.capacity_store,
+        .growable = true,
+    };
+    const translated_length = 26;
+    const code_size = stubSize(candidate, translated_length);
+    var bytes: [body.len + 64]u8 = undefined;
+    @memcpy(bytes[0..body.len], body);
+    const stub: executable_layout.Section = .{ .offset = body.len, .address = 0x2000, .size = code_size };
+    try writeStub(
+        &bytes,
+        candidate,
+        0x3000,
+        translated_length,
+        stub,
+    );
+    const store = shape.capacity_store;
+    const capacity_operand = store.size - FIELD_SIZE;
+    try std.testing.expectEqualSlices(
+        u8,
+        body[store.offset..][0..capacity_operand],
+        bytes[stub.offset..][0..capacity_operand],
+    );
+    try std.testing.expectEqual(@as(u32, translated_length + 1), std.mem.readInt(u32, bytes[1..5], .little));
+    try std.testing.expectEqual(
+        @as(u32, translated_length),
+        std.mem.readInt(u32, bytes[stub.offset + capacity_operand ..][0..FIELD_SIZE], .little),
+    );
+    const exit = code_size - JUMP_SIZE;
+    const jump = try decoder.decode(bytes[stub.offset + exit ..], stub.address + exit);
+    try std.testing.expectEqual(@as(?u64, address + store.offset + store.size), jump.branch_target);
+    try std.testing.expectEqual(
+        @as(u32, translated_length),
+        std.mem.readInt(u32, bytes[shape.length_offset..][0..FIELD_SIZE], .little),
+    );
+}
+
+test "elf_allocated_copy: sized delete must use the capacity of the same object" {
+    const code =
+        "\x48\x8b\x7c\x24\x50" ++ // mov rdi, [rsp+0x50]
+        "\x48\x39\xdf" ++ // cmp rdi, rbx
+        "\x74\x0e" ++ // je rel8 +0xe
+        "\x48\x8b\x44\x24\x60" ++ // mov rax, [rsp+0x60]
+        x86.LEA_RSI_RAX_PLUS_ONE ++ // lea rsi, [rax+1]
+        x86.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00"; // call rel32 +0
+    try std.testing.expectEqual(@as(?u64, 0x1000 + code.len), sizedDeleteTarget(code, 0x1000, 0x50));
+    var wrong_capacity = code.*;
+    wrong_capacity[14] = 0x58;
+    try std.testing.expect(sizedDeleteTarget(&wrong_capacity, 0x1000, 0x50) == null);
+}
+
+test "elf_allocated_copy: notification delete accepts a proved R12 inline buffer and padding" {
+    const code =
+        "\x48\x8b\x7c\x24\x50" ++ // mov rdi, [rsp+0x50]
+        "\x4c\x39\xe7" ++ // cmp rdi, r12
+        "\x74\x0f" ++ // je rel8 +0xf
+        "\x48\x8b\x44\x24\x60" ++ // mov rax, [rsp+0x60]
+        x86.LEA_RSI_RAX_PLUS_ONE ++ // lea rsi, [rax+1]
+        x86.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00" ++ // call rel32 +0
+        x86.NOP_1_BYTE; // nop
+    const target: ?u64 = 0x1000 + code.len - 1;
+    try std.testing.expectEqual(target, sizedDeleteTargetWithInlineBuffer(
+        code,
+        0x1000,
+        0x50,
+        Gpr.r12.mask(),
+        true,
+    ));
+    try std.testing.expect(sizedDeleteTargetWithInlineBuffer(
+        code,
+        0x1000,
+        0x50,
+        Gpr.rbx.mask(),
+        true,
+    ) == null);
+    try std.testing.expect(sizedDeleteTargetWithInlineBuffer(
+        code,
+        0x1000,
+        0x50,
+        Gpr.r12.mask(),
+        false,
+    ) == null);
+}
+
+test "elf_allocated_copy: allocation call follows a displaced stack initialization" {
+    const code =
+        "\xbf\x12\x00\x00\x00" ++ // mov    edi,0x12
+        "H\x89\x5c$`" ++ // mov    QWORD PTR [rsp+0x60],rbx
+        "\xe8\x00\x00\x00\x00"; // call   0xf
+    try std.testing.expectEqual(@as(?usize, 10), allocationCallOffset(code));
+    var invalid = code.*;
+    invalid[8] = 0x20;
+    try std.testing.expect(allocationCallOffset(&invalid) == null);
+}
+
+test "elf_allocated_copy: rewrites a verified inline string without changing its stack fields" {
+    const original = x86.MOV_RAX_IMM64_PREFIX ++ " Go ahea" ++
+        "\xc6\x84\x24\xb8\x00\x00\x00d" ++
+        "\x48\x89\x9c\x24\xa0\x00\x00\x00\x48\x89\x84\x24\xb0\x00\x00\x00" ++
+        "\x48\xc7\x84\x24\xa8\x00\x00\x00\x09\x00\x00\x00" ++
+        "\xc6\x84\x24\xb9\x00\x00\x00\x00\xe8\x00\x00\x00\x00";
+    const key = matchImmediateSso(original).?;
+    try std.testing.expectEqualStrings(" Go ahead", &key);
+    const candidate: Candidate = .{
+        .block = 0,
+        .address = 0,
+        .span = SSO_IMMEDIATE_CALL,
+        .load_file_offset = 0,
+        .length_file_offset = SSO_IMMEDIATE_LENGTH_OPERAND,
+        .original = &key,
+        .sso_immediate = true,
+    };
+    var code = original.*;
+    try writeImmediateSso(&code, candidate, "Proceed");
+    try std.testing.expectEqualSlices(u8, "Proceed\x00", code[2..10]);
+    try std.testing.expectEqual(@as(u8, 0), code[SSO_POINTER_STORE - 1]);
+    try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, code[SSO_IMMEDIATE_LENGTH_OPERAND..][0..4], .little));
+    try std.testing.expectEqualSlices(
+        u8,
+        original[SSO_POINTER_STORE..SSO_IMMEDIATE_LENGTH_OPERAND],
+        code[SSO_POINTER_STORE..SSO_IMMEDIATE_LENGTH_OPERAND],
+    );
+    code = original.*;
+    code[SSO_IMMEDIATE_NUL + x86.MOV_BYTE_RSP_DISP32_IMM8_PREFIX.len] ^= 1;
+    try std.testing.expect(matchImmediateSso(&code) == null);
+}
+
+test "elf_allocated_copy: scalar payload copies cover exactly the text and NUL" {
+    const stub_address = 0x1000;
+    const payload_address = 0x2000;
+    const continuation = 0x3000;
+    for (0..PAYLOAD_SIZE - 1) |length| {
+        var bytes: [64]u8 = undefined;
+        const size = copyStubSize(length);
+        try writePayloadCopy(
+            bytes[0..size],
+            stub_address,
+            payload_address,
+            @intCast(length),
+            continuation,
+        );
+        var cursor: usize = 0;
+        var offset: usize = 0;
+        while (cursor < size - JUMP_SIZE) {
+            const load = try decoder.decode(bytes[cursor..size], stub_address + cursor);
+            try std.testing.expectEqual(@as(?u64, payload_address + offset), load.rip_relative_address);
+            cursor += load.length;
+            const store = try decoder.decode(bytes[cursor..size], stub_address + cursor);
+            try std.testing.expectEqual(@as(i64, @intCast(offset)), store.effects.displacement);
+            try std.testing.expectEqual(@as(u16, load.effects.move_width), store.effects.memory_width);
+            offset += store.effects.memory_width;
+            cursor += store.length;
+        }
+        try std.testing.expectEqual(length + 1, offset);
+        const back = try decoder.decode(bytes[cursor..size], stub_address + cursor);
+        try std.testing.expectEqual(@as(?u64, continuation), back.branch_target);
+    }
+}
+
+test "elf_allocated_copy: keeps immediate paragraph setup on guard failure" {
+    const original =
+        x86.MOV_EDX_IMM32_PREFIX ++ "\x18\x00\x00\x00" ++ // mov edx, 0x18
+        x86.MOV_RSI_RBP ++ // mov rsi, rbp
+        x86.MOV_RAX_IMM64_PREFIX ++ "Go upwar" ++ // movabs rax, 'Go upwar'
+        SSO_POINTER_INIT ++ // mov [rsp], rbx
+        x86.LEA_RDI_RIP_PREFIX ++ "\x00\x10\x00\x00" ++ // lea rdi, [rip+0x1000]
+        "\x48\x89\x44\x24\x10" ++ // mov [rsp+0x10], rax
+        "\x66\xc7\x44\x24\x18d." ++ // mov word ptr [rsp+0x18], 'd.'
+        x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX ++ "\x0a\x00\x00\x00" ++ // mov qword ptr [rsp+8], 10
+        x86.MOV_BYTE_RSP_DISP8_IMM8_PREFIX ++ "\x1a\x00"; // mov byte ptr [rsp+0x1a], 0
+    const base = 0x1000;
+    const stub_address = 0x3000;
+    const length = 28;
+    const match = inlineParagraphSetup(original, base).?;
+    try std.testing.expectEqual(@as(usize, original.len), match.end);
+    try std.testing.expectEqual(@as(usize, 10), match.length);
+    const candidate: Candidate = .{
+        .block = base,
+        .address = base,
+        .span = match.end,
+        .load_file_offset = 0,
+        .length_file_offset = 0,
+        .original = "Go upward.",
+        .sso_allocator = 0x1800,
+        .inline_paragraph = .{ .receiver = match.receiver, .flags = 0x18 },
+    };
+    var image: [320]u8 = @splat(0);
+    @memcpy(image[0..original.len], original);
+    try writeParagraphStub(
+        &image,
+        candidate,
+        0x2000,
+        length,
+        .{ .address = stub_address, .offset = 128, .size = paragraphStubSize(candidate, length) },
+    );
+    try std.testing.expectEqualSlices(u8, original[CALL_SIZE..], image[CALL_SIZE..original.len]);
+    const code = image[128..];
+    const fallback = INLINE_PARAGRAPH_GUARD.len;
+    const guard = try decoder.decode(code[3..], stub_address + 3);
+    try std.testing.expectEqual(@as(?u64, stub_address + fallback), guard.branch_target);
+    try std.testing.expectEqualSlices(u8, original[0..CALL_SIZE], code[fallback..][0..CALL_SIZE]);
+    const exit = try decoder.decode(code[fallback + CALL_SIZE ..], stub_address + fallback + CALL_SIZE);
+    try std.testing.expectEqual(@as(?u64, base + CALL_SIZE), exit.branch_target);
+    const size = try decoder.decode(code[INLINE_PARAGRAPH_ALLOCATION..], stub_address + INLINE_PARAGRAPH_ALLOCATION);
+    try std.testing.expectEqual(@as(u64, length + 1), size.immediates[0].?.value);
+}

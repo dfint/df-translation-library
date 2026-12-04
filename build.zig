@@ -10,6 +10,23 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const zydis = b.dependency("zydis", .{});
+    const zydis_flags = &.{
+        "-DZYDIS_STATIC_BUILD",
+        "-DZYAN_NO_LIBC",
+    };
+    const translate_zydis = b.addTranslateC(.{
+        .root_source_file = b.path("src/executable/x86/zydis_bridge.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+    });
+    const zydis_module = translate_zydis.createModule();
+    zydis_module.addIncludePath(zydis.path("."));
+    zydis_module.addCSourceFile(.{ .file = b.path("src/executable/x86/zydis_bridge.c"), .flags = zydis_flags });
+    zydis_module.addCSourceFile(.{ .file = zydis.path("Zydis.c"), .flags = zydis_flags });
+    lib_mod.addImport("zydis_c", zydis_module);
+
     const lib = b.addLibrary(.{
         .linkage = .dynamic,
         .name = "df_translation_library",

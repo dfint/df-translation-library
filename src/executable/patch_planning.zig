@@ -1,0 +1,1177 @@
+//! Plans translation edits against the original ELF or PE image.
+
+const branch_index = @import("common/branch_index.zig");
+const BranchIndex = branch_index.BranchIndex;
+const std = @import("std");
+const Dictionary = @import("../Dictionary.zig");
+
+const elf = @import("elf/elf.zig");
+const pe = @import("pe/pe.zig");
+const pe_heap = @import("pe/pe_heap_copy.zig");
+const pe_inline = @import("pe/pe_inline_copy.zig");
+const pe_menu = @import("pe/pe_menu_copy.zig");
+const pe_append = @import("pe/pe_append_copy.zig");
+const switch_length = @import("pe/pe_switch_length.zig");
+const pe_cmov = @import("pe/pe_cmov_length.zig");
+const pe_pair = @import("pe/pe_paired_length.zig");
+const relocation = @import("common/relocation_patch.zig");
+const checked_append = @import("elf/elf_checked_append.zig");
+const inline_copy = @import("elf/elf_inline_copy.zig");
+const allocated_copy = @import("elf/elf_allocated_copy.zig");
+const mutation_copy = @import("elf/elf_branch_mutation.zig");
+const elf_relocation = @import("elf/elf_relocation_patch.zig");
+const trace_intersections = @import("common/trace_intersections.zig");
+const executable_layout = @import("common/executable_layout.zig");
+const padding_patch = @import("common/padding_patch.zig");
+
+const Entry = struct {
+    translation: []const u8,
+    offset: usize,
+    ambiguous: bool = false,
+    occurrences: usize = 1,
+    pointer_table: bool = false,
+    protected_interior: bool = false,
+    length_operand: ?usize = null,
+    relocated: bool = false,
+    shorten_at_nul: bool = false,
+};
+
+pub const Entries = std.StringHashMap(Entry);
+
+/// Shared inputs for planning edits against the original executable.
+pub const PatchPlanningContext = struct {
+    branches: *BranchIndex,
+    executable: []const u8,
+    section: executable_layout.Section,
+    dictionary: *const Dictionary,
+};
+
+pub const Timings = struct {
+    io: std.Io,
+    references: std.Io.Duration = .zero,
+    traces: std.Io.Duration = .zero,
+    intersections: std.Io.Duration = .zero,
+    planning: std.Io.Duration = .zero,
+};
+
+/// Reads a monotonic timestamp when timing has been requested.
+fn timestamp(timings: ?*const Timings) std.Io.Timestamp {
+    return if (timings) |profile| .now(profile.io, .awake) else .zero;
+}
+
+const PlannedEdits = struct {
+    extra_relocations: usize,
+    append_edits: []const pe_append.Edit,
+};
+
+/// Plans edits before the image is mutated and returns the owned PE append edits.
+pub fn planEdits(
+    allocator: std.mem.Allocator,
+    context: *const PatchPlanningContext,
+    entries: *Entries,
+    plan: *relocation.Plan,
+    allow_relocation: bool,
+    timings: ?*Timings,
+    short_edits: *std.ArrayList(ShorteningEdit),
+) !PlannedEdits {
+    const is_elf = std.mem.startsWith(u8, context.executable, std.elf.MAGIC);
+    const can_relocate = if (is_elf)
+        plan.elf_payload != null and plan.elf_payload.?.data_only != null
+    else
+        plan.pe_layout != null;
+    const relocation_plan = if (allow_relocation and can_relocate) plan else null;
+    const extra_relocations = try planLiteralEdits(
+        allocator,
+        context,
+        entries,
+        relocation_plan,
+        timings,
+        short_edits,
+    );
+    if (is_elf and relocation_plan != null) {
+        try planInlineCopies(allocator, context, plan);
+        try planAllocatedCopies(allocator, context, plan);
+    }
+    if (plan.pe_layout != null) {
+        const heap_copies = try pe_heap.find(
+            allocator,
+            context.branches,
+            context.executable,
+            context.section,
+            context.dictionary,
+        );
+        defer allocator.free(heap_copies);
+        for (heap_copies) |candidate| {
+            const original = candidate.original;
+            const translation = (try context.dictionary.get(.{ .original_string = original })) orelse continue;
+            try plan.recordPeHeapCopy(candidate, translation);
+        }
+        try planPeInlineCopies(allocator, context, plan);
+        try planPeMenuCopies(allocator, context, plan);
+    }
+    const append_edits = if (allow_relocation and !is_elf)
+        try pe_append.plan(
+            allocator,
+            context.branches,
+            context.executable,
+            context.section,
+            context.dictionary,
+            if (plan.pe_layout) |layout| layout.has_code_header else false,
+        )
+    else
+        @as([]pe_append.Edit, &.{});
+    errdefer allocator.free(append_edits);
+    var accepted: usize = 0;
+    for (append_edits) |edit| {
+        if (edit.needsStub()) {
+            if (!try plan.canRecordPeStub(edit.address, null)) continue;
+            try plan.recordPeAppendStub(edit);
+        }
+        append_edits[accepted] = edit;
+        accepted += 1;
+        try plan.recordKey(edit.original[0..edit.original_len]);
+    }
+    return .{
+        .extra_relocations = extra_relocations,
+        .append_edits = try allocator.realloc(append_edits, accepted),
+    };
+}
+
+/// Looks up translations for verified literals assembled in ELF instructions.
+fn planInlineCopies(
+    allocator: std.mem.Allocator,
+    context: *const PatchPlanningContext,
+    plan: *relocation.Plan,
+) !void {
+    const candidates = try inline_copy.find(allocator, context.branches, context.executable, context.section);
+    defer allocator.free(candidates);
+    for (candidates) |candidate| {
+        const original = candidate.original[0..candidate.original_len];
+        const translation = (try context.dictionary.get(.{ .original_string = original })) orelse continue;
+        _ = try plan.recordInlineCopy(candidate, translation);
+    }
+}
+
+/// Looks up short translations for verified heap-backed ELF string objects.
+fn planAllocatedCopies(
+    allocator: std.mem.Allocator,
+    context: *const PatchPlanningContext,
+    plan: *relocation.Plan,
+) !void {
+    const candidates = try allocated_copy.find(
+        allocator,
+        context.branches,
+        context.executable,
+        context.section,
+        context.dictionary,
+    );
+    defer allocator.free(candidates);
+    for (candidates) |candidate| {
+        const translation = (try context.dictionary.get(.{ .original_string = candidate.original })) orelse continue;
+        _ = try plan.recordAllocatedCopy(candidate, translation);
+    }
+}
+
+/// Looks up translations for verified PE inline string objects.
+fn planPeInlineCopies(
+    allocator: std.mem.Allocator,
+    context: *const PatchPlanningContext,
+    plan: *relocation.Plan,
+) !void {
+    const candidates = try pe_inline.find(
+        allocator,
+        context.branches,
+        context.executable,
+        context.section,
+        context.dictionary,
+    );
+    defer allocator.free(candidates);
+    for (candidates) |candidate| {
+        const original = candidate.original[0..candidate.original_len];
+        const translation = (try context.dictionary.get(.{ .original_string = original })) orelse continue;
+        _ = try plan.recordPeInlineCopy(candidate, translation);
+    }
+}
+
+/// Looks up translations for verified copies into the PE menu scratch buffer.
+fn planPeMenuCopies(
+    allocator: std.mem.Allocator,
+    context: *const PatchPlanningContext,
+    plan: *relocation.Plan,
+) !void {
+    const candidates = try pe_menu.find(allocator, context.branches, context.executable, context.section);
+    defer allocator.free(candidates);
+    for (candidates) |candidate| {
+        const translation = (try context.dictionary.get(
+            .{ .original_string = candidate.original[0..candidate.original_len] },
+        )) orelse continue;
+        try plan.recordPeMenuCopy(candidate, translation);
+    }
+}
+
+pub const ShorteningEdit = struct { fields: padding_patch.RelocationLengths, length: u32 };
+
+/// Plans code and data edits against the original bytes before any writes.
+fn planLiteralEdits(
+    allocator: std.mem.Allocator,
+    context: *const PatchPlanningContext,
+    entries: *Entries,
+    relocation_plan: ?*relocation.Plan,
+    timings: ?*Timings,
+    short_edits: *std.ArrayList(ShorteningEdit),
+) !usize {
+    const branches = context.branches;
+    const executable = context.executable;
+    const section = context.section;
+    const dictionary = context.dictionary;
+    const data = executable[section.offset..][0..section.size];
+    const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
+    const needs_resize = relocation_plan != null or hasResizeCandidates(data, entries);
+    if (relocation_plan == null and entries.count() == 0) return 0;
+    var started = timestamp(timings);
+    var direct_branches: std.ArrayList(branch_index.DirectBranch) = .empty;
+    defer direct_branches.deinit(allocator);
+    const refs = try padding_patch.collectReferencesAndBranches(
+        allocator,
+        executable,
+        section,
+        is_elf,
+        if (is_elf or relocation_plan != null) &direct_branches else null,
+    );
+    defer allocator.free(refs);
+    if (timings) |profile| profile.references = started.durationTo(timestamp(timings));
+    if (is_elf) markInteriorReferences(section, refs, entries) else markTableEntries(section, refs, entries);
+    if (!needs_resize) return 0;
+    if (is_elf or (relocation_plan != null and section.size != 0)) try branches.adopt(allocator, &direct_branches);
+    if (relocation_plan) |plan| {
+        if (is_elf) try checked_append.plan(
+            allocator,
+            branches,
+            executable,
+            section,
+            dictionary,
+            plan,
+        );
+    }
+    var index: trace_intersections.Index = .{};
+    defer index.deinit(allocator);
+    started = timestamp(timings);
+    try collectPaddingTraces(
+        allocator,
+        executable,
+        section,
+        is_elf,
+        refs,
+        &index,
+    );
+    if (timings) |profile| profile.traces = started.durationTo(timestamp(timings));
+    started = timestamp(timings);
+    var shared = try collectSharedAddresses(allocator, &index);
+    defer shared.deinit();
+    if (timings) |profile| profile.intersections = started.durationTo(timestamp(timings));
+    started = timestamp(timings);
+    defer if (timings) |profile| {
+        profile.planning = started.durationTo(timestamp(timings));
+    };
+
+    const imports = try findCStringImports(executable);
+    if (relocation_plan) |plan| {
+        if (is_elf) plan.elf_branches = branches.branches.?;
+        plan.elf_relocation_imports = .{
+            .strlen = imports.strlen,
+            .allocate = imports.allocate,
+            .memcpy = imports.memcpy,
+            .ostream_insert = imports.ostream_insert,
+            .counted_ostream_insert = imports.counted_ostream_insert,
+        };
+    }
+    const analysis: LiteralAnalysis = .{
+        .refs = refs,
+        .index = &index,
+        .shared = &shared,
+        .imports = imports,
+        .is_elf = is_elf,
+    };
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        try planLiteralEdit(
+            allocator,
+            context,
+            item.value_ptr,
+            item.key_ptr.len,
+            &analysis,
+            relocation_plan,
+            short_edits,
+        );
+    }
+    if (is_elf) {
+        if (relocation_plan) |plan| {
+            if (plan.allowsElfCode()) try planBranchMutations(
+                allocator,
+                context,
+                refs,
+                &index,
+                entries,
+                plan,
+            );
+            try planElfAssignments(
+                context,
+                refs,
+                &index,
+                entries,
+                plan,
+            );
+            return planSuffixes(
+                context,
+                refs,
+                &index,
+                &shared,
+                plan,
+                imports,
+                entries,
+            );
+        }
+    } else if (relocation_plan) |plan| {
+        try planSwitchArms(
+            allocator,
+            context,
+            refs,
+            &index,
+            entries,
+            plan,
+        );
+        try planPePairs(
+            allocator,
+            context,
+            refs,
+            entries,
+            plan,
+        );
+        try planPeCmovPairs(
+            allocator,
+            context,
+            refs,
+            entries,
+            plan,
+        );
+        const selected = try planPeSetccPairs(allocator, context, refs, plan);
+        return selected + try planSuffixes(
+            context,
+            refs,
+            &index,
+            &shared,
+            plan,
+            imports,
+            entries,
+        );
+    }
+    return 0;
+}
+
+const LiteralAnalysis = struct {
+    refs: []const padding_patch.Reference,
+    index: *const trace_intersections.Index,
+    shared: *const std.AutoHashMap(u64, void),
+    imports: CStringImports,
+    is_elf: bool,
+};
+
+/// Plans shortening or relocation for one literal and records the outcome on its entry.
+fn planLiteralEdit(
+    allocator: std.mem.Allocator,
+    context: *const PatchPlanningContext,
+    entry: *Entry,
+    old_length: usize,
+    analysis: *const LiteralAnalysis,
+    relocation_plan: ?*relocation.Plan,
+    short_edits: *std.ArrayList(ShorteningEdit),
+) !void {
+    const executable = context.executable;
+    const section = context.section;
+    const address = section.address + entry.offset;
+    if (entry.ambiguous or entry.pointer_table or entry.translation.len == old_length) return;
+    const refs = analysis.refs;
+    const index = analysis.index;
+    const is_elf = analysis.is_elf;
+    const shared_code = analysis.shared.contains(address);
+    if (entry.translation.len < old_length) {
+        if (entry.protected_interior) return;
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+        const matching = padding_patch.referencesFor(refs, &cursor, address, old_length + 1);
+        const edit_count = short_edits.items.len;
+        if (try planShortening(
+            allocator,
+            executable,
+            matching,
+            index,
+            address,
+            old_length,
+            @intCast(entry.translation.len),
+            analysis.imports,
+            context.branches.branches orelse &.{},
+            short_edits,
+        )) {
+            entry.shorten_at_nul = true;
+        } else {
+            short_edits.shrinkRetainingCapacity(edit_count);
+        }
+        return;
+    }
+    if (relocation_plan) |plan| {
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+        const full = padding_patch.referencesFor(refs, &cursor, address, 1);
+        if (full.len != 0 and cursor < refs.len and refs[cursor].target - address <= old_length) {
+            // Keep the source bytes for interior consumers and redirect only independent full-string uses.
+            entry.relocated = try plan.recordLongIndependentReferences(
+                executable,
+                full,
+                index,
+                address,
+                old_length,
+                entry.translation,
+            );
+            if (is_elf or entry.relocated) return;
+        }
+    }
+    if (entry.protected_interior or (shared_code and (is_elf or relocation_plan == null))) return;
+    if (!shared_code) {
+        if (try padding_patch.lengthOperand(
+            executable,
+            is_elf,
+            section,
+            refs,
+            entry.offset,
+            old_length,
+            entry.translation.len,
+        )) |edit| {
+            if (!index.touchesOtherOwner(edit.address, 4, address)) {
+                entry.length_operand = edit.file_offset;
+                return;
+            }
+        }
+    }
+    if (relocation_plan) |plan| {
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+        const matching = padding_patch.referencesFor(refs, &cursor, address, old_length + 1);
+        entry.relocated = try plan.record(
+            executable,
+            matching,
+            index,
+            address,
+            address,
+            old_length,
+            entry.translation,
+        );
+    }
+}
+
+/// Redirects verified C-string assignments left over after full-literal planning.
+fn planElfAssignments(
+    context: *const PatchPlanningContext,
+    refs: []const padding_patch.Reference,
+    index: *const trace_intersections.Index,
+    entries: *Entries,
+    plan: *relocation.Plan,
+) !void {
+    const executable = context.executable;
+    const section = context.section;
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        const old_length = item.key_ptr.len;
+        if (entry.relocated or entry.ambiguous or entry.length_operand != null or
+            entry.translation.len <= old_length) continue;
+        const address = section.address + entry.offset;
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+        const matching = padding_patch.referencesFor(refs, &cursor, address, 1);
+        entry.relocated = try plan.recordElfAssignments(
+            executable,
+            matching,
+            index,
+            address,
+            old_length,
+            entry.translation,
+        );
+    }
+}
+
+/// Relocates longer literals in branches with a verified inherited length.
+fn planSwitchArms(
+    allocator: std.mem.Allocator,
+    context: *const PatchPlanningContext,
+    refs: []const padding_patch.Reference,
+    index: *const trace_intersections.Index,
+    entries: *Entries,
+    plan: *relocation.Plan,
+) !void {
+    const branches = context.branches;
+    const executable = context.executable;
+    const section = context.section;
+    var candidates: std.ArrayList(switch_length.Candidate) = .empty;
+    defer candidates.deinit(allocator);
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        const length = item.key_ptr.len;
+        if (entry.translation.len <= length or entry.ambiguous or entry.pointer_table or
+            entry.relocated or entry.length_operand != null) continue;
+        const address = section.address + entry.offset;
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+        for (padding_patch.referencesFor(refs, &cursor, address, length + 1)) |ref| {
+            if (ref.target != address or ref.kind != .rip_relative or ref.instruction_length != 7) continue;
+            if (ref.source >= 3 and !index.touchesOtherOwner(ref.source - 3, 15, address)) {
+                if (try switch_length.recognize(executable, ref, length)) |candidate|
+                    try candidates.append(allocator, candidate);
+            }
+            const shared_candidate = try switch_length.recognizeSharedLength(executable, ref, length) orelse
+                try switch_length.recognizeFallthroughSharedLength(executable, ref, length) orelse
+                try switch_length.recognizeTemporaryLength(executable, ref, length) orelse
+                try switch_length.recognizeBeforeLength(executable, ref, length) orelse
+                try switch_length.recognizeAfterLength(executable, ref, length) orelse
+                try switch_length.recognizeChoiceFallthrough(executable, ref, length);
+            if (shared_candidate) |candidate| {
+                const start = ref.source - candidate.prefix_size;
+                const overwritten_owner = if (candidate.choice_guard) |guard| guard.overwritten_owner else null;
+                if (!index.touchesOtherOwnerExcept(start, candidate.shared_arm_size, address, overwritten_owner))
+                    try candidates.append(allocator, candidate);
+            }
+        }
+    }
+    if (candidates.items.len == 0) return;
+    try branches.markInlineBranchEntries(allocator, executable, switch_length.Candidate, candidates.items);
+    for (candidates.items) |candidate| {
+        const offset = section.offset + candidate.ref.target - section.address;
+        const original = std.mem.sliceTo(executable[offset..], 0);
+        const entry = entries.getPtr(original) orelse continue;
+        if (entry.relocated) continue;
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, candidate.ref.target, compareTarget);
+        const matching = padding_patch.referencesFor(refs, &cursor, candidate.ref.target, original.len + 1);
+        entry.relocated = try plan.recordSwitchArm(
+            candidate,
+            executable,
+            matching,
+            index,
+            original.len,
+            entry.translation,
+        );
+    }
+}
+
+/// Finds both alternatives and commits their length and pointer changes together.
+fn planPePairs(
+    allocator: std.mem.Allocator,
+    context: *const PatchPlanningContext,
+    refs: []const padding_patch.Reference,
+    entries: *Entries,
+    plan: *relocation.Plan,
+) !void {
+    const branches = context.branches;
+    const executable = context.executable;
+    const section = context.section;
+    const data = executable[section.offset..][0..section.size];
+    var candidates: std.ArrayList(pe_pair.Candidate) = .empty;
+    defer candidates.deinit(allocator);
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        const original = item.key_ptr.*;
+        if (entry.relocated or entry.ambiguous or entry.pointer_table or
+            entry.length_operand != null or entry.shorten_at_nul) continue;
+        const first = uniqueReference(refs, section.address + entry.offset, original.len) orelse continue;
+        const choice = pe_pair.alternate(executable, first) orelse continue;
+        if (choice.target < section.address or choice.target - section.address >= data.len) continue;
+        const offset: usize = @intCast(choice.target - section.address);
+        const alternate = std.mem.sliceTo(data[offset..], 0);
+        if (alternate.len != original.len) continue;
+        const other = entries.get(alternate) orelse continue;
+        if (other.offset != offset or other.relocated or other.ambiguous or other.pointer_table or
+            other.length_operand != null or other.shorten_at_nul) continue;
+        const second = uniqueReference(refs, choice.target, alternate.len) orelse continue;
+        if (try pe_pair.verify(executable, first, second, original.len)) |candidate|
+            try candidates.append(allocator, candidate);
+    }
+
+    if (candidates.items.len == 0) return;
+    try branches.markInlineBranchEntries(allocator, executable, pe_pair.Candidate, candidates.items);
+    for (candidates.items) |candidate| {
+        const first = entries.getPtr(std.mem.sliceTo(
+            data[@intCast(candidate.first.target - section.address)..],
+            0,
+        )) orelse continue;
+        const second = entries.getPtr(std.mem.sliceTo(
+            data[@intCast(candidate.second.target - section.address)..],
+            0,
+        )) orelse continue;
+        if (first.relocated or second.relocated) continue;
+        if (!try plan.recordPePair(candidate, first.translation, second.translation)) continue;
+        first.relocated = true;
+        second.relocated = true;
+    }
+}
+
+/// Plans both translations for a confirmed conditional pointer and length selection.
+fn planPeCmovPairs(
+    allocator: std.mem.Allocator,
+    context: *const PatchPlanningContext,
+    refs: []const padding_patch.Reference,
+    entries: *Entries,
+    plan: *relocation.Plan,
+) !void {
+    const branches = context.branches;
+    const executable = context.executable;
+    const section = context.section;
+    const data = executable[section.offset..][0..section.size];
+    var candidates: std.ArrayList(pe_cmov.Candidate) = .empty;
+    defer candidates.deinit(allocator);
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        const original = item.key_ptr.*;
+        if (entry.relocated or entry.ambiguous or entry.pointer_table or
+            entry.length_operand != null or entry.shorten_at_nul) continue;
+        const first = uniqueReference(refs, section.address + entry.offset, original.len) orelse continue;
+        const candidate = (try pe_cmov.recognize(executable, first, original.len)) orelse continue;
+        if (candidate.alternate_target < section.address or
+            candidate.alternate_target - section.address >= data.len) continue;
+        const offset: usize = @intCast(candidate.alternate_target - section.address);
+        const alternate = std.mem.sliceTo(data[offset..], 0);
+        if (alternate.len != candidate.alternate_length) continue;
+        const other = entries.get(alternate) orelse continue;
+        if (other.offset != offset or other.relocated or other.ambiguous or other.pointer_table or
+            other.length_operand != null or other.shorten_at_nul) continue;
+        const second = uniqueReference(refs, candidate.alternate_target, alternate.len) orelse continue;
+        if (second.source != candidate.alternate_source or second.source == first.source or
+            second.target == first.target) continue;
+        try candidates.append(allocator, candidate);
+    }
+    try branches.markInlineBranchEntries(allocator, executable, pe_cmov.Candidate, candidates.items);
+    for (candidates.items) |candidate| {
+        const first = entries.getPtr(std.mem.sliceTo(
+            data[@intCast(candidate.first.target - section.address)..],
+            0,
+        )) orelse continue;
+        const second = entries.getPtr(std.mem.sliceTo(
+            data[@intCast(candidate.alternate_target - section.address)..],
+            0,
+        )) orelse continue;
+        if (first.relocated or second.relocated) continue;
+        if (!try plan.recordPeCmovPair(candidate, first.translation, second.translation)) continue;
+        first.relocated = true;
+        second.relocated = true;
+    }
+}
+
+/// Returns a complete literal at the requested address in the string section.
+fn literalAt(data: []const u8, section_address: u64, address: u64) ?[]const u8 {
+    if (address < section_address or address - section_address >= data.len) return null;
+    const start: usize = @intCast(address - section_address);
+    const end = std.mem.indexOfScalarPos(u8, data, start, 0) orelse return null;
+    return data[start..end];
+}
+
+/// Plans both SETcc alternatives locally, preserving other users of the same literals.
+fn planPeSetccPairs(
+    allocator: std.mem.Allocator,
+    context: *const PatchPlanningContext,
+    refs: []const padding_patch.Reference,
+    plan: *relocation.Plan,
+) !usize {
+    const section = context.section;
+    const data = context.executable[section.offset..][0..section.size];
+    var candidates: std.ArrayList(pe_cmov.Candidate) = .empty;
+    defer candidates.deinit(allocator);
+    for (refs) |ref| {
+        if (ref.kind != .rip_relative or ref.instruction_length != 7) continue;
+        const candidate = (try pe_cmov.recognizeSetcc(context.executable, ref)) orelse continue;
+        const original = literalAt(data, section.address, ref.target) orelse continue;
+        if (original.len != candidate.alternate_length + 1) continue;
+        const other = literalAt(data, section.address, candidate.alternate_target) orelse continue;
+        if (other.len != candidate.alternate_length or candidate.alternate_target == ref.target) continue;
+        try candidates.append(allocator, candidate);
+    }
+    try context.branches.markInlineBranchEntries(allocator, context.executable, pe_cmov.Candidate, candidates.items);
+    var count: usize = 0;
+    for (candidates.items) |candidate| {
+        const first = literalAt(data, section.address, candidate.first.target).?;
+        const second = literalAt(data, section.address, candidate.alternate_target).?;
+        const first_translation = try context.dictionary.get(.{ .original_string = first });
+        const second_translation = try context.dictionary.get(.{ .original_string = second });
+        if (first_translation == null and second_translation == null) continue;
+        if (!try plan.recordPeCmovPair(candidate, first_translation orelse first, second_translation orelse second))
+            continue;
+        if (first_translation != null) {
+            try plan.recordKey(first);
+            count += 1;
+        }
+        if (second_translation != null) {
+            try plan.recordKey(second);
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// Returns the only reference when it addresses the complete literal.
+fn uniqueReference(refs: []const padding_patch.Reference, address: u64, length: usize) ?padding_patch.Reference {
+    var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+    const matching = padding_patch.referencesFor(refs, &cursor, address, length + 1);
+    return if (matching.len == 1 and matching[0].target == address) matching[0] else null;
+}
+
+/// Plans verified appends where both the inline copy and _M_mutate use the same literal.
+fn planBranchMutations(
+    allocator: std.mem.Allocator,
+    context: *const PatchPlanningContext,
+    refs: []const padding_patch.Reference,
+    index: *const trace_intersections.Index,
+    entries: *Entries,
+    plan: *relocation.Plan,
+) !void {
+    const branches = context.branches;
+    const executable = context.executable;
+    const section = context.section;
+    const dictionary = context.dictionary;
+    var candidates: std.ArrayList(mutation_copy.Candidate) = .empty;
+    defer candidates.deinit(allocator);
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        const original = item.key_ptr.*;
+        if (entry.relocated or entry.ambiguous or entry.length_operand != null or entry.translation.len <= original.len)
+            continue;
+        const address = section.address + entry.offset;
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+        const matching = padding_patch.referencesFor(refs, &cursor, address, original.len + 1);
+        for (matching) |ref| {
+            if (ref.target != address) continue;
+            if (try mutation_copy.find(
+                allocator,
+                executable,
+                section,
+                ref,
+                original,
+                entry.translation,
+                dictionary,
+                index,
+                matching.len == 1,
+            )) |candidate|
+                try candidates.append(allocator, candidate);
+        }
+    }
+    if (candidates.items.len == 0) return;
+    try branches.markInlineBranchEntries(allocator, executable, mutation_copy.Candidate, candidates.items);
+    for (candidates.items) |candidate| {
+        if (candidate.blocked) continue;
+        const offset: usize = @intCast(candidate.ref.target - section.address);
+        const original = std.mem.sliceTo(executable[section.offset + offset ..][0 .. section.size - offset], 0);
+        const entry = entries.getPtr(original) orelse continue;
+        try plan.recordMutationCopy(candidate, entry.translation);
+        entry.relocated = true;
+    }
+}
+
+/// Protects full literals even when a table points at one of their interior bytes.
+fn markTableEntries(section: executable_layout.Section, refs: []const padding_patch.Reference, entries: *Entries) void {
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        const address = section.address + entry.offset;
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+        const matching = padding_patch.referencesFor(refs, &cursor, address, item.key_ptr.len);
+        entry.pointer_table = padding_patch.hasPointerTableReference(matching);
+    }
+}
+
+/// Plans all explicit length changes and verifies the remaining C-string consumers.
+fn planShortening(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    refs: []const padding_patch.Reference,
+    index: *const trace_intersections.Index,
+    address: u64,
+    old_length: usize,
+    new_length: u32,
+    imports: elf_relocation.CStringImports,
+    branches: []const branch_index.DirectBranch,
+    edits: *std.ArrayList(ShorteningEdit),
+) !bool {
+    const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
+    if (refs.len == 0) return false;
+    for (refs) |ref| {
+        if (!isFullLiteralReference(ref, address)) return false;
+        if (is_elf) {
+            if (try elf_relocation.usesWideCStringAssign(executable, ref, imports, branches)) continue;
+            if (try elf_relocation.mutationLengths(
+                executable,
+                ref,
+                index,
+                address,
+                old_length,
+                new_length,
+                branches,
+            )) |fields| {
+                try edits.append(allocator, .{ .fields = fields, .length = new_length });
+                continue;
+            }
+        }
+        const operand = if (is_elf)
+            try padding_patch.elfReplaceLengthOperand(executable, ref, old_length, branches)
+        else
+            try padding_patch.peLengthOperand(executable, ref, old_length);
+        if (operand) |edit| {
+            if (index.touchesOtherOwner(edit.address, 4, address)) return false;
+            try edits.append(allocator, .{ .fields = .{ .argument = edit.file_offset }, .length = new_length });
+        } else if (!try usesNullTerminator(executable, is_elf, ref, imports)) return false;
+    }
+    return true;
+}
+
+/// Resolves platform imports for repeated C-string analysis.
+pub fn findCStringImports(executable: []const u8) !elf_relocation.CStringImports {
+    return if (std.mem.startsWith(u8, executable, std.elf.MAGIC))
+        elf_relocation.findCStringImports(executable)
+    else
+        .{};
+}
+
+pub const CStringImports = elf_relocation.CStringImports;
+
+/// Checks that every reference consumes the full literal through a recognized C-string call.
+pub fn canShortenCString(
+    executable: []const u8,
+    refs: []const padding_patch.Reference,
+    address: u64,
+    old_length: usize,
+    imports: elf_relocation.CStringImports,
+) !bool {
+    var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+    const matching = padding_patch.referencesFor(refs, &cursor, address, old_length + 1);
+    if (matching.len == 0) return false;
+    const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
+    for (matching) |ref| {
+        if (!isFullLiteralReference(
+            ref,
+            address,
+        ) or !try usesNullTerminator(executable, is_elf, ref, imports)) return false;
+    }
+    return true;
+}
+
+/// Requires a direct reference to the start of the literal.
+fn isFullLiteralReference(ref: padding_patch.Reference, address: u64) bool {
+    return ref.kind == .rip_relative and ref.instruction_length == 7 and ref.target == address;
+}
+
+/// Checks the platform's calling convention and known null-terminated consumers.
+fn usesNullTerminator(
+    executable: []const u8,
+    is_elf: bool,
+    ref: padding_patch.Reference,
+    imports: elf_relocation.CStringImports,
+) !bool {
+    return if (is_elf)
+        elf_relocation.usesNullTerminatorWithImports(executable, ref, imports)
+    else
+        pe.usesNullTerminator(executable, ref.source, executable[ref.file_offset..][0..ref.code_remaining]);
+}
+
+/// Compares a literal address with the target of an ordered reference.
+fn compareTarget(address: u64, ref: padding_patch.Reference) std.math.Order {
+    return std.math.order(address, ref.target);
+}
+
+/// Plans verified references to shared literals and their suffixes.
+fn planSuffixes(
+    context: *const PatchPlanningContext,
+    refs: []const padding_patch.Reference,
+    index: *const trace_intersections.Index,
+    shared: *const std.AutoHashMap(u64, void),
+    plan: *relocation.Plan,
+    imports: CStringImports,
+    entries: *Entries,
+) !usize {
+    const executable = context.executable;
+    const section = context.section;
+    const dictionary = context.dictionary;
+    const data = executable[section.offset..][0..section.size];
+    var literals = std.mem.splitScalar(u8, data, 0);
+    var offset: usize = 0;
+    var cursor: usize = 0;
+    var count: usize = 0;
+    while (literals.next()) |text| {
+        if (text.len == data.len - offset) break;
+        defer offset += text.len + 1;
+        const owner = section.address + offset;
+        const references = padding_patch.referencesFor(refs, &cursor, owner, text.len);
+        if (plan.pe_layout == null and references.len != 0 and references[references.len - 1].target != owner) {
+            const entry = entries.getPtr(text);
+            const translate_parent = if (entry) |parent|
+                !parent.ambiguous and !parent.relocated and !parent.shorten_at_nul and parent.offset == offset
+            else
+                false;
+            const parent_written = if (entry) |parent|
+                !parent.ambiguous and !parent.protected_interior and !parent.relocated and
+                    (parent.translation.len <= text.len or parent.length_operand != null)
+            else
+                false;
+            count += try planSharedElfReferences(
+                executable,
+                text,
+                references,
+                index,
+                owner,
+                dictionary,
+                plan,
+                imports,
+                translate_parent,
+                shared.contains(owner),
+                parent_written,
+                entry,
+            );
+            continue;
+        }
+        if (shared.contains(owner)) continue;
+        if (plan.pe_layout != null and padding_patch.hasPointerTableReference(references)) continue;
+        // A suffix with further interior references does not establish one string span.
+        var first = references.len;
+        while (first > 0 and references[first - 1].target == references[references.len - 1].target) first -= 1;
+        if (references.len == 0 or references[first].target == owner) continue;
+        const address = references[first].target;
+        const suffix = text[@intCast(address - owner)..];
+        const translation = (try dictionary.get(.{ .original_string = suffix })) orelse continue;
+        if (translation.len <= suffix.len) continue;
+        if (try plan.record(
+            executable,
+            references[first..],
+            index,
+            owner,
+            address,
+            suffix.len,
+            translation,
+        )) {
+            try plan.recordKey(suffix);
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// Redirects confirmed uses of the parent and independently consumed ELF suffixes.
+fn planSharedElfReferences(
+    executable: []const u8,
+    text: []const u8,
+    refs: []const padding_patch.Reference,
+    index: *const trace_intersections.Index,
+    owner: u64,
+    dictionary: *const Dictionary,
+    plan: *relocation.Plan,
+    imports: CStringImports,
+    translate_parent: bool,
+    shared_code: bool,
+    parent_written: bool,
+    parent: ?*Entry,
+) !usize {
+    var count: usize = 0;
+    var cursor: usize = 0;
+    while (cursor < refs.len) {
+        const address = refs[cursor].target;
+        const matching = padding_patch.referencesFor(refs, &cursor, address, 1);
+        if (address == owner and !translate_parent) continue;
+        const suffix = text[@intCast(address - owner)..];
+        const translation = (try dictionary.get(.{ .original_string = suffix })) orelse continue;
+        if (translation.len < suffix.len) {
+            if (try plan.recordShortElfReferences(
+                executable,
+                matching,
+                index,
+                owner,
+                suffix.len,
+                translation,
+                imports,
+            )) {
+                try plan.recordKey(suffix);
+                if (address == owner) {
+                    parent.?.relocated = true;
+                } else {
+                    count += 1;
+                }
+            }
+        } else if (address != owner) {
+            const longer = translation.len > suffix.len;
+            const relocated = longer and !shared_code and cursor == refs.len and
+                try plan.record(
+                    executable,
+                    matching,
+                    index,
+                    owner,
+                    address,
+                    suffix.len,
+                    translation,
+                );
+            if (relocated or try plan.recordElfReplaceSuffix(
+                executable,
+                matching,
+                index,
+                owner,
+                suffix.len,
+                translation,
+            ) or
+                (longer and !parent_written and try plan.recordLongIndependentReferences(
+                    executable,
+                    matching,
+                    index,
+                    owner,
+                    suffix.len,
+                    translation,
+                )))
+            {
+                try plan.recordKey(suffix);
+                count += 1;
+            }
+        }
+    }
+    return count;
+}
+
+/// Protects source bytes that are still addressable through an ELF interior reference.
+fn markInteriorReferences(
+    section: executable_layout.Section,
+    refs: []const padding_patch.Reference,
+    entries: *Entries,
+) void {
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        if (item.key_ptr.len < 2) continue;
+        const entry = item.value_ptr;
+        const address = section.address + entry.offset;
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address + 1, compareTarget);
+        const interior = padding_patch.referencesFor(refs, &cursor, address + 1, item.key_ptr.len - 1);
+        entry.protected_interior = interior.len != 0;
+    }
+}
+
+/// Checks whether any unique literal can shrink or grow in place with a verified length operand.
+fn hasResizeCandidates(data: []const u8, entries: *const Entries) bool {
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr.*;
+        const old_length = item.key_ptr.len;
+        if (!entry.ambiguous and (entry.translation.len < old_length or
+            padding_patch.fits(data, entry.offset, old_length, entry.translation.len))) return true;
+    }
+    return false;
+}
+
+/// Collects instruction ranges reached from data literals and known ELF stack strings.
+fn collectPaddingTraces(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    section: executable_layout.Section,
+    is_elf: bool,
+    refs: []const padding_patch.Reference,
+    index: *trace_intersections.Index,
+) !void {
+    const code_section: trace_intersections.CodeSectionLookup = if (is_elf) &elf.codeSectionAt else &pe.codeSectionAt;
+    const data = executable[section.offset..][0..section.size];
+    var literals = std.mem.splitScalar(u8, data, 0);
+    var offset: usize = 0;
+    var cursor: usize = 0;
+    while (literals.next()) |text| {
+        if (text.len == data.len - offset) break;
+        defer offset += text.len + 1;
+        const address = section.address + offset;
+        for (padding_patch.referencesFor(refs, &cursor, address, text.len)) |ref| {
+            if (ref.kind == .rip_relative)
+                try index.collectMapped(
+                    allocator,
+                    executable,
+                    ref.source,
+                    code_section,
+                    .{ .address = address, .text = text },
+                );
+        }
+    }
+    if (is_elf) {
+        const matches = try elf.findImmediateStrings(allocator, executable);
+        defer allocator.free(matches);
+        for (matches) |*match| {
+            try index.collectMapped(
+                allocator,
+                executable,
+                match.code_address,
+                code_section,
+                .{ .address = match.code_address, .text = &.{} },
+            );
+        }
+    }
+}
+
+/// Returns the string addresses whose traces share instruction bytes.
+fn collectSharedAddresses(allocator: std.mem.Allocator, index: *trace_intersections.Index) !std.AutoHashMap(u64, void) {
+    var shared = std.AutoHashMap(u64, void).init(allocator);
+    errdefer shared.deinit();
+    var overlaps = try index.intersections(allocator);
+    defer overlaps.deinit();
+    while (try overlaps.next()) |overlap| {
+        for (overlap.owners) |owner| try shared.put(owner.address, {});
+    }
+    return shared;
+}
+
+test "patch_planning: splits a checked append from other references to a short suffix" {
+    const load_csv_dictionary = @import("../load_csv_dictionary.zig");
+    const allocator = std.testing.allocator;
+    const lea = "\x48\x8d\x35\x00\x00\x00\x00";
+    const executable = lea ++ lea;
+    const owner = 0x2000;
+    const refs = [_]padding_patch.Reference{
+        .{ .kind = .rip_relative, .source = 0x1000, .file_offset = 0, .target = owner +
+            1, .instruction_length = lea.len, .code_remaining = lea.len },
+        .{ .kind = .rip_relative, .source = 0x1007, .file_offset = lea.len, .target = owner +
+            1, .instruction_length = lea.len, .code_remaining = lea.len },
+    };
+    var dictionary = try load_csv_dictionary.loadFromBytes(allocator, " and , X ", .context_free);
+    defer dictionary.deinit();
+    var plan: relocation.Plan = .{ .allocator = allocator };
+    defer plan.deinit();
+    const index: trace_intersections.Index = .{};
+
+    try plan.checked_appends.put(allocator, refs[0].source, 2);
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        try planSharedElfReferences(
+            executable,
+            "% and ",
+            &refs,
+            &index,
+            owner,
+            &dictionary,
+            &plan,
+            .{},
+            true,
+            false,
+            false,
+            null,
+        ),
+    );
+    try plan.checked_appends.put(allocator, refs[0].source, 3);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try planSharedElfReferences(
+            executable,
+            "% and ",
+            &refs,
+            &index,
+            owner,
+            &dictionary,
+            &plan,
+            .{},
+            true,
+            false,
+            false,
+            null,
+        ),
+    );
+    try std.testing.expectEqualSlices(u8, " X \x00", plan.payload.items);
+    try std.testing.expectEqual(refs[0].source, plan.replacements.items[0].edits[0].reference.source);
+}
