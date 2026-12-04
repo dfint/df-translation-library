@@ -276,12 +276,20 @@ test "elf: reconstructs a stack string and reports its immediate fragments" {
 
 /// Returns the file-backed executable bytes starting at a virtual address.
 pub fn codeAt(bytes: []const u8, address: u64) executable_layout.FormatError!?[]const u8 {
+    const section = (try codeSectionAt(bytes, address)) orelse return null;
+    const offset: usize = @intCast(address - section.address);
+    return bytes[section.offset + offset ..][0 .. section.size - offset];
+}
+
+/// Maps an instruction address to the full file-backed executable section that contains it.
+pub fn codeSectionAt(bytes: []const u8, address: u64) executable_layout.FormatError!?executable_layout.Section {
     const image = try readImage(bytes);
     const stride = @sizeOf(SectionHeader);
     for (0..image.sections.len / stride) |index| {
         const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
         if (!isCode(entry) or address < entry.addr or address - entry.addr >= entry.size) continue;
-        return (try codeBytes(bytes, entry))[@intCast(address - entry.addr)..];
+        const code = try codeBytes(bytes, entry);
+        return .{ .offset = @intCast(entry.offset), .size = code.len, .address = entry.addr };
     }
     return null;
 }

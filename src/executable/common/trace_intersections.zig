@@ -1,6 +1,9 @@
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
 const tracer = @import("../x86/x86_trace.zig");
+const layout = @import("executable_layout.zig");
+
+pub const CodeSectionLookup = *const fn ([]const u8, u64) layout.FormatError!?layout.Section;
 
 pub const options: tracer.Options = .{ .max_paths = 8, .max_instructions_per_path = 48 };
 
@@ -53,22 +56,48 @@ pub const Index = struct {
         self.spans.deinit(allocator);
     }
 
+    /// Uses the containing executable section as the trace window.
+    pub fn collectMapped(
+        self: *Index,
+        allocator: std.mem.Allocator,
+        executable: []const u8,
+        source: u64,
+        code_section: CodeSectionLookup,
+        owner: Owner,
+    ) !void {
+        const section = (try code_section(executable, source)) orelse return;
+        try self.collect(
+            allocator,
+            executable[section.offset..][0..section.size],
+            section.address,
+            source,
+            owner,
+        );
+    }
+
     /// Collects instructions reached on each bounded path from one string reference.
     pub fn collect(
         self: *Index,
         allocator: std.mem.Allocator,
         code: []const u8,
+        base: u64,
         source: u64,
         owner: Owner,
     ) !void {
         const result = tracer.trace(
             allocator,
             code,
-            source,
+            base,
             source,
             options,
         ) catch |err| switch (err) {
-            error.PathLimitExceeded => return self.collectReachable(allocator, code, source, owner),
+            error.PathLimitExceeded => return self.collectReachable(
+                allocator,
+                code,
+                base,
+                source,
+                owner,
+            ),
             else => return err,
         };
         defer result.deinit(allocator);
@@ -88,6 +117,7 @@ pub const Index = struct {
         self: *Index,
         allocator: std.mem.Allocator,
         code: []const u8,
+        base: u64,
         source: u64,
         owner: Owner,
     ) !void {
@@ -98,10 +128,10 @@ pub const Index = struct {
         try pending.append(allocator, source);
         while (pending.pop()) |entry| {
             var address = entry;
-            while (address >= source and address - source < code.len) {
+            while (address >= base and address - base < code.len) {
                 const observation = try seen.getOrPut(allocator, address);
                 if (observation.found_existing) break;
-                const instruction = decoder.decode(code[@intCast(address - source)..], address) catch break;
+                const instruction = decoder.decode(code[@intCast(address - base)..], address) catch break;
                 const end = address + instruction.length;
                 try self.spans.append(allocator, .{ .start = address, .end = end, .owner = owner });
                 switch (instruction.flow) {
@@ -273,9 +303,18 @@ test "trace_intersections: retains shared instructions when path enumeration rea
     const branch =
         "t\x01" ++ // je     0x3
         "\x90"; // nop
-    const code = branch ++ branch ++ branch ++ branch ++ "\xc3";
-    try index.collect(allocator, code, 0x1000, .{ .address = 1, .text = "original" });
+    const code =
+        "\xc3" ++ // ret (target before the reference)
+        branch ++ branch ++ branch ++ branch ++
+        "\xeb\xf1"; // jmp back to ret
+    try index.collect(
+        allocator,
+        code,
+        0x1000,
+        0x1001,
+        .{ .address = 1, .text = "original" },
+    );
     var overlaps = try index.intersections(allocator);
     defer overlaps.deinit();
-    try std.testing.expect(index.touchesOtherOwner(0x1000 + code.len - 1, 1, 2));
+    try std.testing.expect(index.touchesOtherOwner(0x1000, 1, 2));
 }

@@ -1065,6 +1065,7 @@ fn collectPaddingTraces(
     refs: []const padding_patch.Reference,
     index: *trace_intersections.Index,
 ) !void {
+    const code_section: trace_intersections.CodeSectionLookup = if (is_elf) &elf.codeSectionAt else &pe.codeSectionAt;
     const data = executable[section.offset..][0..section.size];
     var literals = std.mem.splitScalar(u8, data, 0);
     var offset: usize = 0;
@@ -1075,20 +1076,24 @@ fn collectPaddingTraces(
         const address = section.address + offset;
         for (padding_patch.referencesFor(refs, &cursor, address, text.len)) |ref| {
             if (ref.kind == .rip_relative)
-                try index.collect(allocator, executable[ref.file_offset..][0..ref.code_remaining], ref.source, .{
-                    .address = address,
-                    .text = text,
-                });
+                try index.collectMapped(
+                    allocator,
+                    executable,
+                    ref.source,
+                    code_section,
+                    .{ .address = address, .text = text },
+                );
         }
     }
     if (is_elf) {
         const matches = try elf.findImmediateStrings(allocator, executable);
         defer allocator.free(matches);
         for (matches) |*match| {
-            try index.collect(
+            try index.collectMapped(
                 allocator,
-                executable[match.code_file_offset..][0..match.code_bytes_remaining],
+                executable,
                 match.code_address,
+                code_section,
                 .{ .address = match.code_address, .text = &.{} },
             );
         }

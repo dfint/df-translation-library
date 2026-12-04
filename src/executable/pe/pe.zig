@@ -344,17 +344,21 @@ test "pe: rejects a malformed base relocation block" {
 
 /// Returns the file-backed executable bytes starting at an RVA.
 pub fn codeAt(bytes: []const u8, rva: u64) executable_layout.FormatError!?[]const u8 {
+    const section = (try codeSectionAt(bytes, rva)) orelse return null;
+    const offset: usize = @intCast(rva - section.address);
+    return bytes[section.offset + offset ..][0 .. section.size - offset];
+}
+
+/// Maps an instruction address to the full file-backed executable section that contains it.
+pub fn codeSectionAt(bytes: []const u8, rva: u64) executable_layout.FormatError!?executable_layout.Section {
     const image = try readImage(bytes);
     const stride = @sizeOf(coff.SectionHeader);
     for (0..image.sections.len / stride) |index| {
         const entry = try executable_layout.read(coff.SectionHeader, image.sections, index * stride);
         const size = @min(entry.virtual_size, entry.size_of_raw_data);
         if (!entry.flags.MEM_EXECUTE or rva < entry.virtual_address or rva - entry.virtual_address >= size) continue;
-        return (try executable_layout.region(
-            bytes,
-            entry.pointer_to_raw_data,
-            size,
-        ))[@intCast(rva - entry.virtual_address)..];
+        const code = try executable_layout.region(bytes, entry.pointer_to_raw_data, size);
+        return .{ .offset = entry.pointer_to_raw_data, .size = code.len, .address = entry.virtual_address };
     }
     return null;
 }

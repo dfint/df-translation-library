@@ -200,6 +200,10 @@ fn collectTraces(
     trace_index: *intersections.Index,
     counts: *std.StringHashMap(usize),
 ) !void {
+    const code_section: intersections.CodeSectionLookup = if (input.is_elf)
+        &library.elf.codeSectionAt
+    else
+        &library.pe.codeSectionAt;
     var literals = LiteralIterator.init(input);
     while (literals.next()) |literal| {
         const text = literal.text;
@@ -212,19 +216,21 @@ fn collectTraces(
         }
         for (literal.references) |ref| {
             if (ref.kind == .rip_relative)
-                try trace_index.collect(
+                try trace_index.collectMapped(
                     allocator,
-                    input.executable[ref.file_offset..][0..ref.code_remaining],
+                    input.executable,
                     ref.source,
+                    code_section,
                     .{ .address = address, .text = text },
                 );
         }
     }
     for (immediate_matches) |*match| {
-        try trace_index.collect(
+        try trace_index.collectMapped(
             allocator,
-            input.executable[match.code_file_offset..][0..match.code_bytes_remaining],
+            input.executable,
             match.code_address,
+            code_section,
             .{ .address = match.code_address, .text = &match.text },
         );
     }
