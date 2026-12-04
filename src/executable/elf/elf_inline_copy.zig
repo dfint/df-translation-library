@@ -74,6 +74,8 @@ pub const Candidate = struct {
     blocked: bool = false,
     destination: enum { rsi, rbp } = .rsi,
     center_operand: ?usize = null,
+    source_center_operand: ?usize = null,
+    menu_call: ?usize = null,
 
     /// Uses the translated width in the original center-minus-half-span formula.
     pub fn centerOnTranslation(self: *Candidate, length: usize) void {
@@ -90,6 +92,7 @@ const Parse = struct {
     keep: [WINDOW]u8 = @splat(0),
     keep_len: usize = 0,
     center_operand: ?usize = null,
+    original_center: ?usize = null,
 
     /// Advances over a fixed sequence with an optional trailing operand.
     fn take(self: *Parse, prefix: []const u8, extra: usize) error{Mismatch}![]const u8 {
@@ -120,7 +123,10 @@ const Parse = struct {
             .rdi => try self.take("\x4c\x89\xf7", 0),
             .sub => blk: {
                 const instruction = try self.take(x86.SUB_EAX_IMM8_PREFIX, 1);
-                if (keep_instruction) self.center_operand = self.keep_len + x86.SUB_EAX_IMM8_PREFIX.len;
+                if (keep_instruction) {
+                    self.center_operand = self.keep_len + x86.SUB_EAX_IMM8_PREFIX.len;
+                    self.original_center = self.cursor - 1;
+                }
                 break :blk instruction;
             },
             else => {
@@ -165,19 +171,25 @@ const Parse = struct {
     }
 };
 
+const Constructor = struct { target: u64, offset: usize };
+
 /// Confirms the next call constructs a C string and is followed by the menu draw call.
-fn findConstructor(executable: []const u8, code: []const u8, source: u64) !?u64 {
+fn findConstructor(executable: []const u8, code: []const u8, source: u64) !?Constructor {
     const argument_mask: u16 = Gpr.maskOf(&.{ .rdx, .rsi });
     var cursor: usize = 0;
     for (0..8) |_| {
         if (cursor >= code.len) return null;
         const instruction = decoder.decode(code[cursor..], source + cursor) catch return null;
+        const offset = cursor;
         cursor += instruction.length;
         if (instruction.flow == .call) {
+            if (instruction.length != JUMP_SIZE or
+                !std.mem.startsWith(u8, code[offset..], x86.CALL_REL32_PREFIX)) return null;
             if (!std.mem.startsWith(u8, code[cursor..], DRAW_ARGUMENTS)) return null;
             const target = instruction.branch_target orelse return null;
             const body = (try elf.codeAt(executable, target)) orelse return null;
-            return if (std.mem.startsWith(u8, body, elf_constants.C_STRING_CONSTRUCTOR_PREFIX)) target else null;
+            if (!std.mem.startsWith(u8, body, elf_constants.C_STRING_CONSTRUCTOR_PREFIX)) return null;
+            return .{ .target = target, .offset = offset };
         }
         if (instruction.flow != .next or instruction.effects.registers_accessed & argument_mask != 0) return null;
     }
@@ -199,6 +211,10 @@ fn parseCandidate(
     const start = parser.cursor;
     for (shape.body) |op| try parser.step(op, data, data_address, true);
     if (std.mem.indexOfScalar(u8, parser.string[0..shape.length], 0) != null) return error.Mismatch;
+    const center_operand = if (parser.center_operand) |offset|
+        if (parser.keep[offset] == (shape.length - 1) / 2) offset else null
+    else
+        null;
     return .{
         .block = address,
         .address = address + start,
@@ -209,10 +225,8 @@ fn parseCandidate(
         .original_len = shape.length,
         .kept = parser.keep,
         .kept_len = parser.keep_len,
-        .center_operand = if (parser.center_operand) |offset|
-            if (parser.keep[offset] == (shape.length - 1) / 2) offset else null
-        else
-            null,
+        .center_operand = center_operand,
+        .source_center_operand = if (center_operand != null) parser.original_center.? - start else null,
     };
 }
 
@@ -390,7 +404,8 @@ const MenuFlow = struct {
                 interior.value_ptr.* = false;
             }
 
-            // The private frame slot must never be exposed to a callee or another store.
+            // Reject visible frame escapes and unrelated stores while identifying the menu family.
+            // Translation supplies its own input to the constructor, so a call need not preserve buffer capacity.
             const effects = step.effects;
             const frames = Gpr.rbp.mask() | Gpr.rsp.mask();
             if (effects.registers_written & Gpr.rbp.mask() != 0 or
@@ -471,7 +486,11 @@ pub fn find(
                 shape,
             ) catch continue;
             const end = candidate.file_offset - text.offset + candidate.span;
-            candidate.constructor = (try findConstructor(executable, code[end..], text.address + end)) orelse continue;
+            const constructor = (try findConstructor(executable, code[end..], text.address + end)) orelse continue;
+            candidate.constructor = constructor.target;
+            const call_offset = candidate.span + constructor.offset;
+            candidate.menu_call = call_offset;
+            candidate.span = @intCast(call_offset + JUMP_SIZE);
             try candidates.append(allocator, candidate);
             break;
         }
@@ -524,6 +543,7 @@ pub fn find(
 }
 
 const JUMP_SIZE = 5;
+const RIP_LOAD_SIZE = x86.LEA_RSI_RIP_PREFIX.len + @sizeOf(i32);
 
 /// Returns the padded payload width supported by the verified menu buffer.
 pub fn payloadWidth(candidate: Candidate, size: usize) ?usize {
@@ -539,12 +559,14 @@ pub fn instructionSize(candidate: Candidate, width: usize) usize {
 
 /// Returns the padded payload width when the copy and bookkeeping fit in the site.
 pub fn copyWidth(candidate: Candidate, size: usize) ?usize {
+    if (candidate.menu_call != null) return null;
     const width = payloadWidth(candidate, size) orelse return null;
     return if (instructionSize(candidate, width) <= candidate.span) width else null;
 }
 
 /// Returns the executable space needed by a copy stub and its return jump.
 pub fn stubSize(candidate: Candidate, width: usize) usize {
+    if (candidate.menu_call != null) return RIP_LOAD_SIZE + JUMP_SIZE;
     return instructionSize(candidate, width) + JUMP_SIZE;
 }
 
@@ -569,6 +591,13 @@ pub fn writeStub(
     width: usize,
     stub: executable_layout.Section,
 ) !void {
+    if (candidate.menu_call) |call| return writeMenuCall(
+        executable,
+        candidate,
+        call,
+        target,
+        stub,
+    );
     const instruction_size = instructionSize(candidate, width);
     const code = executable[stub.offset..][0..stub.size];
     try writeCopy(
@@ -582,6 +611,25 @@ pub fn writeStub(
     const original = executable[candidate.file_offset..][0..candidate.span];
     @memset(original, x86.NOP_OPCODE);
     try writeJump(original, candidate.address, stub.address);
+}
+
+/// Supplies the translation as the constructor's input while leaving original buffer writes intact.
+fn writeMenuCall(
+    executable: []u8,
+    candidate: Candidate,
+    call_offset: usize,
+    target: u64,
+    stub: executable_layout.Section,
+) !void {
+    const code = executable[stub.offset..][0..stub.size];
+    try writeLoad(code, x86.LEA_RSI_RIP_PREFIX, stub.address, target);
+    try writeJump(code[RIP_LOAD_SIZE..], stub.address + RIP_LOAD_SIZE, candidate.constructor);
+    const call_address = candidate.address + call_offset;
+    const displacement = std.math.cast(i32, @as(i128, stub.address) - call_address - JUMP_SIZE) orelse
+        return error.StringReferenceOutOfRange;
+    const bytes = executable[candidate.file_offset..];
+    std.mem.writeInt(i32, bytes[call_offset + x86.CALL_REL32_PREFIX.len ..][0..4], displacement, .little);
+    if (candidate.source_center_operand) |offset| bytes[offset] = candidate.kept[candidate.center_operand.?];
 }
 
 /// Emits the fixed-width copy and the non-string instructions at the chosen address.
@@ -788,4 +836,51 @@ test "elf_inline_copy: follows bounded menu cases and rejects a frame address es
     std.mem.writeInt(i32, entries[4..8], base + @as(i32, second_case) + 1 - table_address, .little);
     region.clearRetainingCapacity();
     try std.testing.expect(!try flow.verify(&region));
+}
+
+test "elf_inline_copy: redirects the menu constructor without replacing its buffer stores" {
+    const original =
+        BUFFER_LOAD_PREFIX ++ "\xe8\xfc\xff\xff" ++ // mov rsi, [rbp-0x318]
+        "\x8b\x85\xf0\xfc\xff\xff" ++ // mov eax, [rbp-0x310]
+        "\x4c\x8b\xb5\x00\xfd\xff\xff" ++ // mov r14, [rbp-0x300]
+        x86.MOV_DWORD_AT_RSI_IMM32_PREFIX ++ "Quit" ++ // mov dword ptr [rsi], 'Quit'
+        x86.SUB_EAX_IMM8_PREFIX ++ "\x01" ++ // sub eax, 1
+        "\xc6\x46\x04\x00" ++ // mov byte ptr [rsi+4], 0
+        x86.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00"; // call constructor
+    var candidate = try parseCandidate(
+        original,
+        0x1000,
+        0,
+        "",
+        0,
+        shapes[1],
+    );
+    candidate.constructor = 0x1800;
+    candidate.menu_call = candidate.span;
+    candidate.centerOnTranslation(9);
+    try std.testing.expectEqual(@as(?usize, null), copyWidth(candidate, 9));
+
+    var output: [128]u8 = @splat(0);
+    @memcpy(output[0..original.len], original);
+    try writeStub(
+        &output,
+        candidate,
+        0x2000,
+        16,
+        .{ .address = 0x3000, .offset = 64, .size = stubSize(candidate, 16) },
+    );
+
+    const center = candidate.file_offset + candidate.source_center_operand.?;
+    const call = candidate.file_offset + candidate.menu_call.?;
+    try std.testing.expectEqualSlices(u8, original[0..center], output[0..center]);
+    try std.testing.expectEqual(@as(u8, 4), output[center]);
+    try std.testing.expectEqualSlices(u8, original[center + 1 .. call], output[center + 1 .. call]);
+    const entry = try decoder.decode(output[call..], candidate.address + candidate.span);
+    try std.testing.expectEqual(decoder.Flow.call, entry.flow);
+    try std.testing.expectEqual(@as(?u64, 0x3000), entry.branch_target);
+    const lea = try decoder.decode(output[64..], 0x3000);
+    try std.testing.expectEqual(Gpr.rsi.slot(), lea.effects.destination_register);
+    try std.testing.expectEqual(@as(?u64, 0x2000), lea.rip_relative_address);
+    const jump = try decoder.decode(output[64 + lea.length ..], @as(u64, 0x3000) + lea.length);
+    try std.testing.expectEqual(@as(?u64, 0x1800), jump.branch_target);
 }
