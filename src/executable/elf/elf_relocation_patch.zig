@@ -582,6 +582,11 @@ fn measuresCString(
 ) !bool {
     const patterns = [_]CStringMeasurePattern{
         .{
+            .before_call = assign_prefix[x86.ENDBR64.len .. assign_prefix.len - x86.CALL_REL32_PREFIX.len],
+            .after_call = "",
+            .from_rdx = false,
+        },
+        .{
             .before_call = append_prefix[x86.ENDBR64.len .. append_prefix.len - x86.CALL_REL32_PREFIX.len],
             .after_call = append_after_strlen,
             .from_rdx = false,
@@ -1070,9 +1075,8 @@ pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Refere
             if (!from_rdx) {
                 if (try isHealthDescriptionConsumer(executable, target, body, imports) or
                     try isOrdersAppend(executable, target, body, imports)) return true;
-                if (std.mem.startsWith(u8, body, assign_prefix) or
-                    (step.flow == .call and
-                        std.mem.startsWith(u8, body, elf_constants.C_STRING_CONSTRUCTOR_PREFIX))) return true;
+                if (step.flow == .call and std.mem.startsWith(u8, body, elf_constants.C_STRING_CONSTRUCTOR_PREFIX))
+                    return true;
                 if (imports.checked_append) |slot| {
                     if (try elf.isImportThunk(executable, target, slot)) return true;
                 }
@@ -1099,7 +1103,7 @@ pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Refere
     return false;
 }
 
-test "elf_relocation_patch: shortens C strings only when all references use the full literal" {
+test "elf_relocation_patch: preserves original width for assignment with an unverified measurement call" {
     const patch_executable = @import("../../patch_executable.zig");
     const elf_fixture = @import("elf_fixture.zig");
     for ([_]bool{ false, true }) |tail_jump| {
@@ -1110,8 +1114,8 @@ test "elf_relocation_patch: shortens C strings only when all references use the 
 
             const original_code = bytes;
             const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
-            try std.testing.expectEqual(@as(usize, if (interior) 0 else 1), stats.shortened_without_spaces);
-            try std.testing.expectEqualSlices(u8, if (interior) "Hello\x00" else "Hi\x00\x00\x00\x00", bytes[512..518]);
+            try std.testing.expectEqual(@as(usize, 0), stats.shortened_without_spaces);
+            try std.testing.expectEqualSlices(u8, if (interior) "Hello\x00" else "Hi   \x00", bytes[512..518]);
             try std.testing.expectEqualSlices(u8, original_code[544..557], bytes[544..557]);
         }
     }
@@ -1155,9 +1159,14 @@ test "elf_relocation_patch: shortens the literal and finalizes its stack mutatio
     try std.testing.expectEqual(@as(u8, 2), bytes[599]);
 }
 
-test "elf_relocation_patch: append and concat must call the strlen import" {
+test "elf_relocation_patch: assignment, append and concat must call the strlen import" {
     const elf_fixture = @import("elf_fixture.zig");
     const patterns = [_]CStringMeasurePattern{
+        .{
+            .before_call = assign_prefix[0 .. assign_prefix.len - x86.CALL_REL32_PREFIX.len],
+            .after_call = "",
+            .from_rdx = false,
+        },
         .{
             .before_call = append_prefix[0 .. append_prefix.len - x86.CALL_REL32_PREFIX.len],
             .after_call = append_after_strlen,
@@ -1232,7 +1241,7 @@ test "elf_relocation_patch: only a confirmed C-string reference redirects a suff
     const elf_fixture = @import("elf_fixture.zig");
     const relocation_patch = @import("../common/relocation_patch.zig");
     const allocator = std.testing.allocator;
-    const body = assign_prefix ++ "\x12\x34\x56\x78";
+    const body = elf_constants.C_STRING_CONSTRUCTOR_PREFIX;
     var bytes: [768]u8 = undefined;
     try elf_fixture.buildCStringCandidate(&bytes, body, true, false);
 
@@ -1329,7 +1338,7 @@ test "elf_relocation_patch: separates a longer full translation from an interior
     const executable_layout = @import("../common/executable_layout.zig");
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
-    try elf_fixture.buildCStringCandidate(&bytes, assign_prefix ++ "\x12\x34\x56\x78", true, false);
+    try elf_fixture.buildCStringCandidate(&bytes, elf_constants.C_STRING_CONSTRUCTOR_PREFIX, true, false);
     const Header = std.elf.Elf64.Ehdr;
     const Program = std.elf.Elf64.Phdr;
     var header = try executable_layout.read(Header, &bytes, 0);
