@@ -47,32 +47,34 @@ def find_bytes(image, sections, key):
 
 def build_report(executable, analysis, assembly):
     """Join analyzer misses with scanner candidates and byte evidence."""
-    missing = set()
+    missing = {}
     expected = None
-    with analysis.open() as stream:
+    with analysis.open(encoding="utf-8") as stream:
         header = json.loads(stream.readline())
         if header.get("kind") != "header" or header.get("format") != "ELF64":
             raise ValueError("expected an ELF64 analyze_executable report")
         for line in stream:
             record = json.loads(line)
             if record["kind"] == "dictionary_entry" and record["status"] == "not_found":
-                missing.add(record["text"])
+                text = record["text"]
+                key = text.encode("utf-8") if isinstance(text, str) else bytes(text)
+                missing[key] = text
             if record["kind"] == "summary":
                 expected = record["dictionary_entries_not_found"]
     if len(missing) != expected:
         raise ValueError("analysis summary does not match the list of missing keys")
 
     sites = defaultdict(list)
-    with assembly.open() as stream:
+    with assembly.open(encoding="utf-8") as stream:
         for match in json.load(stream)["dictionary_matches"]:
-            sites[match["text"]].append(match)
+            sites[match["text"].encode("latin-1")].append(match)
 
     results = []
     sections = list(allocated_sections(executable))
     with executable.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
-        for text in sorted(missing):
-            matches = list(find_bytes(image, sections, text.encode("latin-1"))) if text else []
-            stores = sites[text]
+        for key, text in sorted(missing.items()):
+            matches = list(find_bytes(image, sections, key)) if key else []
+            stores = sites[key]
             if any(len(store["stores"]) > 1 for store in stores):
                 category = "assembled_candidate"
             elif stores:
