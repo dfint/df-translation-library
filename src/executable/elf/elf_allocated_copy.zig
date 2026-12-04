@@ -11,6 +11,8 @@ const executable_layout = @import("../common/executable_layout.zig");
 
 pub const PAYLOAD_SIZE = 16;
 const MAX_BODY_SIZE = 192;
+const MAX_GUARDED_BODY_SIZE = 256;
+const MAX_ALLOCATION_SIZE = 192;
 const ALLOCATION = "\x48\x89\x1c\x24\xe8";
 const CALL_SIZE = 5;
 const ALLOCATION_SIZE_LOAD_OPCODE = 0xbf;
@@ -42,6 +44,12 @@ const LEA_RSI_RAX_PLUS_ONE = "\x48\x8d\x70\x01";
 const SHORT_JE_OPCODE = 0x74;
 const RAX_BIT = 1 << (RAX_SLOT - 1);
 const RSP_BIT = 1 << 4;
+const RBX_BIT = 1 << 3;
+const RBP_BIT = 1 << 5;
+const RDI_BIT = 1 << 7;
+const RBP_MODRM_REGISTER = 5;
+const LEA_OPCODE = 0x8d;
+const MOVE_RSI_FROM_RBP = "\x48\x89\xee";
 const consumers = [_][]const u8{
     "_ZN17curses_text_boxst13add_paragraphERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEi",
     "_ZN9graphicst5addstERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE13justificationi",
@@ -49,6 +57,13 @@ const consumers = [_][]const u8{
 };
 
 const CapacityStore = struct { offset: usize, size: usize };
+
+const DeferredAllocation = struct {
+    call_offset: usize,
+    skip_target: u64,
+    object_displacement: i64,
+    target: u64 = 0,
+};
 
 const MenuTail = struct { offset: usize, width: usize };
 
@@ -61,6 +76,7 @@ pub const Candidate = struct {
     original: []const u8,
     capacity_store: ?CapacityStore = null,
     growable: bool = false,
+    deferred_allocation: ?DeferredAllocation = null,
     rep_copy: bool = false,
     menu: ?MenuShape = null,
     sso_allocator: ?u64 = null,
@@ -74,7 +90,11 @@ pub fn stubSize(candidate: Candidate, length: usize) usize {
         store.size
     else
         STORE_OBJECT_CAPACITY_PREFIX.len + FIELD_SIZE;
-    return copyStubSize(length) + capacity_size;
+    const allocation_size: usize = if (candidate.deferred_allocation != null and length > candidate.original.len)
+        DIRECT_ALLOCATION_END
+    else
+        0;
+    return copyStubSize(length) + capacity_size + allocation_size;
 }
 
 const ScalarChunk = struct {
@@ -246,7 +266,7 @@ fn sizedDeleteTarget(code: []const u8, address: u64, object_displacement: i64) ?
 }
 
 /// Rejects escapes of the allocation and requires register setup for the object argument.
-fn setsObjectArgument(code: []const u8, address: u64) bool {
+fn setsObjectArgument(code: []const u8, address: u64, require_rbp: bool) bool {
     var cursor: usize = 0;
     var sets_rsi = false;
     while (cursor < code.len) {
@@ -255,8 +275,14 @@ fn setsObjectArgument(code: []const u8, address: u64) bool {
         if (effects.registers_read & RAX_BIT != 0 and
             (!effects.writes_memory or effects.memory_base != RAX_SLOT or effects.source_register == RAX_SLOT))
             return false;
-        if (effects.destination_register == RSI_SLOT) {
-            sets_rsi = effects.move_width == 8 and effects.source_size == 8 and effects.source_register != 0;
+        if (require_rbp and effects.registers_written & (RBP_BIT | RBX_BIT) != 0) return false;
+        if (effects.destination_register == RSI_SLOT or
+            (require_rbp and effects.registers_written & (1 << (RSI_SLOT - 1)) != 0))
+        {
+            sets_rsi = if (require_rbp)
+                std.mem.eql(u8, code[cursor..][0..instruction.length], MOVE_RSI_FROM_RBP)
+            else
+                effects.move_width == 8 and effects.source_size == 8 and effects.source_register != 0;
         }
         cursor += instruction.length;
     }
@@ -603,6 +629,49 @@ fn allocationCallOffset(body: []const u8) ?usize {
     return call_offset;
 }
 
+/// Finds a guarded allocation with a stack string in RBP and its inline buffer in RBX.
+fn deferredAllocation(body: []const u8, address: u64) ?DeferredAllocation {
+    var cursor: usize = CALL_SIZE;
+    var object: ?i64 = null;
+    var inline_buffer: ?i64 = null;
+    var skip_target: ?u64 = null;
+    while (cursor < body.len) {
+        const tail = body[cursor..];
+        const instruction = decoder.decode(tail, address + cursor) catch return null;
+        const writes = instruction.effects.registers_written;
+        switch (instruction.flow) {
+            .call => {
+                const object_displacement = object orelse return null;
+                if (tail[0] != DIRECT_CALL_OPCODE or inline_buffer != object_displacement + 16) return null;
+                return .{
+                    .call_offset = cursor,
+                    .skip_target = skip_target orelse return null,
+                    .object_displacement = object_displacement,
+                };
+            },
+            .conditional => {
+                if (skip_target != null) return null;
+                skip_target = instruction.branch_target orelse return null;
+                if (skip_target.? <= address + cursor) return null;
+            },
+            .next => {
+                if (writes & (RSP_BIT | RDI_BIT) != 0) return null;
+                if (writes & RBP_BIT != 0) {
+                    const field = stackOperand(tail, LEA_OPCODE, RBP_MODRM_REGISTER) orelse return null;
+                    object = field.displacement;
+                }
+                if (writes & RBX_BIT != 0) {
+                    const field = stackOperand(tail, LEA_OPCODE, RBX_MODRM_REGISTER) orelse return null;
+                    inline_buffer = field.displacement;
+                }
+            },
+            else => return null,
+        }
+        cursor += instruction.length;
+    }
+    return null;
+}
+
 const SSO_IMMEDIATE_HEAD_SIZE = @sizeOf(u64);
 const SSO_IMMEDIATE_LENGTH = SSO_IMMEDIATE_HEAD_SIZE + 1;
 const SSO_STACK_BYTE_PREFIX = "\xc6\x84\x24";
@@ -715,17 +784,23 @@ pub fn find(
     var cursor: usize = 0;
     while (std.mem.indexOfScalarPos(u8, code, cursor, ALLOCATION_SIZE_LOAD_OPCODE)) |start| {
         cursor = start + 1;
-        const body = code[start..][0..@min(MAX_BODY_SIZE, code.len - start)];
+        const available = code[start..];
         const address = code_section.address + start;
-        if (body.len < LOAD_OFFSET + SIMD_LOAD_INSTRUCTION_SIZE) continue;
-        const call_offset = allocationCallOffset(body) orelse continue;
+        if (available.len < LOAD_OFFSET + SIMD_LOAD_INSTRUCTION_SIZE) continue;
+        const capacity = std.mem.readInt(u32, available[1..][0..FIELD_SIZE], .little);
+        if (capacity <= PAYLOAD_SIZE or capacity > MAX_ALLOCATION_SIZE) continue;
+        const direct_call = allocationCallOffset(available);
+        const limit: usize = if (direct_call == null) MAX_GUARDED_BODY_SIZE else MAX_BODY_SIZE;
+        const body = available[0..@min(limit, available.len)];
+        var deferred = if (direct_call == null) deferredAllocation(body, address) else null;
+        const call_offset = direct_call orelse if (deferred) |site| site.call_offset else continue;
         const allocation_end = call_offset + CALL_SIZE;
         const legacy = std.mem.startsWith(u8, body[CALL_SIZE..], ALLOCATION);
-        const capacity = std.mem.readInt(u32, body[1..][0..FIELD_SIZE], .little);
-        if (capacity <= PAYLOAD_SIZE or capacity > MAX_BODY_SIZE) continue;
         const original_length = capacity - 1;
         const allocation = decoder.decode(body[call_offset..], address + call_offset) catch continue;
-        if (!try elf.isImportThunk(executable, allocation.branch_target orelse continue, new_slot)) continue;
+        const allocation_target = allocation.branch_target orelse continue;
+        if (!try elf.isImportThunk(executable, allocation_target, new_slot)) continue;
+        if (deferred) |*site| site.target = allocation_target;
 
         const rep_candidate = if (!legacy) null else matchRepCopy(
             body,
@@ -749,10 +824,14 @@ pub fn find(
         const load_offset = findHeadLoad(body, address, original_length, allocation_end) orelse continue;
         const shape = matchBody(body, address, original_length, load_offset) orelse continue;
         if (!try isConsumer(executable, shape.consumer, &slots)) continue;
-        const sets_object = setsObjectArgument(body[allocation_end..shape.end], address + allocation_end);
+        const sets_object = setsObjectArgument(
+            body[allocation_end..shape.end],
+            address + allocation_end,
+            deferred != null,
+        );
         if (!legacy) {
             if (!sets_object) continue;
-            if (call_offset != CALL_SIZE) {
+            if (deferred == null and call_offset != CALL_SIZE) {
                 const init = stackOperand(body[CALL_SIZE..], STORE_RAX_TO_STACK_OPCODE, RBX_MODRM_REGISTER).?;
                 if (init.displacement != shape.object_displacement) continue;
             }
@@ -765,6 +844,10 @@ pub fn find(
                 false
         else
             false;
+        if (deferred) |site| {
+            if (!growable or site.object_displacement != shape.object_displacement or
+                site.skip_target < address + cleanup) continue;
+        }
         recovered.clearRetainingCapacity();
         try assembled.scanCode(
             allocator,
@@ -787,6 +870,7 @@ pub fn find(
                 .original = match.text,
                 .capacity_store = shape.capacity_store,
                 .growable = growable,
+                .deferred_allocation = deferred,
             });
         }
     }
@@ -980,27 +1064,56 @@ pub fn writeStub(
         return error.InvalidStringReference;
     if (instruction.size + FIELD_SIZE != capacity_size) return error.InvalidStringReference;
 
-    const code = executable[stub.offset..][0..stub.size];
+    const stub_code = executable[stub.offset..][0..stub.size];
+    const grow = length > candidate.original.len;
+    const allocation_size: usize = if (grow and candidate.deferred_allocation != null) DIRECT_ALLOCATION_END else 0;
+    const code = stub_code[allocation_size..];
+    const copy_address = stub.address + allocation_size;
     @memcpy(code[0..capacity_size], capacity);
     if (length > candidate.original.len) {
         if (!candidate.growable or length >= std.math.maxInt(i32)) return error.InvalidStringReference;
         const allocation_offset = candidate.length_file_offset + FIELD_SIZE - candidate.span;
-        if (executable[allocation_offset] != ALLOCATION_SIZE_LOAD_OPCODE) return error.InvalidStringReference;
-        const size_operand = executable[allocation_offset + 1 ..][0..FIELD_SIZE];
-        std.mem.writeInt(u32, size_operand, length + 1, .little);
+        if (candidate.deferred_allocation) |site| {
+            try writeAllocationStub(executable, candidate.address, allocation_offset, site, stub, length);
+        } else {
+            if (executable[allocation_offset] != ALLOCATION_SIZE_LOAD_OPCODE) return error.InvalidStringReference;
+            const size_operand = executable[allocation_offset + 1 ..][0..FIELD_SIZE];
+            std.mem.writeInt(u32, size_operand, length + 1, .little);
+        }
         std.mem.writeInt(u32, code[capacity_size - FIELD_SIZE ..][0..FIELD_SIZE], length, .little);
     }
     // The following known consumer takes no vector arguments, so XMM0 is dead here.
     try writePayloadCopy(
         code[capacity_size..],
-        stub.address + capacity_size,
+        copy_address + capacity_size,
         target,
         length,
         address + capacity_size,
     );
-    try writeJump(capacity[0..JUMP_SIZE], address, stub.address);
+    try writeJump(capacity[0..JUMP_SIZE], address, copy_address);
     @memset(capacity[JUMP_SIZE..], 0x90);
     std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..FIELD_SIZE], length, .little);
+}
+
+/// Overrides the allocation size on the selected path and tail-jumps to the original allocator.
+fn writeAllocationStub(
+    executable: []u8,
+    address: u64,
+    offset: usize,
+    site: DeferredAllocation,
+    stub: executable_layout.Section,
+    length: u32,
+) !void {
+    const call = executable[offset + site.call_offset ..][0..CALL_SIZE];
+    if (call[0] != DIRECT_CALL_OPCODE) return error.InvalidStringReference;
+    const code = executable[stub.offset..][0..DIRECT_ALLOCATION_END];
+    code[0] = ALLOCATION_SIZE_LOAD_OPCODE;
+    std.mem.writeInt(u32, code[1..][0..FIELD_SIZE], length + 1, .little);
+    try writeJump(code[CALL_SIZE..], stub.address + CALL_SIZE, site.target);
+    const call_address = address + site.call_offset;
+    const displacement = std.math.cast(i32, @as(i128, stub.address) - call_address - CALL_SIZE) orelse
+        return error.InvalidStringReference;
+    std.mem.writeInt(i32, call[1..][0..FIELD_SIZE], displacement, .little);
 }
 
 /// Copies through RAX using volatile RCX or XMM0 and jumps to the continuation.
@@ -1069,6 +1182,29 @@ pub fn writeJump(code: []u8, address: u64, target: u64) !void {
         return error.InvalidStringReference;
     code[0] = 0xe9;
     std.mem.writeInt(i32, code[1..][0..FIELD_SIZE], displacement, .little);
+}
+
+test "elf_allocated_copy: guarded allocation ties the object to its inline buffer" {
+    const allocation_size = "\xbf\x15\x00\x00\x00";
+    const inline_buffer = "\x48\x8d\x5c\x24\x30";
+    const object = "\x48\x8d\x6c\x24\x20";
+    const conditional_skip = "\x7e\x10";
+    const allocation_call = "\xe8\x00\x00\x00\x00";
+    const body = allocation_size ++ inline_buffer ++ object ++ conditional_skip ++ allocation_call;
+    const address = 0x1000;
+    const site = deferredAllocation(body, address).?;
+    try std.testing.expectEqual(body.len - CALL_SIZE, site.call_offset);
+    try std.testing.expectEqual(@as(i64, 0x20), site.object_displacement);
+    try std.testing.expectEqual(address + site.call_offset + 0x10, site.skip_target);
+
+    var wrong_buffer = body.*;
+    wrong_buffer[allocation_size.len + inline_buffer.len - 1] += 1;
+    try std.testing.expect(deferredAllocation(&wrong_buffer, address) == null);
+    const write_size = "\x31\xff";
+    const overwritten = allocation_size ++ inline_buffer ++ object ++ write_size ++ conditional_skip ++ allocation_call;
+    try std.testing.expect(deferredAllocation(overwritten, address) == null);
+    try std.testing.expect(setsObjectArgument(MOVE_RSI_FROM_RBP, address, true));
+    try std.testing.expect(!setsObjectArgument(MOVE_RSI_FROM_RBP ++ "\x31\xf6", address, true));
 }
 
 test "elf_allocated_copy: verifies object bookkeeping after the vector and tail stores" {
@@ -1289,7 +1425,11 @@ test "elf_allocated_copy: grows a direct allocation and replays a displaced capa
     const address = 0x1000;
     const load = findHeadLoad(body, address, 22, DIRECT_ALLOCATION_END).?;
     const shape = matchBody(body, address, 22, load).?;
-    try std.testing.expect(setsObjectArgument(body[DIRECT_ALLOCATION_END..shape.end], address + DIRECT_ALLOCATION_END));
+    try std.testing.expect(setsObjectArgument(
+        body[DIRECT_ALLOCATION_END..shape.end],
+        address + DIRECT_ALLOCATION_END,
+        false,
+    ));
     try std.testing.expectEqual(@as(usize, 12), shape.capacity_store.size);
     var invalid = body.*;
     invalid[shape.capacity_store.offset + 4] = 8;
