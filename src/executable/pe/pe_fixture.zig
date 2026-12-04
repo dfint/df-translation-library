@@ -295,13 +295,17 @@ pub fn buildCmovLengthCall(bytes: []u8, consumer: []const u8) !void {
 }
 
 /// Builds two pointer choices whose original lengths are retained in R15.
-pub fn buildSharedR15LengthArms(bytes: []u8, consumer: []const u8) !void {
+pub fn buildSharedR15LengthArms(bytes: []u8, consumer: []const u8, object_move_at_join: bool) !void {
     _ = try buildPaddingCandidate(bytes, consumer, false);
     try setImageAlignments(bytes);
-    const caller = "\x84\xc0\x74\x0f" ++
+    const arms = "\x84\xc0\x74\x0f" ++
         "\x48\x8d\x15\xf5\x0f\x00\x00\x41\xbf\x05\x00\x00\x00\xeb\x0d" ++
-        "\x48\x8d\x15\xf2\x0f\x00\x00\x41\xbf\x05\x00\x00\x00" ++
-        "\x48\x8b\xce\x4d\x8b\xc7\xe8\x00\x00\x00\x00";
+        "\x48\x8d\x15\xf2\x0f\x00\x00\x41\xbf\x05\x00\x00\x00";
+    const transfer = "\x4d\x8b\xc7\xe8\x00\x00\x00\x00";
+    const caller: []const u8 = if (object_move_at_join)
+        arms ++ "\x48\x8b\xce" ++ transfer
+    else
+        arms ++ transfer;
     try writeTestText(bytes, caller, consumer);
 }
 

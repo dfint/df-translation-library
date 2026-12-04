@@ -183,19 +183,24 @@ def redirected_payload(image, sections, address, offset, expected_length):
         jump = 13
         if code[13:15] in (b"\x41\xbf", b"\x41\xbd"):
             uses_r13 = code[13:15] == b"\x41\xbd"
-            code = section_bytes(image, sections[b".dfcp"], address, 27)
+            code = section_bytes(image, sections[b".dfcp"], address, 24)
             if code is None:
                 return None
             object_move = 19
             if uses_r13 and code[19:21] == b"\x41\xbc":
-                code = section_bytes(image, sections[b".dfcp"], address, 33)
+                code = section_bytes(image, sections[b".dfcp"], address, 30)
                 if code is None:
                     return None
                 object_move += 6
-            rex, opcode, modrm = code[object_move:object_move + 3]
-            if rex not in (0x48, 0x49) or opcode != 0x8B or modrm & 0xF8 != 0xC8:
-                return None
-            jump = object_move + 3
+            jump = object_move
+            if code[jump] != 0xE9:
+                rex, opcode, modrm = code[object_move:object_move + 3]
+                if rex not in (0x48, 0x49) or opcode != 0x8B or modrm & 0xF8 != 0xC8:
+                    return None
+                jump += 3
+                code = section_bytes(image, sections[b".dfcp"], address, jump + 5)
+                if code is None:
+                    return None
         if code[jump] != 0xE9:
             return None
         if struct.unpack_from("<I", code, 9)[0] != expected_length:

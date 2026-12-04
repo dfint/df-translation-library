@@ -30,7 +30,7 @@ const REGISTER_R8 = 9;
 const PreservedLength = struct {
     length_load: [TEMPORARY_LENGTH_LOAD_SIZE]u8,
     join_load: ?[TEMPORARY_LENGTH_LOAD_SIZE]u8,
-    object_move: [OBJECT_MOVE_SIZE]u8,
+    object_move: ?[OBJECT_MOVE_SIZE]u8,
 };
 
 pub const SHARED_LENGTH_STUB_SIZE = decoder.RIP_LEA_SIZE + pe.R8D_LOAD_SIZE + NEAR_JUMP_SIZE;
@@ -58,8 +58,9 @@ pub const Candidate = struct {
     /// Returns the executable space for this arm's independent setup.
     pub fn sharedStubSize(self: Candidate) usize {
         const preserved = self.preserved_length orelse return SHARED_LENGTH_STUB_SIZE;
-        return SHARED_LENGTH_STUB_SIZE + TEMPORARY_LENGTH_LOAD_SIZE + OBJECT_MOVE_SIZE +
-            if (preserved.join_load != null) @as(usize, TEMPORARY_LENGTH_LOAD_SIZE) else 0;
+        const join_size: usize = if (preserved.join_load != null) TEMPORARY_LENGTH_LOAD_SIZE else 0;
+        const object_size: usize = if (preserved.object_move != null) OBJECT_MOVE_SIZE else 0;
+        return SHARED_LENGTH_STUB_SIZE + TEMPORARY_LENGTH_LOAD_SIZE + join_size + object_size;
     }
 
     /// Replaces one pointer-and-jump arm with a jump to its own argument setup.
@@ -88,7 +89,8 @@ pub const Candidate = struct {
                 @memcpy(code[cursor..][0..TEMPORARY_LENGTH_LOAD_SIZE], &load_at_join);
                 cursor += TEMPORARY_LENGTH_LOAD_SIZE;
             }
-            @memcpy(code[cursor..][0..OBJECT_MOVE_SIZE], &preserved.object_move);
+            if (preserved.object_move) |move|
+                @memcpy(code[cursor..][0..OBJECT_MOVE_SIZE], &move);
         }
         const jump_offset = code.len - NEAR_JUMP_SIZE;
         try writeNearJump(code[jump_offset..][0..NEAR_JUMP_SIZE], stub.address + jump_offset, continuation);
@@ -190,13 +192,13 @@ pub fn recognizeTemporaryLength(bytes: []const u8, ref: padding.Reference, lengt
     const object_offset: usize = if (join_load != null) TEMPORARY_LENGTH_LOAD_SIZE else 0;
     const object_code = tail[object_offset..];
     const transfer_prefix = if (uses_r13) MOV_R8_R13 else MOV_R8_R15;
-    const transfer = object_offset + OBJECT_MOVE_SIZE + transfer_prefix.len;
-    if (tail.len < transfer or !std.mem.startsWith(u8, object_code[OBJECT_MOVE_SIZE..], transfer_prefix)) return null;
-    const object = decoder.decode(object_code, join + object_offset) catch return null;
-    const source_register = object.effects.source_register;
-    if (object.length != OBJECT_MOVE_SIZE or object.effects.destination_register != REGISTER_RCX or
-        object.effects.move_width != 8 or object.effects.source_size != 8 or
-        source_register == 0 or source_register == REGISTER_RDX or source_register == REGISTER_R8) return null;
+    const object_move = if (std.mem.startsWith(u8, object_code, transfer_prefix))
+        null
+    else
+        recognizeObjectMove(object_code, join + object_offset) orelse return null;
+    const move_size: usize = if (object_move != null) OBJECT_MOVE_SIZE else 0;
+    if (object_code.len < move_size or !std.mem.startsWith(u8, object_code[move_size..], transfer_prefix)) return null;
+    const transfer = object_offset + move_size + transfer_prefix.len;
     if (!try reachesStringConsumer(bytes, tail, join, transfer)) return null;
     return .{
         .ref = ref,
@@ -208,9 +210,19 @@ pub fn recognizeTemporaryLength(bytes: []const u8, ref: padding.Reference, lengt
         .preserved_length = .{
             .length_load = length_load.*,
             .join_load = join_load,
-            .object_move = object_code[0..OBJECT_MOVE_SIZE].*,
+            .object_move = object_move,
         },
     };
+}
+
+/// Recognizes a register-to-register setup of the string object in RCX.
+fn recognizeObjectMove(code: []const u8, address: u64) ?[OBJECT_MOVE_SIZE]u8 {
+    const object = decoder.decode(code, address) catch return null;
+    const source_register = object.effects.source_register;
+    if (object.length != OBJECT_MOVE_SIZE or object.effects.destination_register != REGISTER_RCX or
+        object.effects.move_width != 8 or object.effects.source_size != 8 or
+        source_register == 0 or source_register == REGISTER_RDX or source_register == REGISTER_R8) return null;
+    return code[0..OBJECT_MOVE_SIZE].*;
 }
 
 /// Validates the common length load and its straight-line path to a string consumer.
@@ -374,7 +386,7 @@ test "pe_switch_length: shared R15 arms keep the original temporary and set the 
     const patch_executable = @import("../../patch_executable.zig");
     const allocator = std.testing.allocator;
     var original: [768]u8 = undefined;
-    try fixture.buildSharedR15LengthArms(&original, pe.STRING_APPEND_PREFIX);
+    try fixture.buildSharedR15LengthArms(&original, pe.STRING_APPEND_PREFIX, true);
     const result = try patch_executable.patchWithRelocation(
         allocator,
         &original,
@@ -423,4 +435,28 @@ test "pe_switch_length: shared R13 arms preserve the R12 join load" {
         const continuation = try decoder.decode(stub[exit_offset..], address + exit_offset);
         try std.testing.expectEqual(@as(?u64, 0x102c), continuation.branch_target);
     }
+}
+
+test "pe_switch_length: shared R15 transfer keeps the existing RCX argument" {
+    const fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
+    const allocator = std.testing.allocator;
+    var original: [768]u8 = undefined;
+    try fixture.buildSharedR15LengthArms(&original, pe.STRING_APPEND_PREFIX, false);
+    const result = try patch_executable.patchWithRelocation(
+        allocator,
+        &original,
+        "Hello,Hello long\nOther,Other much longer",
+    );
+    try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
+    const output = result.expanded_image.?;
+    defer allocator.free(output);
+    try std.testing.expectEqualSlices(u8, MOV_R8_R15, output[672..675]);
+    const entry = try decoder.decode(output[644..], 0x1004);
+    const address = entry.branch_target.?;
+    const stub = (try pe.codeAt(output, address)).?;
+    try std.testing.expectEqual(@as(u32, 10), std.mem.readInt(u32, stub[9..13], .little));
+    try std.testing.expectEqualSlices(u8, "\x41\xbf\x05\x00\x00\x00", stub[13..19]);
+    const continuation = try decoder.decode(stub[19..], address + 19);
+    try std.testing.expectEqual(@as(?u64, 0x1023), continuation.branch_target);
 }
