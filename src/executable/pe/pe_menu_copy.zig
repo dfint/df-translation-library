@@ -33,12 +33,12 @@ const CENTER_LABEL_CODE =
     "\x41\x8b\xd7"; // mov edx, r15d
 const CONSTRUCT =
     "\x48\x8b\xd3" ++ // mov rdx, rbx
-    "\x48\x8d\x4d\xd0"; // lea rcx, [rbp-0x30]
+    "\x48\x8d\x4d"; // lea rcx, [rbp+disp8] (operand follows)
 const DRAW =
     x86.NOP_1_BYTE ++ // nop
     "\x45\x33\xc9" ++ // xor r9d, r9d
     "\x41\xb0\x01" ++ // mov r8b, 0x1
-    "\x48\x8d\x55\xd0"; // lea rdx, [rbp-0x30]
+    "\x48\x8d\x55"; // lea rdx, [rbp+disp8] (operand follows)
 
 const Chunk = struct { load: []const u8, store: []const u8, width: usize, offset: usize };
 const chunks = [_]Chunk{
@@ -203,13 +203,17 @@ fn verifyTail(executable: []const u8, code: []const u8, address: u64) !bool {
     if (!std.mem.startsWith(u8, code[cursor..], NUL_SCAN_LOOP ++ CENTER_LABEL_CODE ++
         x86.LEA_RCX_RIP_PREFIX)) return false;
     cursor += NUL_SCAN_LOOP.len + CENTER_LABEL_CODE.len + decoder.RIP_LEA_SIZE + CALL_SIZE;
-    if (cursor >= code.len or !std.mem.startsWith(u8, code[cursor..], CONSTRUCT)) return false;
-    cursor += CONSTRUCT.len;
+    if (cursor >= code.len or code.len - cursor <= CONSTRUCT.len or
+        !std.mem.startsWith(u8, code[cursor..], CONSTRUCT)) return false;
+    const slot = code[cursor + CONSTRUCT.len];
+    cursor += CONSTRUCT.len + 1;
     const constructor = (try callCode(executable, code, address, cursor)) orelse return false;
     if (!pe.isCStringConstructor(constructor)) return false;
     cursor += CALL_SIZE;
-    if (!std.mem.startsWith(u8, code[cursor..], DRAW ++ x86.LEA_RCX_RIP_PREFIX)) return false;
-    cursor += DRAW.len + decoder.RIP_LEA_SIZE;
+    if (cursor >= code.len or code.len - cursor <= DRAW.len or
+        !std.mem.startsWith(u8, code[cursor..], DRAW) or code[cursor + DRAW.len] != slot or
+        !std.mem.startsWith(u8, code[cursor + DRAW.len + 1 ..], x86.LEA_RCX_RIP_PREFIX)) return false;
+    cursor += DRAW.len + 1 + decoder.RIP_LEA_SIZE;
     const consumer = (try callCode(executable, code, address, cursor)) orelse return false;
     return inline_copy.isTextConsumer(consumer);
 }
