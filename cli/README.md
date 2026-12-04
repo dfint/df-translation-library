@@ -48,7 +48,8 @@ to run patched executables with relocated program headers. Stable and distributi
 
 Without `--output`, the command creates a backup next to the source before replacing it. For example, `Dwarf Fortress.exe` gets a backup named `Dwarf Fortress.exe.bak`. Subsequent runs read the original bytes from the existing backup and apply the current dictionary from scratch.
 An adjacent `.bak.patch-id` records the original and patched file identities. If a game update leaves an old
-backup behind, move it aside before patching the new build. An executable patched by an earlier CLI without
+backup behind, move both the old `.bak` and its `.bak.patch-id` aside before patching the new build.
+An executable patched by an earlier CLI without
 an identity file can be patched again after restoring the backup for that same build.
 
 In-place patching and `restore_executable` share an adjacent `.bak.lock` file. Keep it in place while either
