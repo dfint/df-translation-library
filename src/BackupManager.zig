@@ -93,10 +93,37 @@ pub fn backup(self: Self) !void {
 
 /// Reads a regular backup file into a buffer owned by the caller.
 pub fn readBackup(self: Self) ![]u8 {
+    const path = try self.regularBackupPath();
+    return self.backup_dir.readFileAlloc(self.io, path, self.allocator, .unlimited);
+}
+
+/// Returns the path of an existing regular backup file.
+fn regularBackupPath(self: Self) ![]const u8 {
     const path = self.backup_filename_buffer.items;
     const stat = try self.backup_dir.statFile(self.io, path, .{ .follow_symlinks = false });
     if (stat.kind != .file) return error.InvalidBackupFile;
-    return self.backup_dir.readFileAlloc(self.io, path, self.allocator, .unlimited);
+    return path;
+}
+
+/// Atomically restores the original contents and permissions from a regular backup.
+pub fn restoreReplacing(self: Self) !void {
+    const path = try self.regularBackupPath();
+    const existing = self.backup_dir.statFile(self.io, self.source_filename, .{
+        .follow_symlinks = false,
+    }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (existing) |stat| {
+        if (stat.kind != .file) return error.InvalidRestoreTarget;
+    }
+    try self.backup_dir.copyFile(
+        path,
+        self.backup_dir,
+        self.source_filename,
+        self.io,
+        .{ .replace = true },
+    );
 }
 
 /// Restore file from backup.
@@ -215,4 +242,32 @@ test "BackupManager: readBackup rejects a backup directory" {
     defer manager.deinit();
 
     try std.testing.expectError(error.InvalidBackupFile, manager.readBackup());
+}
+
+test "BackupManager: restoreReplacing copies an adjacent backup and keeps it for subsequent restores" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+
+    const target = "Dwarf Fortress.exe";
+    const backup_path = target ++ ".bak";
+    const original = "Original\x00contents";
+    try temp.dir.writeFile(io, .{ .sub_path = target, .data = "Patched contents" });
+    var manager = try Self.initKeepingExtension(io, allocator, temp.dir, target);
+    defer manager.deinit();
+
+    try std.testing.expectError(error.FileNotFound, manager.restoreReplacing());
+    try temp.dir.writeFile(io, .{ .sub_path = backup_path, .data = original });
+
+    for (0..2) |iteration| {
+        if (iteration != 0) try temp.dir.deleteFile(io, target);
+        try manager.restoreReplacing();
+        const restored = try temp.dir.readFileAlloc(io, target, allocator, .unlimited);
+        defer allocator.free(restored);
+        try std.testing.expectEqualStrings(original, restored);
+    }
+    const saved = try manager.readBackup();
+    defer allocator.free(saved);
+    try std.testing.expectEqualStrings(original, saved);
 }

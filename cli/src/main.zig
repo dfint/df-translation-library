@@ -20,6 +20,9 @@ const Verbs = union(enum) {
         timings: bool = false,
         coverage: ?[]const u8 = null,
     },
+    restore_executable: struct {
+        source: ?[]const u8 = null,
+    },
     restore_external_files: struct {
         game: ?[]const u8 = null,
     },
@@ -66,6 +69,16 @@ pub fn main(init: std.process.Init) !void {
                 opts.timings,
                 opts.coverage,
             ),
+            .restore_executable => |opts| {
+                var backup = try library.BackupManager.initKeepingExtension(
+                    io,
+                    init.gpa,
+                    .cwd(),
+                    opts.source orelse return error.MissingExecutablePath,
+                );
+                defer backup.deinit();
+                try backup.restoreReplacing();
+            },
             .restore_external_files => |opts| {
                 try library.restoreExternalFiles(io, init.gpa, opts.game orelse return error.MissingGamePath);
             },

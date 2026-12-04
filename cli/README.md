@@ -51,6 +51,16 @@ contains the total number of distinct dictionary keys, the number with at least 
 and the percentage. Each following record gives an original without an applied replacement. Originals
 with non-UTF-8 bytes are encoded as JSON byte arrays. Use a new report path for each run.
 
+## restore_executable
+
+Restore an executable from the adjacent `.bak` created by `patch_executable`. Pass the executable path
+as `--source`. The command atomically replaces or recreates the executable, copies the backup's file
+permissions, and keeps the backup.
+
+```shell
+zig build run -- restore_executable --source "path/to/Dwarf Fortress.exe"
+```
+
 ## analyze_executable
 
 Inspect a PE32+ or ELF64 executable and write a JSON Lines report to standard output. Pass the exact file to inspect with `--source`. Use the original or its `.bak` to compare against the original strings in the dictionary.
