@@ -53,12 +53,14 @@ const Scan = struct {
     vector: [VECTOR_COUNT]?[]const u8 = @splat(null),
     buffers: [REGISTER_COUNT]Buffer = @splat(.{}),
     active: u16 = 0,
+    aliases: [REGISTER_COUNT]u16 = @splat(0),
 
     /// Reports pending candidates and resets state across a control-flow boundary.
     fn reset(self: *Scan) !void {
         try self.flush(self.active);
         self.scalar = @splat(unknown_scalar);
         self.vector = @splat(null);
+        self.aliases = @splat(0);
     }
 
     /// Reports buffers that can no longer be tracked.
@@ -119,6 +121,8 @@ const Scan = struct {
         const offset = effects.displacement;
         const index = base - 1;
         const bit = @as(u16, 1) << @intCast(index);
+        // A write through an aliased register may overwrite cells tracked under another base.
+        self.active &= ~(self.aliases[index] & ~bit);
         const buffer = &self.buffers[index];
         if (source.len != 0 and (self.active & bit == 0 or
             offset < buffer.start or offset + width > buffer.start + BUFFER_SIZE))
@@ -140,6 +144,26 @@ const Scan = struct {
         }
     }
 
+    /// Tracks full register copies that can make two buffer bases refer to the same address.
+    fn updateAliases(self: *Scan, effects: decoder.Effects) void {
+        if (effects.registers_written != 0) {
+            for (&self.aliases, 0..) |*aliases, index| {
+                const bit = @as(u16, 1) << @intCast(index);
+                aliases.* = if (effects.registers_written & bit != 0) 0 else aliases.* & ~effects.registers_written;
+            }
+        }
+        if (effects.move_width != 8 or effects.destination_register == 0 or effects.source_register == 0 or
+            effects.destination_register == effects.source_register) return;
+        const source = effects.source_register - 1;
+        const destination = effects.destination_register - 1;
+        const group = self.aliases[source] | (@as(u16, 1) << @intCast(source)) | (@as(u16, 1) << @intCast(destination));
+        var members = group;
+        while (members != 0) {
+            self.aliases[@ctz(members)] = group;
+            members &= members - 1;
+        }
+    }
+
     /// Applies decoded scalar and vector effects in instruction order.
     fn step(self: *Scan, instruction: decoder.Instruction, address: u64) !void {
         const effects = instruction.effects;
@@ -157,6 +181,7 @@ const Scan = struct {
             }
         }
         try self.flush(effects.registers_written & self.active);
+        self.updateAliases(effects);
         var written = effects.registers_written;
         while (written != 0) {
             self.scalar[@ctz(written)] = unknown_scalar;
@@ -312,5 +337,9 @@ test "elf_assembled_strings: does not join writes across jumps or base changes" 
         &dictionary,
         &matches,
     );
+    const alias_write =
+        "\x48\x89\xc1" ++ // mov rcx, rax
+        "\xc6\x01X"; // mov byte [rcx], 'X'
+    try scanCode(allocator, prefix ++ alias_write ++ suffix, 0, "", 0, &dictionary, &matches);
     try std.testing.expectEqual(@as(usize, 0), matches.items.len);
 }
