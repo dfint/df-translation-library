@@ -270,7 +270,9 @@ test "trace_intersections: retains shared instructions when path enumeration rea
     var index: Index = .{};
     defer index.deinit(allocator);
     // Each conditional branch skips one NOP, creating more than eight paths to the RET.
-    const branch = "\x74\x01\x90";
+    const branch =
+        "t\x01" ++ // je     0x3
+        "\x90"; // nop
     const code = branch ++ branch ++ branch ++ branch ++ "\xc3";
     try index.collect(allocator, code, 0x1000, .{ .address = 1, .text = "original" });
     var overlaps = try index.intersections(allocator);

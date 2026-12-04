@@ -287,8 +287,11 @@ fn writeLoad(
 }
 
 test "pe_menu_copy: grows a sixteen-byte label using the proven shared capacity" {
-    const code = "\x0f\x10\x05\xf9\x0f\x00\x00\x0f\x11\x03" ++
-        "\x0f\xb6\x05\xff\x0f\x00\x00\x88\x43\x10";
+    const code =
+        "\x0f\x10\x05\xf9\x0f\x00\x00" ++ // movups xmm0,XMMWORD PTR [rip+0xff9]
+        "\x0f\x11\x03" ++ // movups XMMWORD PTR [rbx],xmm0
+        "\x0f\xb6\x05\xff\x0f\x00\x00" ++ // movzx  eax,BYTE PTR [rip+0xfff]
+        "\x88C\x10"; // mov    BYTE PTR [rbx+0x10],al
     const original = "ABCDEFGHIJKLMNOP\x00";
     var candidate = recover(
         code,

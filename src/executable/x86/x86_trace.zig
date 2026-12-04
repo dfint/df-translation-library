@@ -113,7 +113,13 @@ pub fn trace(
 test "x86_trace: keeps both immediate stores before the shared call" {
     const allocator = std.testing.allocator;
     // jz second; mov byte [rsp], 'A'; jmp join; second: mov byte [rsp], 'B'; join: call.
-    const code = "\x74\x06\xc6\x04\x24A\xeb\x04\xc6\x04\x24B\xe8\x00\x00\x00\x00\xc3";
+    const code =
+        "t\x06" ++ // je     0x8
+        "\xc6\x04$A" ++ // mov    BYTE PTR [rsp],0x41
+        "\xeb\x04" ++ // jmp    0xc
+        "\xc6\x04$B" ++ // mov    BYTE PTR [rsp],0x42
+        "\xe8\x00\x00\x00\x00" ++ // call   0x11
+        "\xc3"; // ret
     const result = try trace(
         allocator,
         code,
@@ -134,7 +140,10 @@ test "x86_trace: keeps both immediate stores before the shared call" {
 
 test "x86_trace: stops at returns, loops and indirect jumps" {
     const allocator = std.testing.allocator;
-    const code = "\xc3\xeb\xfe\xff\xe0";
+    const code =
+        "\xc3" ++ // ret
+        "\xeb\xfe" ++ // jmp    0x1
+        "\xff\xe0"; // jmp    rax
     for ([_]u64{ 0, 1, 3 }, [_]End{ .ret, .loop, .indirect_jump }) |start, expected| {
         const result = try trace(
             allocator,
@@ -150,7 +159,12 @@ test "x86_trace: stops at returns, loops and indirect jumps" {
 }
 
 test "x86_trace: releases completed paths when a later branch exceeds the limit" {
-    const code = "\x74\x01\xc3\x74\x01\xc3\xc3";
+    const code =
+        "t\x01" ++ // je     0x3
+        "\xc3" ++ // ret
+        "t\x01" ++ // je     0x6
+        "\xc3" ++ // ret
+        "\xc3"; // ret
     try std.testing.expectError(error.PathLimitExceeded, trace(
         std.testing.allocator,
         code,

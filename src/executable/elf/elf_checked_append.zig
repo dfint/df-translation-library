@@ -497,7 +497,12 @@ pub fn plan(
 
 test "elf_checked_append: recovers a prefix only when both stores use the same buffer" {
     const displacement = "\xb8\x01\x00\x00";
-    const code = "\x48\xb8abcdefgh\x48\x89\x83" ++ displacement ++ "\xb8m\x00\x00\x00\xc7\x45\x08ijkl\x66\x89\x45\x0c";
+    const code =
+        "\x48\xb8abcdefgh" ++ // movabs rax, 0x6867666564636261
+        "\x48\x89\x83" ++ displacement ++ // mov [rbx+disp32], rax
+        "\xb8m\x00\x00\x00" ++ // mov eax, 0x6d
+        "\xc7\x45\x08ijkl" ++ // mov dword ptr [rbp+8], 0x6c6b6a69
+        "\x66\x89\x45\x0c"; // mov [rbp+0xc], ax
     const prefix = matchPrefix(code, displacement).?;
     try std.testing.expectEqualSlices(u8, "abcdefghijklm", prefix[0..PREFIX_SIZE]);
     try std.testing.expect(matchPrefix(code, "\xb9\x01\x00\x00") == null);

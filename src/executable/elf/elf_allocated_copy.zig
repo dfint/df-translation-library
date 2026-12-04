@@ -271,7 +271,13 @@ fn matchObject(code: []const u8, address: u64, start: usize, original_length: u3
 
 /// Confirms that the sized delete reads the same pointer and computes its size from capacity.
 fn sizedDeleteTarget(code: []const u8, address: u64, object_displacement: i64) ?u64 {
-    return sizedDeleteTargetWithInlineBuffer(code, address, object_displacement, Gpr.rbx.mask(), false);
+    return sizedDeleteTargetWithInlineBuffer(
+        code,
+        address,
+        object_displacement,
+        Gpr.rbx.mask(),
+        false,
+    );
 }
 
 /// Verifies a sized delete with a proved inline-buffer register and optional join padding.
@@ -790,7 +796,13 @@ fn notificationDeleteTarget(
     const step = decoder.decode(cleanup, address + cursor) catch return null;
     const target = if (step.flow == .jump) step.branch_target orelse return null else address + cursor;
     const code = if (step.flow == .jump) (try elf.codeAt(executable, target)) orelse return null else cleanup;
-    return sizedDeleteTargetWithInlineBuffer(code, target, assembly.object_displacement, live_inline_buffers, true);
+    return sizedDeleteTargetWithInlineBuffer(
+        code,
+        target,
+        assembly.object_displacement,
+        live_inline_buffers,
+        true,
+    );
 }
 
 /// Finds a guarded allocation with a stack string in RBP and its inline buffer in RBX.
@@ -1322,7 +1334,13 @@ fn writeDialogueHeap(
     const copy_start = fields + DIALOGUE_FIELDS_SIZE;
     std.mem.writeInt(u32, code[copy_start - FIELD_SIZE ..][0..FIELD_SIZE], length, .little);
     const restore = copy_start + copyStubSize(length);
-    try writePayloadCopy(code[copy_start..], stub.address + copy_start, target, length, stub.address + restore);
+    try writePayloadCopy(
+        code[copy_start..],
+        stub.address + copy_start,
+        target,
+        length,
+        stub.address + restore,
+    );
     // mov rax, r11; jmp continuation
     @memcpy(code[restore..][0..x86.MOV_RAX_R11.len], x86.MOV_RAX_R11);
     const jump = restore + x86.MOV_RAX_R11.len;
@@ -1401,7 +1419,13 @@ pub fn find(
             continue;
         }
         const load_offset = findHeadLoad(body, address, original_length, allocation_end) orelse continue;
-        const shape = matchBody(body, address, original_length, load_offset, notification_call) orelse continue;
+        const shape = matchBody(
+            body,
+            address,
+            original_length,
+            load_offset,
+            notification_call,
+        ) orelse continue;
         if (notification_call) {
             const target = (try elf.codeAt(executable, shape.consumer)) orelse continue;
             if (!isNotificationConsumer(target) or !notificationObjectArgument(
@@ -1427,7 +1451,13 @@ pub fn find(
         const delete_target = if (delete_import == null)
             null
         else if (notification) |site|
-            try notificationDeleteTarget(executable, body, address, shape, site)
+            try notificationDeleteTarget(
+                executable,
+                body,
+                address,
+                shape,
+                site,
+            )
         else if (sets_object)
             sizedDeleteTarget(body[cleanup..], address + cleanup, shape.object_displacement)
         else
@@ -1677,10 +1707,24 @@ pub fn writeStub(
     stub: executable_layout.Section,
 ) !void {
     if (candidate.dialogue_heap) |dialogue| {
-        return writeDialogueHeap(executable, candidate, target, length, stub, dialogue);
+        return writeDialogueHeap(
+            executable,
+            candidate,
+            target,
+            length,
+            stub,
+            dialogue,
+        );
     }
     if (candidate.inline_object) |object| {
-        return writeSplitSso(executable, candidate, target, length, stub, object);
+        return writeSplitSso(
+            executable,
+            candidate,
+            target,
+            length,
+            stub,
+            object,
+        );
     }
     const store = candidate.capacity_store orelse CapacityStore{
         .offset = candidate.span - x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX.len -
@@ -1705,7 +1749,14 @@ pub fn writeStub(
         if (!candidate.growable or length >= std.math.maxInt(i32)) return error.InvalidStringReference;
         const allocation_offset = candidate.length_file_offset + FIELD_SIZE - candidate.span;
         if (candidate.deferred_allocation) |site| {
-            try writeAllocationStub(executable, candidate.address, allocation_offset, site, stub, length);
+            try writeAllocationStub(
+                executable,
+                candidate.address,
+                allocation_offset,
+                site,
+                stub,
+                length,
+            );
         } else {
             if (executable[allocation_offset] != x86.MOV_EDI_IMM32_OPCODE) return error.InvalidStringReference;
             const size_operand = executable[allocation_offset + 1 ..][0..FIELD_SIZE];
@@ -1907,7 +1958,14 @@ test "elf_allocated_copy: guards the split inline copy and retains the original 
     var bytes: [192]u8 = @splat(0);
     @memcpy(bytes[0..original.len], original);
     const stub: executable_layout.Section = .{ .offset = 64, .address = 0x2000, .size = stubSize(candidate, 12) };
-    try writeSplitSso(&bytes, candidate, 0x3000, 12, stub, fields.object);
+    try writeSplitSso(
+        &bytes,
+        candidate,
+        0x3000,
+        12,
+        stub,
+        fields.object,
+    );
     const code = bytes[stub.offset..][0..stub.size];
     const branch_offset = inlineAddressPrefix(false).len + inlineComparePrefix(false).len + 2 * FIELD_SIZE;
     const branch = try decoder.decode(code[branch_offset..], stub.address + branch_offset);
@@ -1971,13 +2029,31 @@ test "elf_allocated_copy: verifies object bookkeeping after the vector and tail 
     const fields = x86.MOV_AT_RSP_RAX ++ x86.MOV_QWORD_RSP_PLUS_16_IMM32_PREFIX ++ "\x12\x00\x00\x00" ++
         x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX ++ "\x12\x00\x00\x00\xe8\x00\x00\x00\x00";
     const body = prefix ++ tail_stores ++ x86.MOVUPS_AT_RAX_XMM0 ++ fields;
-    const shape = matchBody(body, 0, 18, LOAD_OFFSET, false).?;
+    const shape = matchBody(
+        body,
+        0,
+        18,
+        LOAD_OFFSET,
+        false,
+    ).?;
     try std.testing.expectEqual(prefix.len + tail_stores.len + x86.MOVUPS_AT_RAX_XMM0.len, shape.end);
     try std.testing.expectEqual(body.len - CALL_SIZE - FIELD_SIZE, shape.length_offset);
-    try std.testing.expect(matchBody(body, 0, 19, LOAD_OFFSET, false) == null);
+    try std.testing.expect(matchBody(
+        body,
+        0,
+        19,
+        LOAD_OFFSET,
+        false,
+    ) == null);
     // Reject a second use of the vector whose bytes are going to change.
-    try std.testing.expect(matchBody(prefix ++ tail_stores ++ "\x0f\x11\x40\x10" ++
-        x86.MOVUPS_AT_RAX_XMM0 ++ fields, 0, 18, LOAD_OFFSET, false) == null);
+    try std.testing.expect(matchBody(
+        prefix ++ tail_stores ++ "\x0f\x11\x40\x10" ++
+            x86.MOVUPS_AT_RAX_XMM0 ++ fields,
+        0,
+        18,
+        LOAD_OFFSET,
+        false,
+    ) == null);
 }
 
 test "elf_allocated_copy: changes vector source and size while retaining heap capacity" {
@@ -2181,7 +2257,13 @@ test "elf_allocated_copy: grows a direct allocation and replays a displaced capa
         x86.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
     const address = 0x1000;
     const load = findHeadLoad(body, address, 22, DIRECT_ALLOCATION_END).?;
-    const shape = matchBody(body, address, 22, load, false).?;
+    const shape = matchBody(
+        body,
+        address,
+        22,
+        load,
+        false,
+    ).?;
     try std.testing.expect(setsObjectArgument(
         body[DIRECT_ALLOCATION_END..shape.end],
         address + DIRECT_ALLOCATION_END,
@@ -2190,7 +2272,13 @@ test "elf_allocated_copy: grows a direct allocation and replays a displaced capa
     try std.testing.expectEqual(@as(usize, 12), shape.capacity_store.size);
     var invalid = body.*;
     invalid[shape.capacity_store.offset + 4] = 8;
-    try std.testing.expect(matchBody(&invalid, address, 22, load, false) == null);
+    try std.testing.expect(matchBody(
+        &invalid,
+        address,
+        22,
+        load,
+        false,
+    ) == null);
 
     const candidate: Candidate = .{
         .block = address,
@@ -2236,9 +2324,13 @@ test "elf_allocated_copy: grows a direct allocation and replays a displaced capa
 }
 
 test "elf_allocated_copy: sized delete must use the capacity of the same object" {
-    const code = "\x48\x8b\x7c\x24\x50" ++ "\x48\x39\xdf" ++
-        "\x74\x0e\x48\x8b\x44\x24\x60" ++ x86.LEA_RSI_RAX_PLUS_ONE ++
-        x86.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
+    const code =
+        "\x48\x8b\x7c\x24\x50" ++ // mov rdi, [rsp+0x50]
+        "\x48\x39\xdf" ++ // cmp rdi, rbx
+        "\x74\x0e" ++ // je rel8 +0xe
+        "\x48\x8b\x44\x24\x60" ++ // mov rax, [rsp+0x60]
+        x86.LEA_RSI_RAX_PLUS_ONE ++ // lea rsi, [rax+1]
+        x86.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00"; // call rel32 +0
     try std.testing.expectEqual(@as(?u64, 0x1000 + code.len), sizedDeleteTarget(code, 0x1000, 0x50));
     var wrong_capacity = code.*;
     wrong_capacity[14] = 0x58;
@@ -2246,17 +2338,43 @@ test "elf_allocated_copy: sized delete must use the capacity of the same object"
 }
 
 test "elf_allocated_copy: notification delete accepts a proved R12 inline buffer and padding" {
-    const code = "\x48\x8b\x7c\x24\x50\x4c\x39\xe7" ++
-        "\x74\x0f\x48\x8b\x44\x24\x60" ++ x86.LEA_RSI_RAX_PLUS_ONE ++
-        "\xe8\x00\x00\x00\x00\x90";
+    const code =
+        "\x48\x8b\x7c\x24\x50" ++ // mov rdi, [rsp+0x50]
+        "\x4c\x39\xe7" ++ // cmp rdi, r12
+        "\x74\x0f" ++ // je rel8 +0xf
+        "\x48\x8b\x44\x24\x60" ++ // mov rax, [rsp+0x60]
+        x86.LEA_RSI_RAX_PLUS_ONE ++ // lea rsi, [rax+1]
+        x86.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00" ++ // call rel32 +0
+        x86.NOP_1_BYTE; // nop
     const target: ?u64 = 0x1000 + code.len - 1;
-    try std.testing.expectEqual(target, sizedDeleteTargetWithInlineBuffer(code, 0x1000, 0x50, Gpr.r12.mask(), true));
-    try std.testing.expect(sizedDeleteTargetWithInlineBuffer(code, 0x1000, 0x50, Gpr.rbx.mask(), true) == null);
-    try std.testing.expect(sizedDeleteTargetWithInlineBuffer(code, 0x1000, 0x50, Gpr.r12.mask(), false) == null);
+    try std.testing.expectEqual(target, sizedDeleteTargetWithInlineBuffer(
+        code,
+        0x1000,
+        0x50,
+        Gpr.r12.mask(),
+        true,
+    ));
+    try std.testing.expect(sizedDeleteTargetWithInlineBuffer(
+        code,
+        0x1000,
+        0x50,
+        Gpr.rbx.mask(),
+        true,
+    ) == null);
+    try std.testing.expect(sizedDeleteTargetWithInlineBuffer(
+        code,
+        0x1000,
+        0x50,
+        Gpr.r12.mask(),
+        false,
+    ) == null);
 }
 
 test "elf_allocated_copy: allocation call follows a displaced stack initialization" {
-    const code = "\xbf\x12\x00\x00\x00\x48\x89\x5c\x24\x60\xe8\x00\x00\x00\x00";
+    const code =
+        "\xbf\x12\x00\x00\x00" ++ // mov    edi,0x12
+        "H\x89\x5c$`" ++ // mov    QWORD PTR [rsp+0x60],rbx
+        "\xe8\x00\x00\x00\x00"; // call   0xf
     try std.testing.expectEqual(@as(?usize, 10), allocationCallOffset(code));
     var invalid = code.*;
     invalid[8] = 0x20;

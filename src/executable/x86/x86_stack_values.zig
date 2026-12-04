@@ -87,7 +87,13 @@ pub fn recover(path: trace.Path, base: StackBase, displacement: i64, output: []?
 test "x86_stack_values: recovers different bytes per path and the latest overlapping write" {
     const allocator = std.testing.allocator;
     // Write ABC and NUL, then replace B with X or Y before the shared call.
-    const code = "\xc7\x04\x24ABC\x00\x74\x07\xc6\x44\x24\x01X\xeb\x05\xc6\x44\x24\x01Y\xe8\x00\x00\x00\x00";
+    const code =
+        "\xc7\x04$ABC\x00" ++ // mov    DWORD PTR [rsp],0x434241
+        "t\x07" ++ // je     0x10
+        "\xc6D$\x01X" ++ // mov    BYTE PTR [rsp+0x1],0x58
+        "\xeb\x05" ++ // jmp    0x15
+        "\xc6D$\x01Y" ++ // mov    BYTE PTR [rsp+0x1],0x59
+        "\xe8\x00\x00\x00\x00"; // call   0x1a
     const result = try trace.trace(
         allocator,
         code,
@@ -110,7 +116,10 @@ test "x86_stack_values: recovers different bytes per path and the latest overlap
 
 test "x86_stack_values: invalidates bytes overwritten by an unknown register" {
     const allocator = std.testing.allocator;
-    const code = "\xc7\x04\x24ABC\x00\x88\x44\x24\x01\xc3";
+    const code =
+        "\xc7\x04$ABC\x00" ++ // mov    DWORD PTR [rsp],0x434241
+        "\x88D$\x01" ++ // mov    BYTE PTR [rsp+0x1],al
+        "\xc3"; // ret
     const result = try trace.trace(
         allocator,
         code,

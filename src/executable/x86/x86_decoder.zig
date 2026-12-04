@@ -103,8 +103,12 @@ test "x86_decoder: register slots agree with decoded instruction operands" {
 }
 
 test "x86_decoder: address scan agrees with full decoding" {
-    const code = "\x48\x8d\x35\xff\x00\x00\x00\x75\xf7\xe8\x00\x00\x00\x00\x48\x83\xec\x28\x67\x48" ++
-        "\x8b\x05\x00\x00\x00\x00";
+    const code =
+        "H\x8d5\xff\x00\x00\x00" ++ // lea    rsi,[rip+0xff]
+        "u\xf7" ++ // jne    0x0
+        "\xe8\x00\x00\x00\x00" ++ // call   0xe
+        "H\x83\xec(" ++ // sub    rsp,0x28
+        "gH\x8b\x05\x00\x00\x00\x00"; // mov    rax,QWORD PTR [eip+0x0]
     var offset: usize = 0;
     while (offset < code.len) {
         const full = try decode(code[offset..], 0x1000 + offset);
@@ -219,7 +223,9 @@ test "x86_decoder: tracks hidden stack effects and rejects indexed writes as fix
 }
 
 test "x86_decoder: decodes the PE Activity reference and length" {
-    const code = "\x48\x8d\x15\xc6\x72\x58\x01\x41\xb8\x08\x00\x00\x00";
+    const code =
+        "H\x8d\x15\xc6rX\x01" ++ // lea    rdx,[rip+0x15872c6]
+        "A\xb8\x08\x00\x00\x00"; // mov    r8d,0x8
     const address: u64 = 0x140077533;
     const reference = try decode(code, address);
     try std.testing.expectEqual(@as(?u64, 0x1415fe800), reference.rip_relative_address);
@@ -230,7 +236,11 @@ test "x86_decoder: decodes the PE Activity reference and length" {
 }
 
 test "x86_decoder: decodes the ELF engraving length and reference" {
-    const code = "\x41\xb8\x21\x00\x00\x00\x31\xd2\x48\x89\xde\x48\x8d\x0d\x1e\xd9\x99\x01";
+    const code =
+        "A\xb8!\x00\x00\x00" ++ // mov    r8d,0x21
+        "1\xd2" ++ // xor    edx,edx
+        "H\x89\xde" ++ // mov    rsi,rbx
+        "H\x8d\x0d\x1e\xd9\x99\x01"; // lea    rcx,[rip+0x199d91e]
     const address: u64 = 0x754a98;
     const length = try decode(code, address);
     try std.testing.expectEqualDeep(Immediate{ .value = 33, .byte_offset = 2, .bit_size = 32 }, length.immediates[0].?);

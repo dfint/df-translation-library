@@ -385,8 +385,20 @@ test "pe_heap_copy: render copy changes only the length of the heap object" {
         .render_slot = -24,
     };
     const stub = layout.Section{ .address = 0x2000, .offset = 128, .size = stubSize(candidate) };
-    try std.testing.expectError(error.InvalidStringReference, write(&bytes, candidate, 0x3000, 48, stub));
-    try write(&bytes, candidate, 0x3000, 45, stub);
+    try std.testing.expectError(error.InvalidStringReference, write(
+        &bytes,
+        candidate,
+        0x3000,
+        48,
+        stub,
+    ));
+    try write(
+        &bytes,
+        candidate,
+        0x3000,
+        45,
+        stub,
+    );
     try std.testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), bytes[0..32]);
     const field_offset = stub.offset + stub.size - JMP_REL32_SIZE - WRITE_LENGTH_SIZE;
     const field = try decoder.decode(bytes[field_offset..], stub.address + field_offset - stub.offset);

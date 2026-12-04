@@ -1216,9 +1216,12 @@ test "pe: relocates a concatenation prefix only when the measured length reaches
     const body = C_STRING_CONCAT_SCAN ++ "\x00\x00\x00\x00" ++ C_STRING_CONCAT_ALLOCATE ++ call ++
         C_STRING_CONCAT_PREFIX_COPY ++ call ++ C_STRING_CONCAT_SUFFIX_COPY ++ call ++ C_STRING_CONCAT_RETURN;
     const thunk = x86_constants.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00";
-    for ([_]enum { verified, wrong_copy_length, wrong_import }{
-        .verified, .wrong_copy_length, .wrong_import,
-    }) |shape| {
+    const shapes = [_]enum { verified, wrong_copy_length, wrong_import }{
+        .verified,
+        .wrong_copy_length,
+        .wrong_import,
+    };
+    for (shapes) |shape| {
         var consumer = (body ++ thunk ++ C_STRING_CONCAT_ALLOCATOR).*;
         std.mem.writeInt(i32, consumer[C_STRING_CONCAT_SCAN.len..][0..4], CONCAT_END - CONCAT_CAPACITY_OFFSET, .little);
         std.mem.writeInt(i32, consumer[CONCAT_ALLOCATE_OFFSET + 1 ..][0..4], body.len +
@@ -1566,7 +1569,13 @@ pub fn addTranslationSectionsWithUnwind(
     const image = try readImage(bytes);
     const table = try exceptionTable(bytes, image);
     if (stubs.len == 0 or table.len == 0) {
-        const result = try addTranslationSections(allocator, bytes, layout, payload, code_size);
+        const result = try addTranslationSections(
+            allocator,
+            bytes,
+            layout,
+            payload,
+            code_size,
+        );
         return .{ .bytes = result.bytes, .code = result.code };
     }
     var data: std.ArrayList(u8) = .empty;
@@ -1589,14 +1598,26 @@ pub fn addTranslationSectionsWithUnwind(
         try entries.append(allocator, .{ .offset = stub.offset, .size = stub.size, .unwind_rva = chain_rva });
     }
     if (entries.items.len == 0) {
-        const result = try addTranslationSections(allocator, bytes, layout, payload, code_size);
+        const result = try addTranslationSections(
+            allocator,
+            bytes,
+            layout,
+            payload,
+            code_size,
+        );
         return .{ .bytes = result.bytes, .code = result.code };
     }
     const directory_offset = data.items.len;
     try data.appendSlice(allocator, table);
     const appended = try data.addManyAsSlice(allocator, entries.items.len * RUNTIME_FUNCTION_SIZE);
     @memset(appended, 0);
-    const result = try addTranslationSections(allocator, bytes, layout, data.items, code_size);
+    const result = try addTranslationSections(
+        allocator,
+        bytes,
+        layout,
+        data.items,
+        code_size,
+    );
     errdefer allocator.free(result.bytes);
     const code = result.code orelse return error.InvalidExecutable;
     const new_records = result.bytes[layout.raw_offset + directory_offset + table.len ..];
@@ -1894,7 +1915,14 @@ test "pe: assigns out-of-line code the runtime function's unwind record" {
     unwind_flags.* = 1;
     const layout = (try translationLayout(&original)).?;
     const stubs = [_]StubRange{.{ .origin = 0x1008, .offset = 0, .size = 8 }};
-    const result = try addTranslationSectionsWithUnwind(allocator, &original, layout, "new", 8, &stubs);
+    const result = try addTranslationSectionsWithUnwind(
+        allocator,
+        &original,
+        layout,
+        "new",
+        8,
+        &stubs,
+    );
     defer allocator.free(result.bytes);
     const patched = try readImage(result.bytes);
     const updated = try exceptionTable(result.bytes, patched);

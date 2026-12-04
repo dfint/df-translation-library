@@ -299,8 +299,17 @@ test "elf_assembled_strings: reconstructs scalar and RIP-relative SIMD buffers" 
     var matches: std.ArrayList(Match) = .empty;
     defer matches.deinit(allocator);
     // Write the scalar tail before the head. The next candidate starts after a call.
-    const scalar = "\x48\xb9Other sk\xc7\x40\x08ills\x48\x89\x08\xe8\x00\x00\x00\x00";
-    const vector = "\x0f\x10\x05\x00\x00\x00\x00\x66\xc7\x40\x10d.\xc6\x40\x12\x00\x0f\x11\x00\xc3";
+    const scalar =
+        "H\xb9Other sk" ++ // movabs rcx,0x6b7320726568744f
+        "\xc7@\x08ills" ++ // mov    DWORD PTR [rax+0x8],0x736c6c69
+        "H\x89\x08" ++ // mov    QWORD PTR [rax],rcx
+        "\xe8\x00\x00\x00\x00"; // call   0x19
+    const vector =
+        "\x0f\x10\x05\x00\x00\x00\x00" ++ // movups xmm0,XMMWORD PTR [rip+0x0]
+        "f\xc7@\x10d." ++ // mov    WORD PTR [rax+0x10],0x2e64
+        "\xc6@\x12\x00" ++ // mov    BYTE PTR [rax+0x12],0x0
+        "\x0f\x11\x00" ++ // movups XMMWORD PTR [rax],xmm0
+        "\xc3"; // ret
     try scanCode(
         allocator,
         scalar ++ vector,
@@ -326,7 +335,9 @@ test "elf_assembled_strings: does not join writes across jumps or base changes" 
     var matches: std.ArrayList(Match) = .empty;
     defer matches.deinit(allocator);
     const prefix = "\x66\xc7\x00AB";
-    const suffix = "\x66\xc7\x40\x02C\x00\xc3";
+    const suffix =
+        "f\xc7@\x02C\x00" ++ // mov    WORD PTR [rax+0x2],0x43
+        "\xc3"; // ret
     try scanCode(
         allocator,
         prefix ++ "\xeb\x00" ++ suffix,
@@ -348,13 +359,29 @@ test "elf_assembled_strings: does not join writes across jumps or base changes" 
     const alias_write =
         "\x48\x89\xc1" ++ // mov rcx, rax
         "\xc6\x01X"; // mov byte [rcx], 'X'
-    try scanCode(allocator, prefix ++ alias_write ++ suffix, 0, "", 0, &dictionary, &matches);
+    try scanCode(
+        allocator,
+        prefix ++ alias_write ++ suffix,
+        0,
+        "",
+        0,
+        &dictionary,
+        &matches,
+    );
     try std.testing.expectEqual(@as(usize, 0), matches.items.len);
 
     const disjoint =
         "\x48\x89\xc1" ++ // mov rcx, rax
         "\xc6\x41\x08X"; // mov byte [rcx+8], 'X'
-    try scanCode(allocator, prefix ++ disjoint ++ suffix, 0, "", 0, &dictionary, &matches);
+    try scanCode(
+        allocator,
+        prefix ++ disjoint ++ suffix,
+        0,
+        "",
+        0,
+        &dictionary,
+        &matches,
+    );
     try std.testing.expectEqual(@as(usize, 1), matches.items.len);
     try std.testing.expectEqualStrings("ABC", matches.items[0].text);
 }

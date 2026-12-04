@@ -39,7 +39,15 @@ pub fn relocationLengths(
         return .{ .argument = operand.file_offset };
     }
     if (allow_mutation) {
-        if (try mutationLengths(executable, ref, index, owner, old_length, new_length, branches)) |lengths|
+        if (try mutationLengths(
+            executable,
+            ref,
+            index,
+            owner,
+            old_length,
+            new_length,
+            branches,
+        )) |lengths|
             return lengths;
     }
     return if (try usesNullTerminatorWithImports(executable, ref, imports)) .{} else null;
@@ -1137,8 +1145,24 @@ test "elf_relocation_patch: stack mutation requires matching size and terminator
     try std.testing.expectEqual(@as(?StackMutation, null), try stackMutation(&bytes, ref, 5, 128));
     const index: intersections.Index = .{};
     const edge: branch_index.DirectBranch = .{ .source = 0x1300, .target = ref.source + 12 };
-    try std.testing.expect((try mutationLengths(&bytes, ref, &index, 0, 5, 20, &.{})) != null);
-    try std.testing.expect((try mutationLengths(&bytes, ref, &index, 0, 5, 20, &.{edge})) == null);
+    try std.testing.expect((try mutationLengths(
+        &bytes,
+        ref,
+        &index,
+        0,
+        5,
+        20,
+        &.{},
+    )) != null);
+    try std.testing.expect((try mutationLengths(
+        &bytes,
+        ref,
+        &index,
+        0,
+        5,
+        20,
+        &.{edge},
+    )) == null);
     bytes[589] ^= 1;
     try std.testing.expectEqual(@as(?StackMutation, null), try stackMutation(&bytes, ref, 5, 20));
 }
@@ -1752,11 +1776,25 @@ test "elf_relocation_patch: heap object mutation requires a straight-line finali
         .code_remaining = code.len - prefix.len,
     };
     const index: intersections.Index = .{};
-    const fields = (try heapMutationLengths(&bytes, ref, &index, 5, 20, &.{})).?;
+    const fields = (try heapMutationLengths(
+        &bytes,
+        ref,
+        &index,
+        5,
+        20,
+        &.{},
+    )).?;
     try std.testing.expectEqual(@as(?usize, 544 + HEAP_OBJECT_SETUP.len + 2), fields.argument);
     try std.testing.expectEqual(@as(usize, 544 + prefix.len + middle.len + 8), fields.finalization.?.size);
     const edge: branch_index.DirectBranch = .{ .source = 0x1300, .target = ref.source };
-    try std.testing.expect((try heapMutationLengths(&bytes, ref, &index, 5, 20, &.{edge})) == null);
+    try std.testing.expect((try heapMutationLengths(
+        &bytes,
+        ref,
+        &index,
+        5,
+        20,
+        &.{edge},
+    )) == null);
 }
 
 test "elf_relocation_patch: rejects assignment that calls strlen but copies a fixed count" {

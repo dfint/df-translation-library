@@ -74,7 +74,13 @@ pub fn patchExecutable(
         defer allocator.free(current);
         identity.original = digest(executable);
         identity.previous = digest(current);
-        verifyCurrent(io, cwd, path, identity.original, identity.previous) catch |err| {
+        verifyCurrent(
+            io,
+            cwd,
+            path,
+            identity.original,
+            identity.previous,
+        ) catch |err| {
             if (err == error.ExecutableBackupMismatch) {
                 var stderr = std.Io.File.stderr().writer(io, &.{});
                 try stderr.interface.print(
@@ -180,8 +186,20 @@ test "patch_executable: rejects invalid identity files and accepts the original 
     const path = "game.bak.patch-id";
     const original = digest("original");
     const patched = digest("patched");
-    try verifyCurrent(io, temp.dir, path, original, original);
-    try std.testing.expectError(error.ExecutableBackupMismatch, verifyCurrent(io, temp.dir, path, original, patched));
+    try verifyCurrent(
+        io,
+        temp.dir,
+        path,
+        original,
+        original,
+    );
+    try std.testing.expectError(error.ExecutableBackupMismatch, verifyCurrent(
+        io,
+        temp.dir,
+        path,
+        original,
+        patched,
+    ));
 
     const wrong: PatchIdentity = .{ .original = digest("another build"), .previous = patched, .next = patched };
     const complete = std.mem.asBytes(&wrong);
@@ -192,7 +210,13 @@ test "patch_executable: rejects invalid identity files and accepts the original 
         try temp.dir.writeFile(io, .{ .sub_path = path, .data = data });
         try std.testing.expectError(
             error.ExecutableBackupMismatch,
-            verifyCurrent(io, temp.dir, path, original, patched),
+            verifyCurrent(
+                io,
+                temp.dir,
+                path,
+                original,
+                patched,
+            ),
         );
     }
 }
@@ -210,10 +234,28 @@ test "patch_executable: published identity allows a retry before or after replac
     };
     try temp.dir.writeFile(io, .{ .sub_path = path, .data = std.mem.asBytes(&identity) });
     // The source still has the previous digest when writing the identity succeeded but replacement failed.
-    try verifyCurrent(io, temp.dir, path, identity.original, identity.previous);
-    try verifyCurrent(io, temp.dir, path, identity.original, identity.next);
+    try verifyCurrent(
+        io,
+        temp.dir,
+        path,
+        identity.original,
+        identity.previous,
+    );
+    try verifyCurrent(
+        io,
+        temp.dir,
+        path,
+        identity.original,
+        identity.next,
+    );
     try std.testing.expectError(
         error.ExecutableBackupMismatch,
-        verifyCurrent(io, temp.dir, path, identity.original, digest("updated game")),
+        verifyCurrent(
+            io,
+            temp.dir,
+            path,
+            identity.original,
+            digest("updated game"),
+        ),
     );
 }

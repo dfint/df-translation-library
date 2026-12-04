@@ -47,7 +47,14 @@ test "x86_encoder: redirects RIP-relative LEA at both signed displacement limits
     for (limits) |limit| {
         const target: u64 = @intCast(@as(i64, original_target) + limit);
         var bytes = lea.*;
-        try redirectRipLea(&bytes, &bytes, source, 0, original_target, target);
+        try redirectRipLea(
+            &bytes,
+            &bytes,
+            source,
+            0,
+            original_target,
+            target,
+        );
         const field = bytes[encoding.RIP_LEA_DISPLACEMENT_OFFSET..][0..4];
         try std.testing.expectEqual(limit, std.mem.readInt(i32, field, .little));
         try std.testing.expectEqual(@as(?u64, target), (try decoder.decode(&bytes, source)).rip_relative_address);
@@ -62,12 +69,26 @@ test "x86_encoder: rejects unsafe RIP-relative LEA redirects without changing by
     const saved = bytes;
     try std.testing.expectError(
         error.InvalidStringReference,
-        redirectRipLea(&bytes, bytes[encoding.RIP_LEA_SIZE..], source, 0, original_target, original_target + 1),
+        redirectRipLea(
+            &bytes,
+            bytes[encoding.RIP_LEA_SIZE..],
+            source,
+            0,
+            original_target,
+            original_target + 1,
+        ),
     );
     try std.testing.expectEqualSlices(u8, &saved, &bytes);
     try std.testing.expectError(
         error.InvalidStringReference,
-        redirectRipLea(&bytes, &bytes, source, 0, original_target + 1, original_target + 2),
+        redirectRipLea(
+            &bytes,
+            &bytes,
+            source,
+            0,
+            original_target + 1,
+            original_target + 2,
+        ),
     );
     try std.testing.expectEqualSlices(u8, &saved, &bytes);
 
@@ -78,7 +99,14 @@ test "x86_encoder: rejects unsafe RIP-relative LEA redirects without changing by
     for (out_of_range) |target| {
         try std.testing.expectError(
             error.StringReferenceOutOfRange,
-            redirectRipLea(&bytes, &bytes, source, 0, original_target, target),
+            redirectRipLea(
+                &bytes,
+                &bytes,
+                source,
+                0,
+                original_target,
+                target,
+            ),
         );
         try std.testing.expectEqualSlices(u8, &saved, &bytes);
     }
