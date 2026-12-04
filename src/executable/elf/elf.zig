@@ -57,6 +57,7 @@ pub fn stringSection(bytes: []const u8) executable_layout.FormatError!executable
         if (found != null or entry.type != .PROGBITS or !flags.ALLOC or flags.WRITE or flags.EXECINSTR)
             return error.InvalidExecutable;
         const data = try executable_layout.region(bytes, entry.offset, entry.size);
+        if (entry.size > std.math.maxInt(u64) - entry.addr) return error.InvalidExecutable;
         if (entry.offset < @sizeOf(Header) or
             (entry.offset < image.table_offset + table.len and image.table_offset < entry.offset + entry.size))
             return error.InvalidExecutable;
