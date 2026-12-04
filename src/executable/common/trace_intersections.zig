@@ -1,4 +1,5 @@
 const std = @import("std");
+const decoder = @import("../x86/x86_decoder.zig");
 const tracer = @import("../x86/x86_trace.zig");
 
 pub const options: tracer.Options = .{ .max_paths = 8, .max_instructions_per_path = 48 };
@@ -67,7 +68,7 @@ pub const Index = struct {
             source,
             options,
         ) catch |err| switch (err) {
-            error.PathLimitExceeded => return,
+            error.PathLimitExceeded => return self.collectReachable(allocator, code, source, owner),
             else => return err,
         };
         defer result.deinit(allocator);
@@ -78,6 +79,40 @@ pub const Index = struct {
                     .end = step.address + step.instruction.length,
                     .owner = owner,
                 });
+            }
+        }
+    }
+
+    /// Records each reachable instruction once when enumerating separate paths exceeds the trace limit.
+    fn collectReachable(
+        self: *Index,
+        allocator: std.mem.Allocator,
+        code: []const u8,
+        source: u64,
+        owner: Owner,
+    ) !void {
+        var pending: std.ArrayList(u64) = .empty;
+        defer pending.deinit(allocator);
+        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer seen.deinit(allocator);
+        try pending.append(allocator, source);
+        while (pending.pop()) |entry| {
+            var address = entry;
+            while (address >= source and address - source < code.len) {
+                const observation = try seen.getOrPut(allocator, address);
+                if (observation.found_existing) break;
+                const instruction = decoder.decode(code[@intCast(address - source)..], address) catch break;
+                const end = address + instruction.length;
+                try self.spans.append(allocator, .{ .start = address, .end = end, .owner = owner });
+                switch (instruction.flow) {
+                    .next => address = end,
+                    .jump => address = instruction.branch_target orelse break,
+                    .conditional => {
+                        try pending.append(allocator, instruction.branch_target orelse break);
+                        address = end;
+                    },
+                    .call, .ret, .stop => break,
+                }
             }
         }
     }
@@ -228,4 +263,17 @@ test "trace_intersections: queries instruction ranges beginning before an edit" 
     try std.testing.expect(!index.touchesOtherOwnerExcept(120, 4, 2, 3));
     try std.testing.expect(index.touchesOtherOwnerExcept(121, 3, 2, 3));
     try std.testing.expect(index.touchesOtherOwnerExcept(120, 4, 2, 1));
+}
+
+test "trace_intersections: retains shared instructions when path enumeration reaches its limit" {
+    const allocator = std.testing.allocator;
+    var index: Index = .{};
+    defer index.deinit(allocator);
+    // Each conditional branch skips one NOP, creating more than eight paths to the RET.
+    const branch = "\x74\x01\x90";
+    const code = branch ++ branch ++ branch ++ branch ++ "\xc3";
+    try index.collect(allocator, code, 0x1000, .{ .address = 1, .text = "original" });
+    var overlaps = try index.intersections(allocator);
+    defer overlaps.deinit();
+    try std.testing.expect(index.touchesOtherOwner(0x1000 + code.len - 1, 1, 2));
 }
