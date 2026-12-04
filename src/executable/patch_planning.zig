@@ -387,7 +387,6 @@ fn planLiteralEdit(
             @intCast(entry.translation.len),
             analysis.imports,
             context.branches.branches orelse &.{},
-            shared_code,
             short_edits,
         )) {
             entry.shorten_at_nul = true;
@@ -772,7 +771,6 @@ fn planShortening(
     new_length: u32,
     imports: elf_relocation.CStringImports,
     branches: []const branch_index.DirectBranch,
-    shared_code: bool,
     edits: *std.ArrayList(ShorteningEdit),
 ) !bool {
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
@@ -794,11 +792,7 @@ fn planShortening(
             }
         }
         const operand = if (is_elf)
-            (try padding_patch.elfReplaceLengthOperand(executable, ref, old_length)) orelse
-                if (refs.len == 1 and !shared_code)
-                    try padding_patch.elfLengthOperand(executable, ref, old_length)
-                else
-                    null
+            try padding_patch.elfReplaceLengthOperand(executable, ref, old_length)
         else
             try padding_patch.peLengthOperand(executable, ref, old_length);
         if (operand) |edit| {

@@ -9,10 +9,7 @@ const elf = @import("../elf/elf.zig");
 const pe = @import("../pe/pe.zig");
 const executable_layout = @import("executable_layout.zig");
 
-const MUTATE_ARGUMENT_SETUP_PREFIX =
-    x86_constants.XOR_EDX_EDX ++ // xor edx, edx
-    "\x48\x89\xde" ++ // mov rsi, rbx
-    x86_constants.LEA_RCX_RIP_PREFIX; // lea rcx, [rip + disp32] (operand follows)
+// lea rcx, [rip + disp32] (operand follows)
 
 pub const Reference = struct {
     kind: enum { rip_relative, dir64 },
@@ -197,27 +194,7 @@ pub fn lengthOperand(
     if (ref.instruction_length != 7) return null;
 
     if (!is_elf) return peLengthOperand(bytes, ref, old_length);
-    return (try elfLengthOperand(bytes, ref, old_length)) orelse
-        if (new_length < old_length) try elfReplaceLengthOperand(bytes, ref, old_length) else null;
-}
-
-/// Checks the SysV call site where the length is loaded before the pointer.
-pub fn elfLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?Edit {
-    const preceding_size = 11;
-    if (ref.file_offset < preceding_size or ref.source < preceding_size or ref.code_remaining < 12)
-        return null;
-    const beginning = ref.file_offset - preceding_size;
-    const code = bytes[beginning..][0..23];
-    if (!std.mem.eql(u8, code[6..14], MUTATE_ARGUMENT_SETUP_PREFIX)) return null;
-    const branch = decoder.decode(code[18..], ref.source + 7) catch return null;
-    if (branch.flow != .call) return null;
-    const target = branch.branch_target orelse return null;
-    const body = (try elf.codeAt(bytes, target)) orelse return null;
-    if (!std.mem.startsWith(u8, body, ELF_CONSUMER)) return null;
-    const prefix = (try elf.codeAt(bytes, ref.source - preceding_size)) orelse return null;
-    if (prefix.ptr != code.ptr or prefix.len < code.len) return null;
-    const operand = checkLength(code[0..6], beginning, ref.source - preceding_size, old_length) orelse return null;
-    return .{ .file_offset = operand, .address = ref.source - preceding_size + (operand - beginning) };
+    return if (new_length < old_length) try elfReplaceLengthOperand(bytes, ref, old_length) else null;
 }
 
 // The caller initializes both replaced range arguments to zero and passes the new length in R8D.

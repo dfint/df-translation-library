@@ -30,8 +30,7 @@ pub fn relocationLengths(
     mutation_branches: ?[]const branch_index.DirectBranch,
     imports: CStringImports,
 ) !?padding.RelocationLengths {
-    const length = try padding.elfLengthOperand(executable, ref, old_length) orelse
-        try padding.elfReplaceLengthOperand(executable, ref, old_length);
+    const length = try padding.elfReplaceLengthOperand(executable, ref, old_length);
     if (length) |operand| {
         if (index.touchesOtherOwner(operand.address, 4, owner)) return null;
         return .{ .argument = operand.file_offset };
