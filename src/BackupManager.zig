@@ -160,6 +160,7 @@ pub fn restoreReplacing(self: Self) !void {
         error.WriteFailed => return writer.err.?,
     };
     try writer.interface.flush();
+    try output.file.setPermissions(self.io, stat.permissions);
     try output.replace(self.io);
 }
 
@@ -198,6 +199,7 @@ pub fn clean(self: Self) !void {
     var output = try dir.createFileAtomic(self.io, self.source_filename, .{ .permissions = stat.permissions });
     defer output.deinit(self.io);
     try output.file.writeStreamingAll(self.io, original);
+    try output.file.setPermissions(self.io, stat.permissions);
     if (current) |expected| {
         try publishFile(
             self.io,
