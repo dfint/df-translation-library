@@ -15,7 +15,14 @@ pub fn patchExecutable(
 ) !void {
     const cwd = std.Io.Dir.cwd();
     if (untranslated_path) |path| {
-        try checkUntranslatedPath(io, allocator, path, output_path, coverage_path);
+        try checkUntranslatedPath(
+            io,
+            allocator,
+            path,
+            source_path,
+            output_path,
+            coverage_path,
+        );
     }
     const in_place = output_path == null;
     var backup = try library.BackupManager.initKeepingExtension(io, allocator, cwd, source_path);
@@ -122,6 +129,7 @@ fn checkUntranslatedPath(
     io: std.Io,
     allocator: std.mem.Allocator,
     path: []const u8,
+    source_path: []const u8,
     output_path: ?[]const u8,
     coverage_path: ?[]const u8,
 ) !void {
@@ -140,6 +148,23 @@ fn checkUntranslatedPath(
         const other_parent = try cwd.realPathFileAlloc(io, std.fs.path.dirname(other) orelse ".", allocator);
         defer allocator.free(other_parent);
         if (std.mem.eql(u8, parent, other_parent)) return error.ConflictingReportPath;
+    }
+
+    if (output_path == null) {
+        const basename = std.fs.path.basename(path);
+        const source_name = std.fs.path.basename(source_path);
+        if (std.mem.startsWith(u8, basename, source_name)) {
+            const suffix = basename[source_name.len..];
+            const sidecar_suffixes = [_][]const u8{ ".bak", ".bak.lock", ".bak.patch-id", ".patch-recovery" };
+            for (sidecar_suffixes) |reserved| {
+                if (!std.mem.eql(u8, suffix, reserved)) continue;
+                const source_dir = std.fs.path.dirname(source_path) orelse ".";
+                const source_parent = try cwd.realPathFileAlloc(io, source_dir, allocator);
+                defer allocator.free(source_parent);
+                if (std.mem.eql(u8, parent, source_parent)) return error.ConflictingReportPath;
+                break;
+            }
+        }
     }
 }
 
@@ -177,6 +202,22 @@ test "patch_executable: rejects occupied and aliased untranslated paths before c
         false,
         null,
     ));
+    const reserved_names = [_][]const u8{ "game.bak", "game.bak.lock", "game.bak.patch-id", "game.patch-recovery" };
+    for (reserved_names) |name| {
+        const sidecar = try std.fs.path.join(allocator, &.{ parent, ".", name });
+        defer allocator.free(sidecar);
+        try std.testing.expectError(error.ConflictingReportPath, patchExecutable(
+            io,
+            allocator,
+            source,
+            "unused.csv",
+            null,
+            sidecar,
+            false,
+            null,
+        ));
+        try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, name, .{}));
+    }
     try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, "game.bak", .{}));
     try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, "report.csv", .{}));
 }
