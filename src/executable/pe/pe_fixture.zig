@@ -333,13 +333,17 @@ pub fn buildSharedR13LengthArms(bytes: []u8, consumer: []const u8) !void {
 }
 
 /// Builds one jumping and one fallthrough arm that share the original R8D load.
-pub fn buildSharedImmediateLengthArms(bytes: []u8, consumer: []const u8) !void {
+pub fn buildSharedImmediateLengthArms(bytes: []u8, consumer: []const u8, other_reference: bool) !void {
     _ = try buildPaddingCandidate(bytes, consumer, false);
     try setImageAlignments(bytes);
-    const caller = "\x84\xc0\x74\x09" ++
+    const arms = "\x84\xc0\x74\x09" ++
         "\x48\x8d\x15\xf5\x0f\x00\x00\xeb\x07" ++
         "\x48\x8d\x15\xf8\x0f\x00\x00" ++
-        "\x41\xb8\x05\x00\x00\x00\xe8\x00\x00\x00\x00";
+        "\x41\xb8\x05\x00\x00\x00";
+    const caller: []const u8 = if (other_reference)
+        arms ++ "\xe8\x08\x00\x00\x00\x48\x8d\x35\xda\x0f\x00\x00\xc3"
+    else
+        arms ++ "\xe8\x00\x00\x00\x00";
     try writeTestText(bytes, caller, consumer);
 }
 

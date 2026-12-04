@@ -519,3 +519,18 @@ test "pe_switch_length: preceding length patch guards entries that bypass the lo
     try std.testing.expect(!candidate.blocksBranch(0x1200, 0x1013));
     try std.testing.expect((try recognizeBeforeLength(&bytes, ref, 6)) == null);
 }
+
+test "pe_switch_length: translates a shared-length arm while preserving the other reference" {
+    const fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [768]u8 = undefined;
+    try fixture.buildSharedImmediateLengthArms(&bytes, pe.STRING_APPEND_PREFIX, true);
+    const result = try patch_executable.patchWithRelocation(allocator, &bytes, "Hello,Hello long");
+    try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
+    const patched = result.expanded_image.?;
+    defer allocator.free(patched);
+    try std.testing.expectEqualSlices(u8, "Hello\x00", patched[512..518]);
+    try std.testing.expectEqualSlices(u8, bytes[671..679], patched[671..679]);
+    try std.testing.expectEqual(@as(u8, NEAR_JUMP_OPCODE), patched[644]);
+}

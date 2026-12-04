@@ -499,7 +499,7 @@ pub const Plan = struct {
             candidate.ref.source,
         );
         if (!recorded) {
-            if (candidate.prefix_size == 0) return false;
+            if (candidate.continuation == null or candidate.preserved_length != null) return false;
             // The verified arm gets its own arguments. Other users retain the source bytes.
             if (!try self.recordReferences(
                 executable,

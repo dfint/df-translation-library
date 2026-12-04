@@ -781,7 +781,7 @@ test "padding_patch: PE append separates jumping and fallthrough arms from a com
     const pe_fixture = @import("../pe/pe_fixture.zig");
     const patch_executable = @import("../../patch_executable.zig");
     var bytes: [768]u8 = undefined;
-    try pe_fixture.buildSharedImmediateLengthArms(&bytes, PE_APPEND_CONSUMER);
+    try pe_fixture.buildSharedImmediateLengthArms(&bytes, PE_APPEND_CONSUMER, false);
     const allocator = std.testing.allocator;
     const result = try patch_executable.patchWithRelocation(
         allocator,
