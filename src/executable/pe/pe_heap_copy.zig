@@ -32,12 +32,14 @@ const LoadShape = struct {
     opcode_prefix: []const u8,
     byte_width: usize,
     vector_register: ?Xmm = null,
+    scalar_register: Gpr = .rax,
 };
 
 const loads = [_]LoadShape{
     .{ .opcode_prefix = x86.MOVUPS_XMM0_RIP_PREFIX, .byte_width = 16, .vector_register = .xmm0 },
     .{ .opcode_prefix = x86.MOVUPS_XMM1_RIP_PREFIX, .byte_width = 16, .vector_register = .xmm1 },
-    .{ .opcode_prefix = x86.MOV_ECX_RIP_PREFIX, .byte_width = 4 },
+    .{ .opcode_prefix = x86.MOV_ECX_RIP_PREFIX, .byte_width = 4, .scalar_register = .rcx },
+    .{ .opcode_prefix = x86.MOVZX_ECX_WORD_RIP_PREFIX, .byte_width = 2, .scalar_register = .rcx },
     .{ .opcode_prefix = x86.MOVAPS_XMM0_RIP_PREFIX, .byte_width = 16, .vector_register = .xmm0 },
     .{ .opcode_prefix = x86.MOVAPS_XMM1_RIP_PREFIX, .byte_width = 16, .vector_register = .xmm1 },
     .{ .opcode_prefix = x86.MOVSD_XMM0_RIP_PREFIX, .byte_width = 8, .vector_register = .xmm0 },
@@ -60,6 +62,8 @@ pub const Candidate = struct {
     blocked: bool = false,
 };
 
+const Consumer = enum { append_string, render_packed, render_immediate };
+
 const Object = struct {
     slot: i64,
     length: u32,
@@ -67,7 +71,7 @@ const Object = struct {
     size_operand: usize,
     capacity_operand: usize,
     copy: usize,
-    render: bool = false,
+    consumer: Consumer,
 };
 
 /// Verifies that the allocator request and MSVC string fields describe the same heap buffer.
@@ -79,10 +83,19 @@ fn readObject(
 ) !?Object {
     const call_offset = x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32);
     const saved = call_offset + CALL_SIZE;
-    const pointer_offset = saved + x86.MOV_RCX_RAX.len;
-    if (code.len <= pointer_offset or !std.mem.startsWith(u8, code, x86.MOV_ECX_IMM32_PREFIX)) return null;
-    const render = std.mem.startsWith(u8, code[saved..], x86.MOV_RDX_RAX);
-    if (!render and !std.mem.startsWith(u8, code[saved..], x86.MOV_RCX_RAX)) return null;
+    if (code.len <= saved or !std.mem.startsWith(u8, code, x86.MOV_ECX_IMM32_PREFIX)) return null;
+    const consumer: Consumer = if (std.mem.startsWith(u8, code[saved..], x86.MOV_RDX_RAX))
+        .render_packed
+    else if (std.mem.startsWith(u8, code[saved..], x86.MOV_RCX_RAX))
+        .append_string
+    else
+        .render_immediate;
+    const pointer_offset = saved + switch (consumer) {
+        .render_packed => x86.MOV_RDX_RAX.len,
+        .append_string => x86.MOV_RCX_RAX.len,
+        .render_immediate => 0,
+    };
+    if (pointer_offset >= code.len) return null;
     const allocation = std.mem.readInt(u32, code[x86.MOV_ECX_IMM32_PREFIX.len..][0..4], .little);
     if (allocation < 32 or allocation > MAX_LENGTH or allocation % 16 != 0) return null;
     const call = decoder.decode(code[call_offset..], address + call_offset) catch return null;
@@ -94,7 +107,7 @@ fn readObject(
         pointer.effects.source_register != Gpr.rax.slot()) return null;
     const slot = pointer.effects.displacement;
     var cursor = pointer_offset + pointer.length;
-    if (render) return readRenderObject(
+    if (consumer == .render_packed) return readRenderObject(
         executable,
         code[cursor..],
         address + cursor,
@@ -106,7 +119,7 @@ fn readObject(
             .size_operand = 0,
             .capacity_operand = 0,
             .copy = cursor,
-            .render = true,
+            .consumer = consumer,
         },
     );
     var length: u32 = 0;
@@ -138,6 +151,7 @@ fn readObject(
         .size_operand = size_operand,
         .capacity_operand = capacity_operand,
         .copy = cursor,
+        .consumer = consumer,
     };
 }
 
@@ -228,15 +242,12 @@ fn match(
                     } else if (!std.mem.startsWith(u8, code[cursor..], x86.MOVSD_STORE_PREFIX) or
                         code[cursor + 3] & 0x38 != 0) return null;
                 } else {
-                    const source_register: Gpr = if (std.mem.eql(u8, shape.opcode_prefix, x86.MOV_ECX_RIP_PREFIX))
-                        .rcx
-                    else
-                        .rax;
-                    if (!object.render and source_register == .rcx) return null;
-                    const base: Gpr = if (object.render)
-                        (if (source_register == .rcx and buffer_in_rax) .rax else .rdx)
-                    else
-                        .rcx;
+                    const source_register = shape.scalar_register;
+                    const base: Gpr = switch (object.consumer) {
+                        .append_string => if (source_register == .rax) .rcx else return null,
+                        .render_packed => if (source_register == .rcx and buffer_in_rax) .rax else .rdx,
+                        .render_immediate => if (buffer_in_rax) .rax else return null,
+                    };
                     if (store.effects.memory_base != base.slot() or
                         store.effects.source_register != source_register.slot()) return null;
                 }
@@ -249,12 +260,14 @@ fn match(
         }
         if (!matched) return null;
     }
-    if (vectors < 2 or cursor >= code.len) return null;
+    const min_vectors: usize = if (object.consumer == .render_immediate) 1 else 2;
+    if (vectors < min_vectors or cursor >= code.len) return null;
     const zero = decoder.decode(code[cursor..], address + cursor) catch return null;
     if (zero.effects.memory_width != 1 or zero.effects.displacement != count) return null;
     cursor += zero.length;
-    if (object.render) {
-        if (zero.effects.memory_base != Gpr.rdx.slot() or !zero.effects.immediate_source or
+    if (object.consumer != .append_string) {
+        const base = if (object.consumer == .render_packed) Gpr.rdx else Gpr.rax;
+        if (zero.effects.memory_base != base.slot() or !zero.effects.immediate_source or
             zero.immediates[0] == null or zero.immediates[0].?.value != 0 or
             !try inline_copy.verifyConsumer(executable, code[cursor..], address + cursor, object.slot)) return null;
     } else {
@@ -272,7 +285,7 @@ fn match(
         .size = file_offset + object.size_operand,
         .capacity = file_offset + object.capacity_operand,
         .original_capacity = object.capacity,
-        .render_slot = if (object.render) std.math.cast(i32, object.slot + 16) orelse return null else null,
+        .render_slot = if (object.consumer != .append_string) std.math.cast(i32, object.slot + 16) orelse return null else null,
         .original = entry.key_ptr.original_string,
     };
 }
