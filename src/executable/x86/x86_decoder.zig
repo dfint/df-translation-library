@@ -14,7 +14,10 @@ pub const Immediate = struct {
 
 pub const Flow = enum { next, call, ret, jump, conditional, stop };
 
+pub const BaseAddress = struct { register: u8, displacement: i64 };
+
 pub const Effects = struct {
+    base_address: ?BaseAddress = null,
     displacement: i64 = 0,
     memory_width: u16 = 0,
     registers_written: u16 = 0,
@@ -202,6 +205,13 @@ fn decodeEffects(decoded: *const c.DfDecodedInstruction) Effects {
                 effects.source_size = @truncate(source.bit_size / 8);
             },
             else => {},
+        },
+        c.DF_OPCODE_LEA => {
+            if (effects.destination_register != 0 and destination.bit_size == 64 and decoded.address_width == 64 and
+                source.kind == c.DF_OPERAND_MEMORY and source.memory_base != 0 and !source.has_index)
+            {
+                effects.base_address = .{ .register = source.memory_base, .displacement = source.displacement };
+            }
         },
         c.DF_OPCODE_XOR => effects.zero_source = effects.destination_register != 0 and
             source.kind == c.DF_OPERAND_REGISTER and source.register_id == destination.register_id,

@@ -123,6 +123,7 @@ bool df_decode_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
     };
     switch (instruction.mnemonic) {
     case ZYDIS_MNEMONIC_MOV: result->opcode = DF_OPCODE_MOV; break;
+    case ZYDIS_MNEMONIC_LEA: result->opcode = DF_OPCODE_LEA; break;
     case ZYDIS_MNEMONIC_MOVAPS:
     case ZYDIS_MNEMONIC_MOVUPS:
     case ZYDIS_MNEMONIC_MOVDQA:

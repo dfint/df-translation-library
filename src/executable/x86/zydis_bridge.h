@@ -30,6 +30,7 @@ typedef enum {
 typedef enum {
     DF_OPCODE_OTHER,
     DF_OPCODE_MOV,
+    DF_OPCODE_LEA,
     DF_OPCODE_VECTOR_MOV,
     DF_OPCODE_XOR,
 } DfOpcode;

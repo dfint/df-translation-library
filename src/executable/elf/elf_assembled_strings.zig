@@ -54,6 +54,7 @@ const Scan = struct {
     buffers: [REGISTER_COUNT]Buffer = @splat(.{}),
     active: u16 = 0,
     aliases: [REGISTER_COUNT]u16 = @splat(0),
+    alias_offsets: [REGISTER_COUNT]i128 = @splat(0),
 
     /// Reports pending candidates and resets state across a control-flow boundary.
     fn reset(self: *Scan) !void {
@@ -61,6 +62,7 @@ const Scan = struct {
         self.scalar = @splat(unknown_scalar);
         self.vector = @splat(null);
         self.aliases = @splat(0);
+        self.alias_offsets = @splat(0);
     }
 
     /// Reports buffers that can no longer be tracked.
@@ -123,10 +125,12 @@ const Scan = struct {
         const bit = @as(u16, 1) << @intCast(index);
         var aliases = self.aliases[index] & self.active & ~bit;
         while (aliases != 0) {
-            const alias = &self.buffers[@ctz(aliases)];
+            const alias_index = @ctz(aliases);
+            const alias = &self.buffers[alias_index];
             aliases &= aliases - 1;
-            const start = @max(offset, alias.start);
-            const stop = @min(offset + width, alias.start + BUFFER_SIZE);
+            const displacement = offset + self.alias_offsets[index] - self.alias_offsets[alias_index];
+            const start = @max(displacement, alias.start);
+            const stop = @min(displacement + width, @as(i128, alias.start) + BUFFER_SIZE);
             if (stop > start) {
                 @memset(alias.cells[@intCast(start - alias.start)..@intCast(stop - alias.start)], null);
             }
@@ -152,19 +156,29 @@ const Scan = struct {
         }
     }
 
-    /// Tracks full register copies that can make two buffer bases refer to the same address.
+    /// Tracks register copies and simple LEAs derived from another buffer base.
     fn updateAliases(self: *Scan, effects: decoder.Effects) void {
+        const base = effects.base_address orelse decoder.BaseAddress{
+            .register = if (effects.move_width == 8) effects.source_register else 0,
+            .displacement = 0,
+        };
+        const source = base.register -| 1;
+        const related = if (base.register != 0) self.aliases[source] | decoderRegisterMask(source) else 0;
+        const origin = self.alias_offsets[source] + base.displacement;
         if (effects.registers_written != 0) {
-            for (&self.aliases, 0..) |*aliases, index| {
-                const bit = @as(u16, 1) << @intCast(index);
-                aliases.* = if (effects.registers_written & bit != 0) 0 else aliases.* & ~effects.registers_written;
+            for (&self.aliases, &self.alias_offsets, 0..) |*aliases, *offset, index| {
+                if (effects.registers_written & decoderRegisterMask(@intCast(index)) != 0) {
+                    aliases.* = 0;
+                    offset.* = 0;
+                } else {
+                    aliases.* &= ~effects.registers_written;
+                }
             }
         }
-        if (effects.move_width != 8 or effects.destination_register == 0 or effects.source_register == 0 or
-            effects.destination_register == effects.source_register) return;
-        const source = effects.source_register - 1;
+        if (base.register == 0 or effects.destination_register == 0) return;
         const destination = effects.destination_register - 1;
-        const group = self.aliases[source] | (@as(u16, 1) << @intCast(source)) | (@as(u16, 1) << @intCast(destination));
+        const group = (related & ~effects.registers_written) | decoderRegisterMask(destination);
+        self.alias_offsets[destination] = origin;
         var members = group;
         while (members != 0) {
             self.aliases[@ctz(members)] = group;
@@ -214,6 +228,11 @@ const Scan = struct {
         }
     }
 };
+
+/// Converts a zero-based register index into an alias mask bit.
+fn decoderRegisterMask(index: u8) u16 {
+    return @as(u16, 1) << @intCast(index);
+}
 
 /// Checks whether a byte can be part of the printable dictionary run.
 fn printable(byte: u8) bool {
@@ -362,6 +381,20 @@ test "elf_assembled_strings: does not join writes across jumps or base changes" 
     try scanCode(
         allocator,
         prefix ++ alias_write ++ suffix,
+        0,
+        "",
+        0,
+        &dictionary,
+        &matches,
+    );
+    try std.testing.expectEqual(@as(usize, 0), matches.items.len);
+
+    const displaced_alias =
+        "\x48\x8d\x48\x01" ++ // lea rcx, [rax+1]
+        "\xc6\x01X"; // mov byte ptr [rcx], 'X'
+    try scanCode(
+        allocator,
+        prefix ++ displaced_alias ++ suffix,
         0,
         "",
         0,
