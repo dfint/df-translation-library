@@ -9,11 +9,6 @@ pub const cleanGame = @import("clean_game.zig").cleanGame;
 pub const restoreExternalFiles = batch.restoreExternalFiles;
 pub const TranslationStats = batch.TranslationStats;
 
-/// Restores or recreates the executable at the given path, retaining its adjacent backup.
-pub fn restoreExecutable(io: std.Io, allocator: std.mem.Allocator, source_path: []const u8) !void {
-    try BackupManager.restoreAdjacent(io, allocator, .cwd(), source_path);
-}
-
 /// Runs batch translation through the C ABI using four null-terminated paths.
 /// Returns 0 on success, 1 on translation failure, or 2 for a null argument.
 pub export fn translate_external_files(

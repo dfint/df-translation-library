@@ -1,6 +1,7 @@
 //! In-place localization of null-delimited literals in ELF64 and PE32+ files.
 
 const std = @import("std");
+const BackupManager = @import("BackupManager.zig");
 const Dictionary = @import("Dictionary.zig");
 const load_csv_dictionary = @import("load_csv_dictionary.zig");
 const patch_planning = @import("executable/patch_planning.zig");
@@ -19,6 +20,11 @@ pub const Timings = patch_planning.Timings;
 pub const CStringImports = patch_planning.CStringImports;
 pub const findCStringImports = patch_planning.findCStringImports;
 pub const canShortenCString = patch_planning.canShortenCString;
+
+/// Restores or recreates the executable at the given path, retaining its adjacent backup.
+pub fn restoreExecutable(io: std.Io, allocator: std.mem.Allocator, source_path: []const u8) !void {
+    try BackupManager.restoreAdjacent(io, allocator, .cwd(), source_path);
+}
 
 /// Locates the string section from the format headers.
 fn stringSection(bytes: []const u8) executable_layout.FormatError!executable_layout.Section {

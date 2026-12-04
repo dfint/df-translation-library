@@ -75,7 +75,7 @@ pub fn main(init: std.process.Init) !void {
                 if (dev) opts.timings else false,
                 if (dev) opts.coverage else null,
             ),
-            .restore_executable => |opts| try library.restoreExecutable(
+            .restore_executable => |opts| try library.patch_executable.restoreExecutable(
                 io,
                 init.gpa,
                 opts.source orelse return error.MissingExecutablePath,
