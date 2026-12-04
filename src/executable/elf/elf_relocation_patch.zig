@@ -1109,7 +1109,7 @@ test "elf_relocation_patch: shortens C strings only when all references use the 
             const original_code = bytes;
             const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
             try std.testing.expectEqual(@as(usize, if (interior) 0 else 1), stats.shortened_without_spaces);
-            try std.testing.expectEqualSlices(u8, if (interior) "Hi   \x00" else "Hi\x00\x00\x00\x00", bytes[512..518]);
+            try std.testing.expectEqualSlices(u8, if (interior) "Hello\x00" else "Hi\x00\x00\x00\x00", bytes[512..518]);
             try std.testing.expectEqualSlices(u8, original_code[544..557], bytes[544..557]);
         }
     }

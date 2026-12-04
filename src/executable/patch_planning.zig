@@ -30,6 +30,7 @@ const Entry = struct {
     ambiguous: bool = false,
     occurrences: usize = 1,
     pointer_table: bool = false,
+    protected_interior: bool = false,
     length_operand: ?usize = null,
     relocated: bool = false,
     shorten_at_nul: bool = false,
@@ -207,7 +208,7 @@ fn planLiteralEdits(
     const data = executable[section.offset..][0..section.size];
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     const needs_resize = relocation_plan != null or hasResizeCandidates(data, entries);
-    if (relocation_plan == null and (entries.count() == 0 or (is_elf and !needs_resize))) return 0;
+    if (relocation_plan == null and entries.count() == 0) return 0;
     var started = timestamp(timings);
     var direct_branches: std.ArrayList(branch_index.DirectBranch) = .empty;
     defer direct_branches.deinit(allocator);
@@ -220,7 +221,7 @@ fn planLiteralEdits(
     );
     defer allocator.free(refs);
     if (timings) |profile| profile.references = started.durationTo(timestamp(timings));
-    if (!is_elf) markTableEntries(section, refs, entries);
+    if (is_elf) markInteriorReferences(section, refs, entries) else markTableEntries(section, refs, entries);
     if (!needs_resize) return 0;
     if (is_elf or (relocation_plan != null and section.size != 0)) try branches.adopt(allocator, &direct_branches);
     if (relocation_plan) |plan| {
@@ -375,6 +376,7 @@ fn planLiteralEdit(
     const is_elf = analysis.is_elf;
     const shared_code = analysis.shared.contains(address);
     if (entry.translation.len < old_length) {
+        if (entry.protected_interior) return;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
         const matching = padding_patch.referencesFor(refs, &cursor, address, old_length + 1);
         const edit_count = short_edits.items.len;
@@ -412,7 +414,7 @@ fn planLiteralEdit(
             if (is_elf or entry.relocated) return;
         }
     }
-    if (shared_code and (is_elf or relocation_plan == null)) return;
+    if (entry.protected_interior or (shared_code and (is_elf or relocation_plan == null))) return;
     if (!shared_code) {
         if (try padding_patch.lengthOperand(
             executable,
@@ -866,7 +868,7 @@ fn planSuffixes(
     shared: *const std.AutoHashMap(u64, void),
     plan: *relocation.Plan,
     imports: CStringImports,
-    entries: *const Entries,
+    entries: *Entries,
 ) !usize {
     const executable = context.executable;
     const section = context.section;
@@ -882,13 +884,13 @@ fn planSuffixes(
         const owner = section.address + offset;
         const references = padding_patch.referencesFor(refs, &cursor, owner, text.len);
         if (plan.pe_layout == null and references.len != 0 and references[references.len - 1].target != owner) {
-            const entry = entries.get(text);
+            const entry = entries.getPtr(text);
             const translate_parent = if (entry) |parent|
                 !parent.ambiguous and !parent.relocated and !parent.shorten_at_nul and parent.offset == offset
             else
                 false;
             const parent_written = if (entry) |parent|
-                !parent.ambiguous and !parent.relocated and
+                !parent.ambiguous and !parent.protected_interior and !parent.relocated and
                     (parent.translation.len <= text.len or parent.length_operand != null)
             else
                 false;
@@ -904,6 +906,7 @@ fn planSuffixes(
                 translate_parent,
                 shared.contains(owner),
                 parent_written,
+                entry,
             );
             continue;
         }
@@ -946,6 +949,7 @@ fn planSharedElfReferences(
     translate_parent: bool,
     shared_code: bool,
     parent_written: bool,
+    parent: ?*Entry,
 ) !usize {
     var count: usize = 0;
     var cursor: usize = 0;
@@ -966,7 +970,11 @@ fn planSharedElfReferences(
                 imports,
             )) {
                 try plan.recordKey(suffix);
-                count += 1;
+                if (address == owner) {
+                    parent.?.relocated = true;
+                } else {
+                    count += 1;
+                }
             }
         } else if (address != owner) {
             const longer = translation.len > suffix.len;
@@ -1003,6 +1011,18 @@ fn planSharedElfReferences(
         }
     }
     return count;
+}
+
+/// Protects source bytes that are still addressable through an ELF interior reference.
+fn markInteriorReferences(section: executable_layout.Section, refs: []const padding_patch.Reference, entries: *Entries) void {
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        if (item.key_ptr.len < 2) continue;
+        const entry = item.value_ptr;
+        const address = section.address + entry.offset;
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address + 1, compareTarget);
+        entry.protected_interior = padding_patch.referencesFor(refs, &cursor, address + 1, item.key_ptr.len - 1).len > 0;
+    }
 }
 
 /// Checks whether any unique literal can shrink or grow in place with a verified length operand.
@@ -1101,6 +1121,7 @@ test "patch_planning: splits a checked append from other references to a short s
             true,
             false,
             false,
+            null,
         ),
     );
     try plan.checked_appends.put(allocator, refs[0].source, 3);
@@ -1118,6 +1139,7 @@ test "patch_planning: splits a checked append from other references to a short s
             true,
             false,
             false,
+            null,
         ),
     );
     try std.testing.expectEqualSlices(u8, " X \x00", plan.payload.items);

@@ -38,10 +38,11 @@ pub const Stats = struct {
     too_long: usize = 0,
     ambiguous: usize = 0,
     pointer_table: usize = 0,
+    protected_interior: usize = 0,
 
     /// Returns the number of matched originals that were skipped.
     pub fn skipped(self: Stats) usize {
-        return self.too_long + self.ambiguous + self.pointer_table;
+        return self.too_long + self.ambiguous + self.pointer_table + self.protected_interior;
     }
 
     /// Returns the total number of patched and skipped positions.
@@ -208,7 +209,7 @@ fn patchImage(
             const entry = item.value_ptr;
             if (entry.ambiguous or entry.pointer_table) continue;
             if (entry.relocated or entry.length_operand != null or entry.shorten_at_nul or
-                entry.translation.len <= item.key_ptr.len)
+                (!entry.protected_interior and entry.translation.len <= item.key_ptr.len))
             {
                 try plan.recordKey(item.key_ptr.*);
             }
@@ -251,6 +252,8 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) Stat
         } else if (entry.relocated) {
             stats.patched += 1;
             stats.relocated += 1;
+        } else if (entry.protected_interior) {
+            stats.protected_interior += 1;
         } else if (entry.length_operand != null or entry.shorten_at_nul) {
             const destination = data[offset..][0 .. @max(size, entry.translation.len) + 1];
             @memcpy(destination[0..entry.translation.len], entry.translation);
