@@ -596,7 +596,7 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
     const from_r8 = std.mem.startsWith(u8, code, x86_constants.LEA_R8_RIP_PREFIX);
     if (!from_r8 and !std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX)) return .unsupported_pointer;
     const pointer_register = if (from_r8) R8_MASK else RDX_MASK;
-    var offset: usize = lea_size;
+    var offset: usize = if (from_r8) lea_size else cStringChoiceJoin(code, source) orelse lea_size;
     for (0..12) |_| {
         if (offset >= code.len) return .control_flow;
         const step = decoder.decode(code[offset..], source + offset) catch return .control_flow;
@@ -627,6 +627,33 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
         offset += step.length;
     }
     return .control_flow;
+}
+
+/// Follows the surviving arm when a branch skips a second, complete RDX load.
+fn cStringChoiceJoin(code: []const u8, source: u64) ?usize {
+    const branch_start = decoder.RIP_LEA_SIZE;
+    if (code.len <= branch_start) return null;
+    const branch = decoder.decode(code[branch_start..], source + branch_start) catch return null;
+    if (branch.flow != .conditional) return null;
+    const alternative = branch_start + branch.length;
+    const join = alternative + decoder.RIP_LEA_SIZE;
+    if (join >= code.len or branch.branch_target != source + join or
+        !std.mem.startsWith(u8, code[alternative..], x86_constants.LEA_RDX_RIP_PREFIX)) return null;
+    return join;
+}
+
+test "pe: a conditional choice skips exactly one alternative RDX load" {
+    const lea = x86_constants.LEA_RDX_RIP_PREFIX ++ "\x00\x00\x00\x00";
+    const conditional_skip = "\x7e\x07";
+    const code = lea ++ conditional_skip ++ lea ++ "\x90";
+    try std.testing.expectEqual(@as(?usize, 16), cStringChoiceJoin(code, 0x1000));
+
+    var invalid = code.*;
+    invalid[decoder.RIP_LEA_SIZE + 1] -= 1;
+    try std.testing.expectEqual(@as(?usize, null), cStringChoiceJoin(&invalid, 0x1000));
+    invalid = code.*;
+    invalid[decoder.RIP_LEA_SIZE + conditional_skip.len + 2] = 0x0d;
+    try std.testing.expectEqual(@as(?usize, null), cStringChoiceJoin(&invalid, 0x1000));
 }
 
 /// Recognizes a Win64 string constructor that derives its byte count from NUL.
