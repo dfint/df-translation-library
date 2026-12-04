@@ -80,14 +80,28 @@ pub fn buildReferenceImage(bytes: []u8, string_address: u64) !void {
     @memcpy(bytes[400..][0..names.size], "\x00.shstrtab\x00" ++ spec.STRING_SECTION_NAME ++ "\x00" ++ text_name);
 
     // Address calculations target the start, interior and terminator of Hello.
-    const code = "\x48\x8d\x05\xf9\x0f\x00\x00\x48\x8d\x05\xf5\x0f\x00\x00\x48\x8d\x05\xf0\x0f\x00\x00" ++
-        "\xb9oo\x00\x00\x48\x8d\x94\x24\x90\x00\x00\x00\xbe\x4d\x1d\x00\x00" ++
-        "\x48\x89\x84\x24\xe0\x01\x00\x00\x31\xc0\x66\x89\x84\x24\xec\x01\x00\x00" ++
-        "\x48\x8d\x84\x24\xa0\x00\x00\x00\x48\x89\x44\x24\x08\x48\x89\x84\x24\x90\x00\x00\x00" ++
-        "\x48\xb8flying-l\x48\x89\x84\x24\xa0\x00\x00\x00" ++
-        "\x48\x8d\x84\x24\xf0\x01\x00\x00\x48\x89\xc7\x66\x89\x8c\x24\xa8\x00\x00\x00" ++
-        "\xc7\x84\x24\xe8\x01\x00\x00\x4c\x1d\x00\x00\xc6\x84\x24\xaa\x00\x00\x00p" ++
-        "\x48\xc7\x84\x24\x98\x00\x00\x00\x0b\x00\x00\x00\xc6\x84\x24\xab\x00\x00\x00\x00";
+    const code =
+        "H\x8d\x05\xf9\x0f\x00\x00" ++ // lea    rax,[rip+0xff9]
+        "H\x8d\x05\xf5\x0f\x00\x00" ++ // lea    rax,[rip+0xff5]
+        "H\x8d\x05\xf0\x0f\x00\x00" ++ // lea    rax,[rip+0xff0]
+        "\xb9oo\x00\x00" ++ // mov    ecx,0x6f6f
+        "H\x8d\x94$\x90\x00\x00\x00" ++ // lea    rdx,[rsp+0x90]
+        "\xbeM\x1d\x00\x00" ++ // mov    esi,0x1d4d
+        "H\x89\x84$\xe0\x01\x00\x00" ++ // mov    QWORD PTR [rsp+0x1e0],rax
+        "1\xc0" ++ // xor    eax,eax
+        "f\x89\x84$\xec\x01\x00\x00" ++ // mov    WORD PTR [rsp+0x1ec],ax
+        "H\x8d\x84$\xa0\x00\x00\x00" ++ // lea    rax,[rsp+0xa0]
+        "H\x89D$\x08" ++ // mov    QWORD PTR [rsp+0x8],rax
+        "H\x89\x84$\x90\x00\x00\x00" ++ // mov    QWORD PTR [rsp+0x90],rax
+        "H\xb8flying-l" ++ // movabs rax,0x6c2d676e69796c66
+        "H\x89\x84$\xa0\x00\x00\x00" ++ // mov    QWORD PTR [rsp+0xa0],rax
+        "H\x8d\x84$\xf0\x01\x00\x00" ++ // lea    rax,[rsp+0x1f0]
+        "H\x89\xc7" ++ // mov    rdi,rax
+        "f\x89\x8c$\xa8\x00\x00\x00" ++ // mov    WORD PTR [rsp+0xa8],cx
+        "\xc7\x84$\xe8\x01\x00\x00L\x1d\x00\x00" ++ // mov    DWORD PTR [rsp+0x1e8],0x1d4c
+        "\xc6\x84$\xaa\x00\x00\x00p" ++ // mov    BYTE PTR [rsp+0xaa],0x70
+        "H\xc7\x84$\x98\x00\x00\x00\x0b\x00\x00\x00" ++ // mov    QWORD PTR [rsp+0x98],0xb
+        "\xc6\x84$\xab\x00\x00\x00\x00"; // mov    BYTE PTR [rsp+0xab],0x0
     var text = std.mem.zeroes(SectionHeader);
     text.name = @intCast(name_offset);
     text.type = .PROGBITS;
@@ -105,7 +119,10 @@ pub fn buildReferenceImage(bytes: []u8, string_address: u64) !void {
     }
 }
 
-const C_STRING_CALLER = "\x48\x8d\x35\xf9\xef\xff\xff\xe8\x08\x00\x00\x00\xc3";
+const C_STRING_CALLER =
+    "H\x8d5\xf9\xef\xff\xff" ++ // lea    rsi,[rip+0xffffffffffffeff9]
+    "\xe8\x08\x00\x00\x00" ++ // call   0x14
+    "\xc3"; // ret
 
 /// Builds a caller that passes Hello to the supplied C-string consumer.
 pub fn buildCStringCandidate(bytes: []u8, body: []const u8, interior: bool, tail_jump: bool) !void {
@@ -131,13 +148,21 @@ pub fn buildStackMutation(bytes: []u8, consumer: []const u8) !void {
     try buildReferenceImage(bytes, 0);
 
     // Load the stack object, pass the literal and call the supplied consumer.
-    const caller = "\x48\x8d\xbc\x24\x00\x01\x00\x00\x41\xb8\x05\x00\x00\x00" ++
-        "\x31\xd2\x31\xf6\x48\x8d\x0d\xe7\xef\xff\xff\xe8\x1c\x00\x00\x00";
+    const caller =
+        "H\x8d\xbc$\x00\x01\x00\x00" ++ // lea    rdi,[rsp+0x100]
+        "A\xb8\x05\x00\x00\x00" ++ // mov    r8d,0x5
+        "1\xd2" ++ // xor    edx,edx
+        "1\xf6" ++ // xor    esi,esi
+        "H\x8d\x0d\xe7\xef\xff\xff" ++ // lea    rcx,[rip+0xffffffffffffefe7]
+        "\xe8\x1c\x00\x00\x00"; // call   0x3a
     @memcpy(bytes[544..][0..caller.len], caller);
 
     // Reload the data pointer from the same stack object and finalize its length.
-    const finalization = "\x48\x8b\x84\x24\x00\x01\x00\x00\x45\x31\xed" ++
-        "\x48\xc7\x84\x24\x08\x01\x00\x00\x05\x00\x00\x00\xc6\x40\x05\x00";
+    const finalization =
+        "H\x8b\x84$\x00\x01\x00\x00" ++ // mov    rax,QWORD PTR [rsp+0x100]
+        "E1\xed" ++ // xor    r13d,r13d
+        "H\xc7\x84$\x08\x01\x00\x00\x05\x00\x00\x00" ++ // mov    QWORD PTR [rsp+0x108],0x5
+        "\xc6@\x05\x00"; // mov    BYTE PTR [rax+0x5],0x0
     @memcpy(bytes[574..][0..finalization.len], finalization);
     @memcpy(bytes[602..][0..consumer.len], consumer);
     const text_offset = @sizeOf(Header) + 3 * @sizeOf(SectionHeader);
