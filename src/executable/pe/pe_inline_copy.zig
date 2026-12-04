@@ -344,25 +344,28 @@ const HEAP_SETUP_SIZE = SAVE_RENDER_R8.len + LEA_RCX_RBP_DISP32.len + 4 + 7 +
 fn writeHeap(executable: []u8, candidate: Candidate, target: u64, length: u32) !void {
     const constructor = candidate.heap_constructor orelse return error.InvalidStringReference;
     const storage = memory(candidate.store[0..candidate.store_len], x86_constants.MOVUPS_STORE_PREFIX, 0).?;
+    const object = SAVE_RENDER_R8.len;
+    const payload = object + LEA_RCX_RBP_DISP32.len + 4;
+    const size = payload + 7;
+    const operand = size + x86_constants.MOV_R8D_IMM32_PREFIX.len;
+    const call = operand + 4;
+    const displacement = encoder.ripLeaDisplacement(candidate.address + payload, target) orelse
+        return error.StringReferenceOutOfRange;
+    var call_bytes: [5]u8 = undefined;
+    try encoder.writeNearCall(&call_bytes, candidate.address + call, constructor);
+
     const code = executable[candidate.file_offset..][0..candidate.span];
     @memset(code, x86_constants.NOP_OPCODE);
     // The verified constructor uses the other three home slots and keeps this spill intact.
     @memcpy(code[0..SAVE_RENDER_R8.len], SAVE_RENDER_R8);
-    const object = SAVE_RENDER_R8.len;
     @memcpy(code[object..][0..LEA_RCX_RBP_DISP32.len], LEA_RCX_RBP_DISP32);
     std.mem.writeInt(i32, code[object + LEA_RCX_RBP_DISP32.len ..][0..4], @intCast(storage.displacement), .little);
-    const payload = object + LEA_RCX_RBP_DISP32.len + 4;
-    const displacement = encoder.ripLeaDisplacement(candidate.address + payload, target) orelse
-        return error.InvalidStringReference;
     @memcpy(code[payload..][0..x86_constants.LEA_RDX_RIP_PREFIX.len], x86_constants.LEA_RDX_RIP_PREFIX);
     std.mem.writeInt(i32, code[payload + x86_constants.LEA_RDX_RIP_PREFIX.len ..][0..4], displacement, .little);
-    const size = payload + 7;
     @memcpy(code[size..][0..x86_constants.MOV_R8D_IMM32_PREFIX.len], x86_constants.MOV_R8D_IMM32_PREFIX);
-    const operand = size + x86_constants.MOV_R8D_IMM32_PREFIX.len;
     std.mem.writeInt(u32, code[operand..][0..4], length, .little);
-    const call = operand + 4;
-    try encoder.writeNearCall(code[call..][0..5], candidate.address + call, constructor);
-    @memcpy(code[call + 5 ..][0..RESTORE_RENDER_R8.len], RESTORE_RENDER_R8);
+    @memcpy(code[call..][0..call_bytes.len], &call_bytes);
+    @memcpy(code[call + call_bytes.len ..][0..RESTORE_RENDER_R8.len], RESTORE_RENDER_R8);
 }
 
 /// Emits the verified heap constructor or replaces the original inline stores.
@@ -440,7 +443,12 @@ test "pe_inline_copy: constructs a grown string with a native call and restores 
     var output = sample.*;
     try std.testing.expectError(error.InvalidStringReference, write(&output, candidate, 0x2000, 28));
     try std.testing.expectEqualSlices(u8, sample, &output);
+    candidate.heap_constructor = 0x100000000;
+    try std.testing.expectError(error.InvalidStringReference, write(&output, candidate, 0x2000, 28));
+    try std.testing.expectEqualSlices(u8, sample, &output);
     candidate.heap_constructor = 0x3000;
+    try std.testing.expectError(error.StringReferenceOutOfRange, write(&output, candidate, 0x100000000, 28));
+    try std.testing.expectEqualSlices(u8, sample, &output);
     try write(&output, candidate, 0x2000, 28);
     try std.testing.expectEqualSlices(u8, SAVE_RENDER_R8, output[0..SAVE_RENDER_R8.len]);
     const call_offset = HEAP_SETUP_SIZE - RESTORE_RENDER_R8.len - 5;
