@@ -892,7 +892,7 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
                     try isR8UiLabelWrapper(bytes, target, body)) return .recognized;
             } else {
                 if (try isCStringLengthWrapper(bytes, target, body) or isCStringStream(body, target) or
-                    isCStringConstructor(body) or try isHeapCStringWrapper(bytes, target, body) or
+                    try isCStringConstructor(bytes, target, body) or try isHeapCStringWrapper(bytes, target, body) or
                     try isCStringConcat(bytes, target, body)) return .recognized;
             }
             if (step.flow != .jump) return .unsupported_consumer;
@@ -939,11 +939,14 @@ test "pe: a conditional choice skips exactly one alternative RDX load" {
     try std.testing.expectEqual(@as(?usize, null), cStringChoiceJoin(&invalid, 0x1000));
 }
 
-/// Recognizes a Win64 string constructor that derives its byte count from NUL.
-pub fn isCStringConstructor(body: []const u8) bool {
-    const after_call = C_STRING_CONSTRUCTOR.len + @sizeOf(i32);
-    return std.mem.startsWith(u8, body, C_STRING_CONSTRUCTOR) and body.len >= after_call and
-        std.mem.startsWith(u8, body[after_call..], C_STRING_CONSTRUCTOR_RETURN);
+/// Checks the NUL scan and the constructor that consumes its measured length.
+pub fn isCStringConstructor(bytes: []const u8, address: u64, body: []const u8) !bool {
+    const call = C_STRING_CONSTRUCTOR.len - x86_constants.CALL_REL32_PREFIX.len;
+    const after_call = call + DIRECT_CALL_SIZE;
+    if (!std.mem.startsWith(u8, body, C_STRING_CONSTRUCTOR) or body.len < after_call or
+        !std.mem.startsWith(u8, body[after_call..], C_STRING_CONSTRUCTOR_RETURN)) return false;
+    const target = directCallTarget(body, address, call) orelse return false;
+    return isLengthConstructor(bytes, target);
 }
 
 /// Confirms prefix measurement, allocation, and both copies to the combined buffer.
@@ -1935,4 +1938,19 @@ test "pe: assigns out-of-line code the runtime function's unwind record" {
     try std.testing.expectEqual(@as(u8, 0x21), unwind[0]);
     const chained = (try rvaToOffset(patched, std.mem.readInt(u32, added[8..12], .little), 16)) + 4;
     try std.testing.expectEqualSlices(u8, &runtime, result.bytes[chained..][0..RUNTIME_FUNCTION_SIZE]);
+}
+
+test "pe: rejects a NUL-scanning wrapper whose callee does not consume the measured length" {
+    const fixture = @import("pe_fixture.zig");
+    const ignored_length = "\xc3"; // ret
+    const body = C_STRING_CONSTRUCTOR ++ "\x00\x00\x00\x00" ++ C_STRING_CONSTRUCTOR_RETURN ++ ignored_length;
+    var original: [1024]u8 = undefined;
+    const wrapper = try fixture.buildPaddingCandidate(&original, body, false);
+    const displacement = wrapper + C_STRING_CONSTRUCTOR.len;
+    std.mem.writeInt(i32, original[displacement..][0..4], C_STRING_CONSTRUCTOR_RETURN.len, .little);
+    const image = try readImage(&original);
+    const text = try executable_layout.read(coff.SectionHeader, image.sections, @sizeOf(coff.SectionHeader));
+    const address = text.virtual_address + wrapper - text.pointer_to_raw_data;
+    const code = (try codeAt(&original, address)).?;
+    try std.testing.expect(!try isCStringConstructor(&original, address, code));
 }

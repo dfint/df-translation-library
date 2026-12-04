@@ -208,22 +208,24 @@ fn verifyTail(executable: []const u8, code: []const u8, address: u64) !bool {
         !std.mem.startsWith(u8, code[cursor..], CONSTRUCT)) return false;
     const slot = code[cursor + CONSTRUCT.len];
     cursor += CONSTRUCT.len + 1;
-    const constructor = (try callCode(executable, code, address, cursor)) orelse return false;
-    if (!pe.isCStringConstructor(constructor)) return false;
+    const constructor_address = callTarget(code, address, cursor) orelse return false;
+    const constructor = (try pe.codeAt(executable, constructor_address)) orelse return false;
+    if (!try pe.isCStringConstructor(executable, constructor_address, constructor)) return false;
     cursor += CALL_SIZE;
     if (cursor >= code.len or code.len - cursor <= DRAW.len or
         !std.mem.startsWith(u8, code[cursor..], DRAW) or code[cursor + DRAW.len] != slot or
         !std.mem.startsWith(u8, code[cursor + DRAW.len + 1 ..], x86.LEA_RCX_RIP_PREFIX)) return false;
     cursor += DRAW.len + 1 + encoding.RIP_LEA_SIZE;
-    const consumer = (try callCode(executable, code, address, cursor)) orelse return false;
+    const consumer_address = callTarget(code, address, cursor) orelse return false;
+    const consumer = (try pe.codeAt(executable, consumer_address)) orelse return false;
     return inline_copy.isTextConsumer(consumer);
 }
 
-/// Resolves a direct call in the menu rendering sequence.
-fn callCode(executable: []const u8, code: []const u8, address: u64, offset: usize) !?[]const u8 {
+/// Resolves the target address of a direct call in the menu rendering sequence.
+fn callTarget(code: []const u8, address: u64, offset: usize) ?u64 {
     if (offset >= code.len or code[offset] != x86.CALL_REL32_OPCODE) return null;
     const call = decoder.decode(code[offset..], address + offset) catch return null;
-    return pe.codeAt(executable, call.branch_target orelse return null);
+    return call.branch_target;
 }
 
 /// Chooses a copy that fits the instruction span and the proven scratch capacity.
