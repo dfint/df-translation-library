@@ -208,13 +208,7 @@ fn translateFile(
     };
     defer allocator.free(translated);
 
-    const stat = try entry.dir.statFile(io, target, .{ .follow_symlinks = false });
-    var output = try entry.dir.createFileAtomic(io, target, .{
-        .permissions = stat.permissions,
-    });
-    defer output.deinit(io);
-    try output.file.writeStreamingAll(io, translated);
-    try backup.publish(identity, translated, &output);
+    try backup.publishTranslation(identity, translated);
     return file_type;
 }
 

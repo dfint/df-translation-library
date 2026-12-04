@@ -196,7 +196,9 @@ pub fn clean(self: Self) !void {
     defer self.allocator.free(original);
     if (!std.mem.eql(u8, &identity.original, &digest(original))) return error.ExecutableBackupMismatch;
     const stat = try dir.statFile(self.io, self.backup_filename_buffer.items, .{ .follow_symlinks = false });
-    var output = try dir.createFileAtomic(self.io, self.source_filename, .{ .permissions = stat.permissions });
+    var output = try dir.createFileAtomic(self.io, self.source_filename, .{
+        .permissions = stat.permissions,
+    });
     defer output.deinit(self.io);
     try output.file.writeStreamingAll(self.io, original);
     try output.file.setPermissions(self.io, stat.permissions);
@@ -566,6 +568,27 @@ pub fn ensureNoRecovery(self: Self, path: []const u8) !void {
 pub fn publish(self: Self, before: PatchIdentity, bytes: []const u8, output: *std.Io.File.Atomic) !void {
     var identity = before;
     identity.next = digest(bytes);
+    try self.publishPrepared(identity, output);
+}
+
+/// Publishes translated bytes, preparing a replacement only when the installed contents differ.
+pub fn publishTranslation(self: Self, before: PatchIdentity, bytes: []const u8) !void {
+    var identity = before;
+    identity.next = digest(bytes);
+    if (std.mem.eql(u8, &identity.previous, &identity.next)) {
+        return self.publishPrepared(identity, null);
+    }
+    const stat = try self.backup_dir.statFile(self.io, self.source_filename, .{ .follow_symlinks = false });
+    var output = try self.backup_dir.createFileAtomic(self.io, self.source_filename, .{
+        .permissions = stat.permissions,
+    });
+    defer output.deinit(self.io);
+    try output.file.writeStreamingAll(self.io, bytes);
+    try self.publishPrepared(identity, &output);
+}
+
+/// Verifies the installed version and records the identity even when no replacement is needed.
+fn publishPrepared(self: Self, identity: PatchIdentity, output: ?*std.Io.File.Atomic) !void {
     const path = try self.sidecar(".bak.patch-id");
     defer self.allocator.free(path);
     const displaced = try self.sidecar(".patch-recovery");
@@ -583,7 +606,7 @@ pub fn publish(self: Self, before: PatchIdentity, bytes: []const u8, output: *st
         self.source_filename,
         displaced,
         identity.previous,
-        output,
+        output.?,
     );
 }
 test "BackupManager: rejects invalid identity files and accepts the original without one" {
