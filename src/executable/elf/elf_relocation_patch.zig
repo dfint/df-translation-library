@@ -417,6 +417,12 @@ const concat_after_strlen = "\x41\xc6\x44\x24\x10\x00\x49\xc7\x44\x24\x08\x00\x0
 // Moves the RHS pointer from RDX to RDI for strlen and preserves it in R13.
 const concat_rhs_prefix = "\x41\x56\x41\x55\x49\x89\xd5\x41\x54\x49\x89\xfc\x48\x89\xd7\x55\x53\x48\x89\xf3";
 
+const CStringMeasurePattern = struct {
+    before_call: []const u8,
+    after_call: []const u8,
+    from_rdx: bool,
+};
+
 /// Checks that a known string routine measures the literal with imported strlen.
 fn measuresCString(
     executable: []const u8,
@@ -425,20 +431,20 @@ fn measuresCString(
     slot: u64,
     from_rdx: bool,
 ) !bool {
-    const patterns = .{
-        .{ compact_append_prefix, compact_append_suffix, false },
-        .{ wide_append_prefix, wide_append_suffix, false },
-        .{ compact_assign_prefix, compact_assign_suffix, false },
-        .{ concat_prefix, concat_after_strlen, false },
-        .{ concat_rhs_prefix, compact_append_suffix, true },
+    const patterns = [_]CStringMeasurePattern{
+        .{ .before_call = compact_append_prefix, .after_call = compact_append_suffix, .from_rdx = false },
+        .{ .before_call = wide_append_prefix, .after_call = wide_append_suffix, .from_rdx = false },
+        .{ .before_call = compact_assign_prefix, .after_call = compact_assign_suffix, .from_rdx = false },
+        .{ .before_call = concat_prefix, .after_call = concat_after_strlen, .from_rdx = false },
+        .{ .before_call = concat_rhs_prefix, .after_call = compact_append_suffix, .from_rdx = true },
     };
     const endbr = x86_constants.ENDBR64;
     const start: usize = if (std.mem.startsWith(u8, body, endbr)) endbr.len else 0;
     inline for (patterns) |pattern| {
-        const call_offset = start + pattern[0].len;
-        if (from_rdx == pattern[2] and std.mem.startsWith(u8, body[start..], pattern[0]) and
+        const call_offset = start + pattern.before_call.len;
+        if (from_rdx == pattern.from_rdx and std.mem.startsWith(u8, body[start..], pattern.before_call) and
             body.len >= call_offset + 5 and
-            std.mem.startsWith(u8, body[call_offset + 5 ..], pattern[1]))
+            std.mem.startsWith(u8, body[call_offset + 5 ..], pattern.after_call))
         {
             const call = decoder.decode(body[call_offset..], address + call_offset) catch return false;
             if (call.flow != .call or call.length != 5) return false;
@@ -847,13 +853,13 @@ test "elf_relocation_patch: shortens the literal and finalizes its stack mutatio
 
 test "elf_relocation_patch: compact append and concat must call the strlen import" {
     const elf_fixture = @import("elf_fixture.zig");
-    const patterns = .{
-        .{ compact_append_prefix, compact_append_suffix, false },
-        .{ concat_prefix, concat_after_strlen, false },
-        .{ concat_rhs_prefix, compact_append_suffix, true },
+    const patterns = [_]CStringMeasurePattern{
+        .{ .before_call = compact_append_prefix, .after_call = compact_append_suffix, .from_rdx = false },
+        .{ .before_call = concat_prefix, .after_call = concat_after_strlen, .from_rdx = false },
+        .{ .before_call = concat_rhs_prefix, .after_call = compact_append_suffix, .from_rdx = true },
     };
     inline for (patterns) |pattern| {
-        const body = pattern[0] ++ "\xe8\x00\x00\x00\x00" ++ pattern[1];
+        const body = pattern.before_call ++ "\xe8\x00\x00\x00\x00" ++ pattern.after_call;
         var bytes: [768]u8 = undefined;
         try elf_fixture.buildCStringCandidate(&bytes, body, false, false);
 
@@ -863,7 +869,8 @@ test "elf_relocation_patch: compact append and concat must call the strlen impor
         const thunk_offset = body_offset + body.len;
         const thunk_address = body_address + body.len;
         const strlen_slot = 0x3000;
-        std.mem.writeInt(i32, bytes[body_offset + pattern[0].len + 1 ..][0..4], pattern[1].len, .little);
+        const call_displacement = body_offset + pattern.before_call.len + 1;
+        std.mem.writeInt(i32, bytes[call_displacement..][0..4], pattern.after_call.len, .little);
         @memcpy(bytes[thunk_offset..][0..2], x86_constants.JMP_INDIRECT_RIP_PREFIX);
         std.mem.writeInt(i32, bytes[thunk_offset + 2 ..][0..4], strlen_slot - (thunk_address + 6), .little);
 
@@ -875,7 +882,7 @@ test "elf_relocation_patch: compact append and concat must call the strlen impor
             .instruction_length = 7,
             .code_remaining = 80,
         };
-        if (pattern[2]) {
+        if (pattern.from_rdx) {
             try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot }));
             @memcpy(
                 bytes[ref.file_offset..][0..x86_constants.LEA_RDX_RIP_PREFIX.len],

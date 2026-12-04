@@ -28,16 +28,22 @@ const STUB_SIZE = COPY_SETUP.len + decoder.RIP_LEA_SIZE + COPY_COUNT.len + @size
     COPY_AND_RESTORE.len + JMP_REL32_SIZE;
 
 const Register = enum(u8) { rax = 1, rcx = 2, rdx = 3, rbp = 6, r13 = 14 };
-const loads = .{
-    .{ "\x0f\x10\x05", 16, 1 },
-    .{ "\x0f\x10\x0d", 16, 2 },
-    .{ LOAD_ECX_RIP_PREFIX, 4, 0 },
-    .{ "\x0f\x28\x05", 16, 1 },
-    .{ "\x0f\x28\x0d", 16, 2 },
-    .{ "\xf2\x0f\x10\x05", 8, 1 },
-    .{ "\x8b\x05", 4, 0 },
-    .{ "\x0f\xb7\x05", 2, 0 },
-    .{ "\x0f\xb6\x05", 1, 0 },
+const LoadShape = struct {
+    opcode_prefix: []const u8,
+    byte_width: usize,
+    vector_register_slot: ?u8 = null,
+};
+
+const loads = [_]LoadShape{
+    .{ .opcode_prefix = "\x0f\x10\x05", .byte_width = 16, .vector_register_slot = 1 },
+    .{ .opcode_prefix = "\x0f\x10\x0d", .byte_width = 16, .vector_register_slot = 2 },
+    .{ .opcode_prefix = LOAD_ECX_RIP_PREFIX, .byte_width = 4 },
+    .{ .opcode_prefix = "\x0f\x28\x05", .byte_width = 16, .vector_register_slot = 1 },
+    .{ .opcode_prefix = "\x0f\x28\x0d", .byte_width = 16, .vector_register_slot = 2 },
+    .{ .opcode_prefix = "\xf2\x0f\x10\x05", .byte_width = 8, .vector_register_slot = 1 },
+    .{ .opcode_prefix = "\x8b\x05", .byte_width = 4 },
+    .{ .opcode_prefix = "\x0f\xb7\x05", .byte_width = 2 },
+    .{ .opcode_prefix = "\x0f\xb6\x05", .byte_width = 1 },
 };
 
 pub const Candidate = struct {
@@ -203,10 +209,10 @@ fn match(
         if (cursor >= code.len) return null;
         var matched = false;
         inline for (loads) |shape| {
-            if (!matched and std.mem.startsWith(u8, code[cursor..], shape[0])) {
+            if (!matched and std.mem.startsWith(u8, code[cursor..], shape.opcode_prefix)) {
                 const load = decoder.decode(code[cursor..], address + cursor) catch return null;
                 const target = load.rip_relative_address orelse return null;
-                const width = shape[1];
+                const width = shape.byte_width;
                 if (target < strings.address or target - strings.address > strings.size or
                     width > strings.size - (target - strings.address) or width > object.length - count) return null;
                 if (load.effects.registers_written & 1 != 0) buffer_in_rax = false;
@@ -214,15 +220,15 @@ fn match(
                 if (cursor >= code.len) return null;
                 const store = decoder.decode(code[cursor..], address + cursor) catch return null;
                 if (store.effects.memory_width != width or store.effects.displacement != count) return null;
-                if (shape[2] != 0) {
+                if (shape.vector_register_slot) |slot| {
                     if (store.effects.memory_base != @backingInt(Register.rax) or !buffer_in_rax) return null;
                     if (width == 16) {
-                        if (store.vector.store_register != shape[2]) return null;
+                        if (store.vector.store_register != slot) return null;
                         vectors += 1;
                     } else if (!std.mem.startsWith(u8, code[cursor..], "\xf2\x0f\x11") or
                         code[cursor + 3] & 0x38 != 0) return null;
                 } else {
-                    const source_register: Register = if (std.mem.eql(u8, shape[0], LOAD_ECX_RIP_PREFIX))
+                    const source_register: Register = if (std.mem.eql(u8, shape.opcode_prefix, LOAD_ECX_RIP_PREFIX))
                         .rcx
                     else
                         .rax;
