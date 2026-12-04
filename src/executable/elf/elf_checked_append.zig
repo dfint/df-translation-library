@@ -457,7 +457,6 @@ pub fn plan(
             ) and !try branches.hasExternalBranchEntry(allocator, executable, &chain_members);
         }
         if (!full_chain) appends.shrinkRetainingCapacity(first_count);
-
         var candidate: inline_copy.Candidate = .{
             .block = text.address + base,
             .address = text.address + offset,
@@ -470,6 +469,17 @@ pub fn plan(
             .kept_len = 0,
             .destination = .rbp,
         };
+        const width = inline_copy.payloadWidth(candidate, translation.len) orelse continue;
+        // The inline copy writes the full SIMD payload, including padding.
+        var fits_payload = true;
+        for (appends.items) |append| {
+            if (append.capacity < width) {
+                fits_payload = false;
+                break;
+            }
+        }
+        if (!fits_payload) continue;
+
         try branches.markInlineBranchEntries(allocator, executable, inline_copy.Candidate, (&candidate)[0..1]);
         if (!try result.recordInlineCopy(candidate, translation)) continue;
         for (appends.items) |append| {
