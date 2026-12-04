@@ -10,6 +10,7 @@ pub fn patchExecutable(
     dictionary_path: []const u8,
     output_path: ?[]const u8,
     show_timings: bool,
+    coverage_path: ?[]const u8,
 ) !void {
     const cwd = std.Io.Dir.cwd();
     const in_place = output_path == null;
@@ -27,7 +28,22 @@ pub fn patchExecutable(
     defer allocator.free(executable);
 
     var timings: library.patch_executable.Timings = .{ .io = io };
-    const result = if (show_timings)
+    var coverage = if (coverage_path) |path|
+        try cwd.createFileAtomic(io, path, .{})
+    else
+        null;
+    defer if (coverage) |*file| file.deinit(io);
+    var buffer: [4096]u8 = undefined;
+    var report = if (coverage) |*file| file.file.writer(io, &buffer) else null;
+    const result = if (report) |*writer|
+        try library.patch_executable.patchWithCoverage(
+            allocator,
+            executable,
+            csv,
+            if (show_timings) &timings else null,
+            &writer.interface,
+        )
+    else if (show_timings)
         try library.patch_executable.patchWithRelocationTimed(allocator, executable, csv, &timings)
     else
         try library.patch_executable.patchWithRelocation(allocator, executable, csv);
@@ -39,7 +55,9 @@ pub fn patchExecutable(
     });
     defer output.deinit(io);
     try output.file.writeStreamingAll(io, result.expanded_image orelse executable);
+    if (report) |*writer| try writer.interface.flush();
     if (in_place) try output.replace(io) else try output.link(io);
+    if (coverage) |*file| try file.link(io);
 
     var stdout = std.Io.File.stdout().writer(io, &.{});
     try stdout.interface.print(

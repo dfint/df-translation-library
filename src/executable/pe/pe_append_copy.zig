@@ -63,6 +63,8 @@ const Family = struct {
 };
 
 pub const Edit = struct {
+    original: [FRAGMENT_BUFFER_SIZE]u8,
+    original_len: usize,
     offset: usize,
     address: u64,
     span: usize,
@@ -437,6 +439,8 @@ fn encode(base_offset: usize, address: u64, fragment: Fragment, translation: []c
     var bytes: [FRAGMENT_BUFFER_SIZE]u8 = @splat(0);
     @memcpy(bytes[0..translation.len], translation);
     var edit: Edit = .{
+        .original = fragment.text,
+        .original_len = fragment.len,
         .offset = base_offset + fragment.offset,
         .address = address + fragment.offset,
         .span = fragment.span,

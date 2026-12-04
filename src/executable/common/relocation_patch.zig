@@ -2,6 +2,7 @@
 
 const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
+const Dictionary = @import("../../Dictionary.zig");
 const decoder = @import("../x86/x86_decoder.zig");
 const elf = @import("../elf/elf.zig");
 const inline_copy = @import("../elf/elf_inline_copy.zig");
@@ -101,7 +102,13 @@ const PePairStub = struct {
     stub_offset: usize,
 };
 
+pub const Coverage = struct {
+    dictionary: *const Dictionary,
+    keys: std.StringHashMapUnmanaged(void) = .empty,
+};
+
 pub const Plan = struct {
+    coverage: ?*Coverage = null,
     allocator: std.mem.Allocator,
     payload: std.ArrayList(u8) = .empty,
     elf_branches: []const branch_index.DirectBranch = &.{},
@@ -125,6 +132,13 @@ pub const Plan = struct {
     inline_code_size: usize = 0,
     stub_count: usize = 0,
     checked_appends: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+
+    /// Records an accepted dictionary original using the dictionary's stable storage.
+    pub fn recordKey(self: *Plan, original: []const u8) !void {
+        const coverage = self.coverage orelse return;
+        const entry = coverage.dictionary.entries.getEntry(.{ .original_string = original }) orelse unreachable;
+        try coverage.keys.put(self.allocator, entry.key_ptr.original_string, {});
+    }
 
     /// Releases the planned translations and their code edits.
     pub fn deinit(self: *Plan) void {
@@ -580,6 +594,7 @@ pub const Plan = struct {
         });
         self.inline_code_size = code_size;
         self.stub_count += @intFromBool(out_of_line);
+        try self.recordKey(candidate.original[0..candidate.original_len]);
         return true;
     }
 
@@ -614,6 +629,7 @@ pub const Plan = struct {
         });
         self.inline_code_size = code_size;
         self.stub_count += @intFromBool(out_of_line);
+        try self.recordKey(candidate.original);
         return true;
     }
 
@@ -654,6 +670,7 @@ pub const Plan = struct {
         self.payload.appendAssumeCapacity(0);
         self.inline_code_size = code_size;
         self.stub_count += 1;
+        try self.recordKey(candidate.original);
     }
 
     /// Records a PE copy whose translation fits in the original inline object.
@@ -672,6 +689,7 @@ pub const Plan = struct {
             .payload_offset = offset,
             .length = @intCast(translation.len),
         });
+        try self.recordKey(candidate.original[0..candidate.original_len]);
         return true;
     }
 
@@ -687,6 +705,7 @@ pub const Plan = struct {
         );
         self.payload.appendSliceAssumeCapacity(translation);
         self.payload.appendNTimesAssumeCapacity(0, width - translation.len);
+        try self.recordKey(candidate.original[0..candidate.original_len]);
     }
 
     /// Reserves executable space for an append fragment that outgrows its instructions.

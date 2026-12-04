@@ -46,6 +46,11 @@ Pass `--output path/to/copy` to write a separate copy. The copy mode requires a 
 
 Pass `--timings` to report the time spent finding references, collecting traces, identifying shared code and planning edits, in milliseconds.
 
+Pass `--coverage path/to/coverage.jsonl` to write a dictionary coverage report. The first record
+contains the total number of distinct dictionary keys, the number with at least one applied replacement,
+and the percentage. Each following record gives an original without an applied replacement. Originals
+with non-UTF-8 bytes are encoded as JSON byte arrays. Use a new report path for each run.
+
 ## analyze_executable
 
 Inspect a PE32+ or ELF64 executable and write a JSON Lines report to standard output. Pass the exact file to inspect with `--source`. Use the original or its `.bak` to compare against the original strings in the dictionary.

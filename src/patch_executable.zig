@@ -44,7 +44,7 @@ pub const Stats = struct {
         return self.too_long + self.ambiguous + self.pointer_table;
     }
 
-    /// Returns the number of distinct dictionary originals found in the executable.
+    /// Returns the total number of patched and skipped positions.
     pub fn total(self: Stats) usize {
         return self.patched + self.skipped();
     }
@@ -75,6 +75,7 @@ pub fn patch(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !S
         csv,
         false,
         null,
+        null,
     )).stats;
 }
 
@@ -90,6 +91,7 @@ pub fn patchWithRelocation(allocator: std.mem.Allocator, executable: []u8, csv: 
         executable,
         csv,
         true,
+        null,
         null,
     );
 }
@@ -108,7 +110,49 @@ pub fn patchWithRelocationTimed(
         csv,
         true,
         timings,
+        null,
     );
+}
+
+/// Applies relocations and writes a JSON Lines report of dictionary key coverage.
+pub fn patchWithCoverage(
+    allocator: std.mem.Allocator,
+    executable: []u8,
+    csv: []const u8,
+    timings: ?*Timings,
+    writer: *std.Io.Writer,
+) !PatchResult {
+    if (timings) |profile| profile.* = .{ .io = profile.io };
+    return patchImage(
+        allocator,
+        executable,
+        csv,
+        true,
+        timings,
+        writer,
+    );
+}
+
+/// Writes counts and every dictionary original without an accepted replacement.
+fn writeCoverage(writer: *std.Io.Writer, coverage: *const relocation.Coverage) !void {
+    const count = coverage.dictionary.entries.count();
+    const covered = coverage.keys.count();
+    const covered_percent = 100 * @as(f64, @floatFromInt(covered));
+    const percent: ?f64 = if (count == 0) null else covered_percent / @as(f64, @floatFromInt(count));
+    try std.json.Stringify.value(.{
+        .kind = "summary",
+        .dictionary_keys = count,
+        .covered_keys = covered,
+        .uncovered_keys = count - covered,
+        .coverage_percent = percent,
+    }, .{}, writer);
+    try writer.writeByte('\n');
+    var iterator = coverage.dictionary.entries.keyIterator();
+    while (iterator.next()) |key| {
+        if (coverage.keys.contains(key.original_string)) continue;
+        try std.json.Stringify.value(.{ .kind = "uncovered_key", .original = key.original_string }, .{}, writer);
+        try writer.writeByte('\n');
+    }
 }
 
 /// Patches the executable by planning edits against the original image, then applying them.
@@ -118,6 +162,7 @@ fn patchImage(
     csv: []const u8,
     allow_relocation: bool,
     timings: ?*Timings,
+    coverage_writer: ?*std.Io.Writer,
 ) !PatchResult {
     const section = try stringSection(executable);
     const data = executable[section.offset..][0..section.size];
@@ -128,7 +173,12 @@ fn patchImage(
     try findLiterals(data, section.literal_alignment, &dictionary, &entries);
 
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
-    var plan: relocation.Plan = .{ .allocator = allocator };
+    var coverage: relocation.Coverage = .{ .dictionary = &dictionary };
+    defer coverage.keys.deinit(allocator);
+    var plan: relocation.Plan = .{
+        .allocator = allocator,
+        .coverage = if (coverage_writer != null) &coverage else null,
+    };
     defer plan.deinit();
     if (allow_relocation and !is_elf) plan.pe_layout = try pe.translationLayout(executable);
     var branches: branch_index.BranchIndex = .{ .collect = if (is_elf) elf.collectBranches else pe.collectBranches };
@@ -151,7 +201,21 @@ fn patchImage(
         &short_edits,
     );
     defer allocator.free(edits.append_edits);
+    if (coverage_writer != null) {
+        var iterator = entries.iterator();
+        while (iterator.next()) |item| {
+            const entry = item.value_ptr;
+            if (entry.ambiguous or entry.pointer_table) continue;
+            if (entry.relocated or entry.length_operand != null or entry.shorten_at_nul or
+                entry.translation.len <= item.key_ptr.len)
+            {
+                try plan.recordKey(item.key_ptr.*);
+            }
+        }
+    }
     const expanded = try plan.apply(executable);
+    errdefer if (expanded) |image| allocator.free(image);
+    if (coverage_writer) |writer| try writeCoverage(writer, &coverage);
     const destination = expanded orelse executable;
     for (edits.append_edits) |edit| {
         if (!edit.needsStub())
@@ -282,4 +346,27 @@ test "patch_executable: protects every PE table target while translating an isol
     const stats = try patch(std.testing.allocator, &bytes, "One,Uno\nTwo,Dos\nThree,Third\nFour,Cinq");
     try std.testing.expectEqualDeep(Stats{ .patched = 1, .pointer_table = 3 }, stats);
     try std.testing.expectEqualSlices(u8, "One\x00Two\x00Three\x00\x00\x00Cinq\x00", bytes[512..533]);
+}
+
+test "patch_executable: coverage counts original keys with identical translations separately" {
+    const pe_fixture = @import("executable/pe/pe_fixture.zig");
+    var bytes: [384]u8 = undefined;
+    pe_fixture.build(&bytes, 256, "One\x00Two\x00Dup\x00Dup\x00");
+    var buffer: [1024]u8 = undefined;
+    var report = std.Io.Writer.fixed(&buffer);
+    const allocator = std.testing.allocator;
+    const result = try patchImage(
+        allocator,
+        &bytes,
+        "One,Uno\nTwo,Uno\nDup,Yes\nMissing,Lost",
+        false,
+        null,
+        &report,
+    );
+    defer if (result.expanded_image) |image| allocator.free(image);
+    try std.testing.expectEqual(@as(usize, 2), result.stats.patched);
+    const json = report.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"covered_keys\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"original\":\"Dup\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"original\":\"Missing\"") != null);
 }

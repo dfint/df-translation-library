@@ -117,6 +117,7 @@ pub fn planEdits(
     errdefer allocator.free(append_edits);
     for (append_edits) |edit| {
         if (edit.needsStub()) try plan.recordPeAppendStub(edit);
+        try plan.recordKey(edit.original[0..edit.original_len]);
     }
     return .{ .suffix_count = suffix_count, .append_edits = append_edits };
 }
@@ -869,7 +870,10 @@ fn planSuffixes(
             address,
             suffix.len,
             translation,
-        )) count += 1;
+        )) {
+            try plan.recordKey(suffix);
+            count += 1;
+        }
     }
     return count;
 }
@@ -905,7 +909,10 @@ fn planSharedElfReferences(
                 suffix.len,
                 translation,
                 imports,
-            )) count += 1;
+            )) {
+                try plan.recordKey(suffix);
+                count += 1;
+            }
         } else if (address != owner) {
             const longer = translation.len > suffix.len;
             const relocated = longer and !shared_code and cursor == refs.len and
@@ -933,7 +940,11 @@ fn planSharedElfReferences(
                     owner,
                     suffix.len,
                     translation,
-                ))) count += 1;
+                )))
+            {
+                try plan.recordKey(suffix);
+                count += 1;
+            }
         }
     }
     return count;
