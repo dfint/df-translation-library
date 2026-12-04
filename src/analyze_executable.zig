@@ -1,6 +1,7 @@
 const std = @import("std");
 const Dictionary = @import("Dictionary.zig");
 const load_csv_dictionary = @import("load_csv_dictionary.zig");
+const planning = @import("executable/patch_planning.zig");
 const patch = @import("patch_executable.zig");
 const elf = @import("executable/elf/elf.zig");
 const pe = @import("executable/pe/pe.zig");
@@ -22,6 +23,7 @@ const Status = enum {
     shared_code,
     pointer_table,
     protected_interior,
+    relocated,
 };
 
 const Input = struct {
@@ -68,7 +70,7 @@ const LiteralIterator = struct {
 const LiteralContext = struct {
     c_string_imports: patch.CStringImports,
     dictionary: *const Dictionary,
-    counts: *const std.StringHashMap(usize),
+    entries: *const planning.Entries,
     shared: *const std.AutoHashMap(u64, void),
     trace_index: *const intersections.Index,
     skip_untranslated: bool,
@@ -106,8 +108,9 @@ pub fn analyzeExecutable(
     var trace_index: intersections.Index = .{};
     defer trace_index.deinit(allocator);
 
-    var counts = std.StringHashMap(usize).init(allocator);
-    defer counts.deinit();
+    var entries = planning.Entries.init(allocator);
+    defer entries.deinit();
+    try planning.findLiterals(data, section.literal_alignment, &dictionary, &entries);
     const input: Input = .{
         .executable = executable,
         .section = section,
@@ -115,13 +118,14 @@ pub fn analyzeExecutable(
         .refs = refs,
         .is_elf = is_elf,
     };
-    try collectTraces(
+    try collectTraces(allocator, input, immediate_matches, &trace_index);
+
+    if (needsRelocationPreview(input, &entries)) try planning.previewElfRelocations(
         allocator,
-        input,
+        executable,
+        section,
         &dictionary,
-        immediate_matches,
-        &trace_index,
-        &counts,
+        &entries,
     );
 
     try emit(writer, .{
@@ -152,7 +156,7 @@ pub fn analyzeExecutable(
         input,
         .{
             .dictionary = &dictionary,
-            .counts = &counts,
+            .entries = &entries,
             .shared = &shared,
             .trace_index = &trace_index,
             .c_string_imports = try patch.findCStringImports(executable),
@@ -184,14 +188,25 @@ pub fn analyzeExecutable(
     try reportSummary(writer, totals, missing_count, overlap_count);
 }
 
-/// Counts dictionary matches and collects instruction ranges before reporting.
+/// Selects ELF reports with a longer translation and a reference into the original literal.
+fn needsRelocationPreview(input: Input, entries: *const planning.Entries) bool {
+    if (!input.is_elf) return false;
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        const length = item.key_ptr.len;
+        if (entry.ambiguous or entry.translation.len <= length) continue;
+        if (padding_patch.hasInteriorReference(input.refs, input.section.address + entry.offset, length)) return true;
+    }
+    return false;
+}
+
+/// Collects instruction ranges before reporting.
 fn collectTraces(
     allocator: std.mem.Allocator,
     input: Input,
-    dictionary: *const Dictionary,
     immediate_matches: []const elf.ImmediateString,
     trace_index: *intersections.Index,
-    counts: *std.StringHashMap(usize),
 ) !void {
     const code_section: intersections.CodeSectionLookup = if (input.is_elf)
         &elf.codeSectionAt
@@ -201,12 +216,6 @@ fn collectTraces(
     while (literals.next()) |literal| {
         const text = literal.text;
         const address = literal.address;
-        const translation = try dictionary.get(.{ .original_string = text });
-        if (translation != null and literal.offset % input.section.literal_alignment == 0) {
-            const count = try counts.getOrPut(text);
-            if (!count.found_existing) count.value_ptr.* = 0;
-            count.value_ptr.* += 1;
-        }
         for (literal.references) |ref| {
             if (ref.kind == .rip_relative)
                 try trace_index.collectMapped(
@@ -408,10 +417,10 @@ fn reportLiteral(
         .no_translation
     else if (offset % input.section.literal_alignment != 0)
         .unaligned
-    else if (context.counts.get(text).? > 1)
+    else if (context.entries.get(text).?.ambiguous)
         .ambiguous
     else if (input.is_elf and padding_patch.hasInteriorReference(literal.references, address, text.len))
-        .protected_interior
+        if (context.entries.get(text).?.relocated) .relocated else .protected_interior
     else if (translation.?.len <= text.len)
         .patchable
     else if (translation.?.len - text.len <= padding)
@@ -581,6 +590,7 @@ fn reportSummary(writer: *std.Io.Writer, totals: Totals, missing: usize, overlap
         .dictionary_entries_found_by_assembly = totals.dictionary_entries_found_by_assembly,
         .shared_code = totals.statuses.get(.shared_code),
         .pointer_table = totals.statuses.get(.pointer_table),
+        .relocated = totals.statuses.get(.relocated),
         .protected_interior = totals.statuses.get(.protected_interior),
         .trace_intersections = overlap_count,
         .interior_strings = totals.interior_strings,

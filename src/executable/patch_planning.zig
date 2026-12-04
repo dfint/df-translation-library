@@ -38,6 +38,24 @@ const Entry = struct {
 
 pub const Entries = std.StringHashMap(Entry);
 
+/// Searches complete null-delimited literals and records duplicate occurrences.
+pub fn findLiterals(data: []const u8, alignment: usize, dictionary: *const Dictionary, entries: *Entries) !void {
+    var start: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, data, start, 0)) |end| {
+        defer start = end + 1;
+        if (start % alignment != 0) continue;
+        if (dictionary.entries.getEntry(.{ .original_string = data[start..end] })) |translation| {
+            const item = try entries.getOrPut(translation.key_ptr.original_string);
+            if (item.found_existing) {
+                item.value_ptr.ambiguous = true;
+                item.value_ptr.occurrences += 1;
+            } else {
+                item.value_ptr.* = .{ .translation = translation.value_ptr.*, .offset = start };
+            }
+        }
+    }
+}
+
 /// Shared inputs for planning edits against the original executable.
 pub const PatchPlanningContext = struct {
     branches: *BranchIndex,
@@ -135,6 +153,32 @@ pub fn planEdits(
         .extra_relocations = extra_relocations,
         .append_edits = try allocator.realloc(append_edits, accepted),
     };
+}
+
+/// Records the patcher's ELF literal decisions without applying the planned edits.
+pub fn previewElfRelocations(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    section: executable_layout.Section,
+    dictionary: *const Dictionary,
+    entries: *Entries,
+) !void {
+    var plan: relocation.Plan = .{ .allocator = allocator };
+    defer plan.deinit();
+    plan.setElfPayload(executable);
+    if (plan.elf_payload == null or plan.elf_payload.?.data_only == null) return;
+    var branches: BranchIndex = .{ .collect = elf.collectBranches };
+    defer branches.deinit(allocator);
+    var short_edits: std.ArrayList(ShorteningEdit) = .empty;
+    defer short_edits.deinit(allocator);
+    _ = try planLiteralEdits(
+        allocator,
+        &.{ .branches = &branches, .executable = executable, .section = section, .dictionary = dictionary },
+        entries,
+        &plan,
+        null,
+        &short_edits,
+    );
 }
 
 /// Looks up translations for verified literals assembled in ELF instructions.

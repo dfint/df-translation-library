@@ -1339,9 +1339,26 @@ test "elf_relocation_patch: separates a longer full translation from an interior
     const elf_fixture = @import("elf_fixture.zig");
     const patch_executable = @import("../../patch_executable.zig");
     const executable_layout = @import("../common/executable_layout.zig");
+    const analysis = @import("../../analyze_executable.zig");
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
     try elf_fixture.buildCStringCandidate(&bytes, elf_constants.C_STRING_CONSTRUCTOR_PREFIX, true, false);
+    const csv = "Hello,Longer greeting";
+    var report: std.Io.Writer.Allocating = .init(allocator);
+    defer report.deinit();
+    // Without a loadable segment the patcher cannot place the longer translation.
+    try analysis.analyzeExecutable(
+        allocator,
+        &bytes,
+        csv,
+        true,
+        &report.writer,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, report.written(), "\"status\":\"protected_interior\"") != null);
+    var blocked_image = bytes;
+    const blocked = try patch_executable.patchWithRelocation(allocator, &blocked_image, csv);
+    defer if (blocked.expanded_image) |image| allocator.free(image);
+    try std.testing.expectEqual(@as(usize, 1), blocked.stats.protected_interior);
     const Header = std.elf.Elf64.Ehdr;
     const Program = std.elf.Elf64.Phdr;
     var header = try executable_layout.read(Header, &bytes, 0);
@@ -1360,8 +1377,18 @@ test "elf_relocation_patch: separates a longer full translation from an interior
         .memsz = 0x4000,
         .@"align" = 4096,
     });
+    report.clearRetainingCapacity();
+    try analysis.analyzeExecutable(
+        allocator,
+        &bytes,
+        csv,
+        true,
+        &report.writer,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, report.written(), "\"status\":\"relocated\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report.written(), "\"relocated\":1") != null);
     const interior_instruction = bytes[557..564].*;
-    const result = try patch_executable.patchWithRelocation(allocator, &bytes, "Hello,Longer greeting");
+    const result = try patch_executable.patchWithRelocation(allocator, &bytes, csv);
     const output = result.expanded_image orelse return error.TestUnexpectedResult;
     defer allocator.free(output);
     try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);

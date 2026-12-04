@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const BackupManager = @import("BackupManager.zig");
-const Dictionary = @import("Dictionary.zig");
 const load_csv_dictionary = @import("load_csv_dictionary.zig");
 const patch_planning = @import("executable/patch_planning.zig");
 const branch_index = @import("executable/common/branch_index.zig");
@@ -56,24 +55,6 @@ pub const Stats = struct {
         return self.patched + self.skipped();
     }
 };
-
-/// Searches complete null-delimited literals and records duplicate occurrences.
-fn findLiterals(data: []const u8, alignment: usize, dictionary: *const Dictionary, entries: *Entries) !void {
-    var start: usize = 0;
-    while (std.mem.indexOfScalarPos(u8, data, start, 0)) |end| {
-        defer start = end + 1;
-        if (start % alignment != 0) continue;
-        if (dictionary.entries.getEntry(.{ .original_string = data[start..end] })) |translation| {
-            const item = try entries.getOrPut(translation.key_ptr.original_string);
-            if (item.found_existing) {
-                item.value_ptr.ambiguous = true;
-                item.value_ptr.occurrences += 1;
-            } else {
-                item.value_ptr.* = .{ .translation = translation.value_ptr.*, .offset = start };
-            }
-        }
-    }
-}
 
 /// Patches unique, complete literals that fit, preserving the file length and using padding at verified sites.
 pub fn patch(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !Stats {
@@ -178,7 +159,7 @@ fn patchImage(
     defer dictionary.deinit();
     var entries = Entries.init(allocator);
     defer entries.deinit();
-    try findLiterals(data, section.literal_alignment, &dictionary, &entries);
+    try patch_planning.findLiterals(data, section.literal_alignment, &dictionary, &entries);
 
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     var coverage: relocation.Coverage = .{ .dictionary = &dictionary };
