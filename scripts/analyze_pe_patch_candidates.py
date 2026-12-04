@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 import struct
 
+from coverage_keys import load_uncovered_keys
+
 
 POINTER_SIZE = 8
 RIP_LEA_SIZE = 7
@@ -235,7 +237,7 @@ def dictionary_key(literal):
     return text.encode() if isinstance(text, str) else bytes(text)
 
 
-def group_growth(image, literals, references, traces, lengths, patched=None):
+def group_growth(image, literals, references, traces, lengths, patched=None, uncovered=None):
     """Group unmatched growth sites by pointer register, endpoint and length encoding."""
     counts = Counter()
     groups = defaultdict(set)
@@ -252,6 +254,8 @@ def group_growth(image, literals, references, traces, lengths, patched=None):
         if literal["translation_bytes"] is None:
             continue
         key_text = dictionary_key(literal)
+        if uncovered is not None and key_text not in uncovered:
+            continue
         if patched is not None and was_patched(image, patched, sections, literal, references[address]):
             patched_keys.add(key_text)
             continue
@@ -296,15 +300,17 @@ def group_growth(image, literals, references, traces, lengths, patched=None):
                 if len(examples[key]) < 3:
                     examples[key].append({"text": literal["text"], "source": hex(source)})
     rows = []
-    for key, addresses in sorted(groups.items(), key=lambda item: -len(item[1])):
+    for key, addresses in groups.items():
         initial, status, shape, ending, target, operands, adjacent = key
         rows.append({
             "initial_status": initial, "status": status, "reference_shape": shape,
             "trace_end": ending, "target_rva": target, "length_candidate_encodings": operands,
             "adjacent_r8d_loads": adjacent,
             "distinct_literals": len(addresses), "examples": examples[key],
+            "distinct_keys": len({dictionary_key(literals[address]) for address in addresses}),
             "blockers_by_distinct_literal": dict(blockers[key].most_common()),
         })
+    rows.sort(key=lambda row: -row["distinct_keys" if uncovered is not None else "distinct_literals"])
     targets = []
     for endpoint, addresses in sorted(unsupported_targets.items(), key=lambda item: -len(item[1])):
         ending, target = endpoint
@@ -320,6 +326,8 @@ def group_growth(image, literals, references, traces, lengths, patched=None):
                 for key in keys
             ) if target is not None else 0,
         })
+    if uncovered is not None:
+        targets.sort(key=lambda row: -row["distinct_keys"])
     return dict(counts), rows, targets
 
 
@@ -329,6 +337,7 @@ def main():
     parser.add_argument("original", type=Path)
     parser.add_argument("report", type=Path)
     parser.add_argument("--patched", type=Path, help="Exclude literals already translated in this PE")
+    parser.add_argument("--coverage", type=Path, help="Keep only keys without an applied replacement")
     args = parser.parse_args()
     with args.report.open() as report:
         literals, references, traces, lengths, summary = read_report(report)
@@ -336,12 +345,14 @@ def main():
         parser.error("report has no summary record")
     runs = pointer_runs(literals, references)
     patched = args.patched.read_bytes() if args.patched else None
+    uncovered = load_uncovered_keys(args.coverage) if args.coverage else None
     counts, groups, unsupported_targets = group_growth(
-        args.original.read_bytes(), literals, references, traces, lengths, patched
+        args.original.read_bytes(), literals, references, traces, lengths, patched, uncovered
     )
     tables = [run for run in runs if len(run["cells"]) >= 2]
     print(json.dumps({
         "analyzer_summary": summary,
+        "filtered_to_uncovered_keys": uncovered is not None,
         "dir64_cells": sum(len(run["cells"]) for run in runs),
         "adjacent_dir64_runs": len(tables),
         "translated_targets_in_adjacent_runs": len({

@@ -10,6 +10,7 @@ import re
 import subprocess
 
 from analyze_assembled_strings import INSTRUCTION
+from coverage_keys import load_uncovered_keys
 
 
 RECORD_PREFIXES = (
@@ -143,12 +144,13 @@ def next_calls(executable, addresses):
     return calls
 
 
-def group_consumers(executable, original, patched, other_keys):
+def group_consumers(executable, original, patched, other_keys, uncovered=None):
     """Rank nearby direct calls for surviving, terminated, multi-store assembly-only matches."""
     candidates = {
         (key, site)
         for key, sites in original.items()
-        if key not in other_keys and sites <= patched.get(key, set())
+        if (uncovered is None or key in uncovered)
+        and key not in other_keys and sites <= patched.get(key, set())
         for site in sites
         if site[4] and site[5]
     }
@@ -182,6 +184,7 @@ def group_consumers(executable, original, patched, other_keys):
         })
     rows.sort(key=lambda row: (-row["distinct_keys"], -row["assembly_sites"], row["target"]))
     return {
+        "filtered_to_uncovered_keys": uncovered is not None,
         "candidate_keys": len({key for key, _ in candidates}),
         "candidate_sites": len(candidates),
         "sites_without_nearby_direct_call": len(unresolved),
@@ -195,12 +198,16 @@ def main():
     parser.add_argument("original_report", type=Path)
     parser.add_argument("patched_report", type=Path)
     parser.add_argument("--original", type=Path, help="Group surviving candidates by nearby direct calls in this ELF")
+    parser.add_argument("--coverage", type=Path, help="Keep only keys without an applied replacement")
     args = parser.parse_args()
+    if args.coverage and not args.original:
+        parser.error("--coverage requires --original")
     original, other_keys, summary = load_matches(args.original_report)
     patched, _, _ = load_matches(args.patched_report)
     report = {"original_summary": summary, **summarize(original, patched, other_keys)}
     if args.original is not None:
-        report["consumer_candidates"] = group_consumers(args.original, original, patched, other_keys)
+        uncovered = load_uncovered_keys(args.coverage) if args.coverage else None
+        report["consumer_candidates"] = group_consumers(args.original, original, patched, other_keys, uncovered)
     print(json.dumps(report, indent=2))
 
 
