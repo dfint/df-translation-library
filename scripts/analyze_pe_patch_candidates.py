@@ -216,6 +216,8 @@ def was_patched(original, patched, sections, literal, refs):
     end = offset + literal["original_bytes"] + 1
     if original[offset:end] != patched[offset:end]:
         return True
+    if b".dftr" not in sections:
+        return False
     length = literal["translation_bytes"]
     for ref in refs:
         if ref["reference_kind"] != "rip_relative" or ref["offset_in_string"]:
