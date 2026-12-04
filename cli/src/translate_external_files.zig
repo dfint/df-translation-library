@@ -1,0 +1,32 @@
+const std = @import("std");
+const library = @import("df_translation_library");
+
+pub const Options = struct {
+    game: ?[]const u8 = null,
+    raw_dictionary: ?[]const u8 = null,
+    text_set_dictionary: ?[]const u8 = null,
+    lua_dictionary: ?[]const u8 = null,
+};
+
+/// Translates external game files and reports totals, including partial failures.
+pub fn translateExternalFiles(io: std.Io, allocator: std.mem.Allocator, opts: Options) !void {
+    var stats: library.TranslationStats = .{};
+    const result = library.translateExternalFiles(
+        io,
+        allocator,
+        opts.game orelse return error.MissingGamePath,
+        .{
+            .raw = opts.raw_dictionary orelse return error.MissingRawDictionaryPath,
+            .text_set = opts.text_set_dictionary orelse return error.MissingTextSetDictionaryPath,
+            .lua = opts.lua_dictionary orelse return error.MissingLuaDictionaryPath,
+        },
+        &stats,
+    );
+    var stdout = std.Io.File.stdout().writer(io, &.{});
+    const summary = stdout.interface.print(
+        "Processed files: total {d}, failed {d}, succeeded by type: RAW {d}, TEXT_SET {d}, Lua {d}\n",
+        .{ stats.total(), stats.failed, stats.raw, stats.text_set, stats.lua },
+    );
+    try result;
+    try summary;
+}

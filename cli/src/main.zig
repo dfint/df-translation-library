@@ -2,6 +2,7 @@ const std = @import("std");
 const argsParser = @import("zig_args");
 
 const analyzeExecutable = @import("analyze_executable.zig").analyzeExecutable;
+const translation = @import("translate_external_files.zig");
 const executable_patch = @import("patch_executable.zig");
 
 const library = @import("df_translation_library");
@@ -28,12 +29,7 @@ const DevVerbs = union(enum) {
     restore_external_files: struct {
         game: ?[]const u8 = null,
     },
-    translate_external_files: struct {
-        game: ?[]const u8 = null,
-        raw_dictionary: ?[]const u8 = null,
-        text_set_dictionary: ?[]const u8 = null,
-        lua_dictionary: ?[]const u8 = null,
-    },
+    translate_external_files: translation.Options,
 };
 
 const Verbs = if (dev) DevVerbs else union(enum) {
@@ -96,27 +92,7 @@ pub fn main(init: std.process.Init) !void {
             .restore_external_files => |opts| {
                 try library.restoreExternalFiles(io, init.gpa, opts.game orelse return error.MissingGamePath);
             },
-            .translate_external_files => |opts| {
-                var stats: library.TranslationStats = .{};
-                const result = library.translateExternalFiles(
-                    io,
-                    init.gpa,
-                    opts.game orelse return error.MissingGamePath,
-                    .{
-                        .raw = opts.raw_dictionary orelse return error.MissingRawDictionaryPath,
-                        .text_set = opts.text_set_dictionary orelse return error.MissingTextSetDictionaryPath,
-                        .lua = opts.lua_dictionary orelse return error.MissingLuaDictionaryPath,
-                    },
-                    &stats,
-                );
-                var stdout = std.Io.File.stdout().writer(io, &.{});
-                const summary = stdout.interface.print(
-                    "Processed files: total {d}, failed {d}, succeeded by type: RAW {d}, TEXT_SET {d}, Lua {d}\n",
-                    .{ stats.total(), stats.failed, stats.raw, stats.text_set, stats.lua },
-                );
-                try result;
-                try summary;
-            },
+            .translate_external_files => |opts| try translation.translateExternalFiles(io, init.gpa, opts),
             .analyze_executable => |opts| if (dev) try analyzeExecutable(
                 io,
                 init.gpa,
