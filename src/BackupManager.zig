@@ -89,13 +89,10 @@ pub fn backup(self: Self) !void {
         if (stat.kind != .file) return error.InvalidBackupFile;
         return;
     }
-    try self.backup_dir.copyFile(
-        self.source_filename,
-        self.backup_dir,
-        backup_path,
-        self.io,
-        .{ .replace = false },
-    );
+    const file = try self.backup_dir.openFile(self.io, self.source_filename, .{ .follow_symlinks = false });
+    defer file.close(self.io);
+    if ((try file.stat(self.io)).kind != .file) return error.InvalidBackupFile;
+    try self.copyWithPermissions(file, backup_path, false);
 }
 
 /// Reads a regular backup file into a buffer owned by the caller.
@@ -137,7 +134,6 @@ pub fn restoreAdjacent(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir
 pub fn restoreReplacing(self: Self) !void {
     const file = try self.openRegularBackup();
     defer file.close(self.io);
-    const stat = try file.stat(self.io);
     const existing = self.backup_dir.statFile(self.io, self.source_filename, .{
         .follow_symlinks = false,
     }) catch |err| switch (err) {
@@ -147,9 +143,15 @@ pub fn restoreReplacing(self: Self) !void {
     if (existing) |target| {
         if (target.kind != .file) return error.InvalidRestoreTarget;
     }
-    var output = try self.backup_dir.createFileAtomic(self.io, self.source_filename, .{
+    try self.copyWithPermissions(file, self.source_filename, true);
+}
+
+/// Copies contents and permissions from the same open file before publishing the destination.
+fn copyWithPermissions(self: Self, file: std.Io.File, path: []const u8, replace: bool) !void {
+    const stat = try file.stat(self.io);
+    var output = try self.backup_dir.createFileAtomic(self.io, path, .{
         .permissions = stat.permissions,
-        .replace = true,
+        .replace = replace,
     });
     defer output.deinit(self.io);
     var reader = file.reader(self.io, &.{});
@@ -161,7 +163,7 @@ pub fn restoreReplacing(self: Self) !void {
     };
     try writer.interface.flush();
     try output.file.setPermissions(self.io, stat.permissions);
-    try output.replace(self.io);
+    if (replace) try output.replace(self.io) else try output.link(self.io);
 }
 
 /// Restores a managed file and removes its backup and identity while holding the target lock.
@@ -292,6 +294,23 @@ test "BackupManager: full test" {
     defer allocator.free(restored_content);
 
     try std.testing.expectEqualStrings(file_contents, restored_content);
+}
+
+test "BackupManager: preserves group-write and execute permissions in the first backup" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const permissions: std.Io.File.Permissions = .fromMode(0o775);
+    const file = try temp.dir.createFile(io, "game", .{});
+    defer file.close(io);
+    try file.setPermissions(io, permissions);
+    var manager = try Self.initKeepingExtension(io, std.testing.allocator, temp.dir, "game");
+    defer manager.deinit();
+    try manager.backup();
+    const saved = try temp.dir.statFile(io, "game.bak", .{});
+    try std.testing.expectEqual(permissions.toMode(), saved.permissions.toMode() & 0o7777);
 }
 
 test "BackupManager: readBackup returns the saved file contents" {
