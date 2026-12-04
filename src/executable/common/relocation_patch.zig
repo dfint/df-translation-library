@@ -441,8 +441,7 @@ pub const Plan = struct {
             owner,
             old_length,
             new_length,
-            unique and
-                owner == address,
+            if (unique and owner == address) self.elf_branches else null,
             self.elf_relocation_imports,
         )) |lengths| {
             return lengths;

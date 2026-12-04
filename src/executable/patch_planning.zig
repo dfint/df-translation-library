@@ -215,14 +215,14 @@ fn planLiteralEdits(
         executable,
         section,
         is_elf,
-        if (relocation_plan != null) &direct_branches else null,
+        if (is_elf or relocation_plan != null) &direct_branches else null,
     );
     defer allocator.free(refs);
     if (timings) |profile| profile.references = started.durationTo(timestamp(timings));
     if (!is_elf) markTableEntries(section, refs, entries);
     if (!needs_resize) return 0;
+    if (is_elf or (relocation_plan != null and section.size != 0)) try branches.adopt(allocator, &direct_branches);
     if (relocation_plan) |plan| {
-        if (section.size != 0 or is_elf) try branches.adopt(allocator, &direct_branches);
         if (is_elf) try checked_append.plan(
             allocator,
             branches,
@@ -386,6 +386,7 @@ fn planLiteralEdit(
             old_length,
             @intCast(entry.translation.len),
             analysis.imports,
+            context.branches.branches orelse &.{},
             shared_code,
             short_edits,
         )) {
@@ -770,6 +771,7 @@ fn planShortening(
     old_length: usize,
     new_length: u32,
     imports: elf_relocation.CStringImports,
+    branches: []const branch_index.DirectBranch,
     shared_code: bool,
     edits: *std.ArrayList(ShorteningEdit),
 ) !bool {
@@ -785,6 +787,7 @@ fn planShortening(
                 address,
                 old_length,
                 new_length,
+                branches,
             )) |fields| {
                 try edits.append(allocator, .{ .fields = fields, .length = new_length });
                 continue;

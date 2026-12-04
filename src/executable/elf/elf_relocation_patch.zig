@@ -27,7 +27,7 @@ pub fn relocationLengths(
     owner: u64,
     old_length: usize,
     new_length: usize,
-    allow_mutation: bool,
+    mutation_branches: ?[]const branch_index.DirectBranch,
     imports: CStringImports,
 ) !?padding.RelocationLengths {
     const length = try padding.elfLengthOperand(executable, ref, old_length) orelse
@@ -36,15 +36,9 @@ pub fn relocationLengths(
         if (index.touchesOtherOwner(operand.address, 4, owner)) return null;
         return .{ .argument = operand.file_offset };
     }
-    if (allow_mutation) {
-        if (try mutationLengths(
-            executable,
-            ref,
-            index,
-            owner,
-            old_length,
-            new_length,
-        )) |lengths| return lengths;
+    if (mutation_branches) |branches| {
+        if (try mutationLengths(executable, ref, index, owner, old_length, new_length, branches)) |lengths|
+            return lengths;
     }
     return if (try usesNullTerminatorWithImports(executable, ref, imports)) .{} else null;
 }
@@ -57,10 +51,13 @@ pub fn mutationLengths(
     owner: u64,
     old_length: usize,
     new_length: usize,
+    branches: []const branch_index.DirectBranch,
 ) !?padding.RelocationLengths {
     const match = (try stackMutation(executable, ref, old_length, new_length)) orelse return null;
-    if (index.touchesOtherOwner(ref.source - MUTATION_PREFIX_SIZE, MUTATION_PREFIX_SIZE +
-        MUTATION_SUFFIX_SIZE, owner)) return null;
+    const start = ref.source - MUTATION_PREFIX_SIZE;
+    const end = ref.source + MUTATION_SUFFIX_SIZE;
+    if (branch_index.hasInteriorEntry(branches, start, end) or
+        index.touchesOtherOwner(start, MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE, owner)) return null;
     return .{ .argument = match.argument, .finalization = match.finalization };
 }
 
@@ -1146,6 +1143,10 @@ test "elf_relocation_patch: stack mutation requires matching size and terminator
         .finalization = .{ .size = 593, .terminator = 599 },
     }, (try stackMutation(&bytes, ref, 5, 20)).?);
     try std.testing.expectEqual(@as(?StackMutation, null), try stackMutation(&bytes, ref, 5, 128));
+    const index: intersections.Index = .{};
+    const edge: branch_index.DirectBranch = .{ .source = 0x1300, .target = ref.source + 12 };
+    try std.testing.expect((try mutationLengths(&bytes, ref, &index, 0, 5, 20, &.{})) != null);
+    try std.testing.expect((try mutationLengths(&bytes, ref, &index, 0, 5, 20, &.{edge})) == null);
     bytes[589] ^= 1;
     try std.testing.expectEqual(@as(?StackMutation, null), try stackMutation(&bytes, ref, 5, 20));
 }
@@ -1211,8 +1212,8 @@ test "elf_relocation_patch: compact append and concat must call the strlen impor
                 &index,
                 ref.target,
                 5,
-                10,
-                false,
+                2,
+                null,
                 .{ .strlen = strlen_slot },
             ) != null,
         );
@@ -1222,8 +1223,8 @@ test "elf_relocation_patch: compact append and concat must call the strlen impor
             &index,
             ref.target,
             5,
-            10,
-            false,
+            2,
+            null,
             .{
                 .strlen = strlen_slot + 8,
             },
@@ -1308,8 +1309,8 @@ test "elf_relocation_patch: growth through stream insertion requires the matchin
             &index,
             0,
             5,
-            10,
-            false,
+            2,
+            null,
             .{ .ostream_insert = slot },
         ) != null,
     );
@@ -1319,8 +1320,8 @@ test "elf_relocation_patch: growth through stream insertion requires the matchin
         &index,
         0,
         5,
-        10,
-        false,
+        2,
+        null,
         .{ .ostream_insert = slot +
             8 },
     ) == null);
