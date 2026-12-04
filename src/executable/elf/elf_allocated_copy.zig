@@ -175,12 +175,22 @@ fn matchBody(
 ) ?Assembly {
     var cursor = load_offset + SIMD_LOAD_INSTRUCTION_SIZE;
     var stores_head = false;
+    var object: ?i64 = null;
+    var pointer_offset: usize = 0;
     var original_vector_live = true;
     while (cursor < code.len) {
         const tail = code[cursor..];
-        if (stackOperand(tail, x86.MOV_REG_TO_RM_OPCODE, Gpr.rax.encoding()) != null) {
-            if (stores_head) return matchObject(tail, address + cursor, cursor, original_length);
-            return null;
+        if (stackOperand(tail, x86.MOV_REG_TO_RM_OPCODE, Gpr.rax.encoding())) |pointer| {
+            if (object != null or pointer.displacement < 0) return null;
+            object = pointer.displacement;
+            pointer_offset = cursor;
+        } else if (stackOperand(tail, x86.MOV_IMM_TO_RM_OPCODE, 0) != null) {
+            if (!stores_head) return null;
+            const displacement = object orelse return null;
+            var shape = matchObject(tail, address + cursor, cursor, original_length, displacement) orelse return null;
+            const pointer = stackOperand(code[pointer_offset..], x86.MOV_REG_TO_RM_OPCODE, Gpr.rax.encoding()).?;
+            if (pointer_offset + pointer.size == cursor) shape.end = pointer_offset;
+            return shape;
         }
 
         const instruction = decoder.decode(tail, address + cursor) catch return null;
@@ -190,7 +200,8 @@ fn matchBody(
             if (stores_head) return null;
             stores_head = true;
         } else {
-            if (!safeInstruction(instruction, tail, original_length) and
+            const installs_pointer = stackOperand(tail, x86.MOV_REG_TO_RM_OPCODE, Gpr.rax.encoding()) != null;
+            if (!installs_pointer and !safeInstruction(instruction, tail, original_length) and
                 !(notification and (stackOperand(tail, x86.LEA_OPCODE, Gpr.rsi.encoding()) != null or
                     stackOperand(tail, x86.LEA_OPCODE, Gpr.rdx.encoding()) != null))) return null;
             if (original_vector_live and instruction.vector.accessed & Xmm.xmm0.mask() != 0) {
@@ -214,7 +225,8 @@ fn safeInstruction(instruction: decoder.Instruction, code: []const u8, original_
     }
     return instruction.vector.load_register != 0 or std.mem.startsWith(u8, code, x86.LEA_RDI_RIP_PREFIX) or
         (effects.destination_register != 0 and
-            (effects.immediate_source or effects.source_register != 0 or effects.zero_source));
+            (effects.immediate_source or effects.source_register != 0 or effects.zero_source or
+                stackOperand(code, x86.MOV_RM_TO_REG_OPCODE, Gpr.rsi.encoding()) != null));
 }
 
 const StackStore = struct { displacement: i64, size: usize };
@@ -245,27 +257,30 @@ fn stackOperandWithRex(code: []const u8, rex: u8, opcode: u8, register: u8) ?Sta
 }
 
 /// Checks the stored pointer, capacity, length, and following direct call.
-fn matchObject(code: []const u8, address: u64, start: usize, original_length: u32) ?Assembly {
-    const pointer = stackOperand(code, x86.MOV_REG_TO_RM_OPCODE, Gpr.rax.encoding()) orelse return null;
-    if (pointer.displacement < 0) return null;
-    const capacity = stackOperand(code[pointer.size..], x86.MOV_IMM_TO_RM_OPCODE, 0) orelse return null;
-    const capacity_operand = pointer.size + capacity.size;
-    const length_start = capacity_operand + FIELD_SIZE;
-    if (capacity.displacement != pointer.displacement + 16 or code.len < length_start or
-        std.mem.readInt(u32, code[capacity_operand..][0..FIELD_SIZE], .little) != original_length) return null;
+fn matchObject(
+    code: []const u8,
+    address: u64,
+    start: usize,
+    original_length: u32,
+    object: i64,
+) ?Assembly {
+    const capacity = stackOperand(code, x86.MOV_IMM_TO_RM_OPCODE, 0) orelse return null;
+    const length_start = capacity.size + FIELD_SIZE;
+    if (capacity.displacement != object + 16 or code.len < length_start or
+        std.mem.readInt(u32, code[capacity.size..][0..FIELD_SIZE], .little) != original_length) return null;
     const length = stackOperand(code[length_start..], x86.MOV_IMM_TO_RM_OPCODE, 0) orelse return null;
     const length_operand = length_start + length.size;
     const call = length_operand + FIELD_SIZE;
-    if (length.displacement != pointer.displacement + 8 or code.len < call + CALL_SIZE or
+    if (length.displacement != object + 8 or code.len < call + CALL_SIZE or
         code[call] != x86.CALL_REL32_OPCODE or
         std.mem.readInt(u32, code[length_operand..][0..FIELD_SIZE], .little) != original_length) return null;
     const consumer = decoder.decode(code[call..], address + call) catch return null;
     return .{
         .end = start,
-        .object_displacement = pointer.displacement,
+        .object_displacement = object,
         .length_offset = start + length_operand,
         .consumer = consumer.branch_target orelse return null,
-        .capacity_store = .{ .offset = start + pointer.size, .size = capacity.size + FIELD_SIZE },
+        .capacity_store = .{ .offset = start, .size = capacity.size + FIELD_SIZE },
     };
 }
 
@@ -321,6 +336,7 @@ fn setsObjectArgument(code: []const u8, address: u64, require_rbp: bool) bool {
         const instruction = decoder.decode(code[cursor..], address + cursor) catch return false;
         const effects = instruction.effects;
         if (effects.registers_read & Gpr.rax.mask() != 0 and
+            stackOperand(code[cursor..], x86.MOV_REG_TO_RM_OPCODE, Gpr.rax.encoding()) == null and
             (!effects.writes_memory or effects.memory_base != Gpr.rax.slot() or
                 effects.source_register == Gpr.rax.slot()))
             return false;
@@ -331,7 +347,8 @@ fn setsObjectArgument(code: []const u8, address: u64, require_rbp: bool) bool {
             sets_rsi = if (require_rbp)
                 std.mem.eql(u8, code[cursor..][0..instruction.length], x86.MOV_RSI_RBP)
             else
-                effects.move_width == 8 and effects.source_size == 8 and effects.source_register != 0;
+                (effects.move_width == 8 and effects.source_size == 8 and effects.source_register != 0) or
+                    stackOperand(code[cursor..], x86.MOV_RM_TO_REG_OPCODE, Gpr.rsi.encoding()) != null;
         }
         cursor += instruction.length;
     }
@@ -2045,6 +2062,14 @@ test "elf_allocated_copy: verifies object bookkeeping after the vector and tail 
         LOAD_OFFSET,
         false,
     ) == null);
+    const split = prefix ++ tail_stores ++ x86.MOV_AT_RSP_RAX ++ x86.MOVUPS_AT_RAX_XMM0 ++
+        fields[x86.MOV_AT_RSP_RAX.len..];
+    const split_shape = matchBody(split, 0, 18, LOAD_OFFSET, false).?;
+    try std.testing.expectEqual(@as(i64, 0), split_shape.object_displacement);
+    try std.testing.expectEqual(split.len - CALL_SIZE - FIELD_SIZE, split_shape.length_offset);
+    const repeated = prefix ++ x86.MOV_AT_RSP_RAX ++ x86.MOV_AT_RSP_RAX ++
+        tail_stores ++ x86.MOVUPS_AT_RAX_XMM0 ++ fields[x86.MOV_AT_RSP_RAX.len..];
+    try std.testing.expect(matchBody(repeated, 0, 18, LOAD_OFFSET, false) == null);
     // Reject a second use of the vector whose bytes are going to change.
     try std.testing.expect(matchBody(
         prefix ++ tail_stores ++ "\x0f\x11\x40\x10" ++
