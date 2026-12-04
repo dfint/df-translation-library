@@ -3,17 +3,10 @@
 Run commands from the cli directory. Build the standard CLI with `zig build`. Use `zig build -Ddev=true`
 for developer diagnostics. Either build accepts the usual `-Doptimize` option.
 
-## translate_external_file
-
-Translate one RAW, TEXT_SET, or Lua file with a CSV dictionary. The CSV columns are `original`, `context`, and `translation`; the first row is data, not a header. Leave the context column empty for a context-free dictionary entry.
-
-```shell
-zig build run -- translate_external_file --raw path/to/input.txt --dictionary path/to/dictionary.csv --output path/to/output.txt
-```
-
 ## translate_external_files
 
 Translate a game installation in place using a separate CSV dictionary for each file type. Pass the game root as `--game`. The command searches `data/vanilla/vanilla_*/objects` for RAW and TEXT_SET files and searches `data/vanilla` and `data/init` for Lua scripts. It skips LANGUAGE objects and `language.lua`.
+The CSV columns are `original`, `context`, and `translation`, with no header row. Leave the context empty for a context-free entry.
 
 Each eligible file gets a backup beside it before translation, such as `creature.txt.bak`. Subsequent runs translate from the existing backups using the current dictionaries. Per-file errors are reported with the path, and the command continues through the remaining files before exiting with an error. The summary shows the total including failed files, the number of failures, and the number of successfully processed files of each type.
 

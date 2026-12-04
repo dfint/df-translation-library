@@ -3,7 +3,6 @@ const argsParser = @import("zig_args");
 
 const analyzeExecutable = @import("analyze_executable.zig").analyzeExecutable;
 const executable_patch = @import("patch_executable.zig");
-const translate_external_file = @import("translate_external_file.zig").translateExternalFile;
 
 const library = @import("df_translation_library");
 
@@ -35,17 +34,6 @@ const DevVerbs = union(enum) {
         text_set_dictionary: ?[]const u8 = null,
         lua_dictionary: ?[]const u8 = null,
     },
-    translate_external_file: struct {
-        raw: ?[]const u8 = null,
-        dictionary: ?[]const u8 = null,
-        output: ?[]const u8 = null,
-
-        pub const shorthands = .{
-            .r = "raw",
-            .d = "dictionary",
-            .o = "output",
-        };
-    },
 };
 
 const Verbs = if (dev) DevVerbs else union(enum) {
@@ -58,7 +46,6 @@ const Verbs = if (dev) DevVerbs else union(enum) {
     clean: @FieldType(DevVerbs, "clean"),
     restore_external_files: @FieldType(DevVerbs, "restore_external_files"),
     translate_external_files: @FieldType(DevVerbs, "translate_external_files"),
-    translate_external_file: @FieldType(DevVerbs, "translate_external_file"),
 };
 
 /// Reports an invalid command or option and stops before dispatch.
@@ -129,18 +116,6 @@ pub fn main(init: std.process.Init) !void {
                 );
                 try result;
                 try summary;
-            },
-            .translate_external_file => |opts| {
-                const raw_path = opts.raw orelse return error.MissingRawPath;
-                const dictionary_path = opts.dictionary orelse return error.MissingDictionaryPath;
-                const output_path = opts.output orelse return error.MissingOutputPath;
-                try translate_external_file(
-                    io,
-                    init.gpa,
-                    raw_path,
-                    dictionary_path,
-                    output_path,
-                );
             },
             .analyze_executable => |opts| if (dev) try analyzeExecutable(
                 io,
