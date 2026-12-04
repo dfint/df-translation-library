@@ -58,7 +58,7 @@ fn timestamp(timings: ?*const Timings) std.Io.Timestamp {
 }
 
 const PlannedEdits = struct {
-    suffix_count: usize,
+    extra_relocations: usize,
     append_edits: []const pe_append.Edit,
 };
 
@@ -74,7 +74,7 @@ pub fn planEdits(
 ) !PlannedEdits {
     const is_elf = std.mem.startsWith(u8, context.executable, std.elf.MAGIC);
     const relocation_plan = if (allow_relocation and (is_elf or plan.pe_layout != null)) plan else null;
-    const suffix_count = try planLiteralEdits(
+    const extra_relocations = try planLiteralEdits(
         allocator,
         context,
         entries,
@@ -119,7 +119,7 @@ pub fn planEdits(
         if (edit.needsStub()) try plan.recordPeAppendStub(edit);
         try plan.recordKey(edit.original[0..edit.original_len]);
     }
-    return .{ .suffix_count = suffix_count, .append_edits = append_edits };
+    return .{ .extra_relocations = extra_relocations, .append_edits = append_edits };
 }
 
 /// Looks up translations for verified literals assembled in ELF instructions.
@@ -333,7 +333,8 @@ fn planLiteralEdits(
             entries,
             plan,
         );
-        return planSuffixes(
+        const selected = try planPeSetccPairs(allocator, context, refs, plan);
+        return selected + try planSuffixes(
             context,
             refs,
             &index,
@@ -633,6 +634,56 @@ fn planPeCmovPairs(
         first.relocated = true;
         second.relocated = true;
     }
+}
+
+/// Returns a complete literal at the requested address in the string section.
+fn literalAt(data: []const u8, section_address: u64, address: u64) ?[]const u8 {
+    if (address < section_address or address - section_address >= data.len) return null;
+    const start: usize = @intCast(address - section_address);
+    const end = std.mem.indexOfScalarPos(u8, data, start, 0) orelse return null;
+    return data[start..end];
+}
+
+/// Plans both SETcc alternatives locally, preserving other users of the same literals.
+fn planPeSetccPairs(
+    allocator: std.mem.Allocator,
+    context: *const PatchPlanningContext,
+    refs: []const padding_patch.Reference,
+    plan: *relocation.Plan,
+) !usize {
+    const section = context.section;
+    const data = context.executable[section.offset..][0..section.size];
+    var candidates: std.ArrayList(pe_cmov.Candidate) = .empty;
+    defer candidates.deinit(allocator);
+    for (refs) |ref| {
+        if (ref.kind != .rip_relative or ref.instruction_length != 7) continue;
+        const candidate = (try pe_cmov.recognizeSetcc(context.executable, ref)) orelse continue;
+        const original = literalAt(data, section.address, ref.target) orelse continue;
+        if (original.len != candidate.alternate_length + 1) continue;
+        const other = literalAt(data, section.address, candidate.alternate_target) orelse continue;
+        if (other.len != candidate.alternate_length or candidate.alternate_target == ref.target) continue;
+        try candidates.append(allocator, candidate);
+    }
+    try context.branches.markInlineBranchEntries(allocator, context.executable, pe_cmov.Candidate, candidates.items);
+    var count: usize = 0;
+    for (candidates.items) |candidate| {
+        const first = literalAt(data, section.address, candidate.first.target).?;
+        const second = literalAt(data, section.address, candidate.alternate_target).?;
+        const first_translation = try context.dictionary.get(.{ .original_string = first });
+        const second_translation = try context.dictionary.get(.{ .original_string = second });
+        if (first_translation == null and second_translation == null) continue;
+        if (!try plan.recordPeCmovPair(candidate, first_translation orelse first, second_translation orelse second))
+            continue;
+        if (first_translation != null) {
+            try plan.recordKey(first);
+            count += 1;
+        }
+        if (second_translation != null) {
+            try plan.recordKey(second);
+            count += 1;
+        }
+    }
+    return count;
 }
 
 /// Returns the only reference when it addresses the complete literal.

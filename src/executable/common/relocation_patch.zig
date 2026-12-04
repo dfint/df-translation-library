@@ -90,7 +90,7 @@ const PePairSelection = union(enum) {
     fn stubSize(self: PePairSelection) usize {
         return switch (self) {
             .branch => pe_pair.STUB_SIZE,
-            .cmov => pe_cmov.STUB_SIZE,
+            .cmov => |candidate| candidate.stubSize(),
         };
     }
 };

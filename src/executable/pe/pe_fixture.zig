@@ -294,6 +294,18 @@ pub fn buildCmovLengthCall(bytes: []u8, consumer: []const u8) !void {
     try writeTestText(bytes, caller, consumer);
 }
 
+/// Builds a conditional pointer selection whose length is computed by SETNE.
+pub fn buildSetccLengthCall(bytes: []u8, consumer: []const u8) !void {
+    _ = try buildPaddingCandidate(bytes, consumer, false);
+    try setImageAlignments(bytes);
+    @memcpy(bytes[524..529], "Else\x00");
+    const caller = "\x48\x8d\x15\xf9\x0f\x00\x00\x8b\x44\x24\x78\x84\xc0" ++
+        "\x48\x8d\x0d\xf8\x0f\x00\x00\x48\x0f\x44\xd1" ++
+        "\x45\x33\xc0\x84\xc0\x41\x0f\x95\xc0\x49\x83\xc0\x04" ++
+        "\x48\x8b\xce\xe8\x00\x00\x00\x00";
+    try writeTestText(bytes, caller, consumer);
+}
+
 /// Builds two pointer choices whose original lengths are retained in R15.
 pub fn buildSharedR15LengthArms(bytes: []u8, consumer: []const u8, object_move_at_join: bool) !void {
     _ = try buildPaddingCandidate(bytes, consumer, false);

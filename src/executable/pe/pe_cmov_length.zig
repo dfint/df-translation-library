@@ -33,6 +33,19 @@ const TEST_VALUE_OFFSET = GUARD_OFFSET + 2;
 const GUARDED_PRELUDE_SIZE = TEST_VALUE_OFFSET + LOAD_TEST_VALUE.len + @sizeOf(i32);
 const ARGUMENT_RCX_MASK: u16 = 1 << 1;
 
+const LOAD_EAX_FROM_STACK_DISP8 = "\x8b\x44\x24";
+const SETCC_VALUE = decoder.RIP_LEA_SIZE + LOAD_EAX_FROM_STACK_DISP8.len + 1;
+const SETCC_ALT_POINTER = SETCC_VALUE + TEST_AL.len;
+const SETCC_POINTER = SETCC_ALT_POINTER + decoder.RIP_LEA_SIZE;
+const CMOVE_RDX_RCX = "\x48\x0f\x44\xd1";
+const SETCC_ARITHMETIC = SETCC_POINTER + CMOVE_RDX_RCX.len;
+const ORIGINAL_SETCC_LENGTH_PREFIX = "\x45\x33\xc0" ++ TEST_AL ++ "\x41\x0f\x95\xc0\x49\x83\xc0";
+const SETCC_SPAN = SETCC_ARITHMETIC + ORIGINAL_SETCC_LENGTH_PREFIX.len + 1;
+const CMOVE_ECX_R8D = "\x41\x0f\x44\xc8";
+const MOV_R8D_ECX = "\x44\x8b\xc1";
+const TRANSLATED_SETCC_SETUP_SIZE = MOV_ECX_IMM32.len + @sizeOf(u32) + pe.R8D_LOAD_SIZE + CMOVE_ECX_R8D.len;
+const SETCC_STUB_SIZE = SETCC_SPAN + TRANSLATED_SETCC_SETUP_SIZE + MOV_R8D_ECX.len + NEAR_JUMP_SIZE;
+
 pub const Candidate = struct {
     first: padding.Reference,
     alternate_source: u64,
@@ -40,10 +53,21 @@ pub const Candidate = struct {
     alternate_length: u32,
     prelude: u64,
     blocked: bool = false,
+    setcc: bool = false,
 
     /// Rejects incoming edges that bypass the verified default length load.
     pub fn blocksBranch(self: Candidate, _: u64, target: u64) bool {
-        return target > self.prelude and target < self.first.source + SELECTION_SIZE;
+        return target > self.prelude and target < self.first.source + self.span();
+    }
+
+    /// Returns the size of the original selection sequence.
+    pub fn span(self: Candidate) u8 {
+        return if (self.setcc) SETCC_SPAN else SELECTION_SIZE;
+    }
+
+    /// Returns the executable space reserved for this selection.
+    pub fn stubSize(self: Candidate) usize {
+        return if (self.setcc) SETCC_STUB_SIZE else STUB_SIZE;
     }
 };
 
@@ -65,13 +89,16 @@ fn defaultPrelude(executable: []const u8, ref: padding.Reference, length: usize)
 }
 
 /// Confirms that both selected arguments reach a known consumer and RCX is replaced.
-fn reachesConsumer(executable: []const u8, code: []const u8, source: u64) !bool {
-    var cursor: usize = SELECTION_SIZE;
+fn reachesConsumer(executable: []const u8, original: []const u8, source: u64, setcc: bool) !bool {
+    var code = original;
+    var address = source;
+    const start = if (setcc) SETCC_SPAN else SELECTION_SIZE;
+    var cursor: usize = start;
     var branch_followed = false;
     var object_set = false;
     for (0..6) |_| {
         if (cursor >= code.len) return false;
-        const step = decoder.decode(code[cursor..], source + cursor) catch return false;
+        const step = decoder.decode(code[cursor..], address + cursor) catch return false;
         switch (step.flow) {
             .call => {
                 if (!object_set) return false;
@@ -82,13 +109,20 @@ fn reachesConsumer(executable: []const u8, code: []const u8, source: u64) !bool 
                 if (branch_followed) return false;
                 const target = step.branch_target orelse return false;
                 const mapped = (try pe.codeAt(executable, target)) orelse return false;
-                cursor = pe.forwardCodeOffset(
-                    source,
-                    code,
-                    cursor,
-                    target,
-                    mapped,
-                ) orelse return false;
+                if (setcc) {
+                    if (target >= source and target - source < start) return false;
+                    code = mapped;
+                    address = target;
+                    cursor = 0;
+                } else {
+                    cursor = pe.forwardCodeOffset(
+                        source,
+                        code,
+                        cursor,
+                        target,
+                        mapped,
+                    ) orelse return false;
+                }
                 branch_followed = true;
                 continue;
             },
@@ -120,7 +154,7 @@ pub fn recognize(executable: []const u8, ref: padding.Reference, original_length
     const condition = code[SELECT_LENGTH + CMOV_R8D_ECX_PREFIX.len];
     if (condition & 0xf0 != 0x40 or code[SELECT_POINTER + CMOV_RDX_RCX_PREFIX.len] != condition) return null;
     const prelude = defaultPrelude(executable, ref, original_length) orelse return null;
-    if (!try reachesConsumer(executable, code, ref.source)) return null;
+    if (!try reachesConsumer(executable, code, ref.source, false)) return null;
     const pointer = decoder.decode(code[ALTERNATE_POINTER..], ref.source + ALTERNATE_POINTER) catch return null;
     return .{
         .first = ref,
@@ -131,6 +165,66 @@ pub fn recognize(executable: []const u8, ref: padding.Reference, original_length
     };
 }
 
+/// Recognizes CMOVE selecting the pointer and SETNE plus an immediate selecting its length.
+pub fn recognizeSetcc(executable: []const u8, ref: padding.Reference) !?Candidate {
+    if (ref.code_remaining < SETCC_SPAN or ref.instruction_length != decoder.RIP_LEA_SIZE) return null;
+    const code = executable[ref.file_offset..][0..ref.code_remaining];
+    if (!std.mem.startsWith(u8, code, x86.LEA_RDX_RIP_PREFIX) or
+        !std.mem.startsWith(u8, code[decoder.RIP_LEA_SIZE..], LOAD_EAX_FROM_STACK_DISP8) or
+        !std.mem.startsWith(u8, code[SETCC_VALUE..], TEST_AL) or
+        !std.mem.startsWith(u8, code[SETCC_ALT_POINTER..], x86.LEA_RCX_RIP_PREFIX) or
+        !std.mem.startsWith(u8, code[SETCC_POINTER..], CMOVE_RDX_RCX) or
+        !std.mem.startsWith(u8, code[SETCC_ARITHMETIC..], ORIGINAL_SETCC_LENGTH_PREFIX)) return null;
+    const alternate_length: u32 = code[SETCC_SPAN - 1];
+    if (alternate_length == 0 or alternate_length >= 128) return null;
+    if (!try reachesConsumer(executable, code, ref.source, true)) return null;
+    const pointer = decoder.decode(code[SETCC_ALT_POINTER..], ref.source + SETCC_ALT_POINTER) catch return null;
+    return .{
+        .first = ref,
+        .alternate_source = ref.source + SETCC_ALT_POINTER,
+        .alternate_target = pointer.rip_relative_address orelse return null,
+        .alternate_length = alternate_length,
+        .prelude = ref.source,
+        .setcc = true,
+    };
+}
+
+/// Preserves the original flags and moves the selected translated length into R8D.
+fn writeSetccStub(
+    bytes: []u8,
+    candidate: Candidate,
+    targets: [2]u64,
+    lengths: [2]u32,
+    stub: layout.Section,
+) !void {
+    const original = bytes[candidate.first.file_offset..][0..SETCC_SPAN];
+    const block = bytes[stub.offset..][0..SETCC_STUB_SIZE];
+    @memcpy(block[0..SETCC_ARITHMETIC], original[0..SETCC_ARITHMETIC]);
+    for ([_]usize{ 0, SETCC_ALT_POINTER }, targets) |offset, target| {
+        const displacement = decoder.ripLeaDisplacement(stub.address + offset, target) orelse
+            return error.InvalidStringReference;
+        std.mem.writeInt(i32, block[offset + x86.LEA_RDX_RIP_PREFIX.len ..][0..4], displacement, .little);
+    }
+
+    // RCX is overwritten before the call. Keep the translated length there while replaying the flag-producing code.
+    const setup = block[SETCC_ARITHMETIC..];
+    @memcpy(setup[0..MOV_ECX_IMM32.len], MOV_ECX_IMM32);
+    std.mem.writeInt(u32, setup[MOV_ECX_IMM32.len..][0..4], lengths[0], .little);
+    const alt = MOV_ECX_IMM32.len + @sizeOf(u32);
+    @memcpy(setup[alt..][0..pe.R8D_LOAD_PREFIX.len], pe.R8D_LOAD_PREFIX);
+    std.mem.writeInt(u32, setup[alt + pe.R8D_LOAD_PREFIX.len ..][0..4], lengths[1], .little);
+    @memcpy(setup[alt + pe.R8D_LOAD_SIZE ..][0..CMOVE_ECX_R8D.len], CMOVE_ECX_R8D);
+    const arithmetic = SETCC_ARITHMETIC + TRANSLATED_SETCC_SETUP_SIZE;
+    const original_arithmetic = original[SETCC_ARITHMETIC..SETCC_SPAN];
+    @memcpy(block[arithmetic..][0..original_arithmetic.len], original_arithmetic);
+    const transfer = arithmetic + original_arithmetic.len;
+    @memcpy(block[transfer..][0..MOV_R8D_ECX.len], MOV_R8D_ECX);
+    const exit = transfer + MOV_R8D_ECX.len;
+    try writeJump(block[exit..][0..NEAR_JUMP_SIZE], stub.address + exit, candidate.first.source + SETCC_SPAN);
+    try writeJump(original[0..NEAR_JUMP_SIZE], candidate.first.source, stub.address);
+    @memset(original[NEAR_JUMP_SIZE..], 0x90);
+}
+
 /// Emits the original conditional selection with two translated pointer/length pairs.
 pub fn writeStub(
     bytes: []u8,
@@ -139,6 +233,13 @@ pub fn writeStub(
     lengths: [2]u32,
     stub: layout.Section,
 ) !void {
+    if (candidate.setcc) return writeSetccStub(
+        bytes,
+        candidate,
+        targets,
+        lengths,
+        stub,
+    );
     const original = bytes[candidate.first.file_offset..][0..SELECTION_SIZE];
     const block = bytes[stub.offset..][0..STUB_SIZE];
     @memcpy(block[0..pe.R8D_LOAD_PREFIX.len], pe.R8D_LOAD_PREFIX);
@@ -200,4 +301,33 @@ test "pe_cmov_length: preserves the shared default and translates both selected 
     const blocked = try patch_executable.patchWithRelocation(allocator, &original, csv);
     defer if (blocked.expanded_image) |image| allocator.free(image);
     try std.testing.expectEqual(@as(usize, 0), blocked.stats.relocated);
+}
+
+test "pe_cmov_length: SETcc pair preserves flags and keeps an untranslated alternative" {
+    const fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../../patch_executable.zig");
+    const allocator = std.testing.allocator;
+    var original: [768]u8 = undefined;
+    try fixture.buildSetccLengthCall(&original, pe.STRING_APPEND_PREFIX);
+    const result = try patch_executable.patchWithRelocation(allocator, &original, "Hello,Good morning");
+    try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
+    const output = result.expanded_image.?;
+    defer allocator.free(output);
+    const entry = try decoder.decode(output[640..], 0x1000);
+    const address = entry.branch_target.?;
+    const stub = (try pe.codeAt(output, address)).?;
+    const setup = stub[SETCC_ARITHMETIC..];
+    try std.testing.expectEqual(@as(u32, 12), std.mem.readInt(u32, setup[1..5], .little));
+    try std.testing.expectEqual(@as(u32, 4), std.mem.readInt(u32, setup[7..11], .little));
+    const arithmetic = SETCC_ARITHMETIC + TRANSLATED_SETCC_SETUP_SIZE;
+    const original_size = ORIGINAL_SETCC_LENGTH_PREFIX.len + 1;
+    try std.testing.expectEqualSlices(
+        u8,
+        original[640 + SETCC_ARITHMETIC ..][0..original_size],
+        stub[arithmetic..][0..original_size],
+    );
+    try std.testing.expectEqualSlices(u8, MOV_R8D_ECX, stub[arithmetic + original_size ..][0..MOV_R8D_ECX.len]);
+    const exit = SETCC_STUB_SIZE - NEAR_JUMP_SIZE;
+    const back = try decoder.decode(stub[exit..], address + exit);
+    try std.testing.expectEqual(@as(?u64, 0x1000 + SETCC_SPAN), back.branch_target);
 }

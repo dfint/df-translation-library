@@ -230,8 +230,8 @@ fn patchImage(
     const copied = plan.inline_copies.items.len + plan.allocated_copies.items.len +
         plan.pe_inline_copies.items.len + plan.pe_menu_copies.items.len + plan.pe_heap_copies.items.len;
     stats.inline_copies = copied + plan.mutation_copies.items.len + edits.append_edits.len - stats.out_of_line_copies;
-    stats.patched += edits.suffix_count + copied + edits.append_edits.len;
-    stats.relocated += edits.suffix_count + copied;
+    stats.patched += edits.extra_relocations + copied + edits.append_edits.len;
+    stats.relocated += edits.extra_relocations + copied;
     return .{ .stats = stats, .expanded_image = expanded };
 }
 
