@@ -173,3 +173,5 @@ pub const MOV_RAX_R11 = "\x4c\x89\xd8";
 pub const MOV_RSI_RBP_DISP32_PREFIX = "\x48\x8b\xb5";
 
 pub const ADD_RAX_IMM32_PREFIX = "\x48\x05";
+
+pub const LEA_R10_RIP_PREFIX = "\x4c\x8d\x15";

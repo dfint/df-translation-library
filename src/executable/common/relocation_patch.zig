@@ -121,6 +121,7 @@ pub const Plan = struct {
     elf_payload: ?elf_translation_section.PayloadAddresses = null,
     elf_relocation_imports: elf_consumer.CStringImports = .{},
     pe_layout: ?pe.TranslationLayout = null,
+    pe_source: ?[]const u8 = null,
     replacements: std.ArrayList(Replacement) = .empty,
     inline_copies: std.ArrayList(InlineCopy) = .empty,
     allocated_copies: std.ArrayList(AllocatedCopy) = .empty,
@@ -494,7 +495,8 @@ pub const Plan = struct {
         const needs_stub = candidate.continuation != null;
         if (candidate.blocked or translation.len > std.math.maxInt(u32) or
             std.mem.indexOfScalar(u8, translation, 0) != null or
-            (needs_stub and !layout.has_code_header) or
+            (needs_stub and (!layout.has_code_header or
+                !try self.canRecordPeStub(candidate.ref.source - candidate.prefix_size, null))) or
             (!needs_stub and decoder.ripLeaDisplacement(candidate.ref.source +
                 3, layout.address + self.payload.items.len) == null)) return false;
         const code_size = if (needs_stub)
@@ -589,6 +591,10 @@ pub const Plan = struct {
     fn recordPePairStub(self: *Plan, selection: PePairSelection, first: []const u8, second: []const u8) !bool {
         const layout = self.pe_layout orelse return false;
         if (!layout.has_code_header) return false;
+        if (!switch (selection) {
+            .branch => |candidate| try self.canRecordPeStub(candidate.first.source, candidate.second.source),
+            .cmov => |candidate| try self.canRecordPeStub(candidate.first.source, null),
+        }) return false;
         const first_offset = self.payload.items.len;
         const second_offset = first_offset + first.len + 1;
         const code_size = try std.math.add(usize, self.inline_code_size, selection.stubSize());
@@ -704,6 +710,7 @@ pub const Plan = struct {
     pub fn recordPeHeapCopy(self: *Plan, candidate: pe_heap.Candidate, translation: []const u8) !void {
         const layout = self.pe_layout orelse return;
         if (!layout.has_code_header or candidate.blocked or translation.len == 0 or translation.len >= 4096 or
+            !try self.canRecordPeStub(candidate.address, null) or
             (candidate.render_slot != null and translation.len > candidate.original_capacity) or
             std.mem.indexOfScalar(u8, translation, 0) != null) return;
 
@@ -759,6 +766,12 @@ pub const Plan = struct {
         try self.recordKey(candidate.original[0..candidate.original_len]);
     }
 
+    /// Verifies the frame inherited by a proposed PE out-of-line block.
+    pub fn canRecordPeStub(self: Plan, origin: u64, second_entry: ?u64) !bool {
+        const bytes = self.pe_source orelse return true;
+        return pe.supportsStubFrame(bytes, origin, second_entry);
+    }
+
     /// Reserves executable space for an append fragment that outgrows its instructions.
     pub fn recordPeAppendStub(self: *Plan, edit: pe_append.Edit) !void {
         const code_size = try std.math.add(usize, self.inline_code_size, pe_append.stubSize(edit));
@@ -769,6 +782,43 @@ pub const Plan = struct {
         self.inline_code_size = code_size;
     }
 
+    /// Collects out-of-line PE ranges and the instruction sites whose frames they inherit.
+    fn peStubRanges(self: Plan) ![]pe.StubRange {
+        var stubs: std.ArrayList(pe.StubRange) = .empty;
+        defer stubs.deinit(self.allocator);
+        for (self.pe_heap_copies.items) |copy| try stubs.append(self.allocator, .{
+            .origin = copy.candidate.address,
+            .offset = copy.stub_offset,
+            .size = pe_heap.stubSize(copy.candidate),
+        });
+        for (self.pe_append_stubs.items) |stub| try stubs.append(self.allocator, .{
+            .origin = stub.edit.address,
+            .offset = stub.offset,
+            .size = pe_append.stubSize(stub.edit),
+        });
+        for (self.pe_pair_stubs.items) |stub| try stubs.append(self.allocator, .{
+            .origin = switch (stub.selection) {
+                .branch => |candidate| candidate.first.source,
+                .cmov => |candidate| candidate.first.source,
+            },
+            .second_entry = switch (stub.selection) {
+                .branch => |candidate| candidate.second.source,
+                .cmov => null,
+            },
+            .offset = stub.stub_offset,
+            .size = stub.selection.stubSize(),
+        });
+        for (self.switch_arms.items) |arm| {
+            if (arm.stub_offset) |offset| try stubs.append(self.allocator, .{
+                .origin = arm.candidate.ref.source - arm.candidate.prefix_size,
+                .offset = offset,
+                .size = arm.candidate.sharedStubSize(),
+            });
+        }
+        std.mem.sort(pe.StubRange, stubs.items, {}, pe.StubRange.lessThan);
+        return stubs.toOwnedSlice(self.allocator);
+    }
+
     /// Creates the format-specific section and applies the confirmed edits.
     pub fn apply(self: Plan, bytes: []const u8) !?[]u8 {
         if (self.payload.items.len == 0) return null;
@@ -777,12 +827,15 @@ pub const Plan = struct {
             address: u64,
             code: ?executable_layout.Section = null,
         } = if (self.pe_layout) |layout| image: {
-            const result = try pe.addTranslationSections(
+            const stubs = try self.peStubRanges();
+            defer self.allocator.free(stubs);
+            const result = try pe.addTranslationSectionsWithUnwind(
                 self.allocator,
                 bytes,
                 layout,
                 self.payload.items,
                 self.inline_code_size,
+                stubs,
             );
             break :image .{ .bytes = result.bytes, .address = layout.address, .code = result.code };
         } else image: {

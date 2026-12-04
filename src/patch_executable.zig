@@ -183,7 +183,12 @@ fn patchImage(
     };
     defer plan.deinit();
     if (allow_relocation) {
-        if (is_elf) plan.setElfPayload(executable) else plan.pe_layout = try pe.translationLayout(executable);
+        if (is_elf) {
+            plan.setElfPayload(executable);
+        } else {
+            plan.pe_layout = try pe.translationLayout(executable);
+            plan.pe_source = executable;
+        }
     }
     var branches: branch_index.BranchIndex = .{ .collect = if (is_elf) elf.collectBranches else pe.collectBranches };
     defer branches.deinit(allocator);

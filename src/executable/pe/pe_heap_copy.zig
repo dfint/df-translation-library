@@ -15,18 +15,14 @@ const Dictionary = @import("../../Dictionary.zig");
 const CALL_SIZE = 5;
 const WRITE_LENGTH_SIZE = x86.MOV_QWORD_RBP_DISP32_IMM32_PREFIX.len + 2 * @sizeOf(u32);
 const MAX_LENGTH = 512;
-const COPY_SETUP =
-    "\x4c\x8b\xd6" ++ // mov r10, rsi
-    "\x4c\x8b\xdf" ++ // mov r11, rdi
-    "\x48\x8b\xf8"; // mov rdi, rax
-const COPY_AND_RESTORE =
-    x86.REP_MOVSB ++ // rep movs BYTE PTR [rdi], BYTE PTR [rsi]
-    "\x49\x8b\xf2" ++ // mov rsi, r10
-    "\x49\x8b\xfb" ++ // mov rdi, r11
+const COPY_TAIL =
+    "\x45\x8a\x5c\x0a\xff" ++ // mov r11b, BYTE PTR [r10+rcx-1]
+    "\x44\x88\x5c\x08\xff" ++ // mov BYTE PTR [rax+rcx-1], r11b
+    "\xe2\xf4" ++ // loop rel8 -12
     x86.MOV_RCX_RAX; // mov rcx, rax
 const JMP_REL32_SIZE = 5;
-const STUB_SIZE = COPY_SETUP.len + decoder.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32) +
-    COPY_AND_RESTORE.len + JMP_REL32_SIZE;
+const STUB_SIZE = decoder.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32) +
+    COPY_TAIL.len + JMP_REL32_SIZE;
 
 const LoadShape = struct {
     opcode_prefix: []const u8,
@@ -338,18 +334,17 @@ pub fn write(
     if (candidate.render_slot != null and length > candidate.original_capacity) return error.InvalidStringReference;
     const capacity = @max(length | 15, candidate.original_capacity);
     const code = bytes[stub.offset..][0..stub.size];
-    @memcpy(code[0..COPY_SETUP.len], COPY_SETUP);
-    const lea = code[COPY_SETUP.len..][0..decoder.RIP_LEA_SIZE];
-    @memcpy(lea[0..x86.LEA_RSI_RIP_PREFIX.len], x86.LEA_RSI_RIP_PREFIX);
-    const displacement = decoder.ripLeaDisplacement(stub.address + COPY_SETUP.len, target) orelse
+    const lea = code[0..decoder.RIP_LEA_SIZE];
+    @memcpy(lea[0..x86.LEA_R10_RIP_PREFIX.len], x86.LEA_R10_RIP_PREFIX);
+    const displacement = decoder.ripLeaDisplacement(stub.address, target) orelse
         return error.InvalidStringReference;
-    std.mem.writeInt(i32, lea[x86.LEA_RSI_RIP_PREFIX.len..][0..4], displacement, .little);
-    const count = COPY_SETUP.len + lea.len;
+    std.mem.writeInt(i32, lea[x86.LEA_R10_RIP_PREFIX.len..][0..4], displacement, .little);
+    const count = lea.len;
     @memcpy(code[count..][0..x86.MOV_ECX_IMM32_PREFIX.len], x86.MOV_ECX_IMM32_PREFIX);
     std.mem.writeInt(u32, code[count + x86.MOV_ECX_IMM32_PREFIX.len ..][0..4], length + 1, .little);
     const copy = count + x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32);
-    @memcpy(code[copy..][0..COPY_AND_RESTORE.len], COPY_AND_RESTORE);
-    var jump = copy + COPY_AND_RESTORE.len;
+    @memcpy(code[copy..][0..COPY_TAIL.len], COPY_TAIL);
+    var jump = copy + COPY_TAIL.len;
     if (candidate.render_slot) |slot| {
         const field = code[jump..][0..WRITE_LENGTH_SIZE];
         @memcpy(field[0..x86.MOV_QWORD_RBP_DISP32_IMM32_PREFIX.len], x86.MOV_QWORD_RBP_DISP32_IMM32_PREFIX);
@@ -428,10 +423,9 @@ test "pe_heap_copy: resizes the allocation and copies the terminated translation
     const entry = try decoder.decode(bytes[candidate.file_offset..], candidate.address);
     try std.testing.expectEqual(@as(?u64, stub.address), entry.branch_target);
     const body = bytes[stub.offset..][0..stub.size];
-    const lea = try decoder.decode(body[COPY_SETUP.len..], stub.address + COPY_SETUP.len);
+    const lea = try decoder.decode(body, stub.address);
     try std.testing.expectEqual(@as(?u64, 0x3000), lea.rip_relative_address);
-    try std.testing.expectEqual(@as(u32, 181), std.mem.readInt(u32, body[COPY_SETUP.len +
-        decoder.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len ..][0..4], .little));
+    try std.testing.expectEqual(@as(u32, 181), std.mem.readInt(u32, body[decoder.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len ..][0..4], .little));
     const jump = try decoder.decode(body[body.len - JMP_REL32_SIZE ..], stub.address + body.len - JMP_REL32_SIZE);
     try std.testing.expectEqual(@as(?u64, candidate.address + candidate.span), jump.branch_target);
 }

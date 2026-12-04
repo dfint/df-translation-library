@@ -115,13 +115,22 @@ pub fn planEdits(
             if (plan.pe_layout) |layout| layout.has_code_header else false,
         )
     else
-        &.{};
+        @as([]pe_append.Edit, &.{});
     errdefer allocator.free(append_edits);
+    var accepted: usize = 0;
     for (append_edits) |edit| {
-        if (edit.needsStub()) try plan.recordPeAppendStub(edit);
+        if (edit.needsStub()) {
+            if (!try plan.canRecordPeStub(edit.address, null)) continue;
+            try plan.recordPeAppendStub(edit);
+        }
+        append_edits[accepted] = edit;
+        accepted += 1;
         try plan.recordKey(edit.original[0..edit.original_len]);
     }
-    return .{ .extra_relocations = extra_relocations, .append_edits = append_edits };
+    return .{
+        .extra_relocations = extra_relocations,
+        .append_edits = try allocator.realloc(append_edits, accepted),
+    };
 }
 
 /// Looks up translations for verified literals assembled in ELF instructions.

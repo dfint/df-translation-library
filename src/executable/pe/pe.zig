@@ -1459,25 +1459,30 @@ test "pe: stream consumer must pass the measured length to its write" {
     }
 }
 
-/// Resolves the start of the AMD64 runtime function containing an RVA.
-pub fn functionStart(bytes: []const u8, address: u64) !?u32 {
-    const image = try readImage(bytes);
-    const exception_index = 3;
-    const record_size = 3 * @sizeOf(u32);
-    if (image.optional.number_of_rva_and_sizes <= exception_index) return null;
+const EXCEPTION_DIRECTORY_INDEX = 3;
+const RUNTIME_FUNCTION_SIZE = 3 * @sizeOf(u32);
+
+/// Reads the sorted AMD64 runtime function table.
+fn exceptionTable(bytes: []const u8, image: Image) ![]const u8 {
+    if (image.optional.number_of_rva_and_sizes <= EXCEPTION_DIRECTORY_INDEX) return &.{};
     const directory = try executable_layout.read(
         coff.ImageDataDirectory,
         image.directories,
-        exception_index * @sizeOf(coff.ImageDataDirectory),
+        EXCEPTION_DIRECTORY_INDEX * @sizeOf(coff.ImageDataDirectory),
     );
-    if (directory.size == 0 or directory.size % record_size != 0) return null;
+    if (directory.size == 0) return &.{};
+    if (directory.size % RUNTIME_FUNCTION_SIZE != 0) return error.InvalidExecutable;
     const offset = try rvaToOffset(image, directory.virtual_address, directory.size);
-    const records = try executable_layout.region(bytes, offset, directory.size);
+    return executable_layout.region(bytes, offset, directory.size);
+}
+
+/// Locates the runtime function record that covers the given RVA.
+fn runtimeFunction(records: []const u8, address: u64) ?*const [RUNTIME_FUNCTION_SIZE]u8 {
     var low: usize = 0;
-    var high = records.len / record_size;
+    var high = records.len / RUNTIME_FUNCTION_SIZE;
     while (low < high) {
         const mid = low + (high - low) / 2;
-        const record = records[mid * record_size ..][0..record_size];
+        const record = records[mid * RUNTIME_FUNCTION_SIZE ..][0..RUNTIME_FUNCTION_SIZE];
         const start = std.mem.readInt(u32, record[0..4], .little);
         const end = std.mem.readInt(u32, record[4..8], .little);
         if (address < start) {
@@ -1485,11 +1490,121 @@ pub fn functionStart(bytes: []const u8, address: u64) !?u32 {
         } else if (address >= end) {
             low = mid + 1;
         } else {
-            return start;
+            return record;
         }
     }
     return null;
 }
+
+/// Resolves the start of the AMD64 runtime function containing an RVA.
+pub fn functionStart(bytes: []const u8, address: u64) !?u32 {
+    const record = runtimeFunction(try exceptionTable(bytes, try readImage(bytes)), address) orelse return null;
+    return std.mem.readInt(u32, record[0..4], .little);
+}
+
+pub const StubRange = struct {
+    origin: u64,
+    second_entry: ?u64 = null,
+    offset: usize,
+    size: usize,
+
+    /// Sorts runtime entries in increasing order of stub RVA.
+    pub fn lessThan(_: void, left: StubRange, right: StubRange) bool {
+        return left.offset < right.offset;
+    }
+};
+
+/// Checks that the original frame is established at every entry to a stack-neutral stub.
+pub fn supportsStubFrame(bytes: []const u8, origin: u64, second_entry: ?u64) !bool {
+    const image = try readImage(bytes);
+    const table = try exceptionTable(bytes, image);
+    const record = runtimeFunction(table, origin);
+    if (second_entry) |second| {
+        if (runtimeFunction(table, second) != record) return false;
+    }
+    const original = record orelse return true;
+    const unwind = try unwindHeader(bytes, image, original);
+    const start = std.mem.readInt(u32, original[0..4], .little);
+    const prologue_end = @as(u64, start) + unwind[1];
+    return unwind[0] & 7 == 1 and origin >= prologue_end and
+        (second_entry orelse origin) >= prologue_end;
+}
+
+/// Reads the fixed header of an AMD64 UNWIND_INFO record.
+fn unwindHeader(bytes: []const u8, image: Image, record: *const [RUNTIME_FUNCTION_SIZE]u8) ![]const u8 {
+    const unwind_rva = std.mem.readInt(u32, record[8..12], .little);
+    const offset = try rvaToOffset(image, unwind_rva, 4);
+    return executable_layout.region(bytes, offset, 4);
+}
+
+/// Appends chain records and a replacement exception table for stack-neutral PE stubs.
+pub fn addTranslationSectionsWithUnwind(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    layout: TranslationLayout,
+    payload: []const u8,
+    code_size: usize,
+    stubs: []const StubRange,
+) !struct { bytes: []u8, code: ?executable_layout.Section } {
+    const image = try readImage(bytes);
+    const table = try exceptionTable(bytes, image);
+    if (stubs.len == 0 or table.len == 0) {
+        const result = try addTranslationSections(allocator, bytes, layout, payload, code_size);
+        return .{ .bytes = result.bytes, .code = result.code };
+    }
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(allocator);
+    try data.appendSlice(allocator, payload);
+    const aligned = try std.math.add(usize, data.items.len, 3) & ~@as(usize, 3);
+    try data.appendNTimes(allocator, 0, aligned - data.items.len);
+    const chain_size = 4 + RUNTIME_FUNCTION_SIZE;
+    var entries: std.ArrayList(RuntimeStub) = .empty;
+    defer entries.deinit(allocator);
+    for (stubs) |stub| {
+        if (!try supportsStubFrame(bytes, stub.origin, stub.second_entry)) return error.UnsupportedStubFrame;
+        const record = runtimeFunction(table, stub.origin) orelse continue;
+        const unwind = try unwindHeader(bytes, image, record);
+        const chain_rva = std.math.cast(u32, @as(u64, layout.address) + data.items.len) orelse
+            return error.InvalidExecutable;
+        const chain = try data.addManyAsSlice(allocator, chain_size);
+        chain[0..4].* = .{ 1 | (4 << 3), 0, 0, unwind[3] };
+        @memcpy(chain[4..][0..RUNTIME_FUNCTION_SIZE], record);
+        try entries.append(allocator, .{ .offset = stub.offset, .size = stub.size, .unwind_rva = chain_rva });
+    }
+    if (entries.items.len == 0) {
+        const result = try addTranslationSections(allocator, bytes, layout, payload, code_size);
+        return .{ .bytes = result.bytes, .code = result.code };
+    }
+    const directory_offset = data.items.len;
+    try data.appendSlice(allocator, table);
+    const appended = try data.addManyAsSlice(allocator, entries.items.len * RUNTIME_FUNCTION_SIZE);
+    @memset(appended, 0);
+    const result = try addTranslationSections(allocator, bytes, layout, data.items, code_size);
+    errdefer allocator.free(result.bytes);
+    const code = result.code orelse return error.InvalidExecutable;
+    const new_records = result.bytes[layout.raw_offset + directory_offset + table.len ..];
+    var previous_end: u64 = code.address;
+    for (entries.items, 0..) |entry, index| {
+        if (entry.offset > code.size or entry.size > code.size - entry.offset) return error.InvalidExecutable;
+        const start = code.address + entry.offset;
+        const end = start + entry.size;
+        if (start < previous_end) return error.InvalidExecutable;
+        previous_end = end;
+        const record = new_records[index * RUNTIME_FUNCTION_SIZE ..][0..RUNTIME_FUNCTION_SIZE];
+        std.mem.writeInt(u32, record[0..4], @intCast(start), .little);
+        std.mem.writeInt(u32, record[4..8], @intCast(end), .little);
+        std.mem.writeInt(u32, record[8..12], entry.unwind_rva, .little);
+    }
+    const offset = layout.header_offset + @sizeOf(coff.Header) + @sizeOf(OptionalHeader) +
+        EXCEPTION_DIRECTORY_INDEX * @sizeOf(coff.ImageDataDirectory);
+    executable_layout.write(coff.ImageDataDirectory, result.bytes, offset, .{
+        .virtual_address = @intCast(@as(u64, layout.address) + directory_offset),
+        .size = @intCast(data.items.len - directory_offset),
+    });
+    return .{ .bytes = result.bytes, .code = result.code };
+}
+
+const RuntimeStub = struct { offset: usize, size: usize, unwind_rva: u32 };
 
 /// Finds a named file-backed executable PE section.
 pub fn namedCodeSection(bytes: []const u8, name: []const u8) !?executable_layout.Section {
@@ -1721,4 +1836,48 @@ test "pe: relocates the UI label passed through a saved R8 argument" {
     bytes[wrapper_offset + construct_label + 1] ^= 1;
     bytes[wrapper_offset + assign_label + 1] ^= 1;
     try std.testing.expect(!try isR8UiLabelWrapper(&bytes, address, mapped));
+}
+
+test "pe: assigns out-of-line code the runtime function's unwind record" {
+    const fixture = @import("pe_fixture.zig");
+    const allocator = std.testing.allocator;
+    var original: [1024]u8 = undefined;
+    _ = try fixture.buildPaddingCandidate(&original, STRING_ASSIGN_PREFIX, false);
+    try fixture.setImageAlignments(&original);
+    _ = try fixture.addRuntimeImport(&original, "memcpy");
+    const image = try readImage(&original);
+    const import_dir = try executable_layout.read(
+        coff.ImageDataDirectory,
+        image.directories,
+        spec.IMPORT_DIRECTORY_INDEX * @sizeOf(coff.ImageDataDirectory),
+    );
+    const table_rva = import_dir.virtual_address;
+    const table_offset = try rvaToOffset(image, table_rva, 16);
+    const record = original[table_offset..][0..RUNTIME_FUNCTION_SIZE];
+    std.mem.writeInt(u32, record[0..4], 0x1000, .little);
+    std.mem.writeInt(u32, record[4..8], 0x1100, .little);
+    std.mem.writeInt(u32, record[8..12], table_rva + RUNTIME_FUNCTION_SIZE, .little);
+    original[table_offset + RUNTIME_FUNCTION_SIZE ..][0..4].* = .{ 1, 4, 0, 0 };
+    const directory = @intFromPtr(image.directories.ptr) - @intFromPtr(&original) +
+        EXCEPTION_DIRECTORY_INDEX * @sizeOf(coff.ImageDataDirectory);
+    executable_layout.write(coff.ImageDataDirectory, &original, directory, .{
+        .virtual_address = table_rva,
+        .size = RUNTIME_FUNCTION_SIZE,
+    });
+    const runtime = record.*;
+    try std.testing.expect(!try supportsStubFrame(&original, 0x1000, null));
+    const layout = (try translationLayout(&original)).?;
+    const stubs = [_]StubRange{.{ .origin = 0x1008, .offset = 0, .size = 8 }};
+    const result = try addTranslationSectionsWithUnwind(allocator, &original, layout, "new", 8, &stubs);
+    defer allocator.free(result.bytes);
+    const patched = try readImage(result.bytes);
+    const updated = try exceptionTable(result.bytes, patched);
+    try std.testing.expectEqualSlices(u8, &runtime, updated[0..RUNTIME_FUNCTION_SIZE]);
+    const code = result.code.?;
+    const added = runtimeFunction(updated, code.address).?;
+    try std.testing.expectEqual(@as(u32, @intCast(code.address + code.size)), std.mem.readInt(u32, added[4..8], .little));
+    const unwind = try unwindHeader(result.bytes, patched, added);
+    try std.testing.expectEqual(@as(u8, 0x21), unwind[0]);
+    const chained = (try rvaToOffset(patched, std.mem.readInt(u32, added[8..12], .little), 16)) + 4;
+    try std.testing.expectEqualSlices(u8, &runtime, result.bytes[chained..][0..RUNTIME_FUNCTION_SIZE]);
 }
