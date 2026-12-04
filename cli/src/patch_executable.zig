@@ -18,6 +18,44 @@ fn digest(bytes: []const u8) Digest {
     return result;
 }
 
+/// Holds an exclusive lock shared by patch and restore until the caller closes the returned file.
+pub fn lockExecutable(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    directory: std.Io.Dir,
+    source_path: []const u8,
+) !std.Io.File {
+    const lock_path = try std.fmt.allocPrint(allocator, "{s}.bak.lock", .{source_path});
+    defer allocator.free(lock_path);
+    // Keep the file in place so processes waiting for its lock use the same file as new callers.
+    return directory.createFile(io, lock_path, .{ .truncate = false, .lock = .exclusive });
+}
+
+/// Streams the current executable into a digest without allocating a second executable buffer.
+fn executableDigest(io: std.Io, directory: std.Io.Dir, source_path: []const u8) !Digest {
+    const file = try directory.openFile(io, source_path, .{ .follow_symlinks = false, .allow_directory = false });
+    defer file.close(io);
+    if ((try file.stat(io)).kind != .file) return error.InvalidExecutableFile;
+    var hash = Sha256.init(.{});
+    var buffer: [64 * 1024]u8 = undefined;
+    var offset: u64 = 0;
+    while (true) {
+        const count = try file.readPositionalAll(io, &buffer, offset);
+        hash.update(buffer[0..count]);
+        if (count < buffer.len) return hash.finalResult();
+        offset += count;
+    }
+}
+
+/// Rejects a source that disappeared or changed after the patch's initial verification.
+fn verifyUnchanged(io: std.Io, directory: std.Io.Dir, source_path: []const u8, expected: Digest) !void {
+    const actual = executableDigest(io, directory, source_path) catch |err| switch (err) {
+        error.FileNotFound, error.InvalidExecutableFile => return error.ExecutableChangedDuringPatch,
+        else => return err,
+    };
+    if (!std.mem.eql(u8, &actual, &expected)) return error.ExecutableChangedDuringPatch;
+}
+
 /// Accepts the original image or a patched image recorded for this exact backup.
 fn verifyCurrent(
     io: std.Io,
@@ -53,6 +91,8 @@ pub fn patchExecutable(
 ) !void {
     const cwd = std.Io.Dir.cwd();
     const in_place = output_path == null;
+    const lock = if (in_place) try lockExecutable(io, allocator, cwd, source_path) else null;
+    defer if (lock) |file| file.close(io);
     const stat = try cwd.statFile(io, source_path, .{ .follow_symlinks = !in_place });
     if (stat.kind != .file) return error.InvalidExecutableFile;
     const csv = try cwd.readFileAlloc(io, dictionary_path, allocator, .unlimited);
@@ -70,10 +110,8 @@ pub fn patchExecutable(
     // SAFETY: The in-place branch initializes each field before the identity is stored.
     var identity: PatchIdentity = undefined;
     if (identity_path) |path| {
-        const current = try cwd.readFileAlloc(io, source_path, allocator, .unlimited);
-        defer allocator.free(current);
         identity.original = digest(executable);
-        identity.previous = digest(current);
+        identity.previous = try executableDigest(io, cwd, source_path);
         verifyCurrent(
             io,
             cwd,
@@ -130,6 +168,7 @@ pub fn patchExecutable(
         var state = try cwd.createFileAtomic(io, path, .{ .replace = true });
         defer state.deinit(io);
         try state.file.writeStreamingAll(io, std.mem.asBytes(&identity));
+        try verifyUnchanged(io, cwd, source_path, identity.previous);
         try state.replace(io);
         try output.replace(io);
     } else try output.link(io);
@@ -257,5 +296,48 @@ test "patch_executable: published identity allows a retry before or after replac
             identity.original,
             digest("updated game"),
         ),
+    );
+}
+
+test "patch_executable: serializes executable changes on the persistent lock file" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+
+    const lock_path = "game.bak.lock";
+    {
+        const lock = try lockExecutable(io, allocator, temp.dir, "game");
+        defer lock.close(io);
+        try std.testing.expectError(error.WouldBlock, temp.dir.createFile(io, lock_path, .{
+            .truncate = false,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+        }));
+    }
+    const next = try lockExecutable(io, allocator, temp.dir, "game");
+    defer next.close(io);
+    try std.testing.expectEqual(std.Io.File.Kind.file, (try next.stat(io)).kind);
+}
+
+test "patch_executable: rejects changed or missing executables before publishing a patch" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+
+    const before = "original executable";
+    const after = "new game executable";
+    const path = "game";
+    try temp.dir.writeFile(io, .{ .sub_path = path, .data = before });
+    try verifyUnchanged(io, temp.dir, path, digest(before));
+    try temp.dir.writeFile(io, .{ .sub_path = path, .data = after });
+    try std.testing.expectError(
+        error.ExecutableChangedDuringPatch,
+        verifyUnchanged(io, temp.dir, path, digest(before)),
+    );
+    try temp.dir.deleteFile(io, path);
+    try std.testing.expectError(
+        error.ExecutableChangedDuringPatch,
+        verifyUnchanged(io, temp.dir, path, digest(before)),
     );
 }

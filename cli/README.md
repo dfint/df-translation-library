@@ -43,6 +43,11 @@ An adjacent `.bak.patch-id` records the original and patched file identities. If
 backup behind, move it aside before patching the new build. An executable patched by an earlier CLI without
 an identity file can be patched again after restoring the backup for that same build.
 
+In-place patching and `restore_executable` share an adjacent `.bak.lock` file. Keep it in place while either
+command may be running. Before publishing a patch, the CLI checks the executable's hash again and aborts if
+it changed during planning. Game updaters do not share this lock, so an update concurrent with the final
+replacement can still race with the CLI.
+
 ```shell
 zig build run -- patch_executable --source "path/to/Dwarf Fortress.exe" \
   --dictionary ../dfint_dictionary.csv

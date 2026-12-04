@@ -2,7 +2,7 @@ const std = @import("std");
 const argsParser = @import("zig_args");
 
 const analyzeExecutable = @import("analyze_executable.zig").analyzeExecutable;
-const patchExecutable = @import("patch_executable.zig").patchExecutable;
+const executable_patch = @import("patch_executable.zig");
 const translate_external_file = @import("translate_external_file.zig").translateExternalFile;
 
 const library = @import("df_translation_library");
@@ -60,7 +60,7 @@ pub fn main(init: std.process.Init) !void {
                 opts.dictionary orelse "dfint_dictionary.csv",
                 opts.skip_untranslated,
             ),
-            .patch_executable => |opts| try patchExecutable(
+            .patch_executable => |opts| try executable_patch.patchExecutable(
                 io,
                 init.gpa,
                 opts.source orelse return error.MissingExecutablePath,
@@ -70,11 +70,14 @@ pub fn main(init: std.process.Init) !void {
                 opts.coverage,
             ),
             .restore_executable => |opts| {
+                const source = opts.source orelse return error.MissingExecutablePath;
+                const lock = try executable_patch.lockExecutable(io, init.gpa, .cwd(), source);
+                defer lock.close(io);
                 var backup = try library.BackupManager.initKeepingExtension(
                     io,
                     init.gpa,
                     .cwd(),
-                    opts.source orelse return error.MissingExecutablePath,
+                    source,
                 );
                 defer backup.deinit();
                 try backup.restoreReplacing();
