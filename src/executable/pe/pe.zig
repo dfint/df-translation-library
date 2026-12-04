@@ -20,6 +20,7 @@ const Image = struct {
 
 /// Reads the AMD64 image headers and the file-backed section table.
 fn readImage(bytes: []const u8) executable_layout.FormatError!Image {
+    if (!std.mem.startsWith(u8, bytes, spec.DOS_MAGIC)) return error.InvalidExecutable;
     const pe_offset = try executable_layout.read(u32, bytes, coff.pe_pointer_offset);
     const pe = try executable_layout.region(bytes, pe_offset, bytes.len -| pe_offset);
     if (!std.mem.startsWith(u8, pe, coff.pe_signature)) return error.InvalidExecutable;
