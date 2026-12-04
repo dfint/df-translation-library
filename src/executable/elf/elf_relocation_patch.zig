@@ -1799,8 +1799,8 @@ test "elf_relocation_patch: rejects assignment that calls strlen but copies a fi
     const fixture = @import("elf_fixture.zig");
     const fixed_copy =
         x86.MOV_EDX_IMM32_PREFIX ++ "\x05\x00\x00\x00" ++ // mov edx, 5
-        "\x4c\x89\xee" ++ // mov rsi, r13
-        "\x49\x8b\x3c\x24" ++ // mov rdi, [r12]
+        "\x4c\x89\xe6" ++ // mov rsi, r12
+        "\x48\x8b\x3b" ++ // mov rdi, [rbx]
         x86.CALL_REL32_PREFIX ++ "\x06\x00\x00\x00"; // call memcpy thunk
     const thunk = x86.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00";
     const prologue = compact_assign_prefix ++ x86.CALL_REL32_PREFIX;
