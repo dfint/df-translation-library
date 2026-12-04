@@ -62,3 +62,22 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, csv: []const u8, layout: Layo
     defer iterator.deinit();
     return Dictionary.loadFromIterator(allocator, &iterator);
 }
+
+test "load_csv_dictionary: distinguishes contextual and context-free CSV layouts" {
+    const allocator = std.testing.allocator;
+    var context_free = try loadFromBytes(allocator, "A,B\n", .context_free);
+    defer context_free.deinit();
+    try std.testing.expectEqualStrings("B", (try context_free.get(.{ .original_string = "A" })).?);
+
+    var contextual = try loadFromBytes(allocator, "A,menu,B\n", .contextual);
+    defer contextual.deinit();
+    try std.testing.expectEqualStrings("B", (try contextual.get(.{ .original_string = "A", .context = "menu" })).?);
+    try std.testing.expect((try contextual.get(.{ .original_string = "A" })) == null);
+
+    try std.testing.expectError(error.InvalidCsvDictionaryRow, loadFromBytes(allocator, "A,B\n", .contextual));
+    try std.testing.expectError(error.InvalidExecutableDictionaryRow, loadFromBytes(
+        allocator,
+        "A,menu,B\n",
+        .context_free,
+    ));
+}
