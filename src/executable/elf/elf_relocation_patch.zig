@@ -191,13 +191,6 @@ const append_after_strlen =
     "\x48\x29\xf0" ++ // sub rax, rsi
     "\x4c\x39\xc0"; // cmp rax, r8
 
-/// Recognizes the append implementation that measures RSI before checking the resulting length.
-fn isCStringAppend(body: []const u8) bool {
-    const after_call = append_prefix.len + @sizeOf(i32);
-    return std.mem.startsWith(u8, body, append_prefix) and body.len >= after_call and
-        std.mem.startsWith(u8, body[after_call..], append_after_strlen);
-}
-
 pub const CStringImports = struct {
     strlen: ?u64 = null,
     ostream_insert: ?u64 = null,
@@ -587,6 +580,11 @@ fn measuresCString(
     from_rdx: bool,
 ) !bool {
     const patterns = [_]CStringMeasurePattern{
+        .{
+            .before_call = append_prefix[x86.ENDBR64.len .. append_prefix.len - x86.CALL_REL32_PREFIX.len],
+            .after_call = append_after_strlen,
+            .from_rdx = false,
+        },
         .{ .before_call = compact_append_prefix, .after_call = compact_append_suffix, .from_rdx = false },
         .{ .before_call = wide_append_prefix, .after_call = wide_append_suffix, .from_rdx = false },
         .{ .before_call = compact_assign_prefix, .after_call = compact_assign_suffix, .from_rdx = false },
@@ -1071,7 +1069,7 @@ pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Refere
             if (!from_rdx) {
                 if (try isHealthDescriptionConsumer(executable, target, body, imports) or
                     try isOrdersAppend(executable, target, body, imports)) return true;
-                if (std.mem.startsWith(u8, body, assign_prefix) or isCStringAppend(body) or
+                if (std.mem.startsWith(u8, body, assign_prefix) or
                     (step.flow == .call and
                         std.mem.startsWith(u8, body, elf_constants.C_STRING_CONSTRUCTOR_PREFIX))) return true;
                 if (imports.checked_append) |slot| {
@@ -1100,21 +1098,13 @@ pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Refere
     return false;
 }
 
-test "elf_relocation_patch: recognizes C-string append independently of call displacement" {
-    const body = append_prefix ++ "\x12\x34\x56\x78" ++ append_after_strlen;
-    try std.testing.expect(isCStringAppend(body));
-    try std.testing.expect(isCStringAppend(append_prefix ++ "\x87\x65\x43\x21" ++ append_after_strlen));
-    try std.testing.expect(!isCStringAppend(body[0 .. body.len - 1]));
-    try std.testing.expect(!isCStringAppend(append_prefix ++ "\x12\x34\x56\x78" ++ "\x49\x89\xd0"));
-}
-
 test "elf_relocation_patch: shortens C strings only when all references use the full literal" {
     const patch_executable = @import("../../patch_executable.zig");
     const elf_fixture = @import("elf_fixture.zig");
     for ([_]bool{ false, true }) |tail_jump| {
         for ([_]bool{ false, true }) |interior| {
             var bytes: [768]u8 = undefined;
-            const body = append_prefix ++ "\x12\x34\x56\x78" ++ append_after_strlen;
+            const body = assign_prefix ++ "\x12\x34\x56\x78";
             try elf_fixture.buildCStringCandidate(&bytes, body, interior, tail_jump);
 
             const original_code = bytes;
@@ -1164,9 +1154,14 @@ test "elf_relocation_patch: shortens the literal and finalizes its stack mutatio
     try std.testing.expectEqual(@as(u8, 2), bytes[599]);
 }
 
-test "elf_relocation_patch: compact append and concat must call the strlen import" {
+test "elf_relocation_patch: append and concat must call the strlen import" {
     const elf_fixture = @import("elf_fixture.zig");
     const patterns = [_]CStringMeasurePattern{
+        .{
+            .before_call = append_prefix[0 .. append_prefix.len - x86.CALL_REL32_PREFIX.len],
+            .after_call = append_after_strlen,
+            .from_rdx = false,
+        },
         .{ .before_call = compact_append_prefix, .after_call = compact_append_suffix, .from_rdx = false },
         .{ .before_call = concat_prefix, .after_call = concat_after_strlen, .from_rdx = false },
         .{ .before_call = concat_rhs_prefix, .after_call = compact_append_suffix, .from_rdx = true },
@@ -1236,7 +1231,7 @@ test "elf_relocation_patch: only a confirmed C-string reference redirects a suff
     const elf_fixture = @import("elf_fixture.zig");
     const relocation_patch = @import("../common/relocation_patch.zig");
     const allocator = std.testing.allocator;
-    const body = append_prefix ++ "\x12\x34\x56\x78" ++ append_after_strlen;
+    const body = assign_prefix ++ "\x12\x34\x56\x78";
     var bytes: [768]u8 = undefined;
     try elf_fixture.buildCStringCandidate(&bytes, body, true, false);
 
@@ -1333,8 +1328,7 @@ test "elf_relocation_patch: separates a longer full translation from an interior
     const executable_layout = @import("../common/executable_layout.zig");
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
-    try elf_fixture.buildCStringCandidate(&bytes, append_prefix ++ "\x12\x34\x56\x78" ++
-        append_after_strlen, true, false);
+    try elf_fixture.buildCStringCandidate(&bytes, assign_prefix ++ "\x12\x34\x56\x78", true, false);
     const Header = std.elf.Elf64.Ehdr;
     const Program = std.elf.Elf64.Phdr;
     var header = try executable_layout.read(Header, &bytes, 0);
