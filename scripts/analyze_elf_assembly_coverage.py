@@ -29,7 +29,7 @@ def load_matches(path):
     matches = defaultdict(set)
     other_keys = set()
     summary = None
-    with path.open() as report:
+    with path.open(encoding="utf-8") as report:
         for line in report:
             if not line.startswith(RECORD_PREFIXES):
                 continue

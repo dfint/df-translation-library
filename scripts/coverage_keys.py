@@ -5,7 +5,7 @@ import json
 
 def load_uncovered_keys(path):
     """Return byte-exact originals and verify the report's declared key counts."""
-    with path.open() as stream:
+    with path.open(encoding="utf-8") as stream:
         summary = json.loads(next(stream))
         if summary["kind"] != "summary":
             raise ValueError(f"{path}: expected a coverage summary")
