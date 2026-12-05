@@ -819,6 +819,19 @@ test "padding_patch: ELF replace can redirect a non-growing suffix without redir
     try std.testing.expectEqual(@as(usize, 1), shorter.edits.len);
     try std.testing.expectEqual(pointer, shorter.edits[0].reference.source);
     try std.testing.expectEqual(@as(?usize, 546), shorter.edits[0].lengths.argument);
+
+    try std.testing.expect(try plan.recordLongIndependentReferences(
+        &bytes,
+        &refs,
+        &index,
+        owner + 2,
+        3,
+        "ABCDE",
+    ));
+    const complete = plan.replacements.items[3];
+    try std.testing.expectEqual(@as(usize, 1), complete.edits.len);
+    try std.testing.expectEqual(pointer, complete.edits[0].reference.source);
+    try std.testing.expectEqual(@as(?usize, 546), complete.edits[0].lengths.argument);
 }
 
 test "padding_patch: PE append separates jumping and fallthrough arms from a common length" {
