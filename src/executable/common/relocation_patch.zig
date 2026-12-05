@@ -360,21 +360,41 @@ pub const Plan = struct {
         return true;
     }
 
-    /// Allows a shared ELF LEA when all traces agree on its boundaries and the consumer measures the string.
-    pub fn canRedirectSharedElfPointer(
+    /// Verifies that all traces and direct edges agree on the boundaries of a shared ELF LEA.
+    pub fn sharedElfPointerBoundary(
+        self: *const Plan,
+        ref: padding.Reference,
+        index: *const intersections.Index,
+        owner: u64,
+    ) enum { valid, overlapping_instruction, alternate_entry } {
+        const width = encoding.RIP_LEA_SIZE;
+        if (index.touchesOtherOwnerWithDifferentBounds(ref.source, width, owner)) return .overlapping_instruction;
+        if (branch_index.hasInteriorEntry(self.elf_branches, ref.source, ref.source + width)) return .alternate_entry;
+        return .valid;
+    }
+
+    /// Resolves a local count or a NUL-terminated consumer for a shared ELF LEA.
+    pub fn sharedElfPointerLengths(
         self: *const Plan,
         executable: []const u8,
         ref: padding.Reference,
         index: *const intersections.Index,
         owner: u64,
-    ) !bool {
-        const width = encoding.RIP_LEA_SIZE;
-        if (index.touchesOtherOwnerWithDifferentBounds(ref.source, width, owner) or
-            branch_index.hasInteriorEntry(self.elf_branches, ref.source, ref.source + width)) return false;
+        old_length: usize,
+        new_length: usize,
+        allow_c_string: bool,
+    ) !?padding.RelocationLengths {
+        if (self.sharedElfPointerBoundary(ref, index, owner) != .valid) return null;
+        if (try padding.elfReplaceLengthOperand(executable, ref, old_length, self.elf_branches)) |operand| {
+            if (old_length == new_length) return .{};
+            if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
+            return .{ .argument = operand.file_offset };
+        }
+        if (!allow_c_string) return null;
         // Checked appends require the separate capacity validation before redirection.
         var imports = self.elf_relocation_imports;
         imports.checked_append = null;
-        return elf_consumer.usesNullTerminatorWithImports(executable, ref, imports);
+        return if (try elf_consumer.usesNullTerminatorWithImports(executable, ref, imports)) .{} else null;
     }
 
     /// Validates an individual LEA and resolves its consumer's length requirements.
@@ -395,9 +415,7 @@ pub const Plan = struct {
             ref.instruction_length != encoding.RIP_LEA_SIZE or ref.code_remaining < encoding.RIP_LEA_SIZE)
             return null;
         const shared_pointer = index.touchesOtherOwner(ref.source, encoding.RIP_LEA_SIZE, owner);
-        if (shared_pointer and
-            (self.pe_layout != null or (selection != .all and selection != .independent) or
-                !try self.canRedirectSharedElfPointer(executable, ref, index, owner))) return null;
+        if (shared_pointer and (self.pe_layout != null or selection == .elf_assign)) return null;
         const code = executable[ref.file_offset..][0..ref.code_remaining];
         if (!encoding.isRipLea(code)) return null;
 
@@ -431,7 +449,15 @@ pub const Plan = struct {
                 if (encoder.ripLeaDisplacement(ref.source, target) == null) return null;
             }
         }
-        if (shared_pointer) return .{};
+        if (shared_pointer) return self.sharedElfPointerLengths(
+            executable,
+            ref,
+            index,
+            owner,
+            old_length,
+            new_length,
+            selection != .elf_replace_suffix,
+        );
         const counted_suffix = address > owner and (selection == .elf_replace_suffix or selection == .all);
         const counted_independent = selection == .independent and (address == owner or new_length <= old_length);
         if (counted_suffix or counted_independent) {

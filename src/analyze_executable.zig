@@ -298,6 +298,8 @@ const ReferenceDecision = enum {
     pointer_table,
     unsupported_reference,
     shared_pointer_instruction,
+    overlapping_pointer_instruction,
+    alternate_pointer_entry,
     alternate_length_entry,
     shared_length_operand,
     relocation_layout_unavailable,
@@ -331,6 +333,7 @@ fn elfReferenceDecision(
     literal: Literal,
     ref: padding_patch.Reference,
     target_text: []const u8,
+    translation_length: usize,
 ) !ReferenceDecision {
     if (plannedReferenceDecision(context, literal, ref)) |decision| return decision;
     if (ref.pointer_table) return .pointer_table;
@@ -338,9 +341,14 @@ fn elfReferenceDecision(
     if (ref.kind != .rip_relative or ref.instruction_length != width or ref.code_remaining < width or
         !encoding.isRipLea(executable[ref.file_offset..][0..width])) return .unsupported_reference;
     const plan = context.elf_plan.?;
-    if (context.trace_index.touchesOtherOwner(ref.source, width, literal.address) and
-        !try plan.canRedirectSharedElfPointer(executable, ref, context.trace_index, literal.address))
-        return .shared_pointer_instruction;
+    const shared_pointer = context.trace_index.touchesOtherOwner(ref.source, width, literal.address);
+    if (shared_pointer) {
+        switch (plan.sharedElfPointerBoundary(ref, context.trace_index, literal.address)) {
+            .valid => {},
+            .overlapping_instruction => return .overlapping_pointer_instruction,
+            .alternate_entry => return .alternate_pointer_entry,
+        }
+    }
 
     if (plan.elf_payload) |payload| {
         const base = payload.data_only orelse return .relocation_layout_unavailable;
@@ -349,9 +357,19 @@ fn elfReferenceDecision(
     if (try padding_patch.elfReplaceLengthOperand(executable, ref, target_text.len, &.{})) |operand| {
         if (try padding_patch.elfReplaceLengthOperand(executable, ref, target_text.len, plan.elf_branches) == null)
             return .alternate_length_entry;
-        if (context.trace_index.touchesOtherOwner(operand.address, @sizeOf(u32), literal.address))
+        if (translation_length != target_text.len and
+            context.trace_index.touchesOtherOwner(operand.address, @sizeOf(u32), literal.address))
             return .shared_length_operand;
     }
+    if (shared_pointer and try plan.sharedElfPointerLengths(
+        executable,
+        ref,
+        context.trace_index,
+        literal.address,
+        target_text.len,
+        translation_length,
+        true,
+    ) == null) return .shared_pointer_instruction;
     return .no_verified_relocation;
 }
 
@@ -422,7 +440,14 @@ fn reportLiterals(
                 .target_text = target_text,
                 .reference_kind = ref.kind,
                 .elf_relocation = if (input.is_elf and target_translation != null)
-                    @tagName(try elfReferenceDecision(input.executable, context, literal, ref, target_text))
+                    @tagName(try elfReferenceDecision(
+                        input.executable,
+                        context,
+                        literal,
+                        ref,
+                        target_text,
+                        target_translation.?.len,
+                    ))
                 else
                     null,
                 .pe_reference_decision = if (!input.is_elf and target_translation != null)

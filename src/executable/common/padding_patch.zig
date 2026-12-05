@@ -832,6 +832,38 @@ test "padding_patch: ELF replace can redirect a non-growing suffix without redir
     try std.testing.expectEqual(@as(usize, 1), complete.edits.len);
     try std.testing.expectEqual(pointer, complete.edits[0].reference.source);
     try std.testing.expectEqual(@as(?usize, 546), complete.edits[0].lengths.argument);
+
+    var shared_index: intersections.Index = .{};
+    defer shared_index.deinit(allocator);
+    const other: intersections.Owner = .{ .address = owner + 100, .text = "another literal" };
+    try shared_index.collect(allocator, bytes[544..569], 0x1000, pointer, other);
+    {
+        var overlaps = try shared_index.intersections(allocator);
+        defer overlaps.deinit();
+        try std.testing.expect(shared_index.touchesOtherOwner(pointer, 7, owner));
+        const lengths = (try plan.sharedElfPointerLengths(
+            &bytes,
+            refs[0],
+            &shared_index,
+            owner,
+            3,
+            4,
+            false,
+        )) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(?usize, 546), lengths.argument);
+    }
+    try shared_index.collect(allocator, bytes[544..569], 0x1000, 0x1000, other);
+    var overlaps = try shared_index.intersections(allocator);
+    defer overlaps.deinit();
+    try std.testing.expect(try plan.sharedElfPointerLengths(
+        &bytes,
+        refs[0],
+        &shared_index,
+        owner,
+        3,
+        4,
+        false,
+    ) == null);
 }
 
 test "padding_patch: PE append separates jumping and fallthrough arms from a common length" {
