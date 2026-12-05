@@ -1146,8 +1146,8 @@ fn planSharedElfReferences(
         if (address == owner and !translate_parent) continue;
         const suffix = text[@intCast(address - owner)..];
         const translation = (try dictionary.get(.{ .original_string = suffix })) orelse continue;
-        if (translation.len < suffix.len) {
-            if (try plan.recordShortElfReferences(
+        if (translation.len <= suffix.len) {
+            if (try plan.recordNonGrowingElfReferences(
                 executable,
                 matching,
                 index,

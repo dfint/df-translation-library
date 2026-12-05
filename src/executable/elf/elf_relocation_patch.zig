@@ -1263,7 +1263,7 @@ test "elf_relocation_patch: only a confirmed C-string reference redirects a suff
     unconfirmed.source += 13;
     unconfirmed.file_offset += 13;
     const refs = [_]padding.Reference{ confirmed, unconfirmed };
-    try std.testing.expect(try plan.recordShortElfReferences(
+    try std.testing.expect(try plan.recordNonGrowingElfReferences(
         &bytes,
         &refs,
         &index,
@@ -1335,7 +1335,7 @@ test "elf_relocation_patch: growth through stream insertion requires the matchin
     ) == null);
 }
 
-test "elf_relocation_patch: separates a longer full translation from an interior reference" {
+test "elf_relocation_patch: separates a full translation from an interior reference" {
     const elf_fixture = @import("elf_fixture.zig");
     const patch_executable = @import("../../patch_executable.zig");
     const executable_layout = @import("../common/executable_layout.zig");
@@ -1377,26 +1377,33 @@ test "elf_relocation_patch: separates a longer full translation from an interior
         .memsz = 0x4000,
         .@"align" = 4096,
     });
-    report.clearRetainingCapacity();
-    try analysis.analyzeExecutable(
-        allocator,
-        &bytes,
-        csv,
-        true,
-        &report.writer,
-    );
-    try std.testing.expect(std.mem.indexOf(u8, report.written(), "\"status\":\"relocated\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, report.written(), "\"relocated\":1") != null);
-    const interior_instruction = bytes[557..564].*;
-    const result = try patch_executable.patchWithRelocation(allocator, &bytes, csv);
-    const output = result.expanded_image orelse return error.TestUnexpectedResult;
-    defer allocator.free(output);
-    try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
-    try std.testing.expectEqualSlices(u8, "Hello\x00", output[512..518]);
-    try std.testing.expectEqualSlices(u8, &interior_instruction, output[557..564]);
-    const translated = try decoder.decode(output[544..], 0x1000);
-    try std.testing.expect(translated.rip_relative_address.? >= 0x4000);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Longer greeting\x00") != null);
+    const examples = [_]struct { csv: []const u8, payload: []const u8 }{
+        .{ .csv = csv, .payload = "Longer greeting\x00" },
+        .{ .csv = "Hello,Howdy", .payload = "Howdy\x00" },
+    };
+    for (examples) |example| {
+        report.clearRetainingCapacity();
+        try analysis.analyzeExecutable(
+            allocator,
+            &bytes,
+            example.csv,
+            true,
+            &report.writer,
+        );
+        try std.testing.expect(std.mem.indexOf(u8, report.written(), "\"status\":\"relocated\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, report.written(), "\"relocated\":1") != null);
+        const interior_instruction = bytes[557..564].*;
+        var input = bytes;
+        const result = try patch_executable.patchWithRelocation(allocator, &input, example.csv);
+        const output = result.expanded_image orelse return error.TestUnexpectedResult;
+        defer allocator.free(output);
+        try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
+        try std.testing.expectEqualSlices(u8, "Hello\x00", output[512..518]);
+        try std.testing.expectEqualSlices(u8, &interior_instruction, output[557..564]);
+        const translated = try decoder.decode(output[544..], 0x1000);
+        try std.testing.expect(translated.rip_relative_address.? >= 0x4000);
+        try std.testing.expect(std.mem.indexOf(u8, output, example.payload) != null);
+    }
 }
 
 test "elf_relocation_patch: counted stream output requires both arguments to reach the import" {

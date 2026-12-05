@@ -191,8 +191,8 @@ pub const Plan = struct {
         );
     }
 
-    /// Redirects confirmed references to one shorter shared ELF literal or suffix.
-    pub fn recordShortElfReferences(
+    /// Redirects confirmed references to one shared ELF literal or suffix without increasing its length.
+    pub fn recordNonGrowingElfReferences(
         self: *Plan,
         executable: []const u8,
         refs: []const padding.Reference,
@@ -202,7 +202,7 @@ pub const Plan = struct {
         translation: []const u8,
         imports: elf_consumer.CStringImports,
     ) !bool {
-        if (refs.len == 0 or translation.len >= old_length or
+        if (refs.len == 0 or translation.len > old_length or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         return self.recordReferences(
             executable,

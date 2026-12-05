@@ -116,7 +116,7 @@ translated string. These classifications apply to the analysis report.
 `patchable_with_padding` identifies a string that can grow into padding at a recognized length-setting site. The analyzer checks references, the affected instruction range and the code that consumes the length. The patch summary counts these replacements under `using padding`.
 
 For ELF, `protected_interior` marks a parent literal whose bytes must be preserved because a reference targets
-its interior. If the patcher can redirect independent uses to a longer translation while preserving those bytes,
+its interior. If the patcher can redirect independent uses to a translation while preserving those bytes,
 the analyzer reports `relocated`. The summary counts the two outcomes separately.
 
 An `interior_string` record identifies a referenced suffix and its parent literal. It reports the suffix offset and length, whether it has a dictionary translation, and the number of references. A suffix with a translation appears even if `--skip_untranslated` hides its untranslated parent. For references and forward traces, `text` is the full literal and `target_text` starts at the referenced byte. A reference into a literal can also be a partial read.
