@@ -746,7 +746,7 @@ test "padding_patch: PE append keeps independent EAX lengths at a shared R8 tran
     try std.testing.expect(blocked.expanded_image == null);
 }
 
-test "padding_patch: ELF replace can redirect an equal-length suffix without redirecting other uses" {
+test "padding_patch: ELF replace can redirect a non-growing suffix without redirecting other uses" {
     const elf_fixture = @import("../elf/elf_fixture.zig");
     const relocation_patch = @import("relocation_patch.zig");
     const intersections = @import("trace_intersections.zig");
@@ -774,22 +774,24 @@ test "padding_patch: ELF replace can redirect an equal-length suffix without red
         .elf_branches = &.{.{ .source = 0x1090, .target = pointer }},
     };
     defer plan.deinit();
-    try std.testing.expect(!try plan.recordElfReplaceSuffix(
+    try std.testing.expect(!try plan.recordNonGrowingElfReferences(
         &bytes,
         &refs,
         &index,
         owner,
         3,
         "ABC",
+        .{},
     ));
     plan.elf_branches = &.{};
-    try std.testing.expect(try plan.recordElfReplaceSuffix(
+    try std.testing.expect(try plan.recordNonGrowingElfReferences(
         &bytes,
         &refs,
         &index,
         owner,
         3,
         "ABC",
+        .{},
     ));
     try std.testing.expectEqual(@as(usize, 1), plan.replacements.items[0].edits.len);
     try std.testing.expectEqual(pointer, plan.replacements.items[0].edits[0].reference.source);
@@ -803,6 +805,20 @@ test "padding_patch: ELF replace can redirect an equal-length suffix without red
         "ABCD",
     ));
     try std.testing.expectEqual(@as(?usize, 546), plan.replacements.items[1].edits[0].lengths.argument);
+
+    try std.testing.expect(try plan.recordNonGrowingElfReferences(
+        &bytes,
+        &refs,
+        &index,
+        owner,
+        3,
+        "AB",
+        .{},
+    ));
+    const shorter = plan.replacements.items[2];
+    try std.testing.expectEqual(@as(usize, 1), shorter.edits.len);
+    try std.testing.expectEqual(pointer, shorter.edits[0].reference.source);
+    try std.testing.expectEqual(@as(?usize, 546), shorter.edits[0].lengths.argument);
 }
 
 test "padding_patch: PE append separates jumping and fallthrough arms from a common length" {

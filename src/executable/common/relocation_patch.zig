@@ -411,7 +411,11 @@ pub const Plan = struct {
                 if (encoder.ripLeaDisplacement(ref.source, target) == null) return null;
             }
         }
-        if (address > owner and (selection == .elf_replace_suffix or selection == .all)) {
+        if (address > owner and
+            (selection == .elf_replace_suffix or
+                selection == .all or
+                (selection == .independent and new_length <= old_length)))
+        {
             if (try padding.elfReplaceLengthOperand(executable, ref, old_length, self.elf_branches)) |operand| {
                 if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
                 return if (new_length == old_length) .{} else .{ .argument = operand.file_offset };
