@@ -914,26 +914,41 @@ fn planBranchMutations(
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const original = item.key_ptr.*;
-        if (entry.relocated or entry.ambiguous or entry.length_operand != null or entry.translation.len <= original.len)
-            continue;
+        if (entry.relocated or entry.ambiguous or entry.length_operand != null) continue;
+        const mirror = entry.translation.len <= original.len;
+        if (mirror and (entry.decision(original.len) != .in_place or entry.translation.len == 0 or
+            std.mem.indexOfScalar(u8, entry.translation, 0) != null)) continue;
         const address = section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
         const matching = padding_patch.referencesFor(refs, &cursor, address, original.len + 1);
+        if (mirror and matching.len != 1) continue;
         for (matching) |ref| {
             if (ref.target != address) continue;
-            if (try mutation_copy.find(
-                allocator,
-                executable,
-                section,
-                ref,
-                original,
-                entry.translation,
-                dictionary,
-                index,
-                matching.len == 1,
-                branches.branches orelse &.{},
-            )) |candidate|
-                try candidates.append(allocator, candidate);
+            const candidate = if (mirror)
+                try mutation_copy.findStackMirror(
+                    allocator,
+                    executable,
+                    section,
+                    ref,
+                    original,
+                    dictionary,
+                    index,
+                    branches.branches orelse &.{},
+                )
+            else
+                try mutation_copy.find(
+                    allocator,
+                    executable,
+                    section,
+                    ref,
+                    original,
+                    entry.translation,
+                    dictionary,
+                    index,
+                    matching.len == 1,
+                    branches.branches orelse &.{},
+                );
+            if (candidate) |matched| try candidates.append(allocator, matched);
         }
     }
     if (candidates.items.len == 0) return;
