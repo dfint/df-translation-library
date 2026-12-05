@@ -317,6 +317,7 @@ fn plannedReferenceDecision(
     if (context.redirects.contains(ref.source)) return .redirected;
     if (ref.target == literal.address) {
         if (context.entries.get(literal.text)) |entry| {
+            if (entry.offset != literal.offset) return null;
             switch (entry.decision(literal.text.len)) {
                 .ambiguous => return .ambiguous_literal,
                 .pointer_table => return .pointer_table,
