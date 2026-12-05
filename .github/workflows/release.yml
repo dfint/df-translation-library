@@ -63,7 +63,7 @@ jobs:
     permissions:
       contents: write
     env:
-      RELEASE_TAG: v${{ needs.test.outputs.version }}
+      RELEASE_TAG: ${{ needs.test.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
