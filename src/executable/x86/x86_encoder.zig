@@ -106,6 +106,27 @@ pub fn writeNearJump(code: *[encoding.NEAR_JUMP_SIZE]u8, address: u64, target: u
     std.mem.writeInt(i32, code[1..], displacement, .little);
 }
 
+pub const Condition = enum(u4) {
+    equal = 4,
+    not_equal = 5,
+    below_or_equal = 6,
+    above = 7,
+};
+
+/// Encodes a conditional near jump after checking the signed rel32 displacement.
+pub fn writeNearConditionalJump(
+    condition: Condition,
+    code: *[encoding.NEAR_CONDITIONAL_JUMP_SIZE]u8,
+    address: u64,
+    target: u64,
+) !void {
+    const displacement = encoding.rel32(address, target, encoding.NEAR_CONDITIONAL_JUMP_SIZE) orelse
+        return error.InvalidStringReference;
+    code[0] = x86.TWO_BYTE_OPCODE_ESCAPE;
+    code[1] = x86.NEAR_CONDITIONAL_OPCODE_BASE | @backingInt(condition);
+    std.mem.writeInt(i32, code[2..], displacement, .little);
+}
+
 /// Encodes a direct near call after checking its signed displacement.
 pub fn writeNearCall(code: *[encoding.NEAR_JUMP_SIZE]u8, address: u64, target: u64) !void {
     const displacement = encoding.rel32(address, target, encoding.NEAR_JUMP_SIZE) orelse
@@ -299,4 +320,15 @@ test "x86_encoder: preserves word and dword store addressing forms" {
     const dword = movImmediate(.rbx, {}, @as(u32, 0x12345678));
     try std.testing.expectEqualSlices(u8, "\x66\x41\xc7\x44\x24\x00\x34\x12", &word);
     try std.testing.expectEqualSlices(u8, "\xc7\x03\x78\x56\x34\x12", &dword);
+}
+
+test "x86_encoder: writes conditional near jumps and rejects unreachable targets" {
+    const source: u64 = 0x100000000;
+    var code: [encoding.NEAR_CONDITIONAL_JUMP_SIZE]u8 = undefined;
+    try writeNearConditionalJump(.not_equal, &code, source, source);
+    try std.testing.expectEqualSlices(u8, "\x0f\x85\xfa\xff\xff\xff", &code);
+    try std.testing.expectEqual(@as(?u64, source), (try decoder.decode(&code, source)).branch_target);
+    const saved = code;
+    try std.testing.expectError(error.InvalidStringReference, writeNearConditionalJump(.above, &code, source, 0));
+    try std.testing.expectEqual(saved, code);
 }

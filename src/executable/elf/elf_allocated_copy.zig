@@ -33,7 +33,7 @@ const CHUNK_CODE_SIZE = x86.MOVDQU_XMM0_RIP_PREFIX.len + FIELD_SIZE +
     x86.MOVUPS_RAX_DISP32_XMM0_PREFIX.len + FIELD_SIZE;
 const COMPARE_RDI_SIZE = 3;
 const PARAGRAPH_OBJECT_GUARD_SIZE = x86.LEA_R11_RSP_DISP32_PREFIX.len + FIELD_SIZE +
-    x86.CMP_RSI_R11.len + x86.JNE_REL32_PREFIX.len + FIELD_SIZE;
+    x86.CMP_RSI_R11.len + encoding.NEAR_CONDITIONAL_JUMP_SIZE;
 const NOTIFICATION_PROLOGUE =
     x86.ENDBR64 ++ // endbr64
     "\x41\x57" ++ // push r15
@@ -2280,11 +2280,12 @@ fn writeParagraphObjectGuard(code: []u8, address: u64, object: i32, fallback: u6
     var cursor = writeDisplacement(code, x86.LEA_R11_RSP_DISP32_PREFIX, object);
     @memcpy(code[cursor..][0..x86.CMP_RSI_R11.len], x86.CMP_RSI_R11); // cmp rsi, r11
     cursor += x86.CMP_RSI_R11.len;
-    @memcpy(code[cursor..][0..x86.JNE_REL32_PREFIX.len], x86.JNE_REL32_PREFIX); // jne fallback
-    cursor += x86.JNE_REL32_PREFIX.len;
-    const displacement = std.math.cast(i32, @as(i128, fallback) - address - cursor - FIELD_SIZE) orelse
-        return error.InvalidStringReference;
-    std.mem.writeInt(i32, code[cursor..][0..FIELD_SIZE], displacement, .little);
+    try encoder.writeNearConditionalJump(
+        .not_equal,
+        code[cursor..][0..encoding.NEAR_CONDITIONAL_JUMP_SIZE],
+        address + cursor,
+        fallback,
+    );
 }
 
 /// Copies a longer translation after the original stores and before setting the string length.
@@ -2463,10 +2464,7 @@ fn writeAllocationStub(
     code[0] = x86.MOV_EDI_IMM32_OPCODE;
     std.mem.writeInt(u32, code[1..][0..FIELD_SIZE], length + 1, .little);
     try writeJump(code[CALL_SIZE..], stub.address + CALL_SIZE, site.target);
-    const call_address = address + site.call_offset;
-    const displacement = std.math.cast(i32, @as(i128, stub.address) - call_address - CALL_SIZE) orelse
-        return error.InvalidStringReference;
-    std.mem.writeInt(i32, call[1..][0..FIELD_SIZE], displacement, .little);
+    try encoder.writeNearCall(call[0..CALL_SIZE], address + site.call_offset, stub.address);
 }
 
 /// Copies through RAX using volatile RCX or XMM0 and jumps to the continuation.
@@ -2532,10 +2530,7 @@ fn writeScalarCopy(
 
 /// Writes a direct near jump without changing registers or flags.
 pub fn writeJump(code: []u8, address: u64, target: u64) !void {
-    const displacement = std.math.cast(i32, @as(i128, target) - address - JUMP_SIZE) orelse
-        return error.InvalidStringReference;
-    code[0] = x86.JMP_REL32_OPCODE;
-    std.mem.writeInt(i32, code[1..][0..FIELD_SIZE], displacement, .little);
+    return encoder.writeNearJump(code[0..JUMP_SIZE], address, target);
 }
 
 test "elf_allocated_copy: verifies dialogue cleanup uses capacity from the same frame" {

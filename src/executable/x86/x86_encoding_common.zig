@@ -6,6 +6,7 @@ const x86 = @import("x86_constants.zig");
 pub const RIP_LEA_DISPLACEMENT_OFFSET = 3;
 pub const RIP_LEA_SIZE = RIP_LEA_DISPLACEMENT_OFFSET + @sizeOf(i32);
 pub const NEAR_JUMP_SIZE = 1 + @sizeOf(i32);
+pub const NEAR_CONDITIONAL_JUMP_SIZE = 2 + @sizeOf(i32);
 
 /// Recognizes the encoding of a 64-bit LEA with a 32-bit RIP displacement.
 pub fn isRipLea(code: []const u8) bool {
