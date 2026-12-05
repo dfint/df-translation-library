@@ -1244,7 +1244,7 @@ fn shortSsoFields(code: []const u8, address: u64, head: decoder.Instruction, ear
                 !effects.immediate_source or immediate.bit_size != 32 or immediate.value != 4) return null;
             length_operand = cursor + immediate.byte_offset;
         } else if (effects.registers_accessed & (Gpr.rsp.mask() | Gpr.rsi.mask()) != 0 or
-            (effects.writes_memory and instruction.rip_relative_address == null)) return null;
+            ((effects.reads_memory or effects.writes_memory) and instruction.rip_relative_address == null)) return null;
         cursor += instruction.length;
     }
     return null;
@@ -3220,6 +3220,8 @@ test "elf_allocated_copy: short inline render updates the length and terminates 
     try std.testing.expectEqual(stores.len + early_nul.len, fields.call_offset);
     try std.testing.expect(shortSsoFields(stores ++ call, 0, head, false) == null);
     try std.testing.expect(shortSsoFields(stores ++ call, 0, head, true) != null);
+    const buffer_read = "\x0f\xb6\x0b"; // movzx ecx, byte ptr [rbx]
+    try std.testing.expect(shortSsoFields(stores ++ buffer_read ++ early_nul ++ call, 0, head, false) == null);
     const candidate: Candidate = .{
         .block = 0,
         .address = 0,

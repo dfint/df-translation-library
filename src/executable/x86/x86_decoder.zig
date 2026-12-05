@@ -38,6 +38,7 @@ pub const Effects = struct {
     move_width: u8 = 0,
     source_size: u8 = 0,
     writes_memory: bool = false,
+    reads_memory: bool = false,
     immediate_source: bool = false,
     zero_source: bool = false,
 };
@@ -178,7 +179,11 @@ fn decodeEffects(decoded: *const c.DfDecodedInstruction) Effects {
             effects.registers_used_as_values |= registers.registerBit(operand.register_slot);
             if (decoded.opcode == c.DF_OPCODE_LEA) effects.registers_used_as_values |= address_registers;
         }
-        if (operand.reads) effects.registers_read |= registers.registerBit(operand.register_slot);
+        if (operand.reads) {
+            effects.registers_read |= registers.registerBit(operand.register_slot);
+            if (operand.kind == c.DF_OPERAND_MEMORY and decoded.opcode != c.DF_OPCODE_LEA)
+                effects.reads_memory = true;
+        }
         if (!operand.writes) continue;
         switch (operand.kind) {
             c.DF_OPERAND_REGISTER => {
