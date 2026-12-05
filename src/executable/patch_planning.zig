@@ -480,10 +480,9 @@ fn planLiteralEdits(
                 entries,
                 plan,
             );
-            try planElfAssignments(
+            try planElfRemainingLongLiterals(
                 context,
-                refs,
-                &index,
+                &analysis,
                 entries,
                 plan,
             );
@@ -632,16 +631,17 @@ fn planLiteralEdit(
     }
 }
 
-/// Redirects verified C-string assignments left over after full-literal planning.
-fn planElfAssignments(
+/// Redirects verified assignments and independent uses left over after full-literal planning.
+fn planElfRemainingLongLiterals(
     context: *const PatchPlanningContext,
-    refs: []const padding_patch.Reference,
-    index: *const trace_intersections.Index,
+    analysis: *const LiteralAnalysis,
     entries: *Entries,
     plan: *relocation.Plan,
 ) !void {
     const executable = context.executable;
     const section = context.section;
+    const refs = analysis.refs;
+    const index = analysis.index;
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
@@ -659,6 +659,16 @@ fn planElfAssignments(
             old_length,
             entry.translation,
         );
+        if (!entry.relocated and analysis.shared.contains(address)) {
+            entry.relocated = try plan.recordLongIndependentReferences(
+                executable,
+                matching,
+                index,
+                address,
+                old_length,
+                entry.translation,
+            );
+        }
     }
 }
 
