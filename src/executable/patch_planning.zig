@@ -6,6 +6,7 @@ const std = @import("std");
 const Dictionary = @import("../Dictionary.zig");
 
 const elf = @import("elf/elf.zig");
+const elf_translation_section = @import("elf/elf_translation_section.zig");
 const pe = @import("pe/pe.zig");
 const pe_heap = @import("pe/pe_heap_copy.zig");
 const pe_inline = @import("pe/pe_inline_copy.zig");
@@ -131,6 +132,7 @@ fn planEdits(
     if (is_elf and relocation_plan != null) {
         try planInlineCopies(allocator, context, plan);
         try planAllocatedCopies(allocator, context, plan);
+        discardUnreachableMirrors(context, entries, plan);
     }
     if (plan.pe_layout != null) {
         const heap_copies = try pe_heap.find(
@@ -480,10 +482,9 @@ fn planLiteralEdits(
                 entries,
                 plan,
             );
-            try planElfAssignments(
+            try planElfRemainingLongLiterals(
                 context,
-                refs,
-                &index,
+                &analysis,
                 entries,
                 plan,
             );
@@ -632,16 +633,17 @@ fn planLiteralEdit(
     }
 }
 
-/// Redirects verified C-string assignments left over after full-literal planning.
-fn planElfAssignments(
+/// Redirects verified assignments and independent uses left over after full-literal planning.
+fn planElfRemainingLongLiterals(
     context: *const PatchPlanningContext,
-    refs: []const padding_patch.Reference,
-    index: *const trace_intersections.Index,
+    analysis: *const LiteralAnalysis,
     entries: *Entries,
     plan: *relocation.Plan,
 ) !void {
     const executable = context.executable;
     const section = context.section;
+    const refs = analysis.refs;
+    const index = analysis.index;
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
@@ -651,7 +653,7 @@ fn planElfAssignments(
         const address = section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
         const matching = padding_patch.referencesFor(refs, &cursor, address, 1);
-        entry.relocated = try plan.recordElfAssignments(
+        entry.relocated = try plan.recordElfAssignmentsAndReplacements(
             executable,
             matching,
             index,
@@ -659,6 +661,16 @@ fn planElfAssignments(
             old_length,
             entry.translation,
         );
+        if (!entry.relocated and analysis.shared.contains(address)) {
+            entry.relocated = try plan.recordLongIndependentReferences(
+                executable,
+                matching,
+                index,
+                address,
+                old_length,
+                entry.translation,
+            );
+        }
     }
 }
 
@@ -885,6 +897,34 @@ fn uniqueReference(refs: []const padding_patch.Reference, address: u64, length: 
     return if (matching.len == 1 and matching[0].target == address) matching[0] else null;
 }
 
+/// Returns unreachable mirrors to in-place translation without moving other staged payloads or stubs.
+fn discardUnreachableMirrors(context: *const PatchPlanningContext, entries: *Entries, plan: *relocation.Plan) void {
+    const layout = plan.elf_payload orelse return;
+    const payload = layout.with_code orelse return;
+    const payload_end = std.math.add(u64, payload, plan.payload.items.len) catch null;
+    const code = if (payload_end) |end| elf_translation_section.codeAddress(end) catch null else null;
+    const data = context.executable[context.section.offset..][0..context.section.size];
+    var retained: usize = 0;
+    for (plan.mutation_copies.items) |copy| {
+        const candidate = copy.candidate;
+        const reachable = if (code) |code_address| blk: {
+            const stub = std.math.add(u64, code_address, copy.stub_offset) catch break :blk false;
+            const target = std.math.add(u64, payload, copy.payload_offset) catch break :blk false;
+            break :blk mutation_copy.canWriteMirror(candidate, stub, target);
+        } else false;
+        if (candidate.mirror == null or reachable) {
+            plan.mutation_copies.items[retained] = copy;
+            retained += 1;
+            continue;
+        }
+        const offset: usize = @intCast(candidate.ref.target - context.section.address);
+        const original = std.mem.sliceTo(data[offset..], 0);
+        entries.getPtr(original).?.relocated = false;
+        plan.stub_count -= 1;
+    }
+    plan.mutation_copies.shrinkRetainingCapacity(retained);
+}
+
 /// Plans verified appends where both the inline copy and _M_mutate use the same literal.
 fn planBranchMutations(
     allocator: std.mem.Allocator,
@@ -904,25 +944,41 @@ fn planBranchMutations(
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const original = item.key_ptr.*;
-        if (entry.relocated or entry.ambiguous or entry.length_operand != null or entry.translation.len <= original.len)
-            continue;
+        if (entry.relocated or entry.ambiguous or entry.length_operand != null) continue;
+        const mirror = entry.translation.len <= original.len;
+        if (mirror and (entry.decision(original.len) != .in_place or entry.translation.len == 0 or
+            std.mem.indexOfScalar(u8, entry.translation, 0) != null)) continue;
         const address = section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
         const matching = padding_patch.referencesFor(refs, &cursor, address, original.len + 1);
+        if (mirror and matching.len != 1) continue;
         for (matching) |ref| {
             if (ref.target != address) continue;
-            if (try mutation_copy.find(
-                allocator,
-                executable,
-                section,
-                ref,
-                original,
-                entry.translation,
-                dictionary,
-                index,
-                matching.len == 1,
-            )) |candidate|
-                try candidates.append(allocator, candidate);
+            const candidate = if (mirror)
+                try mutation_copy.findStackMirror(
+                    allocator,
+                    executable,
+                    section,
+                    ref,
+                    original,
+                    dictionary,
+                    index,
+                    branches.branches orelse &.{},
+                )
+            else
+                try mutation_copy.find(
+                    allocator,
+                    executable,
+                    section,
+                    ref,
+                    original,
+                    entry.translation,
+                    dictionary,
+                    index,
+                    matching.len == 1,
+                    branches.branches orelse &.{},
+                );
+            if (candidate) |matched| try candidates.append(allocator, matched);
         }
     }
     if (candidates.items.len == 0) return;
@@ -1146,8 +1202,8 @@ fn planSharedElfReferences(
         if (address == owner and !translate_parent) continue;
         const suffix = text[@intCast(address - owner)..];
         const translation = (try dictionary.get(.{ .original_string = suffix })) orelse continue;
-        if (translation.len < suffix.len) {
-            if (try plan.recordShortElfReferences(
+        if (translation.len <= suffix.len) {
+            if (try plan.recordNonGrowingElfReferences(
                 executable,
                 matching,
                 index,
@@ -1339,4 +1395,54 @@ test "patch_planning: splits a checked append from other references to a short s
     );
     try std.testing.expectEqualSlices(u8, " X \x00", plan.payload.items);
     try std.testing.expectEqual(refs[0].source, plan.replacements.items[0].edits[0].reference.source);
+}
+
+test "patch_planning: an unreachable ELF stack mirror keeps its in-place translation" {
+    const load_csv_dictionary = @import("../load_csv_dictionary.zig");
+    const allocator = std.testing.allocator;
+    var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "Hello,World", .context_free);
+    defer dictionary.deinit();
+    var entries = Entries.init(allocator);
+    defer entries.deinit();
+    try entries.put("Hello", .{ .translation = "World", .offset = 0, .relocated = true });
+    var branches: BranchIndex = .{ .collect = elf.collectBranches };
+    const context: PatchPlanningContext = .{
+        .branches = &branches,
+        .executable = "Hello\x00",
+        .section = .{ .offset = 0, .size = 6, .address = 0x2000 },
+        .dictionary = &dictionary,
+    };
+    var plan: relocation.Plan = .{ .allocator = allocator };
+    defer plan.deinit();
+    const candidate: mutation_copy.Candidate = .{
+        .ref = .{
+            .kind = .rip_relative,
+            .source = 0x1100,
+            .file_offset = 0,
+            .target = 0x2000,
+            .instruction_length = 7,
+            .code_remaining = 7,
+        },
+        .slow = 0x10f0,
+        .slow_end = 0x1110,
+        .guard = 0x1000,
+        .guard_file_offset = 0,
+        .branch = 0x100a,
+        .sso_exit = 0,
+        .slow_exit = 0x110a,
+        .fast_copy = 0x1010,
+        .rejoin = 0x1020,
+        .mirror = .{ .width = 5, .span = 5, .load_target = null },
+    };
+    try plan.recordMutationCopy(candidate, "World");
+    plan.elf_payload = .{ .with_code = 0x3000 };
+    discardUnreachableMirrors(&context, &entries, &plan);
+    try std.testing.expectEqual(@as(usize, 1), plan.mutation_copies.items.len);
+    try std.testing.expectEqual(LiteralDecision.relocated, entries.get("Hello").?.decision(5));
+
+    plan.elf_payload = .{ .with_code = 0x80002000 };
+    discardUnreachableMirrors(&context, &entries, &plan);
+    try std.testing.expectEqual(@as(usize, 0), plan.mutation_copies.items.len);
+    try std.testing.expectEqual(@as(usize, 0), plan.stub_count);
+    try std.testing.expectEqual(LiteralDecision.in_place, entries.get("Hello").?.decision(5));
 }

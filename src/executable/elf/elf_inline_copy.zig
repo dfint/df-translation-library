@@ -656,10 +656,7 @@ fn writeCopy(
 
 /// Writes a direct near jump after verifying the signed displacement.
 fn writeJump(code: []u8, source: u64, target: u64) !void {
-    const displacement = std.math.cast(i32, @as(i128, target) - @as(i128, source) - JUMP_SIZE) orelse
-        return error.StringReferenceOutOfRange;
-    code[0] = x86.JMP_REL32_OPCODE;
-    std.mem.writeInt(i32, code[1..5], displacement, .little);
+    encoder.writeNearJump(code[0..JUMP_SIZE], source, target) catch return error.StringReferenceOutOfRange;
 }
 
 /// Emits a seven-byte load with a checked RIP-relative displacement.

@@ -1,10 +1,17 @@
 //! x86-64 instruction decoding for executable patch analysis.
 
 const std = @import("std");
+const x86 = @import("x86_constants.zig");
 const c = @import("zydis_c");
 const registers = @import("x86_registers.zig");
 const Gpr = registers.Gpr;
 const Xmm = registers.Xmm;
+
+/// Recognizes the encoding of a 64-bit LEA with a 32-bit RIP displacement.
+pub fn isRipLea(code: []const u8) bool {
+    return code.len >= x86.RIP_LEA_SIZE and code[0] & 0xf8 == 0x48 and
+        code[1] == x86.LEA_OPCODE and code[2] & 0xc7 == 0x05;
+}
 
 pub const Immediate = struct {
     value: u64,
@@ -31,6 +38,7 @@ pub const Effects = struct {
     move_width: u8 = 0,
     source_size: u8 = 0,
     writes_memory: bool = false,
+    reads_memory: bool = false,
     immediate_source: bool = false,
     zero_source: bool = false,
 };
@@ -171,7 +179,11 @@ fn decodeEffects(decoded: *const c.DfDecodedInstruction) Effects {
             effects.registers_used_as_values |= registers.registerBit(operand.register_slot);
             if (decoded.opcode == c.DF_OPCODE_LEA) effects.registers_used_as_values |= address_registers;
         }
-        if (operand.reads) effects.registers_read |= registers.registerBit(operand.register_slot);
+        if (operand.reads) {
+            effects.registers_read |= registers.registerBit(operand.register_slot);
+            if (operand.kind == c.DF_OPERAND_MEMORY and decoded.opcode != c.DF_OPCODE_LEA)
+                effects.reads_memory = true;
+        }
         if (!operand.writes) continue;
         switch (operand.kind) {
             c.DF_OPERAND_REGISTER => {

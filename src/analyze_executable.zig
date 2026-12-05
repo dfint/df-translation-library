@@ -9,6 +9,10 @@ const tracer = @import("executable/x86/x86_trace.zig");
 const intersections = @import("executable/common/trace_intersections.zig");
 const padding_patch = patch.padding_patch;
 const stack = @import("executable/x86/x86_stack_values.zig");
+const relocation = @import("executable/common/relocation_patch.zig");
+const x86 = @import("executable/x86/x86_constants.zig");
+const decoder = @import("executable/x86/x86_decoder.zig");
+const encoder = @import("executable/x86/x86_encoder.zig");
 const Section = @import("executable/common/executable_layout.zig").Section;
 
 const Status = enum {
@@ -73,6 +77,8 @@ const LiteralContext = struct {
     shared: *const std.AutoHashMap(u64, void),
     trace_index: *const intersections.Index,
     skip_untranslated: bool,
+    elf_plan: ?*const relocation.Plan,
+    redirects: *const std.AutoHashMap(u64, void),
 };
 const Totals = struct {
     statuses: std.EnumArray(Status, usize) = .initFill(0),
@@ -149,6 +155,28 @@ pub fn analyzeExecutable(
     );
     var seen = std.StringHashMap(void).init(allocator);
     defer seen.deinit();
+    var redirects = std.AutoHashMap(u64, void).init(allocator);
+    defer redirects.deinit();
+    const relocation_plan = &prepared.relocation_plan;
+    for (relocation_plan.replacements.items) |replacement| {
+        for (replacement.edits) |edit| try redirects.put(edit.reference.source, {});
+    }
+    for (relocation_plan.mutation_copies.items) |copy| {
+        try redirects.put(copy.candidate.ref.source, {});
+    }
+    for (relocation_plan.switch_arms.items) |arm| try redirects.put(arm.candidate.ref.source, {});
+    for (relocation_plan.pe_pair_stubs.items) |pair| {
+        switch (pair.selection) {
+            .branch => |candidate| {
+                try redirects.put(candidate.first.source, {});
+                try redirects.put(candidate.second.source, {});
+            },
+            .cmov => |candidate| {
+                try redirects.put(candidate.first.source, {});
+                try redirects.put(candidate.alternate_source, {});
+            },
+        }
+    }
     var totals: Totals = .{};
     try reportLiterals(
         allocator,
@@ -161,6 +189,8 @@ pub fn analyzeExecutable(
             .trace_index = &trace_index,
             .c_string_imports = try patch.findCStringImports(executable),
             .skip_untranslated = skip_untranslated,
+            .elf_plan = if (is_elf) &prepared.relocation_plan else null,
+            .redirects = &redirects,
         },
         &seen,
         &totals,
@@ -183,6 +213,7 @@ pub fn analyzeExecutable(
         &dictionary,
         &seen,
         &totals,
+        relocation_plan,
     );
     const missing_count = try reportMissingEntries(writer, &dictionary, &seen);
     try reportSummary(
@@ -262,6 +293,109 @@ fn reportIntersections(
     return overlap_count;
 }
 
+const ReferenceDecision = enum {
+    redirected,
+    literal_patched_in_place,
+    ambiguous_literal,
+    pointer_table,
+    unsupported_reference,
+    shared_pointer_instruction,
+    overlapping_pointer_instruction,
+    alternate_pointer_entry,
+    alternate_length_entry,
+    shared_length_operand,
+    relocation_layout_unavailable,
+    no_verified_relocation,
+};
+
+/// Returns decisions shared by both formats before checking format-specific blockers.
+fn plannedReferenceDecision(
+    context: LiteralContext,
+    literal: Literal,
+    ref: padding_patch.Reference,
+) ?ReferenceDecision {
+    if (context.redirects.contains(ref.source)) return .redirected;
+    if (ref.target == literal.address) {
+        if (context.entries.get(literal.text)) |entry| {
+            if (entry.offset != literal.offset) return null;
+            switch (entry.decision(literal.text.len)) {
+                .ambiguous => return .ambiguous_literal,
+                .pointer_table => return .pointer_table,
+                .resized, .in_place => return .literal_patched_in_place,
+                else => {},
+            }
+        }
+    }
+    return null;
+}
+
+/// Reports planned redirects first, then checks independently identifiable ELF blockers.
+fn elfReferenceDecision(
+    executable: []const u8,
+    context: LiteralContext,
+    literal: Literal,
+    ref: padding_patch.Reference,
+    target_text: []const u8,
+    translation_length: usize,
+) !ReferenceDecision {
+    if (plannedReferenceDecision(context, literal, ref)) |decision| return decision;
+    if (ref.pointer_table) return .pointer_table;
+    const width = x86.RIP_LEA_SIZE;
+    if (ref.kind != .rip_relative or ref.instruction_length != width or ref.code_remaining < width or
+        !decoder.isRipLea(executable[ref.file_offset..][0..width])) return .unsupported_reference;
+    const plan = context.elf_plan.?;
+    const shared_pointer = context.trace_index.touchesOtherOwner(ref.source, width, literal.address);
+    if (shared_pointer) {
+        switch (plan.sharedElfPointerBoundary(ref, context.trace_index)) {
+            .valid => {},
+            .overlapping_instruction => return .overlapping_pointer_instruction,
+            .alternate_entry => return .alternate_pointer_entry,
+        }
+    }
+
+    if (plan.elf_payload) |payload| {
+        const base = payload.data_only orelse return .relocation_layout_unavailable;
+        if (encoder.ripLeaDisplacement(ref.source, base) == null) return .relocation_layout_unavailable;
+    }
+    if (try padding_patch.elfReplaceLengthOperand(executable, ref, target_text.len, &.{})) |operand| {
+        if (try padding_patch.elfReplaceLengthOperand(executable, ref, target_text.len, plan.elf_branches) == null)
+            return .alternate_length_entry;
+        if (translation_length != target_text.len and
+            context.trace_index.touchesOtherOwner(operand.address, @sizeOf(u32), literal.address))
+            return .shared_length_operand;
+    }
+    if (shared_pointer and try plan.sharedElfPointerLengths(
+        executable,
+        ref,
+        context.trace_index,
+        literal.address,
+        target_text.len,
+        translation_length,
+        true,
+    ) == null) return .shared_pointer_instruction;
+    return .no_verified_relocation;
+}
+
+/// Reports the plan outcome or the existing structural diagnosis for a PE reference.
+fn peReferenceDecision(
+    executable: []const u8,
+    context: LiteralContext,
+    literal: Literal,
+    ref: padding_patch.Reference,
+) ![]const u8 {
+    if (plannedReferenceDecision(context, literal, ref)) |decision| return @tagName(decision);
+    const suffix_offset: usize = @intCast(ref.target - literal.address);
+    const assessment = try patch.assessPeTarget(
+        executable,
+        ref,
+        context.trace_index,
+        literal.address,
+        ref.target,
+        literal.text.len - suffix_offset,
+    );
+    return if (assessment == .supported) "no_verified_relocation" else @tagName(assessment);
+}
+
 /// Emits records for each literal and its references in file order.
 fn reportLiterals(
     allocator: std.mem.Allocator,
@@ -300,12 +434,31 @@ fn reportLiterals(
         }
         for (literal.references) |ref| {
             const target_text = text[@intCast(ref.target - address)..];
-            if (!include_parent and (try context.dictionary.get(.{ .original_string = target_text })) == null) continue;
+            const target_translation = if (ref.target == address)
+                translation
+            else
+                try context.dictionary.get(.{ .original_string = target_text });
+            if (!include_parent and target_translation == null) continue;
             try emit(writer, .{
                 .kind = "reference",
                 .text = text,
                 .target_text = target_text,
                 .reference_kind = ref.kind,
+                .elf_relocation = if (input.is_elf and target_translation != null)
+                    @tagName(try elfReferenceDecision(
+                        input.executable,
+                        context,
+                        literal,
+                        ref,
+                        target_text,
+                        target_translation.?.len,
+                    ))
+                else
+                    null,
+                .pe_reference_decision = if (!input.is_elf and target_translation != null)
+                    try peReferenceDecision(input.executable, context, literal, ref)
+                else
+                    null,
                 .pe_relocation = if (!input.is_elf and translation != null and translation.?.len > text.len)
                     @tagName(try patch.assessPeReference(
                         input.executable,
@@ -501,16 +654,27 @@ fn reportAssembledStrings(
     dictionary: *const Dictionary,
     seen: *std.StringHashMap(void),
     totals: *Totals,
+    plan: *const relocation.Plan,
 ) !void {
     const matches = try elf.findAssembledStrings(allocator, executable, dictionary);
     defer allocator.free(matches);
+    var short_stores = std.AutoHashMap(u64, void).init(allocator);
+    defer short_stores.deinit();
+    for (plan.allocated_copies.items) |copy| {
+        if (copy.candidate.sso_dword_store) |address| try short_stores.put(address, {});
+    }
     for (matches) |match| {
         const entry = try seen.getOrPut(match.text);
         if (!entry.found_existing) totals.dictionary_entries_found_by_assembly += 1;
         totals.assembled_string_candidates += 1;
+        const status: Status = if (short_stores.contains(match.first_store) and !match.multiple_text_stores)
+            .patchable
+        else
+            .immediate_patch_not_supported;
+        totals.statuses.getPtr(status).* += 1;
         try emit(writer, .{
             .kind = "assembled_string",
-            .status = Status.immediate_patch_not_supported,
+            .status = status,
             .text = match.text,
             .translation_bytes = match.translation_bytes,
             .first_store = match.first_store,
@@ -743,16 +907,22 @@ test "analyze_executable: PE report filters preserve full patch statistics" {
         var table_count: usize = 0;
         var patchable_count: usize = 0;
         var summary_count: usize = 0;
+        var protected_references: usize = 0;
         while (lines.next()) |line| {
             const record = try std.json.parseFromSlice(struct {
                 kind: []const u8,
                 status: ?[]const u8 = null,
                 patch_stats: ?planning.Stats = null,
+                pe_reference_decision: ?[]const u8 = null,
             }, allocator, line, .{ .ignore_unknown_fields = true });
             defer record.deinit();
             if (std.mem.eql(u8, record.value.kind, "summary")) {
                 try std.testing.expectEqualDeep(result.stats, record.value.patch_stats.?);
                 summary_count += 1;
+            } else if (std.mem.eql(u8, record.value.kind, "reference")) {
+                if (record.value.pe_reference_decision) |decision| {
+                    if (std.mem.eql(u8, decision, "pointer_table")) protected_references += 1;
+                }
             } else if (std.mem.eql(u8, record.value.kind, "literal")) {
                 const status = record.value.status.?;
                 if (std.mem.eql(u8, status, "pointer_table")) table_count += 1;
@@ -760,6 +930,7 @@ test "analyze_executable: PE report filters preserve full patch statistics" {
             }
         }
         try std.testing.expectEqual(@as(usize, 1), summary_count);
+        try std.testing.expect(protected_references > 0);
         try std.testing.expectEqual(result.stats.pointer_table, table_count);
         try std.testing.expectEqual(result.stats.patched, patchable_count);
     }

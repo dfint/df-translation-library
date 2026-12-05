@@ -48,6 +48,11 @@ pub fn payloadAddresses(bytes: []const u8) !PayloadAddresses {
     };
 }
 
+/// Returns the page-aligned virtual address of the code segment after the payload.
+pub fn codeAddress(payload_end: u64) !u64 {
+    return alignUp(payload_end, page_size);
+}
+
 /// Appends payload to a new read-only PT_LOAD in an AMD64 ELF image.
 /// The caller owns the resulting file bytes. Existing load segments stay in place.
 pub fn add(allocator: std.mem.Allocator, bytes: []const u8, payload: []const u8) !Result {
@@ -70,7 +75,7 @@ pub fn addWithCode(allocator: std.mem.Allocator, bytes: []const u8, payload: []c
     const memory_end = try std.math.add(u64, segment_address, segment_size);
     const code: ?executable_layout.Section = if (code_size == 0) null else .{
         .offset = try alignUp(data_end, page_size),
-        .address = try alignUp(memory_end, page_size),
+        .address = try codeAddress(memory_end),
         .size = code_size,
     };
     if (code) |entry| _ = try std.math.add(u64, entry.address, entry.size);

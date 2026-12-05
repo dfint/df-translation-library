@@ -5,7 +5,6 @@ const branch_index = @import("branch_index.zig");
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
 const registers = @import("../x86/x86_registers.zig");
-const encoding = @import("../x86/x86_encoding_common.zig");
 const Gpr = registers.Gpr;
 const elf = @import("../elf/elf.zig");
 const pe = @import("../pe/pe.zig");
@@ -263,7 +262,7 @@ pub fn isPeLengthConsumer(body: []const u8) bool {
 
 /// Finds an R8D immediate load whose value reaches a recognized Win64 consumer.
 pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?Edit {
-    const lea_size = encoding.RIP_LEA_SIZE;
+    const lea_size = x86_constants.RIP_LEA_SIZE;
     if (ref.code_remaining < lea_size) return null;
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX)) return null;
@@ -746,7 +745,7 @@ test "padding_patch: PE append keeps independent EAX lengths at a shared R8 tran
     try std.testing.expect(blocked.expanded_image == null);
 }
 
-test "padding_patch: ELF replace can redirect an equal-length suffix without redirecting other uses" {
+test "padding_patch: ELF replace can redirect a non-growing suffix without redirecting other uses" {
     const elf_fixture = @import("../elf/elf_fixture.zig");
     const relocation_patch = @import("relocation_patch.zig");
     const intersections = @import("trace_intersections.zig");
@@ -774,22 +773,24 @@ test "padding_patch: ELF replace can redirect an equal-length suffix without red
         .elf_branches = &.{.{ .source = 0x1090, .target = pointer }},
     };
     defer plan.deinit();
-    try std.testing.expect(!try plan.recordElfReplaceSuffix(
+    try std.testing.expect(!try plan.recordNonGrowingElfReferences(
         &bytes,
         &refs,
         &index,
         owner,
         3,
         "ABC",
+        .{},
     ));
     plan.elf_branches = &.{};
-    try std.testing.expect(try plan.recordElfReplaceSuffix(
+    try std.testing.expect(try plan.recordNonGrowingElfReferences(
         &bytes,
         &refs,
         &index,
         owner,
         3,
         "ABC",
+        .{},
     ));
     try std.testing.expectEqual(@as(usize, 1), plan.replacements.items[0].edits.len);
     try std.testing.expectEqual(pointer, plan.replacements.items[0].edits[0].reference.source);
@@ -803,6 +804,77 @@ test "padding_patch: ELF replace can redirect an equal-length suffix without red
         "ABCD",
     ));
     try std.testing.expectEqual(@as(?usize, 546), plan.replacements.items[1].edits[0].lengths.argument);
+
+    try std.testing.expect(try plan.recordNonGrowingElfReferences(
+        &bytes,
+        &refs,
+        &index,
+        owner,
+        3,
+        "AB",
+        .{},
+    ));
+    const shorter = plan.replacements.items[2];
+    try std.testing.expectEqual(@as(usize, 1), shorter.edits.len);
+    try std.testing.expectEqual(pointer, shorter.edits[0].reference.source);
+    try std.testing.expectEqual(@as(?usize, 546), shorter.edits[0].lengths.argument);
+
+    try std.testing.expect(try plan.recordLongIndependentReferences(
+        &bytes,
+        &refs,
+        &index,
+        owner + 2,
+        3,
+        "ABCDE",
+    ));
+    const complete = plan.replacements.items[3];
+    try std.testing.expectEqual(@as(usize, 1), complete.edits.len);
+    try std.testing.expectEqual(pointer, complete.edits[0].reference.source);
+    try std.testing.expectEqual(@as(?usize, 546), complete.edits[0].lengths.argument);
+
+    try std.testing.expect(try plan.recordElfAssignmentsAndReplacements(
+        &bytes,
+        &refs,
+        &index,
+        owner + 2,
+        3,
+        "ABCDEF",
+    ));
+    const assignment = plan.replacements.items[4];
+    try std.testing.expectEqual(@as(usize, 1), assignment.edits.len);
+    try std.testing.expectEqual(@as(?usize, 546), assignment.edits[0].lengths.argument);
+
+    var shared_index: intersections.Index = .{};
+    defer shared_index.deinit(allocator);
+    const other: intersections.Owner = .{ .address = owner + 100, .text = "another literal" };
+    try shared_index.collect(allocator, bytes[544..569], 0x1000, pointer, other);
+    {
+        var overlaps = try shared_index.intersections(allocator);
+        defer overlaps.deinit();
+        try std.testing.expect(shared_index.touchesOtherOwner(pointer, 7, owner));
+        const lengths = (try plan.sharedElfPointerLengths(
+            &bytes,
+            refs[0],
+            &shared_index,
+            owner,
+            3,
+            4,
+            false,
+        )) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(?usize, 546), lengths.argument);
+    }
+    try shared_index.collect(allocator, bytes[544..569], 0x1000, 0x1000, other);
+    var overlaps = try shared_index.intersections(allocator);
+    defer overlaps.deinit();
+    try std.testing.expect(try plan.sharedElfPointerLengths(
+        &bytes,
+        refs[0],
+        &shared_index,
+        owner,
+        3,
+        4,
+        false,
+    ) == null);
 }
 
 test "padding_patch: PE append separates jumping and fallthrough arms from a common length" {

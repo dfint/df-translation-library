@@ -3,7 +3,6 @@
 const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
-const encoding = @import("../x86/x86_encoding_common.zig");
 const encoder = @import("../x86/x86_encoder.zig");
 const padding = @import("../common/padding_patch.zig");
 const pe = @import("pe.zig");
@@ -13,11 +12,11 @@ const JUMP_OVER_SECOND_LEA = "\xeb\x07";
 
 const TEST_SIZE = 2;
 const SHORT_BRANCH_SIZE = 2;
-const RIP_LEA_SIZE = encoding.RIP_LEA_SIZE;
+const RIP_LEA_SIZE = x86_constants.RIP_LEA_SIZE;
 const CONDITIONAL_BRANCH_OFFSET = RIP_LEA_SIZE + TEST_SIZE;
 const CONDITIONAL_SECOND_LEA_OFFSET = CONDITIONAL_BRANCH_OFFSET + SHORT_BRANCH_SIZE;
 const DIRECT_SECOND_LEA_OFFSET = RIP_LEA_SIZE + SHORT_BRANCH_SIZE;
-const NEAR_JUMP_SIZE = encoding.NEAR_JUMP_SIZE;
+const NEAR_JUMP_SIZE = x86_constants.NEAR_JUMP_SIZE;
 const STUB_ARM_SIZE = RIP_LEA_SIZE + pe.R8D_LOAD_SIZE + NEAR_JUMP_SIZE;
 pub const STUB_SIZE = TEST_SIZE + SHORT_BRANCH_SIZE + 2 * STUB_ARM_SIZE;
 
@@ -115,10 +114,8 @@ pub fn writeStub(
         const start = TEST_SIZE + SHORT_BRANCH_SIZE + index * STUB_ARM_SIZE;
         const path = code[start..][0..STUB_ARM_SIZE];
         const address = stub.address + start;
-        @memcpy(path[0..x86_constants.LEA_RDX_RIP_PREFIX.len], x86_constants.LEA_RDX_RIP_PREFIX);
-        const displacement = encoder.ripLeaDisplacement(address, targets[arm]) orelse
+        encoder.writeRipLea(.rdx, path[0..RIP_LEA_SIZE], address, targets[arm]) catch
             return error.InvalidStringReference;
-        std.mem.writeInt(i32, path[x86_constants.LEA_RDX_RIP_PREFIX.len..][0..4], displacement, .little);
         @memcpy(path[RIP_LEA_SIZE..][0..pe.R8D_LOAD_PREFIX.len], pe.R8D_LOAD_PREFIX);
         std.mem.writeInt(u32, path[RIP_LEA_SIZE + pe.R8D_LOAD_PREFIX.len ..][0..4], lengths[arm], .little);
         try encoder.writeNearJump(path[STUB_ARM_SIZE - NEAR_JUMP_SIZE ..][0..NEAR_JUMP_SIZE], address +

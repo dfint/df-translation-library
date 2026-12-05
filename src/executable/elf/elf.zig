@@ -5,7 +5,6 @@ const branch_index = @import("../common/branch_index.zig");
 const std = @import("std");
 const executable_layout = @import("../common/executable_layout.zig");
 const decoder = @import("../x86/x86_decoder.zig");
-const encoding = @import("../x86/x86_encoding_common.zig");
 const encoder = @import("../x86/x86_encoder.zig");
 const immediate_strings = @import("elf_immediate_strings.zig");
 const assembled_strings = @import("../common/assembled_strings.zig");
@@ -296,7 +295,7 @@ pub fn codeSectionAt(bytes: []const u8, address: u64) executable_layout.FormatEr
 
 /// Redirects a decoded RIP-relative LEA without changing its size or destination register.
 pub fn redirectStringReference(bytes: []u8, reference: CrossReference, target_address: u64) !void {
-    if (reference.instruction_length != encoding.RIP_LEA_SIZE) return error.UnsupportedStringReference;
+    if (reference.instruction_length != x86_constants.RIP_LEA_SIZE) return error.UnsupportedStringReference;
     const mapped = (try codeAt(bytes, reference.source_address)) orelse return error.InvalidStringReference;
     try encoder.redirectRipLea(
         bytes,

@@ -4,7 +4,6 @@ const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
 const Dictionary = @import("../../Dictionary.zig");
 const decoder = @import("../x86/x86_decoder.zig");
-const encoding = @import("../x86/x86_encoding_common.zig");
 const encoder = @import("../x86/x86_encoder.zig");
 const elf = @import("../elf/elf.zig");
 const inline_copy = @import("../elf/elf_inline_copy.zig");
@@ -191,8 +190,8 @@ pub const Plan = struct {
         );
     }
 
-    /// Redirects confirmed references to one shorter shared ELF literal or suffix.
-    pub fn recordShortElfReferences(
+    /// Redirects confirmed references to one shared ELF literal or suffix without increasing its length.
+    pub fn recordNonGrowingElfReferences(
         self: *Plan,
         executable: []const u8,
         refs: []const padding.Reference,
@@ -202,7 +201,7 @@ pub const Plan = struct {
         translation: []const u8,
         imports: elf_consumer.CStringImports,
     ) !bool {
-        if (refs.len == 0 or translation.len >= old_length or
+        if (refs.len == 0 or translation.len > old_length or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         return self.recordReferences(
             executable,
@@ -271,8 +270,8 @@ pub const Plan = struct {
         );
     }
 
-    /// Redirects confirmed assignment uses without moving the source literal.
-    pub fn recordElfAssignments(
+    /// Redirects verified ELF assignments and counted replacements without moving the source literal.
+    pub fn recordElfAssignmentsAndReplacements(
         self: *Plan,
         executable: []const u8,
         refs: []const padding.Reference,
@@ -360,6 +359,42 @@ pub const Plan = struct {
         return true;
     }
 
+    /// Verifies that all traces and direct edges agree on the boundaries of a shared ELF LEA.
+    pub fn sharedElfPointerBoundary(
+        self: *const Plan,
+        ref: padding.Reference,
+        index: *const intersections.Index,
+    ) enum { valid, overlapping_instruction, alternate_entry } {
+        const width = x86_constants.RIP_LEA_SIZE;
+        if (index.touchesDifferentInstruction(ref.source, width)) return .overlapping_instruction;
+        if (branch_index.hasInteriorEntry(self.elf_branches, ref.source, ref.source + width)) return .alternate_entry;
+        return .valid;
+    }
+
+    /// Resolves a local count or a NUL-terminated consumer for a shared ELF LEA.
+    pub fn sharedElfPointerLengths(
+        self: *const Plan,
+        executable: []const u8,
+        ref: padding.Reference,
+        index: *const intersections.Index,
+        owner: u64,
+        old_length: usize,
+        new_length: usize,
+        allow_c_string: bool,
+    ) !?padding.RelocationLengths {
+        if (self.sharedElfPointerBoundary(ref, index) != .valid) return null;
+        if (try padding.elfReplaceLengthOperand(executable, ref, old_length, self.elf_branches)) |operand| {
+            if (old_length == new_length) return .{};
+            if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
+            return .{ .argument = operand.file_offset };
+        }
+        if (!allow_c_string) return null;
+        // Checked appends require the separate capacity validation before redirection.
+        var imports = self.elf_relocation_imports;
+        imports.checked_append = null;
+        return if (try elf_consumer.usesNullTerminatorWithImports(executable, ref, imports)) .{} else null;
+    }
+
     /// Validates an individual LEA and resolves its consumer's length requirements.
     fn referenceLengths(
         self: *Plan,
@@ -375,11 +410,12 @@ pub const Plan = struct {
         selection: ReferenceSelection,
     ) !?padding.RelocationLengths {
         if (ref.target != address or ref.kind != .rip_relative or
-            ref.instruction_length != encoding.RIP_LEA_SIZE or ref.code_remaining < encoding.RIP_LEA_SIZE)
+            ref.instruction_length != x86_constants.RIP_LEA_SIZE or ref.code_remaining < x86_constants.RIP_LEA_SIZE)
             return null;
-        if (index.touchesOtherOwner(ref.source, encoding.RIP_LEA_SIZE, owner)) return null;
+        const shared_pointer = index.touchesOtherOwner(ref.source, x86_constants.RIP_LEA_SIZE, owner);
+        if (shared_pointer and (self.pe_layout != null or selection == .elf_assign)) return null;
         const code = executable[ref.file_offset..][0..ref.code_remaining];
-        if (!encoding.isRipLea(code)) return null;
+        if (!decoder.isRipLea(code)) return null;
 
         if (self.pe_layout) |layout| {
             const target = try std.math.add(u64, layout.address, offset);
@@ -397,7 +433,7 @@ pub const Plan = struct {
                 // For a shared literal, change a length only when the full-string LEA
                 // precedes it on the guarded path. A preceding load may serve other entries.
                 if (assessment.supported.argument) |argument| {
-                    if (argument < ref.file_offset + encoding.RIP_LEA_SIZE) return null;
+                    if (argument < ref.file_offset + x86_constants.RIP_LEA_SIZE) return null;
                 }
             }
             return assessment.supported;
@@ -411,7 +447,19 @@ pub const Plan = struct {
                 if (encoder.ripLeaDisplacement(ref.source, target) == null) return null;
             }
         }
-        if (address > owner and (selection == .elf_replace_suffix or selection == .all)) {
+        if (shared_pointer) return self.sharedElfPointerLengths(
+            executable,
+            ref,
+            index,
+            owner,
+            old_length,
+            new_length,
+            selection != .elf_replace_suffix,
+        );
+        const counted_suffix = address > owner and (selection == .elf_replace_suffix or selection == .all);
+        const counted_independent = selection == .elf_assign or
+            (selection == .independent and (address == owner or new_length <= old_length));
+        if (counted_suffix or counted_independent) {
             if (try padding.elfReplaceLengthOperand(executable, ref, old_length, self.elf_branches)) |operand| {
                 if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
                 return if (new_length == old_length) .{} else .{ .argument = operand.file_offset };
@@ -669,7 +717,9 @@ pub const Plan = struct {
             i32,
         ) else translation.len > candidate.original.len) or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
-        const out_of_line = candidate.inline_object != null or candidate.inline_paragraph != null or
+        const out_of_line = candidate.inline_object != null or
+            candidate.inline_paragraph != null or
+            candidate.late_length_store != null or
             (!candidate.rep_copy and candidate.menu == null and translation.len >= allocated_copy.PAYLOAD_SIZE);
         const minimum_width: usize = if (candidate.rep_copy) 0 else allocated_copy.PAYLOAD_SIZE;
         const width = @max(translation.len + 1, minimum_width);
@@ -700,16 +750,18 @@ pub const Plan = struct {
 
     /// Stages a translation used by both paths of a verified append.
     pub fn recordMutationCopy(self: *Plan, candidate: mutation_copy.Candidate, translation: []const u8) !void {
+        const width = candidate.payloadWidth(translation.len);
         const offset = self.payload.items.len;
         const code_size = try std.math.add(usize, self.inline_code_size, candidate.stubSize(translation.len));
-        try self.payload.ensureUnusedCapacity(self.allocator, translation.len + 1);
+        try self.payload.ensureUnusedCapacity(self.allocator, width + 1);
         try self.mutation_copies.ensureUnusedCapacity(self.allocator, 1);
         self.payload.appendSliceAssumeCapacity(translation);
+        self.payload.appendNTimesAssumeCapacity(' ', width - translation.len);
         self.payload.appendAssumeCapacity(0);
         self.mutation_copies.appendAssumeCapacity(.{
             .candidate = candidate,
             .payload_offset = offset,
-            .length = @intCast(translation.len),
+            .length = @intCast(width),
             .stub_offset = self.inline_code_size,
         });
         self.inline_code_size = code_size;
@@ -984,7 +1036,7 @@ pub const Plan = struct {
                 image.bytes,
                 copy.candidate,
                 address,
-                copy.length,
+                self.payload.items[copy.payload_offset..][0..copy.length],
                 .{
                     .address = code.address + copy.stub_offset,
                     .offset = code.offset + copy.stub_offset,
@@ -1070,7 +1122,7 @@ pub fn assessPeReference(
 }
 
 /// Checks an exact PE target while retaining the enclosing literal as trace owner.
-fn assessPeTarget(
+pub fn assessPeTarget(
     executable: []const u8,
     ref: padding.Reference,
     index: *const intersections.Index,
@@ -1081,11 +1133,11 @@ fn assessPeTarget(
     if (ref.pointer_table) return .pointer_table;
     if (ref.kind != .rip_relative) return .absolute_pointer;
     if (ref.target != target) return .interior_reference;
-    if (ref.instruction_length != encoding.RIP_LEA_SIZE or
-        ref.code_remaining < encoding.RIP_LEA_SIZE) return .unsupported_pointer;
+    if (ref.instruction_length != x86_constants.RIP_LEA_SIZE or
+        ref.code_remaining < x86_constants.RIP_LEA_SIZE) return .unsupported_pointer;
     const code = executable[ref.file_offset..][0..ref.code_remaining];
-    if (!encoding.isRipLea(code)) return .unsupported_pointer;
-    if (index.touchesOtherOwner(ref.source, encoding.RIP_LEA_SIZE, owner)) return .shared_pointer_instruction;
+    if (!decoder.isRipLea(code)) return .unsupported_pointer;
+    if (index.touchesOtherOwner(ref.source, x86_constants.RIP_LEA_SIZE, owner)) return .shared_pointer_instruction;
     if (try padding.peLengthOperand(executable, ref, old_length)) |operand| {
         if (index.touchesOtherOwner(operand.address, 4, owner)) return .shared_length_operand;
         return .{ .supported = .{ .argument = operand.file_offset } };

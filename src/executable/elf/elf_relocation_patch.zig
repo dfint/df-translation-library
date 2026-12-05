@@ -5,7 +5,6 @@ const x86 = @import("../x86/x86_constants.zig");
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
 const registers = @import("../x86/x86_registers.zig");
-const encoding = @import("../x86/x86_encoding_common.zig");
 const Gpr = registers.Gpr;
 const elf = @import("elf.zig");
 const padding = @import("../common/padding_patch.zig");
@@ -146,7 +145,7 @@ pub fn heapMutationLengths(
         !std.mem.eql(u8, tail, expected_tail)) return null;
 
     const setup = if (early_pointer) x86.XOR_ESI_ESI else STORE_HEAP_OBJECT_POINTER;
-    const setup_start = prefix_size + encoding.RIP_LEA_SIZE;
+    const setup_start = prefix_size + x86.RIP_LEA_SIZE;
     const call_offset = setup_start + setup.len + x86.MOV_RDI_RBP.len + INIT_EMPTY_HEAP_OBJECT.len +
         x86.MOV_RSP_DISP8_RBP_PREFIX.len + 1;
     const final = call_offset + 5;
@@ -283,7 +282,7 @@ fn countedLengthOperand(
         }
     }
 
-    var offset: usize = encoding.RIP_LEA_SIZE;
+    var offset: usize = x86.RIP_LEA_SIZE;
     for (0..12) |_| {
         if (offset >= code.len) return null;
         const address = ref.source + offset;
@@ -801,7 +800,7 @@ pub fn usesSettingsAssignment(
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, x86.LEA_RSI_RIP_PREFIX)) return false;
 
-    var offset: usize = encoding.RIP_LEA_SIZE;
+    var offset: usize = x86.RIP_LEA_SIZE;
     for (0..40) |_| {
         if (offset >= code.len) return false;
         const address = ref.source + offset;
@@ -1012,7 +1011,7 @@ pub fn usesWideCStringAssign(
 ) !bool {
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, x86.LEA_RSI_RIP_PREFIX)) return false;
-    var offset: usize = encoding.RIP_LEA_SIZE;
+    var offset: usize = x86.RIP_LEA_SIZE;
     // Some callers initialize a group of widget fields before assigning the title.
     for (0..40) |_| {
         if (offset >= code.len) return false;
@@ -1263,7 +1262,7 @@ test "elf_relocation_patch: only a confirmed C-string reference redirects a suff
     unconfirmed.source += 13;
     unconfirmed.file_offset += 13;
     const refs = [_]padding.Reference{ confirmed, unconfirmed };
-    try std.testing.expect(try plan.recordShortElfReferences(
+    try std.testing.expect(try plan.recordNonGrowingElfReferences(
         &bytes,
         &refs,
         &index,
@@ -1292,6 +1291,39 @@ test "elf_relocation_patch: only a confirmed C-string reference redirects a suff
     ));
     try std.testing.expectEqual(@as(usize, 1), plan.replacements.items[1].edits.len);
     try std.testing.expectEqualSlices(u8, "lo\x00long suffix\x00", plan.payload.items);
+
+    var shared_index: intersections.Index = .{};
+    defer shared_index.deinit(allocator);
+    try shared_index.collect(
+        allocator,
+        bytes[544..556],
+        confirmed.source,
+        confirmed.source,
+        .{ .address = 123, .text = "another literal" },
+    );
+    var overlaps = try shared_index.intersections(allocator);
+    defer overlaps.deinit();
+    try std.testing.expect(shared_index.touchesOtherOwner(confirmed.source, 7, 0));
+    try std.testing.expect(try plan.recordLongIndependentReferences(
+        &bytes,
+        &refs,
+        &shared_index,
+        0,
+        3,
+        "shared suffix",
+    ));
+    try std.testing.expectEqual(@as(usize, 1), plan.replacements.items[2].edits.len);
+    try std.testing.expectEqual(@as(?usize, null), plan.replacements.items[2].edits[0].lengths.argument);
+
+    plan.elf_branches = &.{.{ .source = 0x2000, .target = confirmed.source + 1 }};
+    try std.testing.expect(!try plan.recordLongIndependentReferences(
+        &bytes,
+        &refs,
+        &shared_index,
+        0,
+        3,
+        "blocked suffix",
+    ));
 }
 
 test "elf_relocation_patch: growth through stream insertion requires the matching PLT slot" {
@@ -1335,7 +1367,7 @@ test "elf_relocation_patch: growth through stream insertion requires the matchin
     ) == null);
 }
 
-test "elf_relocation_patch: separates a longer full translation from an interior reference" {
+test "elf_relocation_patch: separates a full translation from an interior reference" {
     const elf_fixture = @import("elf_fixture.zig");
     const patch_executable = @import("../../patch_executable.zig");
     const executable_layout = @import("../common/executable_layout.zig");
@@ -1377,26 +1409,47 @@ test "elf_relocation_patch: separates a longer full translation from an interior
         .memsz = 0x4000,
         .@"align" = 4096,
     });
-    report.clearRetainingCapacity();
-    try analysis.analyzeExecutable(
-        allocator,
-        &bytes,
-        csv,
-        true,
-        &report.writer,
-    );
-    try std.testing.expect(std.mem.indexOf(u8, report.written(), "\"status\":\"relocated\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, report.written(), "\"relocated\":1") != null);
-    const interior_instruction = bytes[557..564].*;
-    const result = try patch_executable.patchWithRelocation(allocator, &bytes, csv);
-    const output = result.expanded_image orelse return error.TestUnexpectedResult;
-    defer allocator.free(output);
-    try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
-    try std.testing.expectEqualSlices(u8, "Hello\x00", output[512..518]);
-    try std.testing.expectEqualSlices(u8, &interior_instruction, output[557..564]);
-    const translated = try decoder.decode(output[544..], 0x1000);
-    try std.testing.expect(translated.rip_relative_address.? >= 0x4000);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Longer greeting\x00") != null);
+    const examples = [_]struct { csv: []const u8, payload: []const u8 }{
+        .{ .csv = csv, .payload = "Longer greeting\x00" },
+        .{ .csv = "Hello,Howdy", .payload = "Howdy\x00" },
+    };
+    for (examples) |example| {
+        report.clearRetainingCapacity();
+        try analysis.analyzeExecutable(
+            allocator,
+            &bytes,
+            example.csv,
+            true,
+            &report.writer,
+        );
+        try std.testing.expect(std.mem.indexOf(u8, report.written(), "\"status\":\"relocated\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, report.written(), "\"relocated\":1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, report.written(), "\"elf_relocation\":\"redirected\"") != null);
+        const interior_instruction = bytes[557..564].*;
+        var input = bytes;
+        const result = try patch_executable.patchWithRelocation(allocator, &input, example.csv);
+        const output = result.expanded_image orelse return error.TestUnexpectedResult;
+        defer allocator.free(output);
+        try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
+        try std.testing.expectEqualSlices(u8, "Hello\x00", output[512..518]);
+        try std.testing.expectEqualSlices(u8, &interior_instruction, output[557..564]);
+        const translated = try decoder.decode(output[544..], 0x1000);
+        const target = translated.rip_relative_address orelse return error.TestUnexpectedResult;
+        const patched_header = try executable_layout.read(Header, output, 0);
+        const target_offset = for (0..patched_header.phnum) |i| {
+            const program = try executable_layout.read(Program, output, patched_header.phoff + i * @sizeOf(Program));
+            if (program.type != .LOAD or target < program.vaddr) continue;
+            const delta = target - program.vaddr;
+            if (delta >= program.filesz or example.payload.len > program.filesz - delta) continue;
+            break program.offset + delta;
+        } else return error.TestUnexpectedResult;
+        try std.testing.expect(target >= 0x4000);
+        try std.testing.expectEqualSlices(u8, example.payload, try executable_layout.region(
+            output,
+            target_offset,
+            example.payload.len,
+        ));
+    }
 }
 
 test "elf_relocation_patch: counted stream output requires both arguments to reach the import" {

@@ -4,7 +4,6 @@ const std = @import("std");
 const pe = @import("pe.zig");
 const decoder = @import("../x86/x86_decoder.zig");
 const registers = @import("../x86/x86_registers.zig");
-const encoding = @import("../x86/x86_encoding_common.zig");
 const encoder = @import("../x86/x86_encoder.zig");
 const Gpr = registers.Gpr;
 const executable_layout = @import("../common/executable_layout.zig");
@@ -24,20 +23,20 @@ const dispatch_end =
     "\x48\x03\xc1" ++ // add rax, rcx
     "\xff\xe0"; // jmp rax
 const arm_size = 15;
-const NEAR_JUMP_SIZE = encoding.NEAR_JUMP_SIZE;
+const NEAR_JUMP_SIZE = x86_constants.NEAR_JUMP_SIZE;
 const SHORT_JUMP_SIZE = 2;
 const TEMPORARY_LENGTH_LOAD_SIZE = x86_constants.MOV_R15D_IMM32_PREFIX.len + @sizeOf(u32);
 const OBJECT_MOVE_SIZE = 3;
 const CMP_EDX_IMM8_SIZE = x86_constants.CMP_EDX_IMM8_PREFIX.len + 1;
 const NEAR_CONDITIONAL_SIZE = 6;
-const CHOICE_PRELUDE_SIZE = pe.R8D_LOAD_SIZE + CMP_EDX_IMM8_SIZE + encoding.RIP_LEA_SIZE + NEAR_CONDITIONAL_SIZE;
+const CHOICE_PRELUDE_SIZE = pe.R8D_LOAD_SIZE + CMP_EDX_IMM8_SIZE + x86_constants.RIP_LEA_SIZE + NEAR_CONDITIONAL_SIZE;
 const PreservedLength = struct {
     length_load: [TEMPORARY_LENGTH_LOAD_SIZE]u8,
     join_load: ?[TEMPORARY_LENGTH_LOAD_SIZE]u8,
     object_move: ?[OBJECT_MOVE_SIZE]u8,
 };
 
-pub const SHARED_LENGTH_STUB_SIZE = encoding.RIP_LEA_SIZE + pe.R8D_LOAD_SIZE + NEAR_JUMP_SIZE;
+pub const SHARED_LENGTH_STUB_SIZE = x86_constants.RIP_LEA_SIZE + pe.R8D_LOAD_SIZE + NEAR_JUMP_SIZE;
 
 const ChoiceGuard = struct { start: u64, overwritten_owner: u64 };
 
@@ -85,16 +84,13 @@ pub const Candidate = struct {
     ) !void {
         const continuation = self.continuation orelse return error.InvalidStringReference;
         const code = bytes[stub.offset..][0..self.sharedStubSize()];
-        const lea = code[0..encoding.RIP_LEA_SIZE];
-        @memcpy(lea[0..x86_constants.LEA_RDX_RIP_PREFIX.len], x86_constants.LEA_RDX_RIP_PREFIX);
-        const displacement = encoder.ripLeaDisplacement(stub.address, target) orelse
+        encoder.writeRipLea(.rdx, code[0..x86_constants.RIP_LEA_SIZE], stub.address, target) catch
             return error.InvalidStringReference;
-        std.mem.writeInt(i32, lea[x86_constants.LEA_RDX_RIP_PREFIX.len..][0..4], displacement, .little);
-        const load = code[encoding.RIP_LEA_SIZE..][0..pe.R8D_LOAD_SIZE];
+        const load = code[x86_constants.RIP_LEA_SIZE..][0..pe.R8D_LOAD_SIZE];
         @memcpy(load[0..pe.R8D_LOAD_PREFIX.len], pe.R8D_LOAD_PREFIX);
         std.mem.writeInt(u32, load[pe.R8D_LOAD_PREFIX.len..][0..4], length, .little);
         if (self.preserved_length) |preserved| {
-            var cursor: usize = encoding.RIP_LEA_SIZE + pe.R8D_LOAD_SIZE;
+            var cursor: usize = x86_constants.RIP_LEA_SIZE + pe.R8D_LOAD_SIZE;
             @memcpy(code[cursor..][0..TEMPORARY_LENGTH_LOAD_SIZE], &preserved.length_load);
             cursor += TEMPORARY_LENGTH_LOAD_SIZE;
             if (preserved.join_load) |load_at_join| {
@@ -128,18 +124,18 @@ pub const Candidate = struct {
 
 /// Recognizes an arm that loads its pointer and jumps to a shared immediate length.
 pub fn recognizeSharedLength(bytes: []const u8, ref: padding.Reference, length: usize) !?Candidate {
-    if (ref.code_remaining < encoding.RIP_LEA_SIZE + SHORT_JUMP_SIZE) return null;
+    if (ref.code_remaining < x86_constants.RIP_LEA_SIZE + SHORT_JUMP_SIZE) return null;
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX)) return null;
-    const jump_size: u8 = switch (code[encoding.RIP_LEA_SIZE]) {
+    const jump_size: u8 = switch (code[x86_constants.RIP_LEA_SIZE]) {
         x86_constants.JMP_REL32_OPCODE => NEAR_JUMP_SIZE,
         x86_constants.JMP_REL8_OPCODE => SHORT_JUMP_SIZE,
         else => return null,
     };
-    const span = encoding.RIP_LEA_SIZE + jump_size;
+    const span = x86_constants.RIP_LEA_SIZE + jump_size;
     if (code.len < span) return null;
-    const jump_address = ref.source + encoding.RIP_LEA_SIZE;
-    const jump = decoder.decode(code[encoding.RIP_LEA_SIZE..span], jump_address) catch return null;
+    const jump_address = ref.source + x86_constants.RIP_LEA_SIZE;
+    const jump = decoder.decode(code[x86_constants.RIP_LEA_SIZE..span], jump_address) catch return null;
     const target = jump.branch_target orelse return null;
     if (target < ref.source + span) return null;
     const continuation = (try sharedLengthContinuation(bytes, target, length)) orelse return null;
@@ -155,7 +151,7 @@ pub fn recognizeSharedLength(bytes: []const u8, ref: padding.Reference, length: 
 
 /// Recognizes the fallthrough arm whose immediate length is also a direct branch target.
 pub fn recognizeFallthroughSharedLength(bytes: []const u8, ref: padding.Reference, length: usize) !?Candidate {
-    const span = encoding.RIP_LEA_SIZE;
+    const span = x86_constants.RIP_LEA_SIZE;
     if (ref.code_remaining < span or ref.next_entry_distance != span or
         !std.mem.startsWith(u8, bytes[ref.file_offset..][0..span], x86_constants.LEA_RDX_RIP_PREFIX)) return null;
     const continuation = (try sharedLengthContinuation(bytes, ref.source + span, length)) orelse return null;
@@ -173,15 +169,15 @@ pub fn recognizeFallthroughSharedLength(bytes: []const u8, ref: padding.Referenc
 pub fn recognizeBeforeLength(bytes: []const u8, ref: padding.Reference, length: usize) !?Candidate {
     const prefix = pe.R8D_LOAD_SIZE;
     if (ref.preceding_r8d_distance != prefix or ref.file_offset < prefix or ref.source < prefix or
-        ref.code_remaining <= encoding.RIP_LEA_SIZE) return null;
+        ref.code_remaining <= x86_constants.RIP_LEA_SIZE) return null;
     const load = bytes[ref.file_offset - prefix .. ref.file_offset];
     if (!std.mem.startsWith(u8, load, pe.R8D_LOAD_PREFIX) or
         std.mem.readInt(u32, load[pe.R8D_LOAD_PREFIX.len..][0..4], .little) != length) return null;
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX)) return null;
 
-    const continuation = ref.source + encoding.RIP_LEA_SIZE;
-    const tail = code[encoding.RIP_LEA_SIZE..];
+    const continuation = ref.source + x86_constants.RIP_LEA_SIZE;
+    const tail = code[x86_constants.RIP_LEA_SIZE..];
     const next = decoder.decode(tail, continuation) catch return null;
     const reaches_consumer = if (next.flow == .jump) blk: {
         const join = next.branch_target orelse return null;
@@ -196,19 +192,19 @@ pub fn recognizeBeforeLength(bytes: []const u8, ref: padding.Reference, length: 
         .dispatch_end = 0,
         .relay = 0,
         .continuation = continuation,
-        .shared_arm_size = prefix + encoding.RIP_LEA_SIZE,
+        .shared_arm_size = prefix + x86_constants.RIP_LEA_SIZE,
         .prefix_size = prefix,
     };
 }
 
 /// Splits a local pointer and length pair from other references to the same literal.
 pub fn recognizeAfterLength(bytes: []const u8, ref: padding.Reference, length: usize) !?Candidate {
-    const span = encoding.RIP_LEA_SIZE + pe.R8D_LOAD_SIZE;
+    const span = x86_constants.RIP_LEA_SIZE + pe.R8D_LOAD_SIZE;
     if (ref.code_remaining <= span) return null;
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX) or
-        !std.mem.startsWith(u8, code[encoding.RIP_LEA_SIZE..], pe.R8D_LOAD_PREFIX) or
-        std.mem.readInt(u32, code[encoding.RIP_LEA_SIZE + pe.R8D_LOAD_PREFIX.len ..][0..4], .little) != length)
+        !std.mem.startsWith(u8, code[x86_constants.RIP_LEA_SIZE..], pe.R8D_LOAD_PREFIX) or
+        std.mem.readInt(u32, code[x86_constants.RIP_LEA_SIZE + pe.R8D_LOAD_PREFIX.len ..][0..4], .little) != length)
         return null;
     if (!try reachesStringConsumer(bytes, code, ref.source, span)) return null;
     return .{
@@ -223,7 +219,7 @@ pub fn recognizeAfterLength(bytes: []const u8, ref: padding.Reference, length: u
 
 /// Finds a fallthrough literal in a conditional choice that inherits one immediate length.
 pub fn recognizeChoiceFallthrough(bytes: []const u8, ref: padding.Reference, length: usize) !?Candidate {
-    const join_jump = encoding.RIP_LEA_SIZE;
+    const join_jump = x86_constants.RIP_LEA_SIZE;
     if (ref.source < CHOICE_PRELUDE_SIZE or ref.file_offset < CHOICE_PRELUDE_SIZE or
         ref.code_remaining < join_jump + NEAR_JUMP_SIZE) return null;
     const start = ref.source - CHOICE_PRELUDE_SIZE;
@@ -233,7 +229,7 @@ pub fn recognizeChoiceFallthrough(bytes: []const u8, ref: padding.Reference, len
     const code = mapped[0..CHOICE_PRELUDE_SIZE];
     if (!hasChoicePrelude(code, length)) return null;
     const branch_offset = CHOICE_PRELUDE_SIZE - NEAR_CONDITIONAL_SIZE;
-    const first_offset = branch_offset - encoding.RIP_LEA_SIZE;
+    const first_offset = branch_offset - x86_constants.RIP_LEA_SIZE;
     const first = decoder.decode(code[first_offset..], start + first_offset) catch return null;
     const overwritten_owner = first.rip_relative_address orelse return null;
     if (overwritten_owner == ref.target) return null;
@@ -253,7 +249,7 @@ pub fn recognizeChoiceFallthrough(bytes: []const u8, ref: padding.Reference, len
         .dispatch_end = 0,
         .relay = 0,
         .continuation = join,
-        .shared_arm_size = encoding.RIP_LEA_SIZE,
+        .shared_arm_size = x86_constants.RIP_LEA_SIZE,
         .choice_guard = .{ .start = start, .overwritten_owner = overwritten_owner },
     };
 }
@@ -268,10 +264,10 @@ fn hasChoicePrelude(code: []const u8, length: usize) bool {
 
 /// Recognizes branches that preserve their original length register while overriding the outgoing R8 length.
 pub fn recognizeTemporaryLength(bytes: []const u8, ref: padding.Reference, length: usize) !?Candidate {
-    const setup = encoding.RIP_LEA_SIZE + TEMPORARY_LENGTH_LOAD_SIZE;
+    const setup = x86_constants.RIP_LEA_SIZE + TEMPORARY_LENGTH_LOAD_SIZE;
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (code.len <= setup or !std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX)) return null;
-    const length_load = code[encoding.RIP_LEA_SIZE..][0..TEMPORARY_LENGTH_LOAD_SIZE];
+    const length_load = code[x86_constants.RIP_LEA_SIZE..][0..TEMPORARY_LENGTH_LOAD_SIZE];
     const uses_r13 = std.mem.startsWith(u8, length_load, x86_constants.MOV_R13D_IMM32_PREFIX);
     if (!uses_r13 and !std.mem.startsWith(u8, length_load, x86_constants.MOV_R15D_IMM32_PREFIX)) return null;
     const original = std.mem.readInt(u32, length_load[x86_constants.MOV_R15D_IMM32_PREFIX.len..][0..4], .little);
@@ -448,7 +444,7 @@ test "pe_switch_length: prelude preserves RBX on all local paths" {
 
 test "pe_switch_length: shared length arm sets its own pointer and length" {
     for ([_]u8{ SHORT_JUMP_SIZE, NEAR_JUMP_SIZE }) |jump_size| {
-        const span = encoding.RIP_LEA_SIZE + jump_size;
+        const span = x86_constants.RIP_LEA_SIZE + jump_size;
         const candidate: Candidate = .{
             .ref = .{
                 .kind = .rip_relative,
@@ -466,7 +462,7 @@ test "pe_switch_length: shared length arm sets its own pointer and length" {
         };
         try std.testing.expect(!candidate.blocksBranch(0x900, 0x1000));
         try std.testing.expect(candidate.blocksBranch(0x900, 0x1007));
-        var bytes: [encoding.RIP_LEA_SIZE + NEAR_JUMP_SIZE + SHARED_LENGTH_STUB_SIZE]u8 = @splat(0);
+        var bytes: [x86_constants.RIP_LEA_SIZE + NEAR_JUMP_SIZE + SHARED_LENGTH_STUB_SIZE]u8 = @splat(0);
         try candidate.writeSharedLengthStub(&bytes, 0x4000, 22, .{
             .address = 0x3000,
             .offset = span,
@@ -532,7 +528,7 @@ test "pe_switch_length: shared R13 arms preserve the R12 join load" {
         const entry = try decoder.decode(output[offset..], 0x1000 + offset - 640);
         const address = entry.branch_target.?;
         const stub = (try pe.codeAt(output, address)).?;
-        const setup_size = encoding.RIP_LEA_SIZE + pe.R8D_LOAD_SIZE;
+        const setup_size = x86_constants.RIP_LEA_SIZE + pe.R8D_LOAD_SIZE;
         try std.testing.expectEqual(length, std.mem.readInt(u32, stub[9..13], .little));
         try std.testing.expectEqualSlices(u8, preserved, stub[setup_size..][0..preserved.len]);
         const exit_offset = setup_size + preserved.len;
@@ -577,7 +573,7 @@ test "pe_switch_length: preceding length patch guards entries that bypass the lo
         .source = 0x100c,
         .file_offset = 652,
         .target = 0x2000,
-        .instruction_length = encoding.RIP_LEA_SIZE,
+        .instruction_length = x86_constants.RIP_LEA_SIZE,
         .code_remaining = 30,
         .preceding_r8d_distance = pe.R8D_LOAD_SIZE,
     };
@@ -613,13 +609,13 @@ test "pe_switch_length: a following length load stays in the same guarded block"
         .source = 0x100c,
         .file_offset = 652,
         .target = 0x2000,
-        .instruction_length = encoding.RIP_LEA_SIZE,
+        .instruction_length = x86_constants.RIP_LEA_SIZE,
         .code_remaining = 30,
     };
     const candidate = (try recognizeAfterLength(&bytes, ref, 5)).?;
     try std.testing.expectEqual(@as(?u64, 0x1019), candidate.continuation);
     try std.testing.expect(!candidate.blocksBranch(0x1200, ref.source));
-    try std.testing.expect(candidate.blocksBranch(0x1200, ref.source + encoding.RIP_LEA_SIZE));
+    try std.testing.expect(candidate.blocksBranch(0x1200, ref.source + x86_constants.RIP_LEA_SIZE));
     try std.testing.expect(!candidate.blocksBranch(0x1200, candidate.continuation.?));
     try std.testing.expect((try recognizeAfterLength(&bytes, ref, 6)) == null);
 }
@@ -645,7 +641,7 @@ test "pe_switch_length: fallthrough choice preserves the taken path and guards e
         .source = address + CHOICE_PRELUDE_SIZE,
         .file_offset = start + CHOICE_PRELUDE_SIZE,
         .target = 0x2000,
-        .instruction_length = encoding.RIP_LEA_SIZE,
+        .instruction_length = x86_constants.RIP_LEA_SIZE,
         .code_remaining = 28,
     };
     const candidate = (try recognizeChoiceFallthrough(&bytes, ref, 5)).?;

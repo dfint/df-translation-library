@@ -6,7 +6,7 @@ const std = @import("std");
 const executable_layout = @import("../common/executable_layout.zig");
 const decoder = @import("../x86/x86_decoder.zig");
 const registers = @import("../x86/x86_registers.zig");
-const encoding = @import("../x86/x86_encoding_common.zig");
+const encoder = @import("../x86/x86_encoder.zig");
 const Gpr = registers.Gpr;
 const spec = @import("pe_constants.zig");
 
@@ -176,7 +176,7 @@ pub fn findCrossReferencesAndBranches(
             try scanInstructions(&search, entry, bytes);
     }
     for (search.references.items) |*ref| {
-        if (ref.instruction_length != encoding.RIP_LEA_SIZE or
+        if (ref.instruction_length != x86_constants.RIP_LEA_SIZE or
             !std.mem.startsWith(u8, bytes[ref.source_file_offset..], x86_constants.LEA_RDX_RIP_PREFIX)) continue;
         search.guardLengthSetup(ref);
     }
@@ -504,7 +504,7 @@ const C_STRING_CONCAT_ALLOCATE =
     "\xb8\x16\x00\x00\x00" ++ // mov eax, 0x16
     "\x48\x3b\xf8" ++ // cmp rdi, rax
     "\x48\x0f\x42\xf8" ++ // cmovb rdi, rax
-    "\x48\x8d\x4f\x01"; // lea rcx, [rdi+0x1]
+    encoder.leaBase(.rcx, .rdi, @as(i8, 1)); // lea rcx, [rdi+0x1]
 const C_STRING_CONCAT_PREFIX_COPY =
     "\x4c\x8b\xe0" ++ // mov r12, rax
     "\x49\x89\x07" ++ // mov QWORD PTR [r15], rax
@@ -669,7 +669,7 @@ const LENGTH_CONSTRUCTOR_HEAP_SETUP =
     "\x48\x8b\xe8" ++ // mov rbp, rax
     "\x48\x3b\xc1" ++ // cmp rax, rcx
     "\x48\x0f\x42\xe9" ++ // cmovb rbp, rcx
-    "\x48\x8d\x4d\x01"; // lea rcx, [rbp+0x1]
+    encoder.leaBase(.rcx, .rbp, @as(i8, 1)); // lea rcx, [rbp+0x1]
 const LENGTH_CONSTRUCTOR_HEAP_COPY_SETUP =
     "\x4c\x8b\xc7" ++ // mov r8, rdi
     "\x48\x89\x06" ++ // mov QWORD PTR [rsi], rax
@@ -766,7 +766,7 @@ const R8_UI_LABEL_WRAPPER_SETUP =
     "\x48\x8b\xf1" ++ // mov rsi, rcx
     "\x33\xdb" ++ // xor ebx, ebx
     "\x89\x5c\x24\x20" ++ // mov DWORD PTR [rsp+0x20], ebx
-    "\x48\x8d\x54\x24\x70" ++ // lea rdx, [rsp+0x70]
+    encoder.leaBase(.rdx, .rsp, @as(i8, 0x70)) ++ // lea rdx, [rsp+0x70]
     "\x49\x8b\xce"; // mov rcx, r14
 const UI_LABEL_COOKIE_SETUP =
     "\x48\x89\x5c\x24\x18" ++ // mov QWORD PTR [rsp+0x18], rbx
@@ -794,7 +794,7 @@ const UI_LABEL_OBJECT_SETUP =
     "\x48\x8d\x05"; // lea rax, [rip + disp32] (operand follows)
 const UI_LABEL_LENGTH_SCAN =
     "\x49\x89\x06" ++ // mov QWORD PTR [r14], rax
-    "\x49\x8d\x7e\x10" ++ // lea rdi, [r14+0x10]
+    encoder.leaBase(.rdi, .r14, @as(i8, 0x10)) ++ // lea rdi, [r14+0x10]
     "\x48\x89\x7c\x24\x30" ++ // mov QWORD PTR [rsp+0x30], rdi
     "\x48\x8b\x13" ++ // mov rdx, QWORD PTR [rbx]
     "\x0f\x11\x44\x24\x38" ++ // movups XMMWORD PTR [rsp+0x38], xmm0
@@ -804,7 +804,7 @@ const UI_LABEL_LENGTH_SCAN =
     "\x49\xff\xc0" ++ // inc r8
     "\x42\x80\x3c\x02\x00" ++ // cmp BYTE PTR [rdx+r8*1], 0x0
     "\x75\xf6" ++ // jne rel8 -0xa
-    "\x48\x8d\x4c\x24\x38"; // lea rcx, [rsp+0x38]
+    encoder.leaBase(.rcx, .rsp, @as(i8, 0x38)); // lea rcx, [rsp+0x38]
 const UI_LABEL_BASE_SETUP =
     x86_constants.NOP_1_BYTE ++ // nop
     "\x48\x8b\xcf"; // mov rcx, rdi
@@ -813,7 +813,7 @@ const UI_LABEL_TYPE_SETUP =
     "\x48\x8d\x05"; // lea rax, [rip + disp32] (operand follows)
 const UI_LABEL_ASSIGN_SETUP =
     "\x48\x89\x07" ++ // mov QWORD PTR [rdi], rax
-    "\x48\x8d\x8f\x50\x01\x00\x00" ++ // lea rcx, [rdi+0x150]
+    encoder.leaBase(.rcx, .rdi, @as(i32, 0x150)) ++ // lea rcx, [rdi+0x150]
     x86_constants.XORPS_XMM0_XMM0 ++ // xorps xmm0, xmm0
     "\x0f\x11\x01" ++ // movups XMMWORD PTR [rcx], xmm0
     "\x48\x89\x69\x10" ++ // mov QWORD PTR [rcx+0x10], rbp
@@ -822,10 +822,10 @@ const UI_LABEL_ASSIGN_SETUP =
     "\xc7\x87\x72\x01\x00\x00\x00\x00\x01\x00" ++ // mov DWORD PTR [rdi+0x172], 0x10000
     "\x48\x89\xaf\x78\x01\x00\x00" ++ // mov QWORD PTR [rdi+0x178], rbp
     "\x66\xc7\x87\x70\x01\x00\x00\x07\x00" ++ // mov WORD PTR [rdi+0x170], 0x7
-    "\x48\x8d\x44\x24\x38" ++ // lea rax, [rsp+0x38]
+    encoder.leaBase(.rax, .rsp, @as(i8, 0x38)) ++ // lea rax, [rsp+0x38]
     "\x48\x3b\xc8" ++ // cmp rcx, rax
     "\x74\x1b" ++ // je rel8 +0x1b
-    "\x48\x8d\x54\x24\x38" ++ // lea rdx, [rsp+0x38]
+    encoder.leaBase(.rdx, .rsp, @as(i8, 0x38)) ++ // lea rdx, [rsp+0x38]
     "\x48\x83\x7c\x24\x50\x0f" ++ // cmp QWORD PTR [rsp+0x50], 0xf
     "\x48\x0f\x47\x54\x24\x38" ++ // cmova rdx, QWORD PTR [rsp+0x38]
     "\x4c\x8b\x44\x24\x48"; // mov r8, QWORD PTR [rsp+0x48]
@@ -931,12 +931,12 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
 
 /// Follows the surviving arm when a branch skips a second, complete RDX load.
 fn cStringChoiceJoin(code: []const u8, source: u64) ?usize {
-    const branch_start = encoding.RIP_LEA_SIZE;
+    const branch_start = x86_constants.RIP_LEA_SIZE;
     if (code.len <= branch_start) return null;
     const branch = decoder.decode(code[branch_start..], source + branch_start) catch return null;
     if (branch.flow != .conditional) return null;
     const alternative = branch_start + branch.length;
-    const join = alternative + encoding.RIP_LEA_SIZE;
+    const join = alternative + x86_constants.RIP_LEA_SIZE;
     if (join >= code.len or branch.branch_target != source + join or
         !std.mem.startsWith(u8, code[alternative..], x86_constants.LEA_RDX_RIP_PREFIX)) return null;
     return join;
@@ -949,10 +949,10 @@ test "pe: a conditional choice skips exactly one alternative RDX load" {
     try std.testing.expectEqual(@as(?usize, 16), cStringChoiceJoin(code, 0x1000));
 
     var invalid = code.*;
-    invalid[encoding.RIP_LEA_SIZE + 1] -= 1;
+    invalid[x86_constants.RIP_LEA_SIZE + 1] -= 1;
     try std.testing.expectEqual(@as(?usize, null), cStringChoiceJoin(&invalid, 0x1000));
     invalid = code.*;
-    invalid[encoding.RIP_LEA_SIZE + conditional_skip.len + 2] = 0x0d;
+    invalid[x86_constants.RIP_LEA_SIZE + conditional_skip.len + 2] = 0x0d;
     try std.testing.expectEqual(@as(?usize, null), cStringChoiceJoin(&invalid, 0x1000));
 }
 
@@ -1465,7 +1465,6 @@ test "pe: relocates C strings on independent paths to a single consumer" {
 }
 
 test "pe: stream consumer must pass the measured length to its write" {
-    const encoder = @import("../x86/x86_encoder.zig");
     const pe_fixture = @import("pe_fixture.zig");
     const patch_executable = @import("../../patch_executable.zig");
     const write_offset = 0x10d;
@@ -1731,7 +1730,7 @@ test "pe: R8 C-string wrapper must receive the pointer and call append" {
     const code = bytes[lea_offset .. wrapper + body.len];
     @memcpy(code[0..x86_constants.LEA_R8_RIP_PREFIX.len], x86_constants.LEA_R8_RIP_PREFIX);
     try std.testing.expectEqual(CStringPath.r8_access, try classifyCStringPath(&bytes, lea_rva, code));
-    @memset(code[encoding.RIP_LEA_SIZE..][0..R8D_LOAD_SIZE], x86_constants.NOP_OPCODE);
+    @memset(code[x86_constants.RIP_LEA_SIZE..][0..R8D_LOAD_SIZE], x86_constants.NOP_OPCODE);
     try std.testing.expectEqual(CStringPath.recognized, try classifyCStringPath(&bytes, lea_rva, code));
     @memcpy(code[0..x86_constants.LEA_RDX_RIP_PREFIX.len], x86_constants.LEA_RDX_RIP_PREFIX);
     try std.testing.expectEqual(CStringPath.unsupported_consumer, try classifyCStringPath(&bytes, lea_rva, code));
@@ -1881,7 +1880,7 @@ test "pe: relocates the UI label passed through a saved R8 argument" {
     ), .little);
     const lea_offset = 652;
     @memcpy(bytes[lea_offset..][0..x86_constants.LEA_R8_RIP_PREFIX.len], x86_constants.LEA_R8_RIP_PREFIX);
-    @memset(bytes[lea_offset + encoding.RIP_LEA_SIZE ..][0..R8D_LOAD_SIZE], x86_constants.NOP_OPCODE);
+    @memset(bytes[lea_offset + x86_constants.RIP_LEA_SIZE ..][0..R8D_LOAD_SIZE], x86_constants.NOP_OPCODE);
 
     const translation = "A longer interface label";
     const result = try patch_executable.patchWithRelocation(std.testing.allocator, &bytes, "Hello," ++ translation);
