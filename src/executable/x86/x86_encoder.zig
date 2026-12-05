@@ -97,9 +97,14 @@ pub fn movByteImmediate(
     return movImmediate(base, displacement, immediate);
 }
 
+/// Returns the signed displacement for a near jump, if the target is reachable.
+pub fn nearJumpDisplacement(source: u64, target: u64) ?i32 {
+    return rel32(source, target, x86.NEAR_JUMP_SIZE);
+}
+
 /// Encodes a near jump after verifying that the destination fits in a signed rel32.
 pub fn writeNearJump(code: *[x86.NEAR_JUMP_SIZE]u8, address: u64, target: u64) !void {
-    const displacement = rel32(address, target, x86.NEAR_JUMP_SIZE) orelse
+    const displacement = nearJumpDisplacement(address, target) orelse
         return error.InvalidStringReference;
     code[0] = x86.JMP_REL32_OPCODE;
     std.mem.writeInt(i32, code[1..], displacement, .little);

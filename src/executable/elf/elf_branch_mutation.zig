@@ -1085,6 +1085,23 @@ fn writeImmediateCopy(comptime base: Gpr, code: []u8, translation: []const u8) v
     }
 }
 
+/// Returns the displacement for the original vector load replayed in the stub.
+fn mirrorLoadDisplacement(stub: u64, target: u64) ?i32 {
+    return std.math.cast(i32, @as(i128, target) - stub - STACK_MIRROR_VECTOR_LOAD_SIZE);
+}
+
+/// Checks every displacement written by a fixed-width mirror in the final ELF layout.
+pub fn canWriteMirror(candidate: Candidate, stub: u64, payload: u64) bool {
+    const mirror = candidate.mirror orelse return true;
+    if (mirror.load_target) |target| {
+        if (mirrorLoadDisplacement(stub, target) == null) return false;
+    }
+    const exit = std.math.add(u64, stub, mirror.span + mirror.overwriteSize()) catch return false;
+    return encoder.nearJumpDisplacement(candidate.fast_copy, stub) != null and
+        encoder.nearJumpDisplacement(exit, candidate.rejoin) != null and
+        encoder.ripLeaDisplacement(candidate.ref.source, payload) != null;
+}
+
 /// Replays the final original vector load and store, then overwrites the proven literal width.
 fn writeStackMirror(
     executable: []u8,
@@ -1098,10 +1115,8 @@ fn writeStackMirror(
     const code = executable[stub.offset..][0..stub.size];
     @memcpy(code[0..mirror.span], original);
     if (mirror.load_target) |load_target| {
-        const displacement = std.math.cast(
-            i32,
-            @as(i128, load_target) - stub.address - STACK_MIRROR_VECTOR_LOAD_SIZE,
-        ) orelse return error.InvalidStringReference;
+        const displacement = mirrorLoadDisplacement(stub.address, load_target) orelse
+            return error.InvalidStringReference;
         std.mem.writeInt(i32, code[x86.MOVDQA_XMM0_RIP_PREFIX.len..][0..4], displacement, .little);
     }
     if (mirror.destination == .rdx)
