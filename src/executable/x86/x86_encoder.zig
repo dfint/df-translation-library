@@ -12,6 +12,7 @@ const Gpr = @import("x86_registers.zig").Gpr;
 fn baseOperand(comptime base: Gpr, comptime reg_field: u3, comptime Displacement: type) []const u8 {
     return comptime blk: {
         const mode: u8 = switch (Displacement) {
+            void => if (base.encoding() & 7 != 5) 0 else @compileError("RBP and R13 require a displacement"),
             i8 => 0x40,
             i32 => 0x80,
             else => @compileError("expected i8 or i32 x86 displacement"),
@@ -45,33 +46,56 @@ pub fn leaBase(
     return instruction;
 }
 
-/// Builds a MOV byte store prefix from the base register and displacement width.
-fn movByteImmediatePrefix(comptime base: Gpr, comptime Displacement: type) []const u8 {
+/// Builds a MOV immediate store prefix, including the operand-size override when needed.
+fn movImmediatePrefix(comptime base: Gpr, comptime Displacement: type, comptime Immediate: type) []const u8 {
     return comptime blk: {
+        const size_override: []const u8 = switch (Immediate) {
+            u8, u32 => &.{},
+            u16 => x86.OPERAND_SIZE_OVERRIDE_PREFIX,
+            else => @compileError("expected u8, u16 or u32 x86 immediate"),
+        };
         const rex: []const u8 = if (base.encoding() >= 8) &.{0x41} else &.{};
+        const opcode = if (Immediate == u8) x86.MOV_IMM8_TO_RM8_OPCODE else x86.MOV_IMM_TO_RM_OPCODE;
         const operand = baseOperand(base, 0, Displacement);
-        break :blk &(rex[0..rex.len].* ++ [_]u8{x86.MOV_IMM8_TO_RM8_OPCODE} ++ operand[0..operand.len].*);
+        break :blk &(size_override[0..size_override.len].* ++ rex[0..rex.len].* ++
+            [_]u8{opcode} ++ operand[0..operand.len].*);
     };
+}
+
+/// Returns the length of a MOV immediate store for the exact operand form.
+fn movImmediateSize(comptime base: Gpr, comptime Displacement: type, comptime Immediate: type) usize {
+    return movImmediatePrefix(base, Displacement, Immediate).len + @sizeOf(Displacement) + @sizeOf(Immediate);
+}
+
+/// Encodes MOV [base + displacement], imm. Pass void to omit the displacement.
+pub fn movImmediate(
+    comptime base: Gpr,
+    displacement: anytype,
+    immediate: anytype,
+) [movImmediateSize(base, @TypeOf(displacement), @TypeOf(immediate))]u8 {
+    const Displacement = @TypeOf(displacement);
+    const Immediate = @TypeOf(immediate);
+    const prefix = comptime movImmediatePrefix(base, Displacement, Immediate);
+    var instruction: [movImmediateSize(base, Displacement, Immediate)]u8 = undefined;
+    @memcpy(instruction[0..prefix.len], prefix);
+    if (Displacement != void)
+        std.mem.writeInt(Displacement, instruction[prefix.len..][0..@sizeOf(Displacement)], displacement, .little);
+    std.mem.writeInt(Immediate, instruction[prefix.len + @sizeOf(Displacement) ..], immediate, .little);
+    return instruction;
 }
 
 /// Returns the byte length of a MOV immediate byte store with the given operand form.
 pub fn movByteImmediateSize(comptime base: Gpr, comptime Displacement: type) usize {
-    return movByteImmediatePrefix(base, Displacement).len + @sizeOf(Displacement) + 1;
+    return movImmediateSize(base, Displacement, u8);
 }
 
-/// Encodes MOV byte ptr [base + displacement], immediate. Operands may be supplied at runtime.
+/// Encodes MOV byte ptr [base + displacement], immediate.
 pub fn movByteImmediate(
     comptime base: Gpr,
     displacement: anytype,
     immediate: u8,
 ) [movByteImmediateSize(base, @TypeOf(displacement))]u8 {
-    const Displacement = @TypeOf(displacement);
-    const prefix = comptime movByteImmediatePrefix(base, Displacement);
-    var instruction: [movByteImmediateSize(base, Displacement)]u8 = undefined;
-    @memcpy(instruction[0..prefix.len], prefix);
-    std.mem.writeInt(Displacement, instruction[prefix.len..][0..@sizeOf(Displacement)], displacement, .little);
-    instruction[instruction.len - 1] = immediate;
-    return instruction;
+    return movImmediate(base, displacement, immediate);
 }
 
 /// Encodes a near jump after verifying that the destination fits in a signed rel32.
@@ -268,4 +292,11 @@ test "x86_encoder: emits RIP-relative LEA for extended registers and checks the 
     const saved = code;
     try std.testing.expectError(error.StringReferenceOutOfRange, writeRipLea(.rdx, &code, source, 0));
     try std.testing.expectEqual(saved, code);
+}
+
+test "x86_encoder: preserves word and dword store addressing forms" {
+    const word = movImmediate(.r12, @as(i8, 0), @as(u16, 0x1234));
+    const dword = movImmediate(.rbx, {}, @as(u32, 0x12345678));
+    try std.testing.expectEqualSlices(u8, "\x66\x41\xc7\x44\x24\x00\x34\x12", &word);
+    try std.testing.expectEqualSlices(u8, "\xc7\x03\x78\x56\x34\x12", &dword);
 }

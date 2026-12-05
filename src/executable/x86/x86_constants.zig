@@ -151,6 +151,7 @@ pub const MOV_RAX_DISP8_CL_PREFIX = "\x88\x48";
 pub const MOVSD_STORE_PREFIX = "\xf2\x0f\x11";
 pub const MOV_WORD_REG_TO_RM_PREFIX = "\x66\x89";
 pub const MOV_BYTE_REG_TO_RM_PREFIX = "\x88";
+pub const OPERAND_SIZE_OVERRIDE_PREFIX = "\x66";
 pub const MOV_WORD_IMM_TO_RM_PREFIX = "\x66\xc7";
 pub const MOV_BYTE_IMM_TO_RM_PREFIX = "\xc6";
 pub const MOV_REG_TO_RM_PREFIX = &[_]u8{MOV_REG_TO_RM_OPCODE};

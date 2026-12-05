@@ -473,40 +473,34 @@ fn encode(base_offset: usize, address: u64, fragment: Fragment, translation: []c
     while (offset < end) {
         const remaining = end - offset;
         const width: usize = if (remaining >= 4) 4 else if (remaining >= 2) 2 else 1;
-        if (width == 1) {
-            // A single byte can only be the trailing NUL after at least one translated byte.
-            const displacement: i8 = @intCast(offset);
-            const store = switch (fragment.register) {
-                inline .rax, .rbx, .rcx => |base| encoder.movByteImmediate(base, displacement, 0),
-                else => return null,
-            };
-            if (store.len > edit.code.len - cursor) return null;
-            @memcpy(edit.code[cursor..][0..store.len], &store);
-            cursor += store.len;
-            break;
-        }
-        const opcode: []const u8 = switch (width) {
-            4 => x86_constants.MOV_IMM_TO_RM_PREFIX,
-            2 => x86_constants.MOV_WORD_IMM_TO_RM_PREFIX,
-            else => unreachable,
-        };
-        const mode: u8 = if (offset == 0) 0 else 0x40;
-        const size = opcode.len + 1 + @as(usize, @intFromBool(offset != 0)) + width;
-        if (size > edit.code.len - cursor) return null;
-        @memcpy(edit.code[cursor..][0..opcode.len], opcode);
-        cursor += opcode.len;
-        edit.code[cursor] = mode | fragment.register.encoding();
-        cursor += 1;
-        if (offset != 0) {
-            edit.code[cursor] = @intCast(offset);
-            cursor += 1;
-        }
-        @memcpy(edit.code[cursor..][0..width], bytes[offset..][0..width]);
-        cursor += width;
+        const written = switch (fragment.register) {
+            inline .rax, .rbx, .rcx => |base| switch (width) {
+                4 => writeStore(base, edit.code[cursor..], offset, std.mem.readInt(u32, bytes[offset..][0..4], .little)),
+                2 => writeStore(base, edit.code[cursor..], offset, std.mem.readInt(u16, bytes[offset..][0..2], .little)),
+                1 => writeStore(base, edit.code[cursor..], offset, bytes[offset]),
+                else => unreachable,
+            },
+            else => return null,
+        } orelse return null;
+        cursor += written;
         offset += width;
     }
     edit.code_size = cursor;
     return edit;
+}
+
+/// Emits a store with the same displacement form used by the verified fragment.
+fn writeStore(comptime base: Gpr, code: []u8, offset: usize, immediate: anytype) ?usize {
+    if (offset == 0) {
+        const instruction = encoder.movImmediate(base, {}, immediate);
+        if (code.len < instruction.len) return null;
+        @memcpy(code[0..instruction.len], &instruction);
+        return instruction.len;
+    }
+    const instruction = encoder.movImmediate(base, @as(i8, @intCast(offset)), immediate);
+    if (code.len < instruction.len) return null;
+    @memcpy(code[0..instruction.len], &instruction);
+    return instruction.len;
 }
 
 /// Returns the executable space needed for the stores and the jump back.
