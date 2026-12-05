@@ -188,25 +188,65 @@ const STACK_MIRROR_SLOW_COUNT = STACK_MIRROR_SLOW_LENGTH + x86.MOV_R8D_IMM32_PRE
 const STACK_MIRROR_SLOW_ARGUMENTS = STACK_MIRROR_SLOW_COUNT + @sizeOf(u32);
 const STACK_MIRROR_SLOW_PREFIX = STACK_MIRROR_SLOW_ARGUMENTS + STACK_MIRROR_SLOW_ARGS.len - x86.LEA_RCX_RIP_PREFIX.len;
 
-const STACK_MIRROR_CAPACITY =
-    "\xba\x0f\x00\x00\x00" ++ // mov edx, 15
-    x86.LEA_R15_R13_DISP8_PREFIX; // lea r15, [r13+disp8]
-const STACK_MIRROR_COMPARE =
-    "\x48\x39\xe8" ++ // cmp rax, rbp
-    x86.CMOVNE_RDX_RSP_DISP32_PREFIX; // cmovne rdx, [rsp+disp32]
-const STACK_MIRROR_BRANCH =
-    "\x49\x39\xd7" ++ // cmp r15, rdx
-    x86.JA_REL32_PREFIX; // ja rel32
 const STACK_MIRROR_POINTER_SIZE = x86.MOV_RAX_RSP_DISP32_PREFIX.len + @sizeOf(i32);
-const STACK_MIRROR_COMPARE_OFFSET = STACK_MIRROR_POINTER_SIZE + STACK_MIRROR_CAPACITY.len + 1;
-const STACK_MIRROR_CAPACITY_SLOT = STACK_MIRROR_COMPARE_OFFSET + STACK_MIRROR_COMPARE.len;
-const STACK_MIRROR_GUARD_SIZE = STACK_MIRROR_CAPACITY_SLOT + @sizeOf(i32) + STACK_MIRROR_BRANCH.len + @sizeOf(i32);
 const STACK_MIRROR_VECTOR_LOAD_SIZE = x86.MOVDQA_XMM0_RIP_PREFIX.len + @sizeOf(i32);
+const WIDE_BYTE_STORE_SIZE = BYTE_STORE_SIZE + @sizeOf(i32) - @sizeOf(i8);
+
+const MirrorGuard = struct {
+    pointer: []const u8,
+    capacity: []const u8,
+    length_bytes: usize,
+    compare: []const u8,
+    branch: []const u8,
+    destination: registers.Gpr,
+
+    /// Returns the number of bytes before the conditional branch.
+    fn prefixSize(self: MirrorGuard) usize {
+        return self.pointer.len + 4 + self.capacity.len + self.length_bytes + self.compare.len + 4 + self.branch.len;
+    }
+};
+
+const rax_mirror_guard: MirrorGuard = .{
+    .pointer = x86.MOV_RAX_RSP_DISP32_PREFIX,
+    .capacity = "\xba\x0f\x00\x00\x00" ++ // mov edx, 15
+        x86.LEA_R15_R13_DISP8_PREFIX, // lea r15, [r13+disp8]
+    .length_bytes = 1,
+    .compare = "\x48\x39\xe8" ++ // cmp rax, rbp
+        x86.CMOVNE_RDX_RSP_DISP32_PREFIX, // cmovne rdx, [rsp+disp32]
+    .branch = "\x49\x39\xd7", // cmp r15, rdx
+    .destination = .rax,
+};
+const wide_mirror_guard: MirrorGuard = .{
+    .pointer = rax_mirror_guard.pointer,
+    .capacity = "\xba\x0f\x00\x00\x00" ++ // mov edx, 15
+        x86.LEA_R15_R13_DISP32_PREFIX, // lea r15, [r13+disp32]
+    .length_bytes = 4,
+    .compare = rax_mirror_guard.compare,
+    .branch = rax_mirror_guard.branch,
+    .destination = .rax,
+};
+const scalar_mirror_guard: MirrorGuard = .{
+    .pointer = x86.MOV_RDX_RSP_DISP32_PREFIX,
+    .capacity = "\xb8\x0f\x00\x00\x00" ++ // mov eax, 15
+        x86.LEA_R15_R13_DISP8_PREFIX, // lea r15, [r13+disp8]
+    .length_bytes = 1,
+    .compare = "\x48\x39\xea" ++ // cmp rdx, rbp
+        x86.CMOVNE_RAX_RSP_DISP32_PREFIX, // cmovne rax, [rsp+disp32]
+    .branch = "\x49\x39\xc7", // cmp r15, rax
+    .destination = .rdx,
+};
 
 const StackMirror = struct {
     width: usize,
-    load_target: u64,
+    load_target: ?u64,
     span: usize,
+    destination: registers.Gpr = .rax,
+
+    /// Counts the bytes needed by the fixed-width overwrite.
+    fn overwriteSize(self: StackMirror) usize {
+        const short = @min(self.width, 128);
+        return short * BYTE_STORE_SIZE + (self.width - short) * WIDE_BYTE_STORE_SIZE;
+    }
 };
 
 pub const Candidate = struct {
@@ -263,7 +303,7 @@ pub const Candidate = struct {
 
     /// Returns the size of the fast-path copy including optional register setup.
     pub fn stubSize(self: Candidate, length: usize) usize {
-        if (self.mirror) |mirror| return mirror.span + mirror.width * BYTE_STORE_SIZE + JUMP_SIZE;
+        if (self.mirror) |mirror| return mirror.span + mirror.overwriteSize() + JUMP_SIZE;
         const body_size = if (self.shape == .rsi_indexed)
             length * BYTE_STORE_SIZE + INDEXED_FINAL_SIZE + JUMP_SIZE
         else
@@ -279,38 +319,45 @@ pub const Candidate = struct {
 };
 
 /// Verifies the unchanged stack capacity check for a fixed-width append.
-fn stackMirrorGuard(code: []const u8, slot: i32, width: usize) bool {
-    return code.len >= STACK_MIRROR_GUARD_SIZE and
-        std.mem.startsWith(u8, code, x86.MOV_RAX_RSP_DISP32_PREFIX) and
-        std.mem.readInt(i32, code[x86.MOV_RAX_RSP_DISP32_PREFIX.len..][0..4], .little) == slot and
-        std.mem.startsWith(u8, code[STACK_MIRROR_POINTER_SIZE..], STACK_MIRROR_CAPACITY) and
-        code[STACK_MIRROR_COMPARE_OFFSET - 1] == width and
-        std.mem.startsWith(u8, code[STACK_MIRROR_COMPARE_OFFSET..], STACK_MIRROR_COMPARE) and
-        std.mem.readInt(i32, code[STACK_MIRROR_CAPACITY_SLOT..][0..4], .little) == @as(i64, slot) + 16 and
-        std.mem.startsWith(u8, code[STACK_MIRROR_CAPACITY_SLOT + @sizeOf(i32) ..], STACK_MIRROR_BRANCH);
+fn stackMirrorGuard(code: []const u8, slot: i32, width: usize, shape: MirrorGuard) bool {
+    if (code.len < shape.prefixSize() or !std.mem.startsWith(u8, code, shape.pointer) or
+        std.mem.readInt(i32, code[shape.pointer.len..][0..4], .little) != slot or
+        !std.mem.startsWith(u8, code[shape.pointer.len + 4 ..], shape.capacity)) return false;
+    const width_offset = shape.pointer.len + 4 + shape.capacity.len;
+    const encoded_width = if (shape.length_bytes == 1)
+        @as(i32, @as(i8, @bitCast(code[width_offset])))
+    else
+        std.mem.readInt(i32, code[width_offset..][0..4], .little);
+    const compare_offset = width_offset + shape.length_bytes;
+    const capacity_slot = compare_offset + shape.compare.len;
+    return encoded_width == width and std.mem.startsWith(u8, code[compare_offset..], shape.compare) and
+        std.mem.readInt(i32, code[capacity_slot..][0..4], .little) == @as(i64, slot) + 16 and
+        std.mem.startsWith(u8, code[capacity_slot + 4 ..], shape.branch);
 }
 
-const MirrorHook = struct { offset: usize, load_target: u64 };
+const MirrorHook = struct { offset: usize, load_target: ?u64 };
 
 /// Finds a trailing SIMD load and store after checking the original bounded copy.
-fn stackMirrorHook(code: []const u8, address: u64, width: usize) ?MirrorHook {
+fn stackMirrorHook(code: []const u8, address: u64, width: usize, destination: registers.Gpr) ?MirrorHook {
     var cursor: usize = 0;
     var destination_ready = false;
     var trailing_load: ?usize = null;
     var last: usize = 0;
+    const add = if (destination == .rax) x86.ADD_RAX_R13 else x86.ADD_RDX_R13;
     while (cursor < code.len) {
         const instruction = decoder.decode(code[cursor..], address + cursor) catch return null;
         const effects = instruction.effects;
         if (instruction.flow != .next or effects.registers_written & Gpr.rsp.mask() != 0) return null;
-        if (effects.registers_written & Gpr.rax.mask() != 0) {
-            if (destination_ready or !std.mem.eql(u8, code[cursor..][0..instruction.length], x86.ADD_RAX_R13))
+        if (effects.registers_written & destination.mask() != 0) {
+            if (destination_ready or !std.mem.eql(u8, code[cursor..][0..instruction.length], add))
                 return null;
             destination_ready = true;
         }
         if (effects.writes_memory and
-            (!destination_ready or effects.memory_base != Gpr.rax.slot() or effects.displacement < 0 or
+            (!destination_ready or effects.memory_base != destination.slot() or effects.displacement < 0 or
                 effects.displacement + effects.memory_width > width)) return null;
         if (instruction.rip_relative_address != null) {
+            if (destination == .rdx) return null;
             trailing_load = if (std.mem.startsWith(u8, code[cursor..], x86.MOVDQA_XMM0_RIP_PREFIX))
                 cursor
             else
@@ -318,6 +365,10 @@ fn stackMirrorHook(code: []const u8, address: u64, width: usize) ?MirrorHook {
         }
         last = cursor;
         cursor += instruction.length;
+    }
+    if (destination == .rdx) {
+        if (!destination_ready or code.len < JUMP_SIZE) return null;
+        return .{ .offset = 0, .load_target = null };
     }
     const load_offset = trailing_load orelse return null;
     if (!destination_ready or last <= load_offset) return null;
@@ -357,7 +408,7 @@ pub fn findStackMirror(
     branches: []const branch_index.DirectBranch,
 ) !?Candidate {
     const width = original.len;
-    if (width < copied.PAYLOAD_SIZE or width > 127 or ref.kind != .rip_relative or
+    if (width == 0 or width > 255 or ref.kind != .rip_relative or
         ref.instruction_length != encoding.RIP_LEA_SIZE or ref.source < STACK_MIRROR_SLOW_PREFIX or
         ref.file_offset < STACK_MIRROR_SLOW_PREFIX) return null;
     const slow = ref.source - STACK_MIRROR_SLOW_PREFIX;
@@ -389,17 +440,24 @@ pub fn findStackMirror(
             x86.MOV_RSP_DISP32_R15_PREFIX.len ..][0..4], .little) != @as(i64, slot) + 8) return null;
 
     const branch_size = x86.JA_REL32_PREFIX.len + @sizeOf(i32);
-    const guard_prefix = STACK_MIRROR_GUARD_SIZE - branch_size;
+    const shape = if (width < copied.PAYLOAD_SIZE)
+        scalar_mirror_guard
+    else if (width > 127)
+        wide_mirror_guard
+    else
+        rax_mirror_guard;
+    const guard_prefix = shape.prefixSize();
     for (branches) |edge| {
         if (edge.target < slow) continue;
         if (edge.target > slow) break;
         if (edge.source < guard_prefix or edge.source + branch_size >= rejoin or rejoin - edge.source > 256) continue;
         const guard = edge.source - guard_prefix;
         const code = (try elf.codeAt(executable, guard)) orelse continue;
-        if (code.len < rejoin - guard or !stackMirrorGuard(code, slot, width)) continue;
-        const fast = code[STACK_MIRROR_GUARD_SIZE..@intCast(rejoin - guard)];
-        const fast_address = guard + STACK_MIRROR_GUARD_SIZE;
-        const hook = stackMirrorHook(fast, fast_address, width) orelse continue;
+        if (code.len < rejoin - guard or !stackMirrorGuard(code, slot, width, shape)) continue;
+        const start = guard_prefix + branch_size;
+        const fast = code[start..@intCast(rejoin - guard)];
+        const fast_address = guard + start;
+        const hook = stackMirrorHook(fast, fast_address, width, shape.destination) orelse continue;
         if (stackMirrorHasOverlappingInstructions(
             fast[hook.offset..],
             fast_address + hook.offset,
@@ -417,10 +475,10 @@ pub fn findStackMirror(
             strings.address,
             dictionary,
             &matches,
-            Gpr.rax.slot(),
+            shape.destination.slot(),
         );
         for (matches.items) |match| {
-            if (match.base_register_slot != Gpr.rax.slot() or match.displacement != 0 or
+            if (match.base_register_slot != shape.destination.slot() or match.displacement != 0 or
                 !std.mem.eql(u8, match.text, original)) continue;
             return .{
                 .ref = ref,
@@ -433,7 +491,12 @@ pub fn findStackMirror(
                 .slow_exit = slow + exit,
                 .fast_copy = fast_address + hook.offset,
                 .rejoin = rejoin,
-                .mirror = .{ .width = width, .load_target = hook.load_target, .span = fast.len - hook.offset },
+                .mirror = .{
+                    .width = width,
+                    .load_target = hook.load_target,
+                    .span = fast.len - hook.offset,
+                    .destination = shape.destination,
+                },
             };
         }
     }
@@ -1025,13 +1088,25 @@ fn writeStackMirror(
     const original = executable[offset..][0..mirror.span];
     const code = executable[stub.offset..][0..stub.size];
     @memcpy(code[0..mirror.span], original);
-    const displacement = std.math.cast(
-        i32,
-        @as(i128, mirror.load_target) - stub.address - STACK_MIRROR_VECTOR_LOAD_SIZE,
-    ) orelse return error.InvalidStringReference;
-    std.mem.writeInt(i32, code[x86.MOVDQA_XMM0_RIP_PREFIX.len..][0..4], displacement, .little);
-    writeImmediateCopy(code[mirror.span..], translation);
-    const exit = mirror.span + mirror.width * BYTE_STORE_SIZE;
+    if (mirror.load_target) |load_target| {
+        const displacement = std.math.cast(
+            i32,
+            @as(i128, load_target) - stub.address - STACK_MIRROR_VECTOR_LOAD_SIZE,
+        ) orelse return error.InvalidStringReference;
+        std.mem.writeInt(i32, code[x86.MOVDQA_XMM0_RIP_PREFIX.len..][0..4], displacement, .little);
+    }
+    const short = @min(translation.len, 128);
+    const overwrite = code[mirror.span..];
+    writeImmediateCopy(overwrite, translation[0..short]);
+    for (0..short) |index| overwrite[index * BYTE_STORE_SIZE + 1] |= mirror.destination.encoding();
+    for (translation[short..], 0..) |byte, index| {
+        const store = overwrite[short * BYTE_STORE_SIZE + index * WIDE_BYTE_STORE_SIZE ..][0..WIDE_BYTE_STORE_SIZE];
+        @memcpy(store[0..2], x86.MOV_BYTE_AT_RAX_DISP32_IMM8_PREFIX); // mov byte [rax+disp32], imm8
+        store[1] |= mirror.destination.encoding();
+        std.mem.writeInt(i32, store[2..6], @intCast(short + index), .little);
+        store[6] = byte;
+    }
+    const exit = mirror.span + mirror.overwriteSize();
     try copied.writeJump(code[exit..][0..JUMP_SIZE], stub.address + exit, candidate.rejoin);
     try copied.writeJump(original[0..JUMP_SIZE], candidate.fast_copy, stub.address);
     @memset(original[JUMP_SIZE..], x86.NOP_OPCODE);
@@ -1265,13 +1340,28 @@ test "elf_branch_mutation: mirrors a bounded fast copy after its final vector lo
     const last_load = x86.MOVDQA_XMM0_RIP_PREFIX ++ "\x00\x00\x00\x00"; // movdqa xmm0, [rip]
     const store = "\x0f\x11\x40\x10"; // movups [rax+16], xmm0
     const fast = x86.ADD_RAX_R13 ++ last_load ++ store;
-    const hook = stackMirrorHook(fast, 0x1000, 32).?;
+    const hook = stackMirrorHook(fast, 0x1000, 32, .rax).?;
     try std.testing.expectEqual(x86.ADD_RAX_R13.len, hook.offset);
-    try std.testing.expectEqual(@as(u64, 0x1000 + x86.ADD_RAX_R13.len + last_load.len), hook.load_target);
+    try std.testing.expectEqual(@as(?u64, 0x1000 + x86.ADD_RAX_R13.len + last_load.len), hook.load_target);
     const scalar = "\xc6\x40\x20x"; // mov byte ptr [rax+32], 'x'
     const interleaved = x86.ADD_RAX_R13 ++ last_load ++ scalar ++ store;
-    try std.testing.expectEqual(hook.offset, stackMirrorHook(interleaved, 0x1000, 33).?.offset);
-    try std.testing.expect(stackMirrorHook(fast, 0x1000, 31) == null);
-    try std.testing.expect(stackMirrorHook(last_load ++ store, 0x1000, 32) == null);
-    try std.testing.expect(stackMirrorHook(fast ++ "\xc3", 0x1000, 32) == null); // ret
+    try std.testing.expectEqual(hook.offset, stackMirrorHook(interleaved, 0x1000, 33, .rax).?.offset);
+    try std.testing.expect(stackMirrorHook(fast, 0x1000, 31, .rax) == null);
+    try std.testing.expect(stackMirrorHook(last_load ++ store, 0x1000, 32, .rax) == null);
+    try std.testing.expect(stackMirrorHook(fast ++ "\xc3", 0x1000, 32, .rax) == null); // ret
+}
+
+test "elf_branch_mutation: mirrors scalar stack appends without relocating RIP operands" {
+    const fast =
+        "\x48\xb8abcdefgh" ++ // movabs rax, 0x6867666564636261
+        x86.ADD_RDX_R13 ++ // add rdx, r13
+        "\x48\x89\x02" ++ // mov [rdx], rax
+        "\xc6\x42\x08i"; // mov byte [rdx+8], 'i'
+    const hook = stackMirrorHook(fast, 0x1000, 9, .rdx).?;
+    try std.testing.expectEqual(@as(usize, 0), hook.offset);
+    try std.testing.expectEqual(@as(?u64, null), hook.load_target);
+    try std.testing.expect(stackMirrorHook(fast, 0x1000, 8, .rdx) == null);
+    try std.testing.expect(stackMirrorHook(fast, 0x1000, 9, .rax) == null);
+    const wide: StackMirror = .{ .width = 139, .load_target = null, .span = 0 };
+    try std.testing.expectEqual(128 * BYTE_STORE_SIZE + 11 * WIDE_BYTE_STORE_SIZE, wide.overwriteSize());
 }

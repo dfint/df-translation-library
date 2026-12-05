@@ -189,3 +189,8 @@ pub const MOV_RSI_RBP_DISP32_PREFIX = "\x48\x8b\xb5";
 pub const ADD_RAX_IMM32_PREFIX = "\x48\x05";
 
 pub const LEA_R10_RIP_PREFIX = "\x4c\x8d\x15";
+pub const LEA_R15_R13_DISP32_PREFIX = "\x4d\x8d\xbd";
+pub const MOV_RDX_RSP_DISP32_PREFIX = "\x48\x8b\x94\x24";
+pub const CMOVNE_RAX_RSP_DISP32_PREFIX = "\x48\x0f\x45\x84\x24";
+pub const ADD_RDX_R13 = "\x4c\x01\xea";
+pub const MOV_BYTE_AT_RAX_DISP32_IMM8_PREFIX = "\xc6\x80";
