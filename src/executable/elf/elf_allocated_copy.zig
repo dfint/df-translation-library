@@ -1176,6 +1176,18 @@ fn straightLineToSsoLength(code: []const u8, address: u64, base: Gpr) bool {
     return true;
 }
 
+/// Accepts an immediate store that starts the inline string at its first byte.
+fn startsInlineSsoStore(code: []const u8, address: u64, base: Gpr, object: i32) bool {
+    if (code[0] != x86.MOV_IMM_TO_RM_OPCODE) return false;
+    const instruction = decoder.decode(code, address) catch return false;
+    const effects = instruction.effects;
+    return effects.writes_memory and
+        effects.immediate_source and
+        effects.memory_base == base.slot() and
+        effects.memory_width == 4 and
+        effects.displacement == @as(i64, object) + PAYLOAD_SIZE;
+}
+
 /// Recovers a dictionary key assembled immediately before the verified short string fields.
 fn recoverSplitSso(
     code: []const u8,
@@ -1192,10 +1204,11 @@ fn recoverSplitSso(
     while (start > field -| STACK_SSO_LOOKBACK) {
         start -= 1;
         const setup = code[start..field];
+        const block = address - (field - start);
         if (setup[0] != x86.MOV_EDX_IMM32_OPCODE and
             !std.mem.startsWith(u8, setup, x86.MOV_RAX_IMM64_PREFIX) and
-            !(frame and std.mem.startsWith(u8, setup, x86.MOV_R13D_IMM32_PREFIX))) continue;
-        const block = address - (field - start);
+            !(frame and std.mem.startsWith(u8, setup, x86.MOV_R13D_IMM32_PREFIX)) and
+            !startsInlineSsoStore(setup, block, base, fields.object)) continue;
         if (!straightLineToSsoLength(setup, block, base)) continue;
         recovered.clearRetainingCapacity();
         try assembled.scanCode(
@@ -2704,4 +2717,32 @@ test "elf_allocated_copy: keeps immediate paragraph setup on guard failure" {
     try std.testing.expectEqual(@as(?u64, base + CALL_SIZE), exit.branch_target);
     const size = try decoder.decode(code[INLINE_PARAGRAPH_ALLOCATION..], stub_address + INLINE_PARAGRAPH_ALLOCATION);
     try std.testing.expectEqual(@as(u64, length + 1), size.immediates[0].?.value);
+}
+
+test "elf_allocated_copy: recovers split inline text beginning with a dword store" {
+    const allocator = std.testing.allocator;
+    const csv = @import("../../load_csv_dictionary.zig");
+    var dictionary = try csv.loadFromBytes(allocator, " Wait,Pause", .context_free);
+    defer dictionary.deinit();
+    const code =
+        "\xc7\x84\x24\xb0\x00\x00\x00 Wai" ++ // mov dword ptr [rsp+0xb0], 0x69615720
+        "\x48\x89\x9c\x24\xa0\x00\x00\x00" ++ // mov [rsp+0xa0], rbx
+        "\xc6\x84\x24\xb4\x00\x00\x00t" ++ // mov byte ptr [rsp+0xb4], 't'
+        "\x48\xc7\x84\x24\xa8\x00\x00\x00\x05\x00\x00\x00" ++ // mov qword ptr [rsp+0xa8], 5
+        "\xc6\x84\x24\xb5\x00\x00\x00\x00"; // mov byte ptr [rsp+0xb5], 0
+    var recovered: std.ArrayList(assembled.Match) = .empty;
+    defer recovered.deinit(allocator);
+    const field = code.len - inlineSpan(false);
+    const match = (try recoverSplitSso(
+        code,
+        field,
+        0x1000 + field,
+        .{ .object = 0xa0, .length = 5 },
+        false,
+        &dictionary,
+        &recovered,
+        allocator,
+    )) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 0x1000), match.block);
+    try std.testing.expectEqualStrings(" Wait", match.original);
 }
