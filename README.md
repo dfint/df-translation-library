@@ -9,3 +9,8 @@
     - [df-translation-toolkit](https://github.com/dfint/df-translation-toolkit)
     - [dfint64_patch](https://github.com/dfint/dfint64_patch)
     - [dfrus](https://github.com/dfint/dfrus) (broken, discontinued, archived)
+
+## Linux executable patches
+
+Running a patched ELF requires Linux 5.18 or later, or a kernel with the `AT_PHDR` fix backported.
+See the [CLI documentation](cli/README.md#patch_executable) for stable backport versions.
