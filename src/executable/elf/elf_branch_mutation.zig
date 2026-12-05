@@ -455,7 +455,8 @@ pub fn findStackMirror(
         if (edge.source < guard_prefix or edge.source + branch_size >= rejoin or rejoin - edge.source > 256) continue;
         const guard = edge.source - guard_prefix;
         const code = (try elf.codeAt(executable, guard)) orelse continue;
-        if (code.len < rejoin - guard or !stackMirrorGuard(code, slot, width, shape)) continue;
+        if (code.len < rejoin - guard or !stackMirrorGuard(code, slot, width, shape) or
+            !std.mem.startsWith(u8, code[guard_prefix..], x86.JA_REL32_PREFIX)) continue;
         const start = guard_prefix + branch_size;
         const fast = code[start..@intCast(rejoin - guard)];
         const fast_address = guard + start;
