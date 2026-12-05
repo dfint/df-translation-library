@@ -384,12 +384,14 @@ fn peReferenceDecision(
     ref: padding_patch.Reference,
 ) ![]const u8 {
     if (plannedReferenceDecision(context, literal, ref)) |decision| return @tagName(decision);
-    const assessment = try patch.assessPeReference(
+    const suffix_offset: usize = @intCast(ref.target - literal.address);
+    const assessment = try patch.assessPeTarget(
         executable,
         ref,
         context.trace_index,
         literal.address,
-        literal.text.len,
+        ref.target,
+        literal.text.len - suffix_offset,
     );
     return if (assessment == .supported) "no_verified_relocation" else @tagName(assessment);
 }

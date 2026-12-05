@@ -13,6 +13,7 @@ const pe_spec = @import("executable/pe/pe_constants.zig");
 const Entries = patch_planning.Entries;
 
 pub const assessPeReference = relocation.assessPeReference;
+pub const assessPeTarget = relocation.assessPeTarget;
 pub const padding_patch = @import("executable/common/padding_patch.zig");
 pub const Timings = patch_planning.Timings;
 pub const CStringImports = patch_planning.CStringImports;

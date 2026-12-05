@@ -1123,7 +1123,7 @@ pub fn assessPeReference(
 }
 
 /// Checks an exact PE target while retaining the enclosing literal as trace owner.
-fn assessPeTarget(
+pub fn assessPeTarget(
     executable: []const u8,
     ref: padding.Reference,
     index: *const intersections.Index,
