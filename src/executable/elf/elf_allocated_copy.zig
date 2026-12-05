@@ -867,7 +867,8 @@ fn allocationCallOffset(body: []const u8) ?usize {
         for (0..3) |_| {
             const tail = body[call_offset..];
             if (tail.len < x86.MOV_R15D_IMM32_PREFIX.len + FIELD_SIZE or
-                !(std.mem.startsWith(u8, tail, x86.MOV_R13D_IMM32_PREFIX) or
+                !(std.mem.startsWith(u8, tail, x86.MOV_R12D_IMM32_PREFIX) or
+                    std.mem.startsWith(u8, tail, x86.MOV_R13D_IMM32_PREFIX) or
                     std.mem.startsWith(u8, tail, x86.MOV_R14D_IMM32_PREFIX) or
                     std.mem.startsWith(u8, tail, x86.MOV_R15D_IMM32_PREFIX))) break;
             call_offset += x86.MOV_R15D_IMM32_PREFIX.len + FIELD_SIZE;
@@ -2861,6 +2862,8 @@ test "elf_allocated_copy: allocator setup accepts only preserved scalar tail con
     const call = "\xe8\x00\x00\x00\x00"; // call next
     const expected = size.len + pointer.len + tail.len;
     try std.testing.expectEqual(@as(?usize, expected), allocationCallOffset(size ++ pointer ++ tail ++ call));
+    const r12_tail = x86.MOV_R12D_IMM32_PREFIX ++ "n.\x00\x00"; // mov r12d, 0x2e6e
+    try std.testing.expectEqual(@as(?usize, expected), allocationCallOffset(size ++ pointer ++ r12_tail ++ call));
     const volatile_tail = "\x41\xb9u.\x00\x00"; // mov r9d, 0x2e75
     try std.testing.expect(allocationCallOffset(size ++ pointer ++ volatile_tail ++ call) == null);
 }
