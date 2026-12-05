@@ -337,9 +337,11 @@ fn elfReferenceDecision(
     const width = encoding.RIP_LEA_SIZE;
     if (ref.kind != .rip_relative or ref.instruction_length != width or ref.code_remaining < width or
         !encoding.isRipLea(executable[ref.file_offset..][0..width])) return .unsupported_reference;
-    if (context.trace_index.touchesOtherOwner(ref.source, width, literal.address)) return .shared_pointer_instruction;
-
     const plan = context.elf_plan.?;
+    if (context.trace_index.touchesOtherOwner(ref.source, width, literal.address) and
+        !try plan.canRedirectSharedElfPointer(executable, ref, context.trace_index, literal.address))
+        return .shared_pointer_instruction;
+
     if (plan.elf_payload) |payload| {
         const base = payload.data_only orelse return .relocation_layout_unavailable;
         if (encoder.ripLeaDisplacement(ref.source, base) == null) return .relocation_layout_unavailable;

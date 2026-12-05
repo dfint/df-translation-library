@@ -47,6 +47,12 @@ pub const Intersection = struct {
     owners: []const Owner,
 };
 
+const InstructionOverlap = union(enum) {
+    none,
+    owner: u64,
+    exact_instruction,
+};
+
 pub const Index = struct {
     spans: std.ArrayList(Span) = .empty,
     max_span_length: u64 = 0,
@@ -160,6 +166,25 @@ pub const Index = struct {
         address: u64,
         overwritten_owner: ?u64,
     ) bool {
+        return self.hasOtherOwnerOverlap(start, size, address, if (overwritten_owner) |owner|
+            .{ .owner = owner }
+        else
+            .none);
+    }
+
+    /// Rejects any overlapping trace that disagrees about the exact instruction boundaries.
+    pub fn touchesOtherOwnerWithDifferentBounds(self: *const Index, start: u64, size: u8, address: u64) bool {
+        return self.hasOtherOwnerOverlap(start, size, address, .exact_instruction);
+    }
+
+    /// Checks trace overlaps using the permitted exact-instruction exception.
+    fn hasOtherOwnerOverlap(
+        self: *const Index,
+        start: u64,
+        size: u8,
+        address: u64,
+        exception: InstructionOverlap,
+    ) bool {
         const end = start + size;
         // Earlier instructions cannot reach the proposed edit, even at maximum length.
         const earliest = start -| (self.max_span_length -| 1);
@@ -167,7 +192,13 @@ pub const Index = struct {
         for (self.spans.items[first..]) |span| {
             if (span.start >= end) break;
             if (span.end <= start or span.owner.address == address) continue;
-            if (span.start == start and span.end == end and span.owner.address == overwritten_owner) continue;
+            if (span.start == start and span.end == end) {
+                switch (exception) {
+                    .none => {},
+                    .owner => |owner| if (span.owner.address == owner) continue,
+                    .exact_instruction => continue,
+                }
+            }
             return true;
         }
         return false;
@@ -290,6 +321,8 @@ test "trace_intersections: queries instruction ranges beginning before an edit" 
     try std.testing.expect(!index.touchesOtherOwner(114, 1, 1));
     try std.testing.expect(!index.touchesOtherOwner(115, 5, 2));
     try std.testing.expect(index.touchesOtherOwner(115, 6, 2));
+    try std.testing.expect(!index.touchesOtherOwnerWithDifferentBounds(120, 4, 2));
+    try std.testing.expect(index.touchesOtherOwnerWithDifferentBounds(121, 3, 2));
     try std.testing.expect(!index.touchesOtherOwnerExcept(120, 4, 2, 3));
     try std.testing.expect(index.touchesOtherOwnerExcept(121, 3, 2, 3));
     try std.testing.expect(index.touchesOtherOwnerExcept(120, 4, 2, 1));

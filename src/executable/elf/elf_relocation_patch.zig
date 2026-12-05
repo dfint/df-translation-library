@@ -1292,6 +1292,39 @@ test "elf_relocation_patch: only a confirmed C-string reference redirects a suff
     ));
     try std.testing.expectEqual(@as(usize, 1), plan.replacements.items[1].edits.len);
     try std.testing.expectEqualSlices(u8, "lo\x00long suffix\x00", plan.payload.items);
+
+    var shared_index: intersections.Index = .{};
+    defer shared_index.deinit(allocator);
+    try shared_index.collect(
+        allocator,
+        bytes[544..556],
+        confirmed.source,
+        confirmed.source,
+        .{ .address = 123, .text = "another literal" },
+    );
+    var overlaps = try shared_index.intersections(allocator);
+    defer overlaps.deinit();
+    try std.testing.expect(shared_index.touchesOtherOwner(confirmed.source, 7, 0));
+    try std.testing.expect(try plan.recordLongIndependentReferences(
+        &bytes,
+        &refs,
+        &shared_index,
+        0,
+        3,
+        "shared suffix",
+    ));
+    try std.testing.expectEqual(@as(usize, 1), plan.replacements.items[2].edits.len);
+    try std.testing.expectEqual(@as(?usize, null), plan.replacements.items[2].edits[0].lengths.argument);
+
+    plan.elf_branches = &.{.{ .source = 0x2000, .target = confirmed.source + 1 }};
+    try std.testing.expect(!try plan.recordLongIndependentReferences(
+        &bytes,
+        &refs,
+        &shared_index,
+        0,
+        3,
+        "blocked suffix",
+    ));
 }
 
 test "elf_relocation_patch: growth through stream insertion requires the matching PLT slot" {

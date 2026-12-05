@@ -360,6 +360,23 @@ pub const Plan = struct {
         return true;
     }
 
+    /// Allows a shared ELF LEA when all traces agree on its boundaries and the consumer measures the string.
+    pub fn canRedirectSharedElfPointer(
+        self: *const Plan,
+        executable: []const u8,
+        ref: padding.Reference,
+        index: *const intersections.Index,
+        owner: u64,
+    ) !bool {
+        const width = encoding.RIP_LEA_SIZE;
+        if (index.touchesOtherOwnerWithDifferentBounds(ref.source, width, owner) or
+            branch_index.hasInteriorEntry(self.elf_branches, ref.source, ref.source + width)) return false;
+        // Checked appends require the separate capacity validation before redirection.
+        var imports = self.elf_relocation_imports;
+        imports.checked_append = null;
+        return elf_consumer.usesNullTerminatorWithImports(executable, ref, imports);
+    }
+
     /// Validates an individual LEA and resolves its consumer's length requirements.
     fn referenceLengths(
         self: *Plan,
@@ -377,7 +394,10 @@ pub const Plan = struct {
         if (ref.target != address or ref.kind != .rip_relative or
             ref.instruction_length != encoding.RIP_LEA_SIZE or ref.code_remaining < encoding.RIP_LEA_SIZE)
             return null;
-        if (index.touchesOtherOwner(ref.source, encoding.RIP_LEA_SIZE, owner)) return null;
+        const shared_pointer = index.touchesOtherOwner(ref.source, encoding.RIP_LEA_SIZE, owner);
+        if (shared_pointer and
+            (self.pe_layout != null or (selection != .all and selection != .independent) or
+                !try self.canRedirectSharedElfPointer(executable, ref, index, owner))) return null;
         const code = executable[ref.file_offset..][0..ref.code_remaining];
         if (!encoding.isRipLea(code)) return null;
 
@@ -411,6 +431,7 @@ pub const Plan = struct {
                 if (encoder.ripLeaDisplacement(ref.source, target) == null) return null;
             }
         }
+        if (shared_pointer) return .{};
         const counted_suffix = address > owner and (selection == .elf_replace_suffix or selection == .all);
         const counted_independent = selection == .independent and (address == owner or new_length <= old_length);
         if (counted_suffix or counted_independent) {
