@@ -5,13 +5,36 @@ Only temporary copies are patched. The binaries are supplied by the caller.
 """
 
 import argparse
+import csv
+from dataclasses import dataclass
 from pathlib import Path
 import re
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
 
-from prototype_elf_quit_copy import elf_layout, locate_quit
+
+@dataclass(frozen=True)
+class Button:
+    """Independent render-site addresses in the Windows and Linux 53.17 Steam fixtures."""
+
+    original: str
+    translation: str
+    pe_load: int
+    elf_center: int
+    elf_call: int
+
+
+BUTTONS = (
+    Button("Continue active game", "Resume", 0x140263A1D, 0x15C1EB1, 0x15C1ED0),
+    Button("Start new game in existing world", "Existing world", 0x140263AA4, 0x15C1F17, 0x15C1F33),
+    Button("Create new world", "New map", 0x140263B33, 0x15C1E57, 0x15C1E72),
+    Button("Object testing arena", "Test arena", 0x140263BB3, 0x15C1DFC, 0x15C1E1B),
+    Button("Mods", "Add-ons", 0x140263C3A, 0x15C1DA1, 0x15C1DBD),
+    Button("Settings", "Preferences", 0x140263CB6, 0x15C1D56, 0x15C1D6B),
+    Button("About DF", "Credits", 0x140263D36, 0x15C1CB6, 0x15C1CCB),
+    Button("Quit", "Leave", 0x140263DB3, 0x15C1F71, 0x15C1F8B),
+)
 
 
 class Image:
@@ -44,12 +67,6 @@ class Image:
         assert instruction.startswith(opcode), (hex(address), instruction.hex())
         return address + len(instruction) + struct.unpack_from("<i", instruction, len(opcode))[0]
 
-    def sites(self, pattern):
-        """Yield matching instruction addresses inside the original text section."""
-        base, offset, size = self.sections[".text"]
-        for match in re.compile(pattern, re.DOTALL).finditer(self.data, offset, offset + size):
-            yield base + match.start() - offset
-
 
 def patch(cli, source, dictionary, output):
     """Run the public patch command, requiring a fresh output file."""
@@ -65,21 +82,25 @@ def test_windows(cli, source, dictionary, work):
     original = Image(source)
     load = bytes.fromhex("0f 10 05")  # movups xmm0, [rip+disp32]
     store = bytes.fromhex("0f 11 03")  # movups [rbx], xmm0
-    label = b"Create new world\0"
-    sites = []
-    data_base, _, data_size = original.sections[".rdata"]
-    for address in original.sites(re.escape(load) + b".{4}" + re.escape(store)):
-        target = original.target(".text", address, load)
-        if (data_base <= target <= data_base + data_size - len(label)
-                and original.read(".rdata", target, len(label)) == label):
-            sites.append(address)
-    (site,) = sites
     result = patch(cli, source, dictionary, work / "menu.exe")
-    payload = result.target(".text", site, load)
-    assert result.read(".dftr", payload, 8) == b"New map\0"
+    for button in BUTTONS:
+        # The original first load copies 4, 8 or 16 bytes depending on the label length.
+        original_load = load
+        if len(button.original) == 4:
+            original_load = bytes.fromhex("8b 05")  # mov eax, [rip+disp32]
+        elif len(button.original) == 8:
+            original_load = bytes.fromhex("f2 0f 10 05")  # movsd xmm0, [rip+disp32]
+        target = original.target(".text", button.pe_load, original_load)
+        label = button.original.encode() + b"\0"
+        assert original.read(".rdata", target, len(label)) == label, button.original
+        payload = result.target(".text", button.pe_load, load)
+        expected = button.translation.encode() + b"\0"
+        assert result.read(".dftr", payload, len(expected)) == expected, button.original
+        assert result.read(".text", button.pe_load + len(load) + 4, len(store)) == store, button.original
 
     # Changing only the draw's RBP displacement must invalidate the menu family.
     draw = bytes.fromhex("48 8d 95")  # lea rdx, [rbp+disp32]
+    site = next(button.pe_load for button in BUTTONS if button.original == "Create new world")
     arm = original.read(".text", site, 128)
     assert arm.count(draw) == 1
     modified = bytearray(original.data)
@@ -87,25 +108,25 @@ def test_windows(cli, source, dictionary, work):
     mismatch = work / "different-frame.exe"
     mismatch.write_bytes(modified)
     result = patch(cli, mismatch, dictionary, work / "rejected.exe")
-    assert result.read(".text", site, 10) == original.read(".text", site, 10)
+    for button in BUTTONS:
+        assert result.read(".text", button.pe_load, 10) == original.read(".text", button.pe_load, 10), button.original
 
 
 def test_linux(cli, source, dictionary, work):
-    """Check Quit's visible width and follow the constructor call to its translated label."""
+    """Follow each button's draw path and verify its translated text and centering."""
     original = Image(source)
-    _, site = locate_quit(original.data, elf_layout(original.data)[3][b".text"])
-    # In this build the coordinate calculation ends with a RIP-relative store before the call.
-    coordinates = bytes.fromhex("66 0f d6 05")  # movq [rip+disp32], xmm0
-    arm = original.read(".text", site, 48)
-    assert arm.count(coordinates) == 1
-    call = site + arm.index(coordinates) + len(coordinates) + 4
-    constructor = original.target(".text", call, b"\xe8")
     result = patch(cli, source, dictionary, work / "dwarfort")
-    assert result.read(".text", site + 6, 3) == bytes.fromhex("83 e8 03")  # sub eax, 3
-    stub = result.target(".text", call, b"\xe8")
-    payload = result.target(".dfcp", stub, bytes.fromhex("48 8d 35"))  # lea rsi, [rip+disp32]
-    assert result.read(".dftr", payload, 8) == b"New map\0"
-    assert result.target(".dfcp", stub + 7, b"\xe9") == constructor
+    subtract = bytes.fromhex("83 e8")  # sub eax, imm8
+    for button in BUTTONS:
+        for image, text in ((original, button.original), (result, button.translation)):
+            center = subtract + bytes([(len(text) - 1) // 2])
+            assert image.read(".text", button.elf_center, len(center)) == center, button.original
+        constructor = original.target(".text", button.elf_call, b"\xe8")
+        stub = result.target(".text", button.elf_call, b"\xe8")
+        payload = result.target(".dfcp", stub, bytes.fromhex("48 8d 35"))  # lea rsi, [rip+disp32]
+        expected = button.translation.encode() + b"\0"
+        assert result.read(".dftr", payload, len(expected)) == expected, button.original
+        assert result.target(".dfcp", stub + 7, b"\xe9") == constructor, button.original
 
 
 if __name__ == "__main__":
@@ -118,6 +139,9 @@ if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         work = Path(directory)
         dictionary = work / "menu.csv"
-        dictionary.write_bytes(b'"Create new world","  New map   "\n"Quit","  New map   "\n')
+        with dictionary.open("w", encoding="ascii", newline="") as output:
+            writer = csv.writer(output)
+            for button in BUTTONS:
+                writer.writerow((button.original, f"  {button.translation}   "))
         test_windows(args.cli.resolve(), args.windows_exe, dictionary, work)
         test_linux(args.cli.resolve(), args.linux_elf, dictionary, work)
