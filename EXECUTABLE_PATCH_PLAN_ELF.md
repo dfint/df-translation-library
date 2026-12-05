@@ -104,6 +104,17 @@ To find additional store patterns, use [analyze_assembled_strings.py](scripts/an
 with `--include-data-loads` and `--include-terminator-store`. The scanner is limited to straight-line code.
 When the bytes match and a call is nearby, verify which object actually reaches the call.
 
+## Stack unwinding through copied code
+
+The Steam 53.17 patch contains no FDE covering the new `.dfcp` range. To reproduce the effect on stack
+traces with a Linux x86-64 compiler and libgcc, run `sh scripts/test_elf_dfcp_unwind.sh`. The fixture jumps
+from a function that has already adjusted its stack into a separate executable section. It uses
+`_Unwind_Backtrace` to check whether the caller is visible. Without stub CFI the trace stops early.
+Describing the inherited CFA in the stub restores the caller.
+
+For game binaries, an FDE needs to describe the original frame at each detour and any stack changes made
+inside the stub. The fixture checks a constant stack adjustment and does not cover C++ exception handlers.
+
 ## Remaining work and priorities
 
 - Among keys found only through assembly with multiple writes and a NUL terminator, the nearest direct call
