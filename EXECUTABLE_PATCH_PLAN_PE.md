@@ -76,7 +76,7 @@ and five unique keys, including `Present Participle`.
 Run these commands from the repository root after building the CLI.
 
 ```sh
-cli=cli/zig-out/bin/df_translation_library_cli
+cli=cli/zig-out/bin/df_translation_cli
 original='../game/df_53_17_win/Dwarf Fortress.exe.bak'
 work=$(mktemp -d /tmp/df-pe-patch.XXXXXX)
 

@@ -41,7 +41,7 @@ zlint . --deny-warnings
 Use these commands from the repository root.
 
 ```sh
-cli=cli/zig-out/bin/df_translation_library_cli
+cli=cli/zig-out/bin/df_translation_cli
 original="$HOME/.local/share/Steam/steamapps/common/Dwarf Fortress/dwarfort.bak"
 work=$(mktemp -d /tmp/df-executable-patch.XXXXXX)
 

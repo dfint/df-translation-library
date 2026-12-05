@@ -1,0 +1,93 @@
+name: Draft release
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.manifest.outputs.version }}
+      zig: ${{ steps.manifest.outputs.minimum_zig_version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install ZON parser
+        run: python -m pip install pyzon==0.1.2
+      - name: Read library package metadata
+        id: manifest
+        run: python .github/scripts/read_versions.py
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.manifest.outputs.minimum_zig_version }}
+      - run: zig build test
+      - run: zig build test
+        working-directory: cli
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      matrix:
+        target: [x86_64-linux-musl, x86_64-windows-gnu]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ needs.test.outputs.zig }}
+      - name: Build shared library
+        run: zig build -Doptimize=ReleaseSafe -Dtarget="${{ matrix.target }}" --prefix "$RUNNER_TEMP/package"
+      - name: Build executable
+        run: zig build -Doptimize=ReleaseSafe -Dtarget="${{ matrix.target }}" --prefix "$RUNNER_TEMP/package"
+        working-directory: cli
+      - name: Collect release binaries
+        run: bash .github/scripts/collect_binaries.sh "${{ matrix.target }}"
+      - uses: actions/attest@v4
+        with:
+          subject-path: dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    concurrency: release-v${{ needs.test.outputs.version }}
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.test.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Check for an existing tag or release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/check_release_tag.sh
+      - name: Create draft with attested binaries
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          draft: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/df_translation_cli
+            dist/libdf_translation_library.so
+            dist/df_translation_cli.exe
+            dist/df_translation_library.dll
