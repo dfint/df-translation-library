@@ -931,6 +931,7 @@ fn planBranchMutations(
                 dictionary,
                 index,
                 matching.len == 1,
+                branches.branches orelse &.{},
             )) |candidate|
                 try candidates.append(allocator, candidate);
         }

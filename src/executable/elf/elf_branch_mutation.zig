@@ -14,6 +14,7 @@ const assembled = @import("../common/assembled_strings.zig");
 const padding = @import("../common/padding_patch.zig");
 const Dictionary = @import("../../Dictionary.zig");
 const executable_layout = @import("../common/executable_layout.zig");
+const branch_index = @import("../common/branch_index.zig");
 const intersections = @import("../common/trace_intersections.zig");
 
 const MUTATE_ARGUMENT_SETUP =
@@ -23,6 +24,7 @@ const MUTATE_ARGUMENT_SETUP =
 const SLOW_SIZE = x86.MOV_R8D_IMM32_PREFIX.len + 4 + MUTATE_ARGUMENT_SETUP.len;
 const CALL_SIZE = 5;
 const JUMP_SIZE = 5;
+const BYTE_STORE_SIZE = x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX.len + 2;
 const CHECK_HEAD =
     "\x48\x8b\x45\x00" ++ // mov rax, QWORD PTR [rbp+0x0]
     "\x48\x8d\x55\x10" ++ // lea rdx, [rbp+0x10]
@@ -47,7 +49,7 @@ const DEAD_GPRS_AT_RETURN = Gpr.maskOf(&.{ .rcx, .rsi, .rdi, .r8, .r9, .r10, .r1
 
 const RBX_SLOW_SETUP =
     x86.XOR_EDX_EDX ++ // xor edx, edx
-    "\x48\x89\xdf" ++ // mov rdi, rbx
+    x86.MOV_RDI_RBX ++ // mov rdi, rbx
     "\x48\x89\x74\x24\x08"; // mov QWORD PTR [rsp+0x8], rsi
 const RBX_RESTORE_POSITION = "\x48\x8b\x74\x24\x08";
 const RBX_CHECK_HEAD =
@@ -74,10 +76,34 @@ const RBP_CACHED_LIMIT =
     "\x48\x29\xd8" ++ // sub rax, rbx
     "\x48\x83\xf8"; // cmp rax, imm8 (operand follows)
 
+const RSI_INDEXED_SLOW_SETUP =
+    x86.XOR_EDX_EDX ++ // xor edx, edx
+    x86.MOV_RSI_RBP ++ // mov rsi, rbp
+    x86.MOV_RDI_RBX; // mov rdi, rbx
+const RSI_INDEXED_HEAD =
+    "\x48\x8b\x06" ++ // mov rax, [rsi]
+    "\x48\x8d\x56\x10" ++ // lea rdx, [rsi+0x10]
+    "\x4c\x8d\x65"; // lea r12, [rbp+disp8]
+const RSI_INDEXED_LIMIT =
+    "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f" ++ // movabs rax, 0x7fffffffffffffff
+    "\x48\x8b\x6e\x08" ++ // mov rbp, [rsi+8]
+    "\x48\x29\xe8" ++ // sub rax, rbp
+    "\x48\x83\xf8"; // cmp rax, imm8
+const RSI_INDEXED_CAPACITY =
+    "\x48\x8b\x56\x10" ++ // mov rdx, [rsi+0x10]
+    "\x49\x39\xd4"; // cmp r12, rdx
+const RSI_INDEXED_FINALIZE =
+    "\x48\x8b\x03" ++ // mov rax, [rbx]
+    "\x4c\x89\x63\x08" ++ // mov [rbx+8], r12
+    "\xc6\x44\x28"; // mov byte ptr [rax+rbp+disp8], imm8
+
+const INDEXED_FINAL_SIZE = RSI_INDEXED_FINALIZE.len + 2;
+
 const GuardShape = enum {
     legacy,
     rbx,
     rbp_cached,
+    rsi_indexed,
 
     /// Returns the opcode prefix before the new-length operand.
     fn head(self: GuardShape) []const u8 {
@@ -85,6 +111,7 @@ const GuardShape = enum {
             .legacy => CHECK_HEAD,
             .rbx => RBX_CHECK_HEAD,
             .rbp_cached => RBP_CACHED_CHECK_HEAD,
+            .rsi_indexed => RSI_INDEXED_HEAD,
         };
     }
 
@@ -99,6 +126,16 @@ const GuardShape = enum {
             .legacy => "",
             .rbx => x86.CMP_RCX_IMM8_PREFIX,
             .rbp_cached => RBP_CACHED_LIMIT,
+            .rsi_indexed => RSI_INDEXED_LIMIT,
+        };
+    }
+
+    /// Returns the final pointer, size, and terminator store prefixes.
+    fn finalize(self: GuardShape) []const u8 {
+        return switch (self) {
+            .rbx => RBX_FINALIZE,
+            .rsi_indexed => RSI_INDEXED_FINALIZE,
+            else => FINALIZE,
         };
     }
 
@@ -167,13 +204,14 @@ pub const Candidate = struct {
             return false;
         }
         const head = self.shape.head();
-        const final = if (self.shape == .rbx) RBX_FINALIZE else FINALIZE;
+        const final = self.shape.finalize();
         const guard_start = self.guard - self.shape.limitSize();
         const compare_offset = head.len + 1 + self.shape.ssoCheck().len + 4 + 4;
         const sso_entry = self.sso_exit - LOAD_SSO_CAPACITY.len;
         if (target >= sso_entry and target <= self.sso_exit)
             return target != sso_entry or source != self.guard + head.len + 1 + 3;
-        if (target > guard_start and target < self.rejoin + final.len + 2)
+        const protected_end = self.rejoin + if (self.shape == .rsi_indexed) @as(usize, 0) else final.len + 2;
+        if (target > guard_start and target < protected_end)
             return !(target == self.guard + compare_offset and source == self.sso_exit) and
                 !(target == self.rejoin and source == self.slow_exit);
         if (target >= self.slow and target < self.slow_end)
@@ -183,7 +221,17 @@ pub const Candidate = struct {
 
     /// Returns the size of the fast-path copy including optional register setup.
     pub fn stubSize(self: Candidate, length: usize) usize {
-        return copied.copyStubSize(length) + if (self.frame != null) @as(usize, x86.MOV_RAX_RDX.len) else 0;
+        const body_size = if (self.shape == .rsi_indexed)
+            length * BYTE_STORE_SIZE + INDEXED_FINAL_SIZE + JUMP_SIZE
+        else
+            copied.copyStubSize(length);
+        return body_size + self.stubSetup().len;
+    }
+
+    /// Computes the destination in RAX for fast paths that carry it in other operands.
+    fn stubSetup(self: Candidate) []const u8 {
+        if (self.frame != null) return x86.MOV_RAX_RDX;
+        return if (self.shape == .rsi_indexed) x86.LEA_RAX_RAX_RBP else "";
     }
 };
 
@@ -198,6 +246,7 @@ pub fn find(
     dictionary: *const Dictionary,
     index: *const intersections.Index,
     unique: bool,
+    branches: []const branch_index.DirectBranch,
 ) !?Candidate {
     if (original.len > 127 or translation.len == 0 or translation.len > 127 or
         std.mem.indexOfScalar(u8, translation, 0) != null or ref.kind != .rip_relative or
@@ -219,8 +268,15 @@ pub fn find(
     const rbx = ref.file_offset >= rbx_slow_size and ref.source >= rbx_slow_size and
         std.mem.startsWith(u8, executable[ref.file_offset - RBX_SLOW_SETUP.len ..], RBX_SLOW_SETUP);
     const slow_size = if (rbx) rbx_slow_size else SLOW_SIZE;
+    const indexed = !rbx and std.mem.startsWith(
+        u8,
+        executable[ref.file_offset - RSI_INDEXED_SLOW_SETUP.len ..],
+        RSI_INDEXED_SLOW_SETUP,
+    );
     const arguments = if (rbx)
         RBX_SLOW_SETUP ++ x86.LEA_RCX_RIP_PREFIX
+    else if (indexed)
+        RSI_INDEXED_SLOW_SETUP ++ x86.LEA_RCX_RIP_PREFIX
     else
         MUTATE_ARGUMENT_SETUP ++ x86.LEA_RCX_RIP_PREFIX;
     const slow = ref.source - slow_size;
@@ -240,19 +296,20 @@ pub fn find(
     const exit_offset = after_call + if (rbx) @as(usize, RBX_RESTORE_POSITION.len) else 0;
     if (code.len <= exit_offset) return null;
     const exit = decoder.decode(code[exit_offset..], slow + exit_offset) catch return null;
-    if (exit.flow != .jump) return null;
+    if (exit.flow != .jump or (indexed and exit.length != JUMP_SIZE)) return null;
     const rejoin = exit.branch_target orelse return null;
     if (rejoin >= slow or rejoin < ENCODING_WINDOW) return null;
     const final = (try elf.codeAt(executable, rejoin)) orelse return null;
-    const finalize = if (rbx) RBX_FINALIZE else FINALIZE;
+    const finalize = if (indexed) RSI_INDEXED_FINALIZE else if (rbx) RBX_FINALIZE else FINALIZE;
     if (final.len < finalize.len + 2 or !std.mem.startsWith(u8, final, finalize) or
         final[finalize.len] != original.len or final[finalize.len + 1] != 0) return null;
 
     const start_address = rejoin - ENCODING_WINDOW;
     const window = (try elf.codeAt(executable, start_address)) orelse return null;
     if (window.len < ENCODING_WINDOW) return null;
-    for ([_]GuardShape{ .legacy, .rbx, .rbp_cached }) |shape| {
-        if ((shape == .rbx) != rbx or (shape == .legacy and !unique)) continue;
+    for ([_]GuardShape{ .legacy, .rbx, .rbp_cached, .rsi_indexed }) |shape| {
+        if ((shape == .rbx) != rbx or (shape == .rsi_indexed) != indexed or
+            (shape == .legacy and !unique)) continue;
         const head = shape.head();
         const limit_size = shape.limitSize();
         var next: usize = limit_size;
@@ -279,7 +336,14 @@ pub fn find(
                 index.touchesOtherOwner(slow, @intCast(exit_offset + exit.length), ref.target)) continue;
             const fast = window[position + candidate.copy_offset .. ENCODING_WINDOW];
             const assembly = window[position + candidate.assembly_offset .. ENCODING_WINDOW];
-            if (!validFastInstructions(fast, guard + candidate.copy_offset, original.len) or
+            if (indexed) {
+                if (!matchesIndexedDword(fast, original) or !try hasIndexedReceiverAlias(
+                    executable,
+                    branches,
+                    guard - limit_size,
+                )) continue;
+                // The replacement uses only RAX, which the verified join immediately reloads.
+            } else if (!validFastInstructions(fast, guard + candidate.copy_offset, original.len) or
                 !try fastCopyWritesAreDead(
                     allocator,
                     executable,
@@ -289,6 +353,20 @@ pub fn find(
                     translation.len,
                     false,
                 )) continue;
+            const result: Candidate = .{
+                .ref = ref,
+                .slow = slow,
+                .slow_end = slow + exit_offset + exit.length,
+                .guard = guard,
+                .guard_file_offset = @intFromPtr(window.ptr) - @intFromPtr(executable.ptr) + position,
+                .branch = candidate.branch,
+                .sso_exit = candidate.sso_exit,
+                .slow_exit = slow + exit_offset,
+                .fast_copy = guard + candidate.copy_offset,
+                .rejoin = rejoin,
+                .shape = shape,
+            };
+            if (indexed) return result;
             var matches: std.ArrayList(assembled.Match) = .empty;
             defer matches.deinit(allocator);
             try assembled.scanCode(
@@ -303,23 +381,99 @@ pub fn find(
             for (matches.items) |match| {
                 if (match.base_register_slot != Gpr.rax.slot() or match.displacement != 0 or
                     !std.mem.eql(u8, match.text, original)) continue;
-                return .{
-                    .ref = ref,
-                    .slow = slow,
-                    .slow_end = slow + exit_offset + exit.length,
-                    .guard = guard,
-                    .guard_file_offset = @intFromPtr(window.ptr) - @intFromPtr(executable.ptr) + position,
-                    .branch = candidate.branch,
-                    .sso_exit = candidate.sso_exit,
-                    .slow_exit = slow + exit_offset,
-                    .fast_copy = guard + candidate.copy_offset,
-                    .rejoin = rejoin,
-                    .shape = shape,
-                };
+                return result;
             }
         }
     }
     return null;
+}
+
+/// Matches a complete indexed dword copy followed only by alignment padding.
+fn matchesIndexedDword(code: []const u8, original: []const u8) bool {
+    const prefix = x86.MOV_DWORD_RAX_RBP_IMM32_PREFIX;
+    if (original.len != @sizeOf(u32) or !std.mem.startsWith(u8, code, prefix) or
+        code.len < prefix.len + original.len or
+        !std.mem.eql(u8, code[prefix.len..][0..original.len], original)) return false;
+    const tail = code[prefix.len + original.len ..];
+    return tail.len == 0 or isFastCopyPadding(tail);
+}
+
+/// Requires one direct entry at the start of the corridor and no direct edges into its interior.
+fn soleDirectEntry(branches: []const branch_index.DirectBranch, start: u64, end: u64) ?u64 {
+    var source: ?u64 = null;
+    for (branches) |branch| {
+        if (branch.target < start) continue;
+        if (branch.target >= end) break;
+        if (branch.target != start or source != null) return null;
+        source = branch.source;
+    }
+    return source;
+}
+
+/// Confirms a decoded unconditional jump closes physical fallthrough before an entered block.
+fn precededByJump(executable: []const u8, branches: []const branch_index.DirectBranch, entry: u64) !bool {
+    for (branches) |branch| {
+        if (branch.source >= entry or entry - branch.source > 12) continue;
+        const code = (try elf.codeAt(executable, branch.source)) orelse continue;
+        const size: usize = @intCast(entry - branch.source);
+        if (code.len < size) continue;
+        const instruction = decoder.decode(code, branch.source) catch continue;
+        if (instruction.flow != .jump or instruction.length > size or instruction.branch_target == entry) continue;
+        const padding_bytes = code[instruction.length..size];
+        if (padding_bytes.len == 0 or isFastCopyPadding(padding_bytes)) return true;
+    }
+    return false;
+}
+
+/// Proves the register alias across the prologue and dispatch paths without accepting another entry.
+fn hasIndexedReceiverAlias(
+    executable: []const u8,
+    branches: []const branch_index.DirectBranch,
+    guard: u64,
+) !bool {
+    const limit_size = GuardShape.rsi_indexed.limitSize();
+    const dispatch_branch = soleDirectEntry(branches, guard, guard + limit_size + 1) orelse return false;
+    if (!try precededByJump(executable, branches, guard)) return false;
+    for (branches) |entry| {
+        const dispatch = entry.target;
+        if (dispatch > dispatch_branch or dispatch_branch - dispatch > 96 or
+            entry.source >= dispatch or dispatch - entry.source > 512) continue;
+        if (soleDirectEntry(branches, dispatch, dispatch_branch + 1) != entry.source or
+            !try preservesReceiverAlias(executable, dispatch, dispatch_branch, false) or
+            !try precededByJump(executable, branches, dispatch)) continue;
+
+        const section = (try elf.codeSectionAt(executable, entry.source)) orelse continue;
+        const start = @max(section.address, entry.source -| 96);
+        const prefix = (try elf.codeAt(executable, start)) orelse continue;
+        const size: usize = @intCast(entry.source - start);
+        const endbr = std.mem.lastIndexOf(u8, prefix[0..size], x86.ENDBR64) orelse continue;
+        const prologue = start + endbr;
+        if (branch_index.hasInteriorEntry(branches, prologue, entry.source + 1)) continue;
+        if (try preservesReceiverAlias(executable, prologue, entry.source, true)) return true;
+    }
+    return false;
+}
+
+/// Follows the fallthrough path to its final conditional while tracking writes to the receiver registers.
+fn preservesReceiverAlias(executable: []const u8, start: u64, end: u64, establish: bool) !bool {
+    const code = (try elf.codeAt(executable, start)) orelse return false;
+    if (end - start >= code.len) return false;
+    const limit: usize = @intCast(end - start);
+    const registers_mask = Gpr.rsi.mask() | Gpr.rbx.mask();
+    var aliased = !establish;
+    var offset: usize = 0;
+    while (offset <= limit) {
+        const instruction = decoder.decode(code[offset..], start + offset) catch return false;
+        if (offset == limit) return aliased and instruction.flow == .conditional;
+        if (instruction.flow != .next and instruction.flow != .conditional) return false;
+        if (instruction.effects.registers_written & registers_mask != 0) {
+            if (aliased or !std.mem.eql(u8, code[offset..][0..instruction.length], x86.MOV_RBX_RSI))
+                return false;
+            aliased = true;
+        }
+        offset += instruction.length;
+    }
+    return false;
 }
 
 /// Verifies the frame slot, length and capacity checks for a CMOV-based branch.
@@ -470,7 +624,11 @@ fn matchGuard(
 ) !?Guard {
     const head = shape.head();
     const sso_compare = shape.ssoCheck();
-    const capacity = if (shape == .rbx) RBX_CHECK_CAPACITY else CHECK_CAPACITY;
+    const capacity = switch (shape) {
+        .rbx => RBX_CHECK_CAPACITY,
+        .rsi_indexed => RSI_INDEXED_CAPACITY,
+        else => CHECK_CAPACITY,
+    };
     const destination = if (shape == .rbx) x86.ADD_RAX_RSI else x86.ADD_RAX_RBX;
     const sso_check = head.len + 1;
     const compare_offset = sso_check + sso_compare.len + 4 + 4;
@@ -492,10 +650,14 @@ fn matchGuard(
     if (instruction.branch_target != slow) return null;
     const fallthrough_offset = branch_offset + instruction.length;
     const fallthrough = code[fallthrough_offset..];
-    const destination_offset = fastDestinationOffset(fallthrough, destination) orelse return null;
+    const destination_offset = if (shape == .rsi_indexed)
+        @as(usize, 0)
+    else
+        fastDestinationOffset(fallthrough, destination) orelse return null;
+    const destination_length = if (shape == .rsi_indexed) @as(usize, 0) else destination.len;
     return .{
-        .assembly_offset = fallthrough_offset + (if (destination_offset == 0) destination.len else 0),
-        .copy_offset = fallthrough_offset + destination_offset + destination.len,
+        .assembly_offset = fallthrough_offset + (if (destination_offset == 0) destination_length else 0),
+        .copy_offset = fallthrough_offset + destination_offset + destination_length,
         .sso_exit = sso_exit,
         .branch = address + branch_offset,
     };
@@ -635,27 +797,55 @@ fn discardsCopyWrites(path: tracer.Path, general: u16, vector: u32) bool {
     return pending == 0 and pending_vector == 0;
 }
 
+/// Emits the indexed copy and a private finalization entry shared by the translated fast and slow paths.
+fn writeIndexedPayload(
+    code: []u8,
+    address: u64,
+    translation: []const u8,
+    rejoin: u64,
+) !u64 {
+    const prefix = x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX;
+    for (translation, 0..) |byte, index| {
+        const store = code[index * BYTE_STORE_SIZE ..][0..BYTE_STORE_SIZE];
+        @memcpy(store[0..prefix.len], prefix); // mov byte ptr [rax+disp8], imm8
+        store[prefix.len] = @intCast(index);
+        store[prefix.len + 1] = byte;
+    }
+    const final_offset = translation.len * BYTE_STORE_SIZE;
+    const final = code[final_offset..][0..INDEXED_FINAL_SIZE];
+    @memcpy(final[0..RSI_INDEXED_FINALIZE.len], RSI_INDEXED_FINALIZE);
+    final[RSI_INDEXED_FINALIZE.len] = @intCast(translation.len);
+    final[RSI_INDEXED_FINALIZE.len + 1] = 0;
+    const jump = final_offset + INDEXED_FINAL_SIZE;
+    try copied.writeJump(code[jump..][0..JUMP_SIZE], address + jump, rejoin + INDEXED_FINAL_SIZE);
+    return address + final_offset;
+}
+
 /// Updates both paths and installs a bounded copy at the fast-path entry.
 pub fn write(
     executable: []u8,
     candidate: Candidate,
     target: u64,
-    length: u32,
+    translation: []const u8,
     stub: executable_layout.Section,
 ) !void {
+    const length: u32 = @intCast(translation.len);
     const offset = candidate.guard_file_offset;
     const copy_offset = offset + @as(usize, @intCast(candidate.fast_copy - candidate.guard));
     const rejoin_offset = offset + @as(usize, @intCast(candidate.rejoin - candidate.guard));
     const copy = executable[copy_offset..rejoin_offset];
-    const register_setup: usize = if (candidate.frame != null) x86.MOV_RAX_RDX.len else 0;
-    @memcpy(executable[stub.offset..][0..register_setup], x86.MOV_RAX_RDX[0..register_setup]);
-    try copied.writePayloadCopy(
-        executable[stub.offset + register_setup ..][0 .. stub.size - register_setup],
-        stub.address + register_setup,
-        target,
-        length,
-        candidate.rejoin,
-    );
+    const setup = candidate.stubSetup();
+    const register_setup = setup.len;
+    @memcpy(executable[stub.offset..][0..register_setup], setup);
+    const stub_body = executable[stub.offset + register_setup ..][0 .. stub.size - register_setup];
+    const stub_address = stub.address + register_setup;
+    if (candidate.shape == .rsi_indexed) {
+        const finish = try writeIndexedPayload(stub_body, stub_address, translation, candidate.rejoin);
+        const exit_file = candidate.ref.file_offset + encoding.RIP_LEA_SIZE + CALL_SIZE;
+        try copied.writeJump(executable[exit_file..][0..JUMP_SIZE], candidate.slow_exit, finish);
+    } else {
+        try copied.writePayloadCopy(stub_body, stub_address, target, length, candidate.rejoin);
+    }
     try copied.writeJump(copy[0..JUMP_SIZE], candidate.fast_copy, stub.address);
     @memset(copy[JUMP_SIZE..], x86.NOP_OPCODE);
     const operand = if (candidate.frame) |frame| blk: {
@@ -673,7 +863,8 @@ pub fn write(
             break :blk candidate.ref.file_offset - RBX_SLOW_SETUP.len - @sizeOf(u32);
         }
         executable[offset + candidate.shape.head().len] = @intCast(length);
-        executable[rejoin_offset + FINALIZE.len] = @intCast(length);
+        if (candidate.shape != .rsi_indexed)
+            executable[rejoin_offset + candidate.shape.finalize().len] = @intCast(length);
         break :blk candidate.ref.file_offset - SLOW_SIZE + x86.MOV_R8D_IMM32_PREFIX.len;
     };
     std.mem.writeInt(u32, executable[operand..][0..4], length, .little);
@@ -767,4 +958,59 @@ test "elf_branch_mutation: return discards scratch registers but preserves retur
     try std.testing.expect(discardsCopyWrites(path, Gpr.rcx.mask() | Gpr.rdi.mask(), 0));
     try std.testing.expect(!discardsCopyWrites(path, Gpr.rdx.mask(), 0));
     try std.testing.expect(!discardsCopyWrites(path, 0, registers.Xmm.xmm0.mask()));
+}
+
+test "elf_branch_mutation: verifies the receiver alias through the indexed append dispatch" {
+    const fixture = @import("elf_fixture.zig");
+    var bytes: [768]u8 = undefined;
+    try fixture.buildCStringCandidate(&bytes, "", false, false);
+    const code = bytes[544..][0..0x22];
+    @memset(code, x86.NOP_OPCODE);
+    const prologue = x86.ENDBR64 ++
+        x86.MOV_RBX_RSI ++ // mov rbx, rsi
+        "\x75\x07"; // jne 0x1010
+    @memcpy(code[0..prologue.len], prologue);
+    @memcpy(code[0x0e..0x10], "\xeb\xf0"); // jmp 0x1000
+    const dispatch =
+        "\x41\xf6\xc0\x01" ++ // test r8b, 1
+        "\x75\x0a"; // jne 0x1020
+    @memcpy(code[0x10..][0..dispatch.len], dispatch);
+    @memcpy(code[0x1e..0x20], "\xeb\xe0"); // jmp 0x1000
+    const branches = [_]branch_index.DirectBranch{
+        .{ .source = 0x100e, .target = 0x1000 },
+        .{ .source = 0x101e, .target = 0x1000 },
+        .{ .source = 0x1007, .target = 0x1010 },
+        .{ .source = 0x1014, .target = 0x1020 },
+    };
+    try std.testing.expect(try hasIndexedReceiverAlias(&bytes, &branches, 0x1020));
+    const extra_entry = branches[0..3].* ++ [_]branch_index.DirectBranch{
+        .{ .source = 0x1030, .target = 0x1014 },
+        branches[3],
+    };
+    try std.testing.expect(!try hasIndexedReceiverAlias(&bytes, &extra_entry, 0x1020));
+    @memcpy(code[0x10..0x14], "\x31\xdb" ++ x86.NOP_2_BYTES); // xor ebx, ebx; nop
+    try std.testing.expect(!try hasIndexedReceiverAlias(&bytes, &branches, 0x1020));
+}
+
+test "elf_branch_mutation: indexed dword copy must match all four original bytes" {
+    const copy = x86.MOV_DWORD_RAX_RBP_IMM32_PREFIX ++ "yarn" ++ x86.NOP_5_BYTES;
+    try std.testing.expect(matchesIndexedDword(copy, "yarn"));
+    try std.testing.expect(!matchesIndexedDword(copy, "yars"));
+    try std.testing.expect(!matchesIndexedDword(copy ++ "\xc3", "yarn"));
+}
+
+test "elf_branch_mutation: indexed append finalizes in the stub and skips the original shared stores" {
+    const length = 5;
+    const size = length * BYTE_STORE_SIZE + INDEXED_FINAL_SIZE + JUMP_SIZE;
+    var code: [size]u8 = undefined;
+    const start = 0x1000;
+    const rejoin = 0x2000;
+    const finish = try writeIndexedPayload(&code, start, "abcde", rejoin);
+    const final_offset = finish - start;
+    try std.testing.expectEqual(@as(usize, length * BYTE_STORE_SIZE), final_offset);
+    const final = RSI_INDEXED_FINALIZE ++ "\x05\x00";
+    try std.testing.expectEqualSlices(u8, final, code[final_offset..][0..final.len]);
+    const jump_offset = final_offset + final.len;
+    const jump = try decoder.decode(code[jump_offset..], start + jump_offset);
+    try std.testing.expectEqual(@as(?u64, rejoin + INDEXED_FINAL_SIZE), jump.branch_target);
 }

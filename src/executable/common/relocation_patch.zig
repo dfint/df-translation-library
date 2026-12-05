@@ -1033,7 +1033,7 @@ pub const Plan = struct {
                 image.bytes,
                 copy.candidate,
                 address,
-                copy.length,
+                self.payload.items[copy.payload_offset..][0..copy.length],
                 .{
                     .address = code.address + copy.stub_offset,
                     .offset = code.offset + copy.stub_offset,
