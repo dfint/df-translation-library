@@ -1434,8 +1434,21 @@ test "elf_relocation_patch: separates a full translation from an interior refere
         try std.testing.expectEqualSlices(u8, "Hello\x00", output[512..518]);
         try std.testing.expectEqualSlices(u8, &interior_instruction, output[557..564]);
         const translated = try decoder.decode(output[544..], 0x1000);
-        try std.testing.expect(translated.rip_relative_address.? >= 0x4000);
-        try std.testing.expect(std.mem.indexOf(u8, output, example.payload) != null);
+        const target = translated.rip_relative_address orelse return error.TestUnexpectedResult;
+        const patched_header = try executable_layout.read(Header, output, 0);
+        const target_offset = for (0..patched_header.phnum) |i| {
+            const program = try executable_layout.read(Program, output, patched_header.phoff + i * @sizeOf(Program));
+            if (program.type != .LOAD or target < program.vaddr) continue;
+            const delta = target - program.vaddr;
+            if (delta >= program.filesz or example.payload.len > program.filesz - delta) continue;
+            break program.offset + delta;
+        } else return error.TestUnexpectedResult;
+        try std.testing.expect(target >= 0x4000);
+        try std.testing.expectEqualSlices(u8, example.payload, try executable_layout.region(
+            output,
+            target_offset,
+            example.payload.len,
+        ));
     }
 }
 
