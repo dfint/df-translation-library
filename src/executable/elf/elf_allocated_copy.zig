@@ -1178,13 +1178,20 @@ fn straightLineToSsoLength(code: []const u8, address: u64, base: Gpr) bool {
 
 /// Accepts an immediate store that starts the inline string at its first byte.
 fn startsInlineSsoStore(code: []const u8, address: u64, base: Gpr, object: i32) bool {
-    if (code[0] != x86.MOV_IMM_TO_RM_OPCODE) return false;
+    const width: u8 = if (std.mem.startsWith(u8, code, x86.MOV_BYTE_IMM_TO_RM_PREFIX))
+        1
+    else if (std.mem.startsWith(u8, code, x86.MOV_WORD_IMM_TO_RM_PREFIX))
+        2
+    else if (code[0] == x86.MOV_IMM_TO_RM_OPCODE)
+        4
+    else
+        return false;
     const instruction = decoder.decode(code, address) catch return false;
     const effects = instruction.effects;
     return effects.writes_memory and
         effects.immediate_source and
         effects.memory_base == base.slot() and
-        effects.memory_width == 4 and
+        effects.memory_width == width and
         effects.displacement == @as(i64, object) + PAYLOAD_SIZE;
 }
 
@@ -2745,4 +2752,13 @@ test "elf_allocated_copy: recovers split inline text beginning with a dword stor
     )) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u64, 0x1000), match.block);
     try std.testing.expectEqualStrings(" Wait", match.original);
+}
+
+test "elf_allocated_copy: anchors small scalar stores at the inline buffer start" {
+    const byte = "\xc6\x84\x24\xb0\x00\x00\x00A"; // mov byte ptr [rsp+0xb0], 'A'
+    const word = "\x66\xc7\x84\x24\xb0\x00\x00\x00AB"; // mov word ptr [rsp+0xb0], 'AB'
+    try std.testing.expect(startsInlineSsoStore(byte, 0, .rsp, 0xa0));
+    try std.testing.expect(startsInlineSsoStore(word, 0, .rsp, 0xa0));
+    try std.testing.expect(!startsInlineSsoStore(word, 0, .rsp, 0xa1));
+    try std.testing.expect(!startsInlineSsoStore(word, 0, .rbp, 0xa0));
 }
