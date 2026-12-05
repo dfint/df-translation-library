@@ -10,7 +10,8 @@ const intersections = @import("executable/common/trace_intersections.zig");
 const padding_patch = patch.padding_patch;
 const stack = @import("executable/x86/x86_stack_values.zig");
 const relocation = @import("executable/common/relocation_patch.zig");
-const encoding = @import("executable/x86/x86_encoding_common.zig");
+const x86 = @import("executable/x86/x86_constants.zig");
+const decoder = @import("executable/x86/x86_decoder.zig");
 const encoder = @import("executable/x86/x86_encoder.zig");
 const Section = @import("executable/common/executable_layout.zig").Section;
 
@@ -338,9 +339,9 @@ fn elfReferenceDecision(
 ) !ReferenceDecision {
     if (plannedReferenceDecision(context, literal, ref)) |decision| return decision;
     if (ref.pointer_table) return .pointer_table;
-    const width = encoding.RIP_LEA_SIZE;
+    const width = x86.RIP_LEA_SIZE;
     if (ref.kind != .rip_relative or ref.instruction_length != width or ref.code_remaining < width or
-        !encoding.isRipLea(executable[ref.file_offset..][0..width])) return .unsupported_reference;
+        !decoder.isRipLea(executable[ref.file_offset..][0..width])) return .unsupported_reference;
     const plan = context.elf_plan.?;
     const shared_pointer = context.trace_index.touchesOtherOwner(ref.source, width, literal.address);
     if (shared_pointer) {

@@ -1,5 +1,10 @@
 //! Shared encodings for x86-64 instruction matching and emission.
 
+pub const RIP_LEA_DISPLACEMENT_OFFSET = 3;
+pub const RIP_LEA_SIZE = RIP_LEA_DISPLACEMENT_OFFSET + @sizeOf(i32);
+pub const NEAR_JUMP_SIZE = 1 + @sizeOf(i32);
+pub const NEAR_CONDITIONAL_JUMP_SIZE = 2 + @sizeOf(i32);
+
 pub const LEA_RSI_RIP_PREFIX = "\x48\x8d\x35";
 pub const LEA_RDX_RIP_PREFIX = "\x48\x8d\x15";
 pub const LEA_RCX_RIP_PREFIX = "\x48\x8d\x0d";

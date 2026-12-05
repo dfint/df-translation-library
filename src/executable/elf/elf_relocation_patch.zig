@@ -5,7 +5,6 @@ const x86 = @import("../x86/x86_constants.zig");
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
 const registers = @import("../x86/x86_registers.zig");
-const encoding = @import("../x86/x86_encoding_common.zig");
 const Gpr = registers.Gpr;
 const elf = @import("elf.zig");
 const padding = @import("../common/padding_patch.zig");
@@ -146,7 +145,7 @@ pub fn heapMutationLengths(
         !std.mem.eql(u8, tail, expected_tail)) return null;
 
     const setup = if (early_pointer) x86.XOR_ESI_ESI else STORE_HEAP_OBJECT_POINTER;
-    const setup_start = prefix_size + encoding.RIP_LEA_SIZE;
+    const setup_start = prefix_size + x86.RIP_LEA_SIZE;
     const call_offset = setup_start + setup.len + x86.MOV_RDI_RBP.len + INIT_EMPTY_HEAP_OBJECT.len +
         x86.MOV_RSP_DISP8_RBP_PREFIX.len + 1;
     const final = call_offset + 5;
@@ -283,7 +282,7 @@ fn countedLengthOperand(
         }
     }
 
-    var offset: usize = encoding.RIP_LEA_SIZE;
+    var offset: usize = x86.RIP_LEA_SIZE;
     for (0..12) |_| {
         if (offset >= code.len) return null;
         const address = ref.source + offset;
@@ -801,7 +800,7 @@ pub fn usesSettingsAssignment(
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, x86.LEA_RSI_RIP_PREFIX)) return false;
 
-    var offset: usize = encoding.RIP_LEA_SIZE;
+    var offset: usize = x86.RIP_LEA_SIZE;
     for (0..40) |_| {
         if (offset >= code.len) return false;
         const address = ref.source + offset;
@@ -1012,7 +1011,7 @@ pub fn usesWideCStringAssign(
 ) !bool {
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, x86.LEA_RSI_RIP_PREFIX)) return false;
-    var offset: usize = encoding.RIP_LEA_SIZE;
+    var offset: usize = x86.RIP_LEA_SIZE;
     // Some callers initialize a group of widget fields before assigning the title.
     for (0..40) |_| {
         if (offset >= code.len) return false;

@@ -1,10 +1,17 @@
 //! x86-64 instruction decoding for executable patch analysis.
 
 const std = @import("std");
+const x86 = @import("x86_constants.zig");
 const c = @import("zydis_c");
 const registers = @import("x86_registers.zig");
 const Gpr = registers.Gpr;
 const Xmm = registers.Xmm;
+
+/// Recognizes the encoding of a 64-bit LEA with a 32-bit RIP displacement.
+pub fn isRipLea(code: []const u8) bool {
+    return code.len >= x86.RIP_LEA_SIZE and code[0] & 0xf8 == 0x48 and
+        code[1] == x86.LEA_OPCODE and code[2] & 0xc7 == 0x05;
+}
 
 pub const Immediate = struct {
     value: u64,

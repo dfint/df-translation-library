@@ -5,7 +5,6 @@ const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
 const registers = @import("../x86/x86_registers.zig");
-const encoding = @import("../x86/x86_encoding_common.zig");
 const encoder = @import("../x86/x86_encoder.zig");
 const Gpr = registers.Gpr;
 const pe = @import("pe.zig");
@@ -41,7 +40,7 @@ const MAX_SPAN = 512;
 const CALL_SIZE = 5;
 const FRAGMENT_BUFFER_SIZE = 14;
 const MAX_FRAGMENT_CODE_SIZE = 32;
-const JUMP_SIZE = encoding.NEAR_JUMP_SIZE;
+const JUMP_SIZE = x86_constants.NEAR_JUMP_SIZE;
 
 const Load = struct { prefix: []const u8, width: usize };
 const loads = [_]Load{

@@ -5,7 +5,6 @@ const branch_index = @import("branch_index.zig");
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
 const registers = @import("../x86/x86_registers.zig");
-const encoding = @import("../x86/x86_encoding_common.zig");
 const Gpr = registers.Gpr;
 const elf = @import("../elf/elf.zig");
 const pe = @import("../pe/pe.zig");
@@ -263,7 +262,7 @@ pub fn isPeLengthConsumer(body: []const u8) bool {
 
 /// Finds an R8D immediate load whose value reaches a recognized Win64 consumer.
 pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?Edit {
-    const lea_size = encoding.RIP_LEA_SIZE;
+    const lea_size = x86_constants.RIP_LEA_SIZE;
     if (ref.code_remaining < lea_size) return null;
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX)) return null;

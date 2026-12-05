@@ -6,7 +6,6 @@ const layout = @import("../common/executable_layout.zig");
 const padding = @import("../common/padding_patch.zig");
 const decoder = @import("../x86/x86_decoder.zig");
 const registers = @import("../x86/x86_registers.zig");
-const encoding = @import("../x86/x86_encoding_common.zig");
 const encoder = @import("../x86/x86_encoder.zig");
 const Gpr = registers.Gpr;
 const Xmm = registers.Xmm;
@@ -23,8 +22,8 @@ const COPY_TAIL =
     "\x44\x88\x5c\x08\xff" ++ // mov BYTE PTR [rax+rcx-1], r11b
     "\xe2\xf4" ++ // loop rel8 -12
     x86.MOV_RCX_RAX; // mov rcx, rax
-const JMP_REL32_SIZE = encoding.NEAR_JUMP_SIZE;
-const STUB_SIZE = encoding.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32) +
+const JMP_REL32_SIZE = x86.NEAR_JUMP_SIZE;
+const STUB_SIZE = x86.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32) +
     COPY_TAIL.len + JMP_REL32_SIZE;
 
 const LoadShape = struct {
@@ -196,7 +195,7 @@ fn readRenderObject(
 
 /// Confirms the next call appends to the same local string object.
 fn reachesAppend(executable: []const u8, code: []const u8, address: u64, slot: i64) !bool {
-    const object = pe.R8D_LOAD_SIZE + encoding.RIP_LEA_SIZE;
+    const object = pe.R8D_LOAD_SIZE + x86.RIP_LEA_SIZE;
     if (code.len <= object or !std.mem.startsWith(u8, code, pe.R8D_LOAD_PREFIX) or
         !std.mem.startsWith(u8, code[pe.R8D_LOAD_SIZE..], x86.LEA_RDX_RIP_PREFIX)) return false;
     const lea = decoder.decode(code[object..], address + object) catch return false;
@@ -488,7 +487,7 @@ test "pe_heap_copy: resizes the allocation and copies the terminated translation
     const body = bytes[stub.offset..][0..stub.size];
     const lea = try decoder.decode(body, stub.address);
     try std.testing.expectEqual(@as(?u64, 0x3000), lea.rip_relative_address);
-    const count_operand = encoding.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len;
+    const count_operand = x86.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len;
     try std.testing.expectEqual(@as(u32, 181), std.mem.readInt(u32, body[count_operand..][0..4], .little));
     const jump = try decoder.decode(body[body.len - JMP_REL32_SIZE ..], stub.address + body.len - JMP_REL32_SIZE);
     try std.testing.expectEqual(@as(?u64, candidate.address + candidate.span), jump.branch_target);

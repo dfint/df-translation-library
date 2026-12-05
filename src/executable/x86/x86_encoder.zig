@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const decoder = @import("x86_decoder.zig");
-const encoding = @import("x86_encoding_common.zig");
 const x86 = @import("x86_constants.zig");
 const executable_layout = @import("../common/executable_layout.zig");
 
@@ -99,8 +98,8 @@ pub fn movByteImmediate(
 }
 
 /// Encodes a near jump after verifying that the destination fits in a signed rel32.
-pub fn writeNearJump(code: *[encoding.NEAR_JUMP_SIZE]u8, address: u64, target: u64) !void {
-    const displacement = encoding.rel32(address, target, encoding.NEAR_JUMP_SIZE) orelse
+pub fn writeNearJump(code: *[x86.NEAR_JUMP_SIZE]u8, address: u64, target: u64) !void {
+    const displacement = rel32(address, target, x86.NEAR_JUMP_SIZE) orelse
         return error.InvalidStringReference;
     code[0] = x86.JMP_REL32_OPCODE;
     std.mem.writeInt(i32, code[1..], displacement, .little);
@@ -116,11 +115,11 @@ pub const Condition = enum(u4) {
 /// Encodes a conditional near jump after checking the signed rel32 displacement.
 pub fn writeNearConditionalJump(
     condition: Condition,
-    code: *[encoding.NEAR_CONDITIONAL_JUMP_SIZE]u8,
+    code: *[x86.NEAR_CONDITIONAL_JUMP_SIZE]u8,
     address: u64,
     target: u64,
 ) !void {
-    const displacement = encoding.rel32(address, target, encoding.NEAR_CONDITIONAL_JUMP_SIZE) orelse
+    const displacement = rel32(address, target, x86.NEAR_CONDITIONAL_JUMP_SIZE) orelse
         return error.InvalidStringReference;
     code[0] = x86.TWO_BYTE_OPCODE_ESCAPE;
     code[1] = x86.NEAR_CONDITIONAL_OPCODE_BASE | @backingInt(condition);
@@ -128,28 +127,28 @@ pub fn writeNearConditionalJump(
 }
 
 /// Encodes a direct near call after checking its signed displacement.
-pub fn writeNearCall(code: *[encoding.NEAR_JUMP_SIZE]u8, address: u64, target: u64) !void {
-    const displacement = encoding.rel32(address, target, encoding.NEAR_JUMP_SIZE) orelse
+pub fn writeNearCall(code: *[x86.NEAR_JUMP_SIZE]u8, address: u64, target: u64) !void {
+    const displacement = rel32(address, target, x86.NEAR_JUMP_SIZE) orelse
         return error.InvalidStringReference;
     code[0] = x86.CALL_REL32_OPCODE;
     std.mem.writeInt(i32, code[1..], displacement, .little);
 }
 
 /// Encodes LEA reg, [RIP + disp32] with an already verified displacement.
-pub fn ripLea(comptime dest: Gpr, displacement: i32) [encoding.RIP_LEA_SIZE]u8 {
+pub fn ripLea(comptime dest: Gpr, displacement: i32) [x86.RIP_LEA_SIZE]u8 {
     const register = comptime dest.encoding();
-    var instruction: [encoding.RIP_LEA_SIZE]u8 = undefined;
+    var instruction: [x86.RIP_LEA_SIZE]u8 = undefined;
     instruction[0] = 0x48 | ((register >> 3) << 2);
     instruction[1] = x86.LEA_OPCODE;
     instruction[2] = 0x05 | ((register & 7) << 3);
-    std.mem.writeInt(i32, instruction[encoding.RIP_LEA_DISPLACEMENT_OFFSET..], displacement, .little);
+    std.mem.writeInt(i32, instruction[x86.RIP_LEA_DISPLACEMENT_OFFSET..], displacement, .little);
     return instruction;
 }
 
 /// Writes a RIP-relative LEA after checking that the target is reachable.
 pub fn writeRipLea(
     comptime dest: Gpr,
-    code: *[encoding.RIP_LEA_SIZE]u8,
+    code: *[x86.RIP_LEA_SIZE]u8,
     source: u64,
     target: u64,
 ) !void {
@@ -157,9 +156,14 @@ pub fn writeRipLea(
     code.* = ripLea(dest, displacement);
 }
 
+/// Returns the signed rel32 from the end of the instruction to the target.
+fn rel32(source: u64, target: u64, instruction_length: usize) ?i32 {
+    return std.math.cast(i32, @as(i128, target) - source - instruction_length);
+}
+
 /// Returns the signed displacement between addresses in the same coordinate system.
 pub fn ripLeaDisplacement(source: u64, target: u64) ?i32 {
-    return encoding.rel32(source, target, encoding.RIP_LEA_SIZE);
+    return rel32(source, target, x86.RIP_LEA_SIZE);
 }
 
 /// Checks the mapping and original target before changing the LEA displacement.
@@ -171,21 +175,21 @@ pub fn redirectRipLea(
     original_target: u64,
     target: u64,
 ) !void {
-    const instruction = try executable_layout.region(bytes, offset, encoding.RIP_LEA_SIZE);
-    if (mapped.len < encoding.RIP_LEA_SIZE or mapped.ptr != instruction.ptr) return error.InvalidStringReference;
-    if (!encoding.isRipLea(instruction)) return error.UnsupportedStringReference;
+    const instruction = try executable_layout.region(bytes, offset, x86.RIP_LEA_SIZE);
+    if (mapped.len < x86.RIP_LEA_SIZE or mapped.ptr != instruction.ptr) return error.InvalidStringReference;
+    if (!decoder.isRipLea(instruction)) return error.UnsupportedStringReference;
     const decoded = try decoder.decode(instruction, source);
-    if (decoded.length != encoding.RIP_LEA_SIZE or decoded.rip_relative_address != original_target)
+    if (decoded.length != x86.RIP_LEA_SIZE or decoded.rip_relative_address != original_target)
         return error.InvalidStringReference;
 
     const displacement = ripLeaDisplacement(source, target) orelse return error.StringReferenceOutOfRange;
-    std.mem.writeInt(i32, bytes[offset + encoding.RIP_LEA_DISPLACEMENT_OFFSET ..][0..4], displacement, .little);
+    std.mem.writeInt(i32, bytes[offset + x86.RIP_LEA_DISPLACEMENT_OFFSET ..][0..4], displacement, .little);
 }
 
 test "x86_encoder: redirects RIP-relative LEA at both signed displacement limits" {
     const lea = "\x48\x8d\x15\x00\x00\x00\x00"; // lea rdx, [rip]
     const source: u64 = 0x100000000;
-    const original_target = source + encoding.RIP_LEA_SIZE;
+    const original_target = source + x86.RIP_LEA_SIZE;
     const limits = [_]i32{ std.math.minInt(i32), std.math.maxInt(i32) };
     for (limits) |limit| {
         const target: u64 = @intCast(@as(i64, original_target) + limit);
@@ -198,7 +202,7 @@ test "x86_encoder: redirects RIP-relative LEA at both signed displacement limits
             original_target,
             target,
         );
-        const field = bytes[encoding.RIP_LEA_DISPLACEMENT_OFFSET..][0..4];
+        const field = bytes[x86.RIP_LEA_DISPLACEMENT_OFFSET..][0..4];
         try std.testing.expectEqual(limit, std.mem.readInt(i32, field, .little));
         try std.testing.expectEqual(@as(?u64, target), (try decoder.decode(&bytes, source)).rip_relative_address);
     }
@@ -207,14 +211,14 @@ test "x86_encoder: redirects RIP-relative LEA at both signed displacement limits
 test "x86_encoder: rejects unsafe RIP-relative LEA redirects without changing bytes" {
     const lea = "\x48\x8d\x15\x00\x00\x00\x00"; // lea rdx, [rip]
     const source: u64 = 0x100000000;
-    const original_target = source + encoding.RIP_LEA_SIZE;
+    const original_target = source + x86.RIP_LEA_SIZE;
     var bytes = (lea ++ lea).*;
     const saved = bytes;
     try std.testing.expectError(
         error.InvalidStringReference,
         redirectRipLea(
             &bytes,
-            bytes[encoding.RIP_LEA_SIZE..],
+            bytes[x86.RIP_LEA_SIZE..],
             source,
             0,
             original_target,
@@ -257,15 +261,15 @@ test "x86_encoder: rejects unsafe RIP-relative LEA redirects without changing by
 
 test "x86_encoder: writes near jumps only within signed rel32 limits" {
     const source: u64 = 0x100000000;
-    const next = source + encoding.NEAR_JUMP_SIZE;
+    const next = source + x86.NEAR_JUMP_SIZE;
     const limits = [_]i32{ std.math.minInt(i32), std.math.maxInt(i32) };
     for (limits) |limit| {
         const target: u64 = @intCast(@as(i64, next) + limit);
-        var code: [encoding.NEAR_JUMP_SIZE]u8 = @splat(x86.NOP_OPCODE);
+        var code: [x86.NEAR_JUMP_SIZE]u8 = @splat(x86.NOP_OPCODE);
         try writeNearJump(&code, source, target);
         try std.testing.expectEqual(@as(?u64, target), (try decoder.decode(&code, source)).branch_target);
     }
-    var code: [encoding.NEAR_JUMP_SIZE]u8 = @splat(x86.NOP_OPCODE);
+    var code: [x86.NEAR_JUMP_SIZE]u8 = @splat(x86.NOP_OPCODE);
     const saved = code;
     const out_of_range = [_]u64{
         next - (@as(u64, std.math.maxInt(i32)) + 2),
@@ -306,7 +310,7 @@ test "x86_encoder: encodes immediate byte stores at signed displacement boundari
 
 test "x86_encoder: emits RIP-relative LEA for extended registers and checks the range" {
     const source: u64 = 0x100000000;
-    var code: [encoding.RIP_LEA_SIZE]u8 = undefined;
+    var code: [x86.RIP_LEA_SIZE]u8 = undefined;
     try writeRipLea(.r10, &code, source, source + 6);
     try std.testing.expectEqualSlices(u8, "\x4c\x8d\x15\xff\xff\xff\xff", &code);
     try std.testing.expectEqual(@as(?u64, source + 6), (try decoder.decode(&code, source)).rip_relative_address);
@@ -324,7 +328,7 @@ test "x86_encoder: preserves word and dword store addressing forms" {
 
 test "x86_encoder: writes conditional near jumps and rejects unreachable targets" {
     const source: u64 = 0x100000000;
-    var code: [encoding.NEAR_CONDITIONAL_JUMP_SIZE]u8 = undefined;
+    var code: [x86.NEAR_CONDITIONAL_JUMP_SIZE]u8 = undefined;
     try writeNearConditionalJump(.not_equal, &code, source, source);
     try std.testing.expectEqualSlices(u8, "\x0f\x85\xfa\xff\xff\xff", &code);
     try std.testing.expectEqual(@as(?u64, source), (try decoder.decode(&code, source)).branch_target);

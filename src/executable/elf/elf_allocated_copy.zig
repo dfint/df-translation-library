@@ -6,7 +6,6 @@ const std = @import("std");
 const elf = @import("elf.zig");
 const decoder = @import("../x86/x86_decoder.zig");
 const registers = @import("../x86/x86_registers.zig");
-const encoding = @import("../x86/x86_encoding_common.zig");
 const encoder = @import("../x86/x86_encoder.zig");
 const Gpr = registers.Gpr;
 const Xmm = registers.Xmm;
@@ -33,7 +32,7 @@ const CHUNK_CODE_SIZE = x86.MOVDQU_XMM0_RIP_PREFIX.len + FIELD_SIZE +
     x86.MOVUPS_RAX_DISP32_XMM0_PREFIX.len + FIELD_SIZE;
 const COMPARE_RDI_SIZE = 3;
 const PARAGRAPH_OBJECT_GUARD_SIZE = x86.LEA_R11_RSP_DISP32_PREFIX.len + FIELD_SIZE +
-    x86.CMP_RSI_R11.len + encoding.NEAR_CONDITIONAL_JUMP_SIZE;
+    x86.CMP_RSI_R11.len + x86.NEAR_CONDITIONAL_JUMP_SIZE;
 const NOTIFICATION_PROLOGUE =
     x86.ENDBR64 ++ // endbr64
     "\x41\x57" ++ // push r15
@@ -453,7 +452,7 @@ const PARAGRAPH_ARGUMENT_SETUP_PREFIX =
 const REP_COUNT_LOAD_OFFSET = LOAD_OFFSET;
 const PARAGRAPH_FLAGS_LOAD_OFFSET = REP_COUNT_LOAD_OFFSET + 1 + FIELD_SIZE;
 const REP_SOURCE_LEA_OFFSET = PARAGRAPH_FLAGS_LOAD_OFFSET + 1 + FIELD_SIZE;
-const COPY_DESTINATION_SETUP_OFFSET = REP_SOURCE_LEA_OFFSET + encoding.RIP_LEA_SIZE;
+const COPY_DESTINATION_SETUP_OFFSET = REP_SOURCE_LEA_OFFSET + x86.RIP_LEA_SIZE;
 const REP_PREFIX_OFFSET = COPY_DESTINATION_SETUP_OFFSET + SET_COPY_DESTINATION_AND_SAVE_POINTER.len;
 const REP_OPCODE_OFFSET = REP_PREFIX_OFFSET + x86.REP_PREFIX.len;
 const REP_NUL_STORE_OFFSET = REP_OPCODE_OFFSET + 1;
@@ -523,7 +522,7 @@ const SSO_CLEANUP =
     "\x48\x8d\x70\x01"; // lea rsi, [rax+0x1]
 const SSO_FLAGS = SSO_COPY_COUNT.len + FIELD_SIZE + SSO_COPY_ARGUMENTS.len;
 const SSO_LOAD = SSO_FLAGS + FIELD_SIZE;
-const SSO_DRAW = SSO_LOAD + encoding.RIP_LEA_SIZE + x86.REP_MOVSB.len;
+const SSO_DRAW = SSO_LOAD + x86.RIP_LEA_SIZE + x86.REP_MOVSB.len;
 const SSO_LENGTH_STORE = SSO_DRAW + PARAGRAPH_ARGUMENT_SETUP_PREFIX.len + FIELD_SIZE;
 const SSO_LENGTH = SSO_LENGTH_STORE + x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX.len;
 const SSO_NUL = SSO_LENGTH + FIELD_SIZE;
@@ -2282,7 +2281,7 @@ fn writeParagraphObjectGuard(code: []u8, address: u64, object: i32, fallback: u6
     cursor += x86.CMP_RSI_R11.len;
     try encoder.writeNearConditionalJump(
         .not_equal,
-        code[cursor..][0..encoding.NEAR_CONDITIONAL_JUMP_SIZE],
+        code[cursor..][0..x86.NEAR_CONDITIONAL_JUMP_SIZE],
         address + cursor,
         fallback,
     );

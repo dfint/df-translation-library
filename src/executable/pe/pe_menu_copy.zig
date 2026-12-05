@@ -4,7 +4,6 @@ const x86 = @import("../x86/x86_constants.zig");
 const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
-const encoding = @import("../x86/x86_encoding_common.zig");
 const inline_copy = @import("pe_inline_copy.zig");
 const pe = @import("pe.zig");
 const encoder = @import("../x86/x86_encoder.zig");
@@ -137,7 +136,7 @@ fn findTable(executable: []const u8, code: []const u8, address: u64) !?[]const u
     const limit_offset = DISPATCH.len;
     const branch_offset = limit_offset + 1;
     const base_offset = branch_offset + 6;
-    const table_offset = base_offset + encoding.RIP_LEA_SIZE;
+    const table_offset = base_offset + x86.RIP_LEA_SIZE;
     const jump_offset = table_offset + x86.MOV_ECX_R9_RCX_SCALE4_DISP32_PREFIX.len + @sizeOf(u32);
     if (code.len < jump_offset + TABLE_JUMP.len or code[limit_offset] >= DISPATCH_LIMIT or
         !std.mem.startsWith(u8, code[branch_offset..], x86.JA_REL32_PREFIX) or
@@ -205,7 +204,7 @@ fn verifyTail(executable: []const u8, code: []const u8, address: u64) !bool {
         cursor += padding.length;
     if (!std.mem.startsWith(u8, code[cursor..], NUL_SCAN_LOOP ++ CENTER_LABEL_CODE ++
         x86.LEA_RCX_RIP_PREFIX)) return false;
-    cursor += NUL_SCAN_LOOP.len + CENTER_LABEL_CODE.len + encoding.RIP_LEA_SIZE + CALL_SIZE;
+    cursor += NUL_SCAN_LOOP.len + CENTER_LABEL_CODE.len + x86.RIP_LEA_SIZE + CALL_SIZE;
     if (cursor >= code.len or code.len - cursor <= CONSTRUCT.len or
         !std.mem.startsWith(u8, code[cursor..], CONSTRUCT)) return false;
     const slot = code[cursor + CONSTRUCT.len];
@@ -217,7 +216,7 @@ fn verifyTail(executable: []const u8, code: []const u8, address: u64) !bool {
     if (cursor >= code.len or code.len - cursor <= DRAW.len or
         !std.mem.startsWith(u8, code[cursor..], DRAW) or code[cursor + DRAW.len] != slot or
         !std.mem.startsWith(u8, code[cursor + DRAW.len + 1 ..], x86.LEA_RCX_RIP_PREFIX)) return false;
-    cursor += DRAW.len + 1 + encoding.RIP_LEA_SIZE;
+    cursor += DRAW.len + 1 + x86.RIP_LEA_SIZE;
     const consumer_address = callTarget(code, address, cursor) orelse return false;
     const consumer = (try pe.codeAt(executable, consumer_address)) orelse return false;
     return inline_copy.isTextConsumer(consumer);

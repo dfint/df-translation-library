@@ -4,7 +4,6 @@ const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
 const Dictionary = @import("../../Dictionary.zig");
 const decoder = @import("../x86/x86_decoder.zig");
-const encoding = @import("../x86/x86_encoding_common.zig");
 const encoder = @import("../x86/x86_encoder.zig");
 const elf = @import("../elf/elf.zig");
 const inline_copy = @import("../elf/elf_inline_copy.zig");
@@ -367,7 +366,7 @@ pub const Plan = struct {
         index: *const intersections.Index,
         owner: u64,
     ) enum { valid, overlapping_instruction, alternate_entry } {
-        const width = encoding.RIP_LEA_SIZE;
+        const width = x86_constants.RIP_LEA_SIZE;
         if (index.touchesOtherOwnerWithDifferentBounds(ref.source, width, owner)) return .overlapping_instruction;
         if (branch_index.hasInteriorEntry(self.elf_branches, ref.source, ref.source + width)) return .alternate_entry;
         return .valid;
@@ -412,12 +411,12 @@ pub const Plan = struct {
         selection: ReferenceSelection,
     ) !?padding.RelocationLengths {
         if (ref.target != address or ref.kind != .rip_relative or
-            ref.instruction_length != encoding.RIP_LEA_SIZE or ref.code_remaining < encoding.RIP_LEA_SIZE)
+            ref.instruction_length != x86_constants.RIP_LEA_SIZE or ref.code_remaining < x86_constants.RIP_LEA_SIZE)
             return null;
-        const shared_pointer = index.touchesOtherOwner(ref.source, encoding.RIP_LEA_SIZE, owner);
+        const shared_pointer = index.touchesOtherOwner(ref.source, x86_constants.RIP_LEA_SIZE, owner);
         if (shared_pointer and (self.pe_layout != null or selection == .elf_assign)) return null;
         const code = executable[ref.file_offset..][0..ref.code_remaining];
-        if (!encoding.isRipLea(code)) return null;
+        if (!decoder.isRipLea(code)) return null;
 
         if (self.pe_layout) |layout| {
             const target = try std.math.add(u64, layout.address, offset);
@@ -435,7 +434,7 @@ pub const Plan = struct {
                 // For a shared literal, change a length only when the full-string LEA
                 // precedes it on the guarded path. A preceding load may serve other entries.
                 if (assessment.supported.argument) |argument| {
-                    if (argument < ref.file_offset + encoding.RIP_LEA_SIZE) return null;
+                    if (argument < ref.file_offset + x86_constants.RIP_LEA_SIZE) return null;
                 }
             }
             return assessment.supported;
@@ -1135,11 +1134,11 @@ fn assessPeTarget(
     if (ref.pointer_table) return .pointer_table;
     if (ref.kind != .rip_relative) return .absolute_pointer;
     if (ref.target != target) return .interior_reference;
-    if (ref.instruction_length != encoding.RIP_LEA_SIZE or
-        ref.code_remaining < encoding.RIP_LEA_SIZE) return .unsupported_pointer;
+    if (ref.instruction_length != x86_constants.RIP_LEA_SIZE or
+        ref.code_remaining < x86_constants.RIP_LEA_SIZE) return .unsupported_pointer;
     const code = executable[ref.file_offset..][0..ref.code_remaining];
-    if (!encoding.isRipLea(code)) return .unsupported_pointer;
-    if (index.touchesOtherOwner(ref.source, encoding.RIP_LEA_SIZE, owner)) return .shared_pointer_instruction;
+    if (!decoder.isRipLea(code)) return .unsupported_pointer;
+    if (index.touchesOtherOwner(ref.source, x86_constants.RIP_LEA_SIZE, owner)) return .shared_pointer_instruction;
     if (try padding.peLengthOperand(executable, ref, old_length)) |operand| {
         if (index.touchesOtherOwner(operand.address, 4, owner)) return .shared_length_operand;
         return .{ .supported = .{ .argument = operand.file_offset } };
