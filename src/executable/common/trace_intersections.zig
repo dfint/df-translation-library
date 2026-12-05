@@ -177,12 +177,17 @@ pub const Index = struct {
         return self.hasOtherOwnerOverlap(start, size, address, .exact_instruction);
     }
 
+    /// Rejects overlapping instructions with different bounds, including spans from the same owner.
+    pub fn touchesDifferentInstruction(self: *const Index, start: u64, size: u8) bool {
+        return self.hasOtherOwnerOverlap(start, size, null, .exact_instruction);
+    }
+
     /// Checks trace overlaps using the permitted exact-instruction exception.
     fn hasOtherOwnerOverlap(
         self: *const Index,
         start: u64,
         size: u8,
-        address: u64,
+        address: ?u64,
         exception: InstructionOverlap,
     ) bool {
         const end = start + size;
@@ -191,7 +196,7 @@ pub const Index = struct {
         const first = std.sort.lowerBound(Span, self.spans.items, earliest, compareSpanStart);
         for (self.spans.items[first..]) |span| {
             if (span.start >= end) break;
-            if (span.end <= start or span.owner.address == address) continue;
+            if (span.end <= start or (address != null and span.owner.address == address.?)) continue;
             if (span.start == start and span.end == end) {
                 switch (exception) {
                     .none => {},
@@ -323,6 +328,9 @@ test "trace_intersections: queries instruction ranges beginning before an edit" 
     try std.testing.expect(index.touchesOtherOwner(115, 6, 2));
     try std.testing.expect(!index.touchesOtherOwnerWithDifferentBounds(120, 4, 2));
     try std.testing.expect(index.touchesOtherOwnerWithDifferentBounds(121, 3, 2));
+    try std.testing.expect(!index.touchesOtherOwnerWithDifferentBounds(121, 3, 3));
+    try std.testing.expect(index.touchesDifferentInstruction(121, 3));
+    try std.testing.expect(!index.touchesDifferentInstruction(120, 4));
     try std.testing.expect(!index.touchesOtherOwnerExcept(120, 4, 2, 3));
     try std.testing.expect(index.touchesOtherOwnerExcept(121, 3, 2, 3));
     try std.testing.expect(index.touchesOtherOwnerExcept(120, 4, 2, 1));

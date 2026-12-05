@@ -346,7 +346,7 @@ fn elfReferenceDecision(
     const plan = context.elf_plan.?;
     const shared_pointer = context.trace_index.touchesOtherOwner(ref.source, width, literal.address);
     if (shared_pointer) {
-        switch (plan.sharedElfPointerBoundary(ref, context.trace_index, literal.address)) {
+        switch (plan.sharedElfPointerBoundary(ref, context.trace_index)) {
             .valid => {},
             .overlapping_instruction => return .overlapping_pointer_instruction,
             .alternate_entry => return .alternate_pointer_entry,

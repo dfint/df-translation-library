@@ -364,10 +364,9 @@ pub const Plan = struct {
         self: *const Plan,
         ref: padding.Reference,
         index: *const intersections.Index,
-        owner: u64,
     ) enum { valid, overlapping_instruction, alternate_entry } {
         const width = x86_constants.RIP_LEA_SIZE;
-        if (index.touchesOtherOwnerWithDifferentBounds(ref.source, width, owner)) return .overlapping_instruction;
+        if (index.touchesDifferentInstruction(ref.source, width)) return .overlapping_instruction;
         if (branch_index.hasInteriorEntry(self.elf_branches, ref.source, ref.source + width)) return .alternate_entry;
         return .valid;
     }
@@ -383,7 +382,7 @@ pub const Plan = struct {
         new_length: usize,
         allow_c_string: bool,
     ) !?padding.RelocationLengths {
-        if (self.sharedElfPointerBoundary(ref, index, owner) != .valid) return null;
+        if (self.sharedElfPointerBoundary(ref, index) != .valid) return null;
         if (try padding.elfReplaceLengthOperand(executable, ref, old_length, self.elf_branches)) |operand| {
             if (old_length == new_length) return .{};
             if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
