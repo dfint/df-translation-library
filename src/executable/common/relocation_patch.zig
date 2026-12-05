@@ -109,9 +109,9 @@ pub const Coverage = struct {
     keys: std.StringHashMapUnmanaged(void) = .empty,
 };
 
-/// Removes left padding used to align text in the legacy localization.
+/// Removes leading and trailing spaces from legacy centered labels.
 fn trimLegacyCenterPadding(translation: []const u8) []const u8 {
-    return std.mem.trimStart(u8, translation, " ");
+    return std.mem.trim(u8, translation, " ");
 }
 
 pub const Plan = struct {
@@ -1152,7 +1152,7 @@ pub fn assessPeTarget(
     };
 }
 
-test "relocation_patch: trims the legacy left padding before sizing centered menu copies" {
+test "relocation_patch: trims legacy padding on both sides before sizing centered menu copies" {
     var plan: Plan = .{ .allocator = std.testing.allocator };
     defer plan.deinit();
 
@@ -1169,8 +1169,8 @@ test "relocation_patch: trims the legacy left padding before sizing centered men
         .center_operand = 0,
     };
     try std.testing.expect(try plan.recordInlineCopy(elf_label, "   New  "));
-    try std.testing.expectEqualSlices(u8, "New  \x00\x00\x00", plan.payload.items);
-    try std.testing.expectEqual(@as(u8, 2), plan.inline_copies.items[0].candidate.kept[0]);
+    try std.testing.expectEqualSlices(u8, "New\x00\x00\x00\x00\x00", plan.payload.items);
+    try std.testing.expectEqual(@as(u8, 1), plan.inline_copies.items[0].candidate.kept[0]);
 
     elf_label.center_operand = null;
     try std.testing.expect(try plan.recordInlineCopy(elf_label, "   New"));
@@ -1184,7 +1184,7 @@ test "relocation_patch: trims the legacy left padding before sizing centered men
         .original_len = 0,
         .capacity = 16,
     };
-    try plan.recordPeMenuCopy(pe_label, "   New world map");
+    try plan.recordPeMenuCopy(pe_label, "   New world map    ");
     try std.testing.expectEqualSlices(u8, "New world map\x00\x00\x00", plan.payload.items[16..]);
 }
 
