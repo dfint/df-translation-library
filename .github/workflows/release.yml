@@ -35,20 +35,18 @@ jobs:
     strategy:
       matrix:
         target: [x86_64-linux-musl, x86_64-windows-gnu]
-    env:
-      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ needs.test.outputs.zig }}
       - name: Build shared library
-        run: zig build -Doptimize=ReleaseSafe -Dtarget="$TARGET" --prefix "$RUNNER_TEMP/package"
+        run: zig build -Doptimize=ReleaseSafe -Dtarget="${{ matrix.target }}" --prefix "$RUNNER_TEMP/package"
       - name: Build executable
-        run: zig build -Doptimize=ReleaseSafe -Dtarget="$TARGET" --prefix "$RUNNER_TEMP/package"
+        run: zig build -Doptimize=ReleaseSafe -Dtarget="${{ matrix.target }}" --prefix "$RUNNER_TEMP/package"
         working-directory: cli
       - name: Collect release binaries
-        run: bash .github/scripts/collect_binaries.sh
+        run: bash .github/scripts/collect_binaries.sh "${{ matrix.target }}"
       - uses: actions/attest@v4
         with:
           subject-path: dist/*
