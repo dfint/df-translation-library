@@ -905,7 +905,7 @@ fn matchGuard(
     const sso_check = head.len + 1;
     const compare_offset = sso_check + sso_compare.len + 4 + 4;
     const branch_offset = compare_offset + 3;
-    if (code.len < branch_offset + 2 + destination.len + JUMP_SIZE or
+    if (code.len < branch_offset + 2 or
         code[head.len] != length or !std.mem.startsWith(u8, code[sso_check..], sso_compare) or
         !std.mem.startsWith(u8, code[compare_offset - 4 ..], capacity)) return null;
     const sso_jump = decoder.decode(code[sso_check + 3 ..], address + sso_check + 3) catch return null;
@@ -1337,6 +1337,47 @@ test "elf_branch_mutation: verifies the receiver alias through the indexed appen
     try std.testing.expect(!try hasIndexedReceiverAlias(&bytes, &extra_entry, 0x1020));
     @memcpy(code[0x10..0x14], "\x31\xdb" ++ x86.NOP_2_BYTES); // xor ebx, ebx; nop
     try std.testing.expect(!try hasIndexedReceiverAlias(&bytes, &branches, 0x1020));
+}
+
+test "elf_branch_mutation: accepts short JA and an unpadded indexed dword copy" {
+    const fixture = @import("elf_fixture.zig");
+    var bytes: [768]u8 = undefined;
+    try fixture.buildCStringCandidate(&bytes, "", false, false);
+    const address = 0x1000;
+    const slow = address + 0x30;
+    const sso_offset = 0x40;
+    const code = bytes[544..][0..0x50];
+    const head =
+        RSI_INDEXED_HEAD ++ "\x04" ++ // lea r12, [rbp+4]
+        CHECK_SSO ++ "\x00\x00\x00\x00" ++ // cmp rdx, rax; je sso
+        RSI_INDEXED_CAPACITY; // mov rdx, [rsi+0x10]; cmp r12, rdx
+    const branch = head.len;
+    const indexed_copy = x86.MOV_DWORD_RAX_RBP_IMM32_PREFIX ++ "yarn"; // mov dword ptr [rax+rbp], 0x6e726179
+    const copy_start = branch + 2;
+    const rejoin = copy_start + indexed_copy.len;
+    @memcpy(code[0..head.len], head);
+    const sso_jump = RSI_INDEXED_HEAD.len + 1 + 3;
+    try encoder.writeNearConditionalJump(
+        .equal,
+        code[sso_jump..][0..x86.NEAR_CONDITIONAL_JUMP_SIZE],
+        address + sso_jump,
+        address + sso_offset,
+    );
+    code[branch] = 0x77; // ja rel8
+    code[branch + 1] = @intCast(slow - (address + copy_start));
+    @memcpy(code[copy_start..rejoin], indexed_copy);
+    @memcpy(code[sso_offset..][0..LOAD_SSO_CAPACITY.len], LOAD_SSO_CAPACITY);
+    const sso_return = sso_offset + LOAD_SSO_CAPACITY.len;
+    try encoder.writeNearJump(
+        code[sso_return..][0..JUMP_SIZE],
+        address + sso_return,
+        address + branch - 3,
+    );
+
+    const guard = (try matchGuard(&bytes, code[0..rejoin], address, slow, 4, .rsi_indexed)).?;
+    try std.testing.expectEqual(@as(usize, copy_start), guard.copy_offset);
+    try std.testing.expect(matchesIndexedDword(code[guard.copy_offset..rejoin], "yarn"));
+    try std.testing.expect(!matchesIndexedDword(code[guard.copy_offset .. rejoin - 1], "yarn"));
 }
 
 test "elf_branch_mutation: indexed dword copy must match all four original bytes" {
