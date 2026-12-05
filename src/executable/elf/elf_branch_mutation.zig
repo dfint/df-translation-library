@@ -691,7 +691,8 @@ fn precededByJump(executable: []const u8, branches: []const branch_index.DirectB
         const instruction = decoder.decode(code, branch.source) catch continue;
         if (instruction.flow != .jump or instruction.length > size or instruction.branch_target == entry) continue;
         const padding_bytes = code[instruction.length..size];
-        if (padding_bytes.len == 0 or isFastCopyPadding(padding_bytes)) return true;
+        if ((padding_bytes.len == 0 or isFastCopyPadding(padding_bytes)) and
+            !branch_index.hasInteriorEntry(branches, branch.source, entry)) return true;
     }
     return false;
 }
@@ -1305,6 +1306,15 @@ test "elf_branch_mutation: verifies the receiver alias through the indexed appen
         .{ .source = 0x1014, .target = 0x1020 },
     };
     try std.testing.expect(try hasIndexedReceiverAlias(&bytes, &branches, 0x1020));
+    @memcpy(code[0x0d..0x10], "\xeb\xf1" ++ x86.NOP_1_BYTE); // jmp 0x1000; nop
+    var padded = branches;
+    padded[0].source = 0x100d;
+    try std.testing.expect(try hasIndexedReceiverAlias(&bytes, &padded, 0x1020));
+    const padding_entry = padded[0..2].* ++ [_]branch_index.DirectBranch{
+        .{ .source = 0x1030, .target = 0x100f },
+    } ++ padded[2..].*;
+    try std.testing.expect(!try hasIndexedReceiverAlias(&bytes, &padding_entry, 0x1020));
+    @memcpy(code[0x0e..0x10], "\xeb\xf0"); // jmp 0x1000
     const extra_entry = branches[0..3].* ++ [_]branch_index.DirectBranch{
         .{ .source = 0x1030, .target = 0x1014 },
         branches[3],
