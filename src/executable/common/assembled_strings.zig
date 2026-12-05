@@ -35,14 +35,24 @@ const Buffer = struct {
 
     /// Moves the tracked window left if all previously observed bytes still fit.
     fn makeRoomBefore(self: *Buffer, offset: i64) bool {
-        const start = offset - BACKWARD_ROOM;
-        const delta = @as(i128, self.start) - start;
-        if (delta <= 0 or delta >= BUFFER_SIZE) return false;
-        const shift: usize = @intCast(delta);
-        const keep = BUFFER_SIZE - shift;
-        for (self.cells[keep..]) |cell| {
-            if (cell != null) return false;
+        const required = @as(i128, self.start) - offset;
+        if (required <= 0 or required >= BUFFER_SIZE) return false;
+        var shift: usize = @intCast(@min(
+            required + BACKWARD_ROOM,
+            @min(BUFFER_SIZE - 1, @as(i128, self.start) - std.math.minInt(i64)),
+        ));
+        var keep = BUFFER_SIZE - shift;
+        // Keep as much left reserve as possible without losing the rightmost occupied cell.
+        var end: usize = BUFFER_SIZE;
+        while (end > keep) {
+            end -= 1;
+            if (self.cells[end] == null) continue;
+            keep = end + 1;
+            shift = BUFFER_SIZE - keep;
+            break;
         }
+        if (shift < required) return false;
+        const start = self.start - @as(i64, @intCast(shift));
         @memmove(self.cells[shift..], self.cells[0..keep]);
         @memset(self.cells[0..shift], null);
         self.start = start;
@@ -493,4 +503,18 @@ test "assembled_strings: retains an early tail when the head moves the buffer wi
     buffer.cells[255] = .{ .byte = 'x', .store = 0x1010 };
     try std.testing.expect(!buffer.makeRoomBefore(-33));
     try std.testing.expectEqual(@as(u8, 'x'), buffer.cells[255].?.byte);
+}
+
+test "assembled_strings: reduces left reserve to keep a long tail" {
+    var buffer: Buffer = .{ .start = 239 - BACKWARD_ROOM };
+    for (239..255) |offset| {
+        buffer.cells[offset - @as(usize, @intCast(buffer.start))] = .{ .byte = 'x', .store = 0x1000 };
+    }
+    try std.testing.expect(buffer.makeRoomBefore(0));
+    try std.testing.expectEqual(@as(i64, -1), buffer.start);
+    for (buffer.cells[240..256]) |cell| {
+        try std.testing.expectEqual(Cell{ .byte = 'x', .store = 0x1000 }, cell.?);
+    }
+    try std.testing.expect(!buffer.makeRoomBefore(-2));
+    try std.testing.expectEqual(@as(i64, -1), buffer.start);
 }
