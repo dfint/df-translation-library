@@ -1493,9 +1493,25 @@ fn startsInlineSsoStore(code: []const u8, address: u64, base: Gpr, object: i32) 
         effects.displacement == @as(i64, object) + PAYLOAD_SIZE;
 }
 
+/// Indexes decoded instruction starts before looking backward for a split string store.
+fn instructionStarts(allocator: std.mem.Allocator, code: []const u8, address: u64) !std.DynamicBitSetUnmanaged {
+    var starts = try std.DynamicBitSetUnmanaged.initEmpty(allocator, code.len);
+    var cursor: usize = 0;
+    while (cursor < code.len) {
+        const instruction = decoder.scanAddresses(code[cursor..], address + cursor) catch {
+            cursor += 1;
+            continue;
+        };
+        starts.set(cursor);
+        cursor += instruction.length;
+    }
+    return starts;
+}
+
 /// Recovers a dictionary key assembled immediately before the verified short string fields.
 fn recoverSplitSso(
     code: []const u8,
+    starts: std.DynamicBitSetUnmanaged,
     field: usize,
     address: u64,
     fields: InlineSso,
@@ -1508,6 +1524,7 @@ fn recoverSplitSso(
     var start = field;
     while (start > field -| STACK_SSO_LOOKBACK) {
         start -= 1;
+        if (!starts.isSet(start)) continue;
         const setup = code[start..field];
         const block = address - (field - start);
         if (setup[0] != x86.MOV_EDX_IMM32_OPCODE and
@@ -1538,6 +1555,7 @@ fn recoverSplitSso(
 fn collectSplitSso(
     executable: []const u8,
     text: executable_layout.Section,
+    starts: std.DynamicBitSetUnmanaged,
     dictionary: *const Dictionary,
     render_slot: ?u64,
     recovered: *std.ArrayList(assembled.Match),
@@ -1551,6 +1569,7 @@ fn collectSplitSso(
     var cursor: usize = 0;
     while (std.mem.indexOfPos(u8, code, cursor, inlineLengthPrefix(frame))) |field| {
         cursor = field + 1;
+        if (!starts.isSet(field)) continue;
         const fields = inlineSsoFields(code[field..], frame) orelse continue;
         const address = text.address + field;
         const call = decoder.decode(code[field + span ..], address + span) catch continue;
@@ -1566,6 +1585,7 @@ fn collectSplitSso(
         } else {
             const match = (try recoverSplitSso(
                 code,
+                starts,
                 field,
                 address,
                 fields,
@@ -2071,9 +2091,12 @@ pub fn find(
         );
     }
 
+    var starts = try instructionStarts(allocator, code, code_section.address);
+    defer starts.deinit(allocator);
     if (slots[1]) |render_slot| try collectSplitSso(
         executable,
         code_section,
+        starts,
         dictionary,
         render_slot,
         &recovered,
@@ -2084,6 +2107,7 @@ pub fn find(
     try collectSplitSso(
         executable,
         code_section,
+        starts,
         dictionary,
         null,
         &recovered,
@@ -3127,8 +3151,11 @@ test "elf_allocated_copy: recovers split inline text beginning with a dword stor
     var recovered: std.ArrayList(assembled.Match) = .empty;
     defer recovered.deinit(allocator);
     const field = code.len - inlineSpan(false);
+    var starts = try instructionStarts(allocator, code, 0x1000);
+    defer starts.deinit(allocator);
     const match = (try recoverSplitSso(
         code,
+        starts,
         field,
         0x1000 + field,
         .{ .object = 0xa0, .length = 5 },
@@ -3237,4 +3264,16 @@ test "elf_allocated_copy: short inline render updates the length and terminates 
     try std.testing.expectEqualSlices(u8, " OK\x00", code[candidate.load_file_offset..][0..4]);
     try std.testing.expectEqualSlices(u8, "\x03\x00\x00\x00", code[fields.length_operand..][0..4]);
     try std.testing.expectEqualSlices(u8, early_nul ++ call, code[stores.len..]);
+}
+
+test "elf_allocated_copy: does not index stores embedded in an immediate" {
+    const code =
+        "\x48\xb8\xc7\x44\x24\x40Wait" ++ // movabs rax, 0x74696157402444c7
+        "\xc6\x44\x24\x44\x00"; // mov byte ptr [rsp+0x44], 0
+    const allocator = std.testing.allocator;
+    var starts = try instructionStarts(allocator, code, 0);
+    defer starts.deinit(allocator);
+    try std.testing.expect(startsInlineSsoStore(code[2..], 2, .rsp, 0x30));
+    try std.testing.expect(!starts.isSet(2));
+    try std.testing.expect(starts.isSet(10));
 }
