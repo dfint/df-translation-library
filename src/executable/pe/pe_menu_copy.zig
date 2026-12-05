@@ -1,5 +1,6 @@
 //! Replaces split C-string copies into a verified shared PE menu buffer.
 
+const Gpr = @import("../x86/x86_registers.zig").Gpr;
 const x86 = @import("../x86/x86_constants.zig");
 const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
@@ -33,14 +34,11 @@ const CENTER_LABEL_CODE =
     "\x41\xd1\xf8" ++ // sar r8d, 1
     "\x44\x2b\xc0" ++ // sub r8d, eax
     "\x41\x8b\xd7"; // mov edx, r15d
-const CONSTRUCT =
-    "\x48\x8b\xd3" ++ // mov rdx, rbx
-    encoder.leaBasePrefix(.rcx, .rbp, i8); // lea rcx, [rbp+disp8] (operand follows)
+const CONSTRUCT = "\x48\x8b\xd3"; // mov rdx, rbx
 const DRAW =
     x86.NOP_1_BYTE ++ // nop
     "\x45\x33\xc9" ++ // xor r9d, r9d
-    "\x41\xb0\x01" ++ // mov r8b, 0x1
-    encoder.leaBasePrefix(.rdx, .rbp, i8); // lea rdx, [rbp+disp8] (operand follows)
+    "\x41\xb0\x01"; // mov r8b, 0x1
 
 const Chunk = struct { load: []const u8, store: []const u8, width: usize, offset: usize };
 const chunks = [_]Chunk{
@@ -200,26 +198,55 @@ fn verifyTail(executable: []const u8, code: []const u8, address: u64) !bool {
     if (!std.mem.startsWith(u8, code, NUL_SCAN)) return false;
     var cursor: usize = NUL_SCAN.len;
     const padding = decoder.decode(code[cursor..], address + cursor) catch return false;
-    if (code[cursor] == x86.NOP_OPCODE or std.mem.startsWith(u8, code[cursor..], x86.MULTIBYTE_NOP_PREFIX))
+    const instruction = code[cursor..][0..padding.length];
+    if (std.mem.eql(u8, instruction, x86.NOP_1_BYTE) or
+        std.mem.eql(u8, instruction, x86.NOP_2_BYTES) or
+        std.mem.startsWith(u8, instruction, x86.MULTIBYTE_NOP_PREFIX) or
+        std.mem.startsWith(u8, instruction, x86.NOP_6_BYTES[0..3]))
         cursor += padding.length;
     if (!std.mem.startsWith(u8, code[cursor..], NUL_SCAN_LOOP ++ CENTER_LABEL_CODE ++
         x86.LEA_RCX_RIP_PREFIX)) return false;
     cursor += NUL_SCAN_LOOP.len + CENTER_LABEL_CODE.len + x86.RIP_LEA_SIZE + CALL_SIZE;
     if (cursor >= code.len or code.len - cursor <= CONSTRUCT.len or
         !std.mem.startsWith(u8, code[cursor..], CONSTRUCT)) return false;
-    const slot = code[cursor + CONSTRUCT.len];
-    cursor += CONSTRUCT.len + 1;
+    cursor += CONSTRUCT.len;
+    const slot = readFrameSlot(code, &cursor, .rcx) orelse return false;
     const constructor_address = callTarget(code, address, cursor) orelse return false;
     const constructor = (try pe.codeAt(executable, constructor_address)) orelse return false;
     if (!try pe.isCStringConstructor(executable, constructor_address, constructor)) return false;
     cursor += CALL_SIZE;
-    if (cursor >= code.len or code.len - cursor <= DRAW.len or
-        !std.mem.startsWith(u8, code[cursor..], DRAW) or code[cursor + DRAW.len] != slot or
-        !std.mem.startsWith(u8, code[cursor + DRAW.len + 1 ..], x86.LEA_RCX_RIP_PREFIX)) return false;
-    cursor += DRAW.len + 1 + x86.RIP_LEA_SIZE;
+    if (!std.mem.startsWith(u8, code[cursor..], DRAW)) return false;
+    cursor += DRAW.len;
+    const draw_slot = readFrameSlot(code, &cursor, .rdx) orelse return false;
+    if (slot != draw_slot) return false;
+    if (!std.mem.startsWith(u8, code[cursor..], x86.LEA_RCX_RIP_PREFIX)) return false;
+    cursor += x86.RIP_LEA_SIZE;
     const consumer_address = callTarget(code, address, cursor) orelse return false;
     const consumer = (try pe.codeAt(executable, consumer_address)) orelse return false;
     return inline_copy.isTextConsumer(consumer);
+}
+
+/// Returns the displacement of an RBP-relative address used for the menu string.
+fn readFrameSlot(code: []const u8, cursor: *usize, comptime register: Gpr) ?i32 {
+    const rest = code[cursor.*..];
+    inline for (.{ i8, i32 }) |T| {
+        const prefix = encoder.leaBasePrefix(register, .rbp, T);
+        if (rest.len >= prefix.len + @sizeOf(T) and std.mem.startsWith(u8, rest, prefix)) {
+            cursor.* += prefix.len + @sizeOf(T);
+            return std.mem.readInt(T, rest[prefix.len..][0..@sizeOf(T)], .little);
+        }
+    }
+    return null;
+}
+
+test "pe_menu_copy: reads short and wide frame slots and rejects truncated operands" {
+    const code = comptime encoder.leaBasePrefix(.rcx, .rbp, i8) ++ "\xf0" ++ // lea rcx, [rbp-16]
+        encoder.leaBasePrefix(.rdx, .rbp, i32) ++ "\xf0\xff\xff\xff"; // lea rdx, [rbp-16]
+    var cursor: usize = 0;
+    try std.testing.expectEqual(@as(?i32, -16), readFrameSlot(code, &cursor, .rcx));
+    try std.testing.expectEqual(@as(?i32, null), readFrameSlot(code[0 .. code.len - 1], &cursor, .rdx));
+    try std.testing.expectEqual(@as(?i32, -16), readFrameSlot(code, &cursor, .rdx));
+    try std.testing.expectEqual(code.len, cursor);
 }
 
 /// Resolves the target address of a direct call in the menu rendering sequence.
