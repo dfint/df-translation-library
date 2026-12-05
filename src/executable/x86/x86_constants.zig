@@ -37,6 +37,7 @@ pub const NOP_6_BYTES = "\x66\x0f\x1f\x44\x00\x00";
 pub const NOP_8_BYTES = "\x0f\x1f\x84\x00\x00\x00\x00\x00";
 
 pub const MOV_EAX_RCX_RAX_SCALE4_DISP32_PREFIX = "\x8b\x84\x81";
+pub const MOV_R14D_IMM32_PREFIX = "\x41\xbe";
 pub const MOV_R15D_IMM32_PREFIX = "\x41\xbf";
 pub const MOV_R13D_IMM32_PREFIX = "\x41\xbd";
 pub const MOV_R12D_IMM32_PREFIX = "\x41\xbc";

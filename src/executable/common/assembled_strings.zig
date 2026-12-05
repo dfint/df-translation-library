@@ -33,6 +33,22 @@ const Buffer = struct {
     start: i64 = 0,
     cells: [BUFFER_SIZE]?Cell = @splat(null),
 
+    /// Moves the tracked window left if all previously observed bytes still fit.
+    fn makeRoomBefore(self: *Buffer, offset: i64) bool {
+        const start = offset - BACKWARD_ROOM;
+        const delta = @as(i128, self.start) - start;
+        if (delta <= 0 or delta >= BUFFER_SIZE) return false;
+        const shift: usize = @intCast(delta);
+        const keep = BUFFER_SIZE - shift;
+        for (self.cells[keep..]) |cell| {
+            if (cell != null) return false;
+        }
+        @memmove(self.cells[shift..], self.cells[0..keep]);
+        @memset(self.cells[0..shift], null);
+        self.start = start;
+        return true;
+    }
+
     /// Returns the start of the populated byte run or the end of the window.
     fn nextText(self: *const Buffer, start: usize) usize {
         var index = start;
@@ -50,6 +66,7 @@ const Scan = struct {
     data: []const u8,
     data_address: u64,
     matches: *std.ArrayList(Match),
+    backfill_register: ?u8,
     scalar: [REGISTER_COUNT]Scalar = @splat(unknown_scalar),
     vector: [VECTOR_COUNT]?[]const u8 = @splat(null),
     buffers: [REGISTER_COUNT]Buffer = @splat(.{}),
@@ -134,7 +151,8 @@ const Scan = struct {
         }
         const buffer = &self.buffers[index];
         if (source.len != 0 and (self.active & bit == 0 or
-            offset < buffer.start or offset + width > buffer.start + BUFFER_SIZE))
+            offset + width > buffer.start + BUFFER_SIZE or
+            (offset < buffer.start and (self.backfill_register != base or !buffer.makeRoomBefore(offset)))))
         {
             try self.flush(bit);
             buffer.* = .{ .start = offset - BACKWARD_ROOM };
@@ -304,12 +322,36 @@ pub fn scanCode(
     dictionary: *const Dictionary,
     matches: *std.ArrayList(Match),
 ) !void {
+    return scanCodeWithBackfill(
+        allocator,
+        code,
+        code_address,
+        data,
+        data_address,
+        dictionary,
+        matches,
+        null,
+    );
+}
+
+/// Preserves early high-offset stores for a caller-verified buffer register.
+pub fn scanCodeWithBackfill(
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    code_address: u64,
+    data: []const u8,
+    data_address: u64,
+    dictionary: *const Dictionary,
+    matches: *std.ArrayList(Match),
+    backfill_register: ?u8,
+) !void {
     var scan: Scan = .{
         .allocator = allocator,
         .dictionary = dictionary,
         .data = data,
         .data_address = data_address,
         .matches = matches,
+        .backfill_register = backfill_register,
     };
     var offset: usize = 0;
     while (offset < code.len) {
@@ -440,4 +482,15 @@ test "assembled_strings: does not join writes across jumps or base changes" {
     );
     try std.testing.expectEqual(@as(usize, 1), matches.items.len);
     try std.testing.expectEqualStrings("ABC", matches.items[0].text);
+}
+
+test "assembled_strings: retains an early tail when the head moves the buffer window left" {
+    var buffer: Buffer = .{ .start = 36 };
+    buffer.cells[32] = .{ .byte = 's', .store = 0x1000 };
+    try std.testing.expect(buffer.makeRoomBefore(0));
+    try std.testing.expectEqual(@as(i64, -32), buffer.start);
+    try std.testing.expectEqual(@as(u8, 's'), buffer.cells[100].?.byte);
+    buffer.cells[255] = .{ .byte = 'x', .store = 0x1010 };
+    try std.testing.expect(!buffer.makeRoomBefore(-33));
+    try std.testing.expectEqual(@as(u8, 'x'), buffer.cells[255].?.byte);
 }
