@@ -90,6 +90,28 @@ pub fn writeNearCall(code: *[encoding.NEAR_JUMP_SIZE]u8, address: u64, target: u
     std.mem.writeInt(i32, code[1..], displacement, .little);
 }
 
+/// Encodes LEA reg, [RIP + disp32] with an already verified displacement.
+pub fn ripLea(comptime dest: Gpr, displacement: i32) [encoding.RIP_LEA_SIZE]u8 {
+    const register = comptime dest.encoding();
+    var instruction: [encoding.RIP_LEA_SIZE]u8 = undefined;
+    instruction[0] = 0x48 | ((register >> 3) << 2);
+    instruction[1] = x86.LEA_OPCODE;
+    instruction[2] = 0x05 | ((register & 7) << 3);
+    std.mem.writeInt(i32, instruction[encoding.RIP_LEA_DISPLACEMENT_OFFSET..], displacement, .little);
+    return instruction;
+}
+
+/// Writes a RIP-relative LEA after checking that the target is reachable.
+pub fn writeRipLea(
+    comptime dest: Gpr,
+    code: *[encoding.RIP_LEA_SIZE]u8,
+    source: u64,
+    target: u64,
+) !void {
+    const displacement = ripLeaDisplacement(source, target) orelse return error.StringReferenceOutOfRange;
+    code.* = ripLea(dest, displacement);
+}
+
 /// Returns the signed displacement between addresses in the same coordinate system.
 pub fn ripLeaDisplacement(source: u64, target: u64) ?i32 {
     return encoding.rel32(source, target, encoding.RIP_LEA_SIZE);
@@ -235,4 +257,15 @@ test "x86_encoder: encodes immediate byte stores at signed displacement boundari
     try std.testing.expectEqual(Gpr.r12.slot(), decoded.effects.memory_base);
     try std.testing.expectEqual(@as(i64, -128), decoded.effects.displacement);
     try std.testing.expect(decoded.effects.immediate_source);
+}
+
+test "x86_encoder: emits RIP-relative LEA for extended registers and checks the range" {
+    const source: u64 = 0x100000000;
+    var code: [encoding.RIP_LEA_SIZE]u8 = undefined;
+    try writeRipLea(.r10, &code, source, source + 6);
+    try std.testing.expectEqualSlices(u8, "\x4c\x8d\x15\xff\xff\xff\xff", &code);
+    try std.testing.expectEqual(@as(?u64, source + 6), (try decoder.decode(&code, source)).rip_relative_address);
+    const saved = code;
+    try std.testing.expectError(error.StringReferenceOutOfRange, writeRipLea(.rdx, &code, source, 0));
+    try std.testing.expectEqual(saved, code);
 }

@@ -413,9 +413,8 @@ pub fn write(
 
 /// Emits the same stack-neutral copy for in-place and out-of-line render patches.
 fn writeCopy(code: []u8, displacement: i32, length: u32) usize {
-    const lea = code[0..encoding.RIP_LEA_SIZE];
-    @memcpy(lea[0..x86.LEA_R10_RIP_PREFIX.len], x86.LEA_R10_RIP_PREFIX);
-    std.mem.writeInt(i32, lea[x86.LEA_R10_RIP_PREFIX.len..][0..4], displacement, .little);
+    const lea = encoder.ripLea(.r10, displacement);
+    @memcpy(code[0..lea.len], &lea);
     const count = lea.len;
     @memcpy(code[count..][0..x86.MOV_ECX_IMM32_PREFIX.len], x86.MOV_ECX_IMM32_PREFIX);
     std.mem.writeInt(u32, code[count + x86.MOV_ECX_IMM32_PREFIX.len ..][0..4], length + 1, .little);

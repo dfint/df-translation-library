@@ -115,10 +115,8 @@ pub fn writeStub(
         const start = TEST_SIZE + SHORT_BRANCH_SIZE + index * STUB_ARM_SIZE;
         const path = code[start..][0..STUB_ARM_SIZE];
         const address = stub.address + start;
-        @memcpy(path[0..x86_constants.LEA_RDX_RIP_PREFIX.len], x86_constants.LEA_RDX_RIP_PREFIX);
-        const displacement = encoder.ripLeaDisplacement(address, targets[arm]) orelse
+        encoder.writeRipLea(.rdx, path[0..RIP_LEA_SIZE], address, targets[arm]) catch
             return error.InvalidStringReference;
-        std.mem.writeInt(i32, path[x86_constants.LEA_RDX_RIP_PREFIX.len..][0..4], displacement, .little);
         @memcpy(path[RIP_LEA_SIZE..][0..pe.R8D_LOAD_PREFIX.len], pe.R8D_LOAD_PREFIX);
         std.mem.writeInt(u32, path[RIP_LEA_SIZE + pe.R8D_LOAD_PREFIX.len ..][0..4], lengths[arm], .little);
         try encoder.writeNearJump(path[STUB_ARM_SIZE - NEAR_JUMP_SIZE ..][0..NEAR_JUMP_SIZE], address +

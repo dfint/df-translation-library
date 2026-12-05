@@ -360,8 +360,8 @@ fn writeHeap(executable: []u8, candidate: Candidate, target: u64, length: u32) !
     @memcpy(code[0..SAVE_RENDER_R8.len], SAVE_RENDER_R8);
     const object_lea = encoder.leaBase(.rcx, .rbp, @as(i32, @intCast(storage.displacement)));
     @memcpy(code[object..][0..object_lea.len], &object_lea);
-    @memcpy(code[payload..][0..x86_constants.LEA_RDX_RIP_PREFIX.len], x86_constants.LEA_RDX_RIP_PREFIX);
-    std.mem.writeInt(i32, code[payload + x86_constants.LEA_RDX_RIP_PREFIX.len ..][0..4], displacement, .little);
+    const payload_lea = encoder.ripLea(.rdx, displacement);
+    @memcpy(code[payload..][0..payload_lea.len], &payload_lea);
     @memcpy(code[size..][0..x86_constants.MOV_R8D_IMM32_PREFIX.len], x86_constants.MOV_R8D_IMM32_PREFIX);
     std.mem.writeInt(u32, code[operand..][0..4], length, .little);
     @memcpy(code[call..][0..call_bytes.len], &call_bytes);

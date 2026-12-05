@@ -85,11 +85,8 @@ pub const Candidate = struct {
     ) !void {
         const continuation = self.continuation orelse return error.InvalidStringReference;
         const code = bytes[stub.offset..][0..self.sharedStubSize()];
-        const lea = code[0..encoding.RIP_LEA_SIZE];
-        @memcpy(lea[0..x86_constants.LEA_RDX_RIP_PREFIX.len], x86_constants.LEA_RDX_RIP_PREFIX);
-        const displacement = encoder.ripLeaDisplacement(stub.address, target) orelse
+        encoder.writeRipLea(.rdx, code[0..encoding.RIP_LEA_SIZE], stub.address, target) catch
             return error.InvalidStringReference;
-        std.mem.writeInt(i32, lea[x86_constants.LEA_RDX_RIP_PREFIX.len..][0..4], displacement, .little);
         const load = code[encoding.RIP_LEA_SIZE..][0..pe.R8D_LOAD_SIZE];
         @memcpy(load[0..pe.R8D_LOAD_PREFIX.len], pe.R8D_LOAD_PREFIX);
         std.mem.writeInt(u32, load[pe.R8D_LOAD_PREFIX.len..][0..4], length, .little);
