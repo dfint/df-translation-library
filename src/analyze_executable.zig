@@ -77,7 +77,7 @@ const LiteralContext = struct {
     trace_index: *const intersections.Index,
     skip_untranslated: bool,
     elf_plan: ?*const relocation.Plan,
-    elf_redirects: *const std.AutoHashMap(u64, void),
+    redirects: *const std.AutoHashMap(u64, void),
 };
 const Totals = struct {
     statuses: std.EnumArray(Status, usize) = .initFill(0),
@@ -154,14 +154,26 @@ pub fn analyzeExecutable(
     );
     var seen = std.StringHashMap(void).init(allocator);
     defer seen.deinit();
-    var elf_redirects = std.AutoHashMap(u64, void).init(allocator);
-    defer elf_redirects.deinit();
-    if (is_elf) {
-        for (prepared.relocation_plan.replacements.items) |replacement| {
-            for (replacement.edits) |edit| try elf_redirects.put(edit.reference.source, {});
-        }
-        for (prepared.relocation_plan.mutation_copies.items) |copy| {
-            try elf_redirects.put(copy.candidate.ref.source, {});
+    var redirects = std.AutoHashMap(u64, void).init(allocator);
+    defer redirects.deinit();
+    const relocation_plan = &prepared.relocation_plan;
+    for (relocation_plan.replacements.items) |replacement| {
+        for (replacement.edits) |edit| try redirects.put(edit.reference.source, {});
+    }
+    for (relocation_plan.mutation_copies.items) |copy| {
+        try redirects.put(copy.candidate.ref.source, {});
+    }
+    for (relocation_plan.switch_arms.items) |arm| try redirects.put(arm.candidate.ref.source, {});
+    for (relocation_plan.pe_pair_stubs.items) |pair| {
+        switch (pair.selection) {
+            .branch => |candidate| {
+                try redirects.put(candidate.first.source, {});
+                try redirects.put(candidate.second.source, {});
+            },
+            .cmov => |candidate| {
+                try redirects.put(candidate.first.source, {});
+                try redirects.put(candidate.alternate_source, {});
+            },
         }
     }
     var totals: Totals = .{};
@@ -177,7 +189,7 @@ pub fn analyzeExecutable(
             .c_string_imports = try patch.findCStringImports(executable),
             .skip_untranslated = skip_untranslated,
             .elf_plan = if (is_elf) &prepared.relocation_plan else null,
-            .elf_redirects = &elf_redirects,
+            .redirects = &redirects,
         },
         &seen,
         &totals,
@@ -279,7 +291,7 @@ fn reportIntersections(
     return overlap_count;
 }
 
-const ElfReferenceDecision = enum {
+const ReferenceDecision = enum {
     redirected,
     literal_patched_in_place,
     ambiguous_literal,
@@ -292,15 +304,13 @@ const ElfReferenceDecision = enum {
     no_verified_relocation,
 };
 
-/// Reports planned redirects first, then checks independently identifiable relocation blockers.
-fn elfReferenceDecision(
-    executable: []const u8,
+/// Returns decisions shared by both formats before checking format-specific blockers.
+fn plannedReferenceDecision(
     context: LiteralContext,
     literal: Literal,
     ref: padding_patch.Reference,
-    target_text: []const u8,
-) !ElfReferenceDecision {
-    if (context.elf_redirects.contains(ref.source)) return .redirected;
+) ?ReferenceDecision {
+    if (context.redirects.contains(ref.source)) return .redirected;
     if (ref.target == literal.address) {
         if (context.entries.get(literal.text)) |entry| {
             switch (entry.decision(literal.text.len)) {
@@ -311,6 +321,18 @@ fn elfReferenceDecision(
             }
         }
     }
+    return null;
+}
+
+/// Reports planned redirects first, then checks independently identifiable ELF blockers.
+fn elfReferenceDecision(
+    executable: []const u8,
+    context: LiteralContext,
+    literal: Literal,
+    ref: padding_patch.Reference,
+    target_text: []const u8,
+) !ReferenceDecision {
+    if (plannedReferenceDecision(context, literal, ref)) |decision| return decision;
     if (ref.pointer_table) return .pointer_table;
     const width = encoding.RIP_LEA_SIZE;
     if (ref.kind != .rip_relative or ref.instruction_length != width or ref.code_remaining < width or
@@ -329,6 +351,24 @@ fn elfReferenceDecision(
             return .shared_length_operand;
     }
     return .no_verified_relocation;
+}
+
+/// Reports the plan outcome or the existing structural diagnosis for a PE reference.
+fn peReferenceDecision(
+    executable: []const u8,
+    context: LiteralContext,
+    literal: Literal,
+    ref: padding_patch.Reference,
+) ![]const u8 {
+    if (plannedReferenceDecision(context, literal, ref)) |decision| return @tagName(decision);
+    const assessment = try patch.assessPeReference(
+        executable,
+        ref,
+        context.trace_index,
+        literal.address,
+        literal.text.len,
+    );
+    return if (assessment == .supported) "no_verified_relocation" else @tagName(assessment);
 }
 
 /// Emits records for each literal and its references in file order.
@@ -381,6 +421,10 @@ fn reportLiterals(
                 .reference_kind = ref.kind,
                 .elf_relocation = if (input.is_elf and target_translation != null)
                     @tagName(try elfReferenceDecision(input.executable, context, literal, ref, target_text))
+                else
+                    null,
+                .pe_reference_decision = if (!input.is_elf and target_translation != null)
+                    try peReferenceDecision(input.executable, context, literal, ref)
                 else
                     null,
                 .pe_relocation = if (!input.is_elf and translation != null and translation.?.len > text.len)
@@ -820,16 +864,22 @@ test "analyze_executable: PE report filters preserve full patch statistics" {
         var table_count: usize = 0;
         var patchable_count: usize = 0;
         var summary_count: usize = 0;
+        var protected_references: usize = 0;
         while (lines.next()) |line| {
             const record = try std.json.parseFromSlice(struct {
                 kind: []const u8,
                 status: ?[]const u8 = null,
                 patch_stats: ?planning.Stats = null,
+                pe_reference_decision: ?[]const u8 = null,
             }, allocator, line, .{ .ignore_unknown_fields = true });
             defer record.deinit();
             if (std.mem.eql(u8, record.value.kind, "summary")) {
                 try std.testing.expectEqualDeep(result.stats, record.value.patch_stats.?);
                 summary_count += 1;
+            } else if (std.mem.eql(u8, record.value.kind, "reference")) {
+                if (record.value.pe_reference_decision) |decision| {
+                    if (std.mem.eql(u8, decision, "pointer_table")) protected_references += 1;
+                }
             } else if (std.mem.eql(u8, record.value.kind, "literal")) {
                 const status = record.value.status.?;
                 if (std.mem.eql(u8, status, "pointer_table")) table_count += 1;
@@ -837,6 +887,7 @@ test "analyze_executable: PE report filters preserve full patch statistics" {
             }
         }
         try std.testing.expectEqual(@as(usize, 1), summary_count);
+        try std.testing.expect(protected_references > 0);
         try std.testing.expectEqual(result.stats.pointer_table, table_count);
         try std.testing.expectEqual(result.stats.patched, patchable_count);
     }
