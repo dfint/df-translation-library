@@ -18,6 +18,8 @@ pub const PAYLOAD_SIZE = 16;
 const MAX_BODY_SIZE = 192;
 const MAX_GUARDED_BODY_SIZE = 256;
 const MAX_ALLOCATION_SIZE = 192;
+const MAX_GUARDED_PARAGRAPH_ALLOCATION = 224;
+const MAX_GUARDED_PARAGRAPH_BODY = 320;
 const ALLOCATION =
     "\x48\x89\x1c\x24" ++ // mov QWORD PTR [rsp], rbx
     x86.CALL_REL32_PREFIX; // call rel32
@@ -30,6 +32,8 @@ const JUMP_SIZE = 5;
 const CHUNK_CODE_SIZE = x86.MOVDQU_XMM0_RIP_PREFIX.len + FIELD_SIZE +
     x86.MOVUPS_RAX_DISP32_XMM0_PREFIX.len + FIELD_SIZE;
 const COMPARE_RDI_SIZE = 3;
+const PARAGRAPH_OBJECT_GUARD_SIZE = x86.LEA_R11_RSP_DISP32_PREFIX.len + FIELD_SIZE +
+    x86.CMP_RSI_R11.len + x86.JNE_REL32_PREFIX.len + FIELD_SIZE;
 const NOTIFICATION_PROLOGUE =
     x86.ENDBR64 ++ // endbr64
     "\x41\x57" ++ // push r15
@@ -81,6 +85,8 @@ pub const Candidate = struct {
     original: []const u8,
     capacity_store: ?CapacityStore = null,
     late_length_store: ?CapacityStore = null,
+    guarded_paragraph: ?i32 = null,
+    paragraph_tail: ?CapacityStore = null,
     growable: bool = false,
     deferred_allocation: ?DeferredAllocation = null,
     rep_copy: bool = false,
@@ -108,7 +114,11 @@ pub fn stubSize(candidate: Candidate, length: usize) usize {
         DIRECT_ALLOCATION_END
     else
         0;
-    return copyStubSize(length) + capacity_size + allocation_size;
+    const guard_size: usize = if (candidate.guarded_paragraph != null)
+        PARAGRAPH_OBJECT_GUARD_SIZE + JUMP_SIZE + if (candidate.paragraph_tail) |tail| tail.size else capacity_size
+    else
+        0;
+    return copyStubSize(length) + capacity_size + allocation_size + guard_size;
 }
 
 const ScalarChunk = struct {
@@ -141,8 +151,11 @@ pub fn copyStubSize(length: usize) usize {
 const Assembly = struct {
     end: usize,
     length_offset: usize,
+    call_offset: usize,
+    length_store: CapacityStore,
     consumer: u64,
     capacity_store: CapacityStore,
+    paragraph_tail: ?CapacityStore = null,
     late_length_store: ?CapacityStore = null,
     object_displacement: i64,
 };
@@ -193,7 +206,9 @@ fn matchBody(
             const displacement = object orelse return null;
             var shape = matchObject(tail, address + cursor, cursor, original_length, displacement) orelse return null;
             const pointer = stackOperand(code[pointer_offset..], x86.MOV_REG_TO_RM_OPCODE, Gpr.rax.encoding()).?;
-            if (shape.late_length_store == null and pointer_offset + pointer.size == cursor)
+            if (shape.late_length_store == null and
+                shape.paragraph_tail == null and
+                pointer_offset + pointer.size == cursor)
                 shape.end = pointer_offset;
             return shape;
         }
@@ -261,6 +276,22 @@ fn stackOperandWithRex(code: []const u8, rex: u8, opcode: u8, register: u8) ?Sta
     return .{ .displacement = displacement, .size = 4 + displacement_size };
 }
 
+/// Permits only literal vector loads and bounded output stores around the paragraph fields.
+fn paragraphVectorInstruction(
+    code: []const u8,
+    address: u64,
+    original_length: u32,
+) ?decoder.Instruction {
+    const instruction = decoder.decode(code, address) catch return null;
+    if (instruction.flow != .next or instruction.effects.registers_written != 0) return null;
+    const vector = instruction.vector;
+    if (vector.store_register == Xmm.xmm0.slot() and safeInstruction(instruction, code, original_length))
+        return instruction;
+    if (vector.load_register == Xmm.xmm0.slot() and instruction.rip_relative_address != null)
+        return instruction;
+    return null;
+}
+
 /// Checks the stored pointer, capacity, length, and following direct call.
 fn matchObject(
     code: []const u8,
@@ -274,25 +305,40 @@ fn matchObject(
     var length_start = capacity_end;
     if (capacity.displacement != object + 16 or code.len < length_start or
         std.mem.readInt(u32, code[capacity.size..][0..FIELD_SIZE], .little) != original_length) return null;
-    // GCC can schedule the final vector store between the capacity and length stores.
-    if (length_start < code.len and stackOperand(code[length_start..], x86.MOV_IMM_TO_RM_OPCODE, 0) == null) {
-        const tail = code[length_start..];
-        const store = decoder.decode(tail, address + length_start) catch return null;
-        if (store.flow != .next or store.vector.store_register != Xmm.xmm0.slot() or
-            !safeInstruction(store, tail, original_length)) return null;
-        length_start += store.length;
+    // GCC can schedule the last vector loads and stores around both object fields.
+    while (length_start < code.len and stackOperand(code[length_start..], x86.MOV_IMM_TO_RM_OPCODE, 0) == null) {
+        const instruction = paragraphVectorInstruction(
+            code[length_start..],
+            address + length_start,
+            original_length,
+        ) orelse return null;
+        length_start += instruction.length;
     }
     const length = stackOperand(code[length_start..], x86.MOV_IMM_TO_RM_OPCODE, 0) orelse return null;
     const length_operand = length_start + length.size;
-    const call = length_operand + FIELD_SIZE;
-    if (length.displacement != object + 8 or code.len < call + CALL_SIZE or
-        code[call] != x86.CALL_REL32_OPCODE or
+    const length_end = length_operand + FIELD_SIZE;
+    if (length.displacement != object + 8 or code.len < length_end or
         std.mem.readInt(u32, code[length_operand..][0..FIELD_SIZE], .little) != original_length) return null;
+    var call = length_end;
+    var tail: ?CapacityStore = null;
+    while (call < code.len and code[call] != x86.CALL_REL32_OPCODE) {
+        const instruction = paragraphVectorInstruction(code[call..], address + call, original_length) orelse
+            return null;
+        tail = if (instruction.vector.store_register != 0 and instruction.length >= JUMP_SIZE)
+            .{ .offset = start + call, .size = instruction.length }
+        else
+            null;
+        call += instruction.length;
+    }
+    if (code.len < call + CALL_SIZE or (call != length_end and tail == null)) return null;
     const consumer = decoder.decode(code[call..], address + call) catch return null;
     return .{
-        .end = start + if (length_start == capacity_end) @as(usize, 0) else length_start,
+        .end = start + if (tail != null) call else if (length_start == capacity_end) @as(usize, 0) else length_start,
         .object_displacement = object,
         .length_offset = start + length_operand,
+        .call_offset = start + call,
+        .paragraph_tail = tail,
+        .length_store = .{ .offset = start + length_start, .size = length.size + FIELD_SIZE },
         .consumer = consumer.branch_target orelse return null,
         .capacity_store = .{ .offset = start, .size = capacity_end },
         .late_length_store = if (length_start != capacity_end)
@@ -958,6 +1004,53 @@ fn notificationObjectArgument(
     return matches;
 }
 
+/// Recognizes initialization of the paragraph's heap object with its cached inline buffer.
+fn initializesParagraphObject(body: []const u8, address: u64, call_offset: usize, object: i64) bool {
+    const r14_modrm = Gpr.r14.encoding() & 7;
+    var cursor: usize = CALL_SIZE;
+    var initialized = false;
+    while (cursor < call_offset) {
+        const code = body[cursor..call_offset];
+        const instruction = decoder.decode(code, address + cursor) catch return false;
+        if (instruction.effects.writes_memory) {
+            const store = stackOperandWithRex(code, 0x4c, x86.MOV_REG_TO_RM_OPCODE, r14_modrm) orelse return false;
+            if (initialized or store.displacement != object) return false;
+            initialized = true;
+        }
+        if (initialized and instruction.effects.registers_written & Gpr.r14.mask() != 0) return false;
+        cursor += instruction.length;
+    }
+    return initialized;
+}
+
+/// Finds cleanup for the same object, including a direct jump to the common cleanup block.
+fn paragraphDeleteTarget(
+    executable: []const u8,
+    body: []const u8,
+    address: u64,
+    assembly: Assembly,
+    allocation_end: usize,
+) !?u64 {
+    const call = assembly.call_offset;
+    var cursor = allocation_end;
+    while (cursor < call) {
+        const instruction = decoder.decode(body[cursor..call], address + cursor) catch return null;
+        if (instruction.effects.registers_written & Gpr.r14.mask() != 0) return null;
+        cursor += instruction.length;
+    }
+    const cleanup = call + CALL_SIZE;
+    const next = decoder.decode(body[cleanup..], address + cleanup) catch return null;
+    const target = if (next.flow == .jump) next.branch_target orelse return null else address + cleanup;
+    const code = (try elf.codeAt(executable, target)) orelse return null;
+    return sizedDeleteTargetWithInlineBuffer(
+        code,
+        target,
+        assembly.object_displacement,
+        Gpr.r14.mask(),
+        true,
+    );
+}
+
 /// Finds the sized-delete import reached after notification rendering.
 fn notificationDeleteTarget(
     executable: []const u8,
@@ -1587,9 +1680,16 @@ pub fn find(
         const address = code_section.address + start;
         if (available.len < LOAD_OFFSET + SIMD_LOAD_INSTRUCTION_SIZE) continue;
         const capacity = std.mem.readInt(u32, available[1..][0..FIELD_SIZE], .little);
-        if (capacity <= PAYLOAD_SIZE or capacity > MAX_ALLOCATION_SIZE) continue;
+        if (capacity <= PAYLOAD_SIZE or capacity > MAX_GUARDED_PARAGRAPH_ALLOCATION) continue;
         const direct_call = allocationCallOffset(available);
-        const limit: usize = if (direct_call == null) MAX_GUARDED_BODY_SIZE else MAX_BODY_SIZE;
+        const long_paragraph = capacity > MAX_ALLOCATION_SIZE;
+        if (long_paragraph and direct_call != null) continue;
+        const limit: usize = if (long_paragraph)
+            MAX_GUARDED_PARAGRAPH_BODY
+        else if (direct_call == null)
+            MAX_GUARDED_BODY_SIZE
+        else
+            MAX_BODY_SIZE;
         const body = available[0..@min(limit, available.len)];
         var deferred = if (direct_call == null) deferredAllocation(body, address) else null;
         const notification = if (direct_call == null and deferred == null)
@@ -1638,7 +1738,11 @@ pub fn find(
             load_offset,
             notification_call,
         ) orelse continue;
-        if (notification_call) {
+        const paragraph = if (slots[0]) |slot| try elf.isImportThunk(executable, shape.consumer, slot) else false;
+        const guarded_paragraph = notification_call and paragraph and
+            initializesParagraphObject(body, address, call_offset, shape.object_displacement);
+        if ((shape.paragraph_tail != null or long_paragraph) and !guarded_paragraph) continue;
+        if (notification_call and !guarded_paragraph) {
             const target = (try elf.codeAt(executable, shape.consumer)) orelse continue;
             if (!isNotificationConsumer(target) or !notificationObjectArgument(
                 body[allocation_end..shape.end],
@@ -1652,6 +1756,7 @@ pub fn find(
             address + allocation_end,
             deferred != null,
         );
+        if (guarded_paragraph and !sets_object) continue;
         if (!legacy and !notification_call) {
             if (!sets_object) continue;
             if (deferred == null and call_offset != CALL_SIZE) {
@@ -1662,6 +1767,8 @@ pub fn find(
         const cleanup = shape.length_offset + FIELD_SIZE + CALL_SIZE;
         const delete_target = if (delete_import == null)
             null
+        else if (guarded_paragraph)
+            try paragraphDeleteTarget(executable, body, address, shape, allocation_end)
         else if (notification) |site|
             try notificationDeleteTarget(
                 executable,
@@ -1682,11 +1789,12 @@ pub fn find(
             if (!growable or site.object_displacement != shape.object_displacement or
                 site.skip_target < address + cleanup) continue;
         }
-        const paragraph = if (slots[0]) |slot| try elf.isImportThunk(executable, shape.consumer, slot) else false;
-        const verified_early_nul = legacy and paragraph and growable and shape.object_displacement == 0 and
-            setsObjectArgument(body[allocation_end..shape.end], address + allocation_end, true) and
+        const verified_early_nul = paragraph and (guarded_paragraph or
+            (legacy and growable and shape.object_displacement == 0 and
+                setsObjectArgument(body[allocation_end..shape.end], address + allocation_end, true))) and
             hasExplicitTerminator(body[allocation_end..shape.end], address + allocation_end, original_length);
-        if ((shape.late_length_store != null or preserved_constants) and !verified_early_nul) continue;
+        if ((shape.late_length_store != null or shape.paragraph_tail != null or preserved_constants) and
+            !verified_early_nul) continue;
         recovered.clearRetainingCapacity();
         var with_constants: [MAX_BODY_SIZE]u8 = undefined;
         const scan_start: usize = if (preserved_constants) 0 else allocation_end;
@@ -1714,12 +1822,17 @@ pub fn find(
             try candidates.append(allocator, .{
                 .block = address,
                 .address = address,
-                .span = shape.length_offset + FIELD_SIZE,
+                .span = shape.call_offset,
                 .load_file_offset = code_section.offset + start + load_offset,
                 .length_file_offset = code_section.offset + start + shape.length_offset,
                 .original = match.text,
                 .capacity_store = shape.capacity_store,
-                .late_length_store = shape.late_length_store,
+                .late_length_store = if (guarded_paragraph) shape.length_store else shape.late_length_store,
+                .paragraph_tail = shape.paragraph_tail,
+                .guarded_paragraph = if (guarded_paragraph)
+                    std.math.cast(i32, shape.object_displacement) orelse continue
+                else
+                    null,
                 .growable = growable,
                 .deferred_allocation = deferred,
             });
@@ -1987,6 +2100,18 @@ pub fn writeParagraphStub(
     std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..4], length, .little);
 }
 
+/// Branches to the original length store when the consumer is using another object.
+fn writeParagraphObjectGuard(code: []u8, address: u64, object: i32, fallback: u64) !void {
+    var cursor = writeDisplacement(code, x86.LEA_R11_RSP_DISP32_PREFIX, object);
+    @memcpy(code[cursor..][0..x86.CMP_RSI_R11.len], x86.CMP_RSI_R11); // cmp rsi, r11
+    cursor += x86.CMP_RSI_R11.len;
+    @memcpy(code[cursor..][0..x86.JNE_REL32_PREFIX.len], x86.JNE_REL32_PREFIX); // jne fallback
+    cursor += x86.JNE_REL32_PREFIX.len;
+    const displacement = std.math.cast(i32, @as(i128, fallback) - address - cursor - FIELD_SIZE) orelse
+        return error.InvalidStringReference;
+    std.mem.writeInt(i32, code[cursor..][0..FIELD_SIZE], displacement, .little);
+}
+
 /// Copies a longer translation after the original stores and before setting the string length.
 pub fn writeStub(
     executable: []u8,
@@ -2021,9 +2146,12 @@ pub fn writeStub(
         .size = x86.MOV_QWORD_RSP_PLUS_16_IMM32_PREFIX.len + FIELD_SIZE,
     };
     const capacity_size = store.size;
-    const offset = candidate.length_file_offset + FIELD_SIZE - candidate.span + store.offset;
-    const address = candidate.address + store.offset;
-    const capacity = executable[offset..][0..capacity_size];
+    const allocation_offset = candidate.length_file_offset + FIELD_SIZE -
+        if (candidate.late_length_store) |length_store| length_store.offset + length_store.size else candidate.span;
+    const hook = candidate.paragraph_tail orelse store;
+    const address = candidate.address + hook.offset;
+    const hook_bytes = executable[allocation_offset + hook.offset ..][0..hook.size];
+    const capacity = executable[allocation_offset + store.offset ..][0..capacity_size];
     const instruction = stackOperand(capacity, x86.MOV_IMM_TO_RM_OPCODE, 0) orelse
         return error.InvalidStringReference;
     if (instruction.size + FIELD_SIZE != capacity_size) return error.InvalidStringReference;
@@ -2033,12 +2161,17 @@ pub fn writeStub(
     const allocation_size: usize = if (grow and candidate.deferred_allocation != null) DIRECT_ALLOCATION_END else 0;
     const code = stub_code[allocation_size..];
     const copy_address = stub.address + allocation_size;
-    @memcpy(code[0..capacity_size], capacity);
+    const guard_size: usize = if (candidate.guarded_paragraph != null) PARAGRAPH_OBJECT_GUARD_SIZE else 0;
+    const tail_size: usize = if (candidate.paragraph_tail) |tail| tail.size else 0;
+    @memcpy(code[0..tail_size], hook_bytes[0..tail_size]);
+    const replay_start = tail_size + guard_size;
+    const copy_start = replay_start + capacity_size;
+    const replay = code[replay_start..copy_start];
+    @memcpy(replay, capacity);
     if (candidate.late_length_store != null)
-        std.mem.writeInt(u32, code[capacity_size - FIELD_SIZE ..][0..FIELD_SIZE], length, .little);
+        std.mem.writeInt(u32, replay[capacity_size - FIELD_SIZE ..][0..FIELD_SIZE], length, .little);
     if (length > candidate.original.len) {
         if (!candidate.growable or length >= std.math.maxInt(i32)) return error.InvalidStringReference;
-        const allocation_offset = candidate.length_file_offset + FIELD_SIZE - candidate.span;
         if (candidate.deferred_allocation) |site| {
             try writeAllocationStub(
                 executable,
@@ -2058,19 +2191,27 @@ pub fn writeStub(
             const operand = allocation_offset + capacity_field.offset + capacity_field.size - FIELD_SIZE;
             std.mem.writeInt(u32, executable[operand..][0..FIELD_SIZE], length, .little);
         } else {
-            std.mem.writeInt(u32, code[capacity_size - FIELD_SIZE ..][0..FIELD_SIZE], length, .little);
+            std.mem.writeInt(u32, replay[capacity_size - FIELD_SIZE ..][0..FIELD_SIZE], length, .little);
         }
     }
     // The following known consumer takes no vector arguments, so XMM0 is dead here.
+    const copy_end = copy_start + copyStubSize(length);
+    if (candidate.guarded_paragraph) |object| {
+        try writeParagraphObjectGuard(code[tail_size..], copy_address + tail_size, object, copy_address + copy_end);
+        const fallback_size = if (candidate.paragraph_tail == null) capacity_size else 0;
+        @memcpy(code[copy_end..][0..fallback_size], capacity[0..fallback_size]);
+        const fallback_jump = copy_end + fallback_size;
+        try writeJump(code[fallback_jump..], copy_address + fallback_jump, address + hook.size);
+    }
     try writePayloadCopy(
-        code[capacity_size..],
-        copy_address + capacity_size,
+        code[copy_start..copy_end],
+        copy_address + copy_start,
         target,
         length,
-        address + capacity_size,
+        address + hook.size,
     );
-    try writeJump(capacity[0..JUMP_SIZE], address, copy_address);
-    @memset(capacity[JUMP_SIZE..], x86.NOP_OPCODE);
+    try writeJump(hook_bytes[0..JUMP_SIZE], address, copy_address);
+    @memset(hook_bytes[JUMP_SIZE..], x86.NOP_OPCODE);
     if (candidate.late_length_store == null)
         std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..FIELD_SIZE], length, .little);
 }
@@ -2866,4 +3007,27 @@ test "elf_allocated_copy: allocator setup accepts only preserved scalar tail con
     try std.testing.expectEqual(@as(?usize, expected), allocationCallOffset(size ++ pointer ++ r12_tail ++ call));
     const volatile_tail = "\x41\xb9u.\x00\x00"; // mov r9d, 0x2e75
     try std.testing.expect(allocationCallOffset(size ++ pointer ++ volatile_tail ++ call) == null);
+}
+
+test "elf_allocated_copy: guarded paragraphs branch to the original length store for another object" {
+    var code: [PARAGRAPH_OBJECT_GUARD_SIZE]u8 = undefined;
+    const address = 0x1000;
+    const fallback = 0x1100;
+    try writeParagraphObjectGuard(&code, address, 0xd0, fallback);
+    const load = try decoder.decode(&code, address);
+    try std.testing.expectEqual(@as(i64, 0xd0), load.effects.base_address.?.displacement);
+    const branch_offset = @as(usize, load.length) + x86.CMP_RSI_R11.len;
+    const branch = try decoder.decode(code[branch_offset..], address + branch_offset);
+    try std.testing.expectEqual(@as(?u64, fallback), branch.branch_target);
+}
+
+test "elf_allocated_copy: uses the final vector store when paragraph length is written early" {
+    const capacity = x86.MOV_QWORD_RSP_PLUS_16_IMM32_PREFIX ++ "\xb1\x00\x00\x00";
+    const length = x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX ++ "\xb1\x00\x00\x00";
+    const tail = x86.MOVUPS_RAX_DISP32_XMM0_PREFIX ++ "\xa0\x00\x00\x00"; // movups [rax+0xa0], xmm0
+    const body = capacity ++ length ++ tail ++ "\xe8\x00\x00\x00\x00"; // call next
+    const shape = matchObject(body, 0x1000, 0, 177, 0).?;
+    try std.testing.expectEqual(capacity.len + length.len + tail.len, shape.call_offset);
+    const expected = CapacityStore{ .offset = capacity.len + length.len, .size = tail.len };
+    try std.testing.expectEqual(expected, shape.paragraph_tail.?);
 }

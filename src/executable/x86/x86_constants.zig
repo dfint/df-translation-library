@@ -65,6 +65,7 @@ pub const MOV_RBX_DISP32_RAX_PREFIX = "\x48\x89\x83";
 pub const MOV_DWORD_RBP_PLUS_8_IMM32_PREFIX = "\xc7\x45\x08";
 pub const LEA_RBP_RBX_DISP32_PREFIX = "\x48\x8d\xab";
 pub const TEST_RDX_RDX = "\x48\x85\xd2";
+pub const JNE_REL32_PREFIX = "\x0f\x85";
 pub const JE_REL32_PREFIX = "\x0f\x84";
 pub const BND_PREFIX = "\xf2";
 pub const LEA_RBX_R14_DISP32_PREFIX = "\x49\x8d\x9e";
