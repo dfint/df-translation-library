@@ -271,8 +271,8 @@ pub const Plan = struct {
         );
     }
 
-    /// Redirects confirmed assignment uses without moving the source literal.
-    pub fn recordElfAssignments(
+    /// Redirects verified ELF assignments and counted replacements without moving the source literal.
+    pub fn recordElfAssignmentsAndReplacements(
         self: *Plan,
         executable: []const u8,
         refs: []const padding.Reference,
@@ -459,7 +459,8 @@ pub const Plan = struct {
             selection != .elf_replace_suffix,
         );
         const counted_suffix = address > owner and (selection == .elf_replace_suffix or selection == .all);
-        const counted_independent = selection == .independent and (address == owner or new_length <= old_length);
+        const counted_independent = selection == .elf_assign or
+            (selection == .independent and (address == owner or new_length <= old_length));
         if (counted_suffix or counted_independent) {
             if (try padding.elfReplaceLengthOperand(executable, ref, old_length, self.elf_branches)) |operand| {
                 if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;

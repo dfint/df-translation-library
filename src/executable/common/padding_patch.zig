@@ -833,6 +833,18 @@ test "padding_patch: ELF replace can redirect a non-growing suffix without redir
     try std.testing.expectEqual(pointer, complete.edits[0].reference.source);
     try std.testing.expectEqual(@as(?usize, 546), complete.edits[0].lengths.argument);
 
+    try std.testing.expect(try plan.recordElfAssignmentsAndReplacements(
+        &bytes,
+        &refs,
+        &index,
+        owner + 2,
+        3,
+        "ABCDEF",
+    ));
+    const assignment = plan.replacements.items[4];
+    try std.testing.expectEqual(@as(usize, 1), assignment.edits.len);
+    try std.testing.expectEqual(@as(?usize, 546), assignment.edits[0].lengths.argument);
+
     var shared_index: intersections.Index = .{};
     defer shared_index.deinit(allocator);
     const other: intersections.Owner = .{ .address = owner + 100, .text = "another literal" };

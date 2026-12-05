@@ -651,7 +651,7 @@ fn planElfRemainingLongLiterals(
         const address = section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
         const matching = padding_patch.referencesFor(refs, &cursor, address, 1);
-        entry.relocated = try plan.recordElfAssignments(
+        entry.relocated = try plan.recordElfAssignmentsAndReplacements(
             executable,
             matching,
             index,
