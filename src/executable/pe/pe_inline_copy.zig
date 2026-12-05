@@ -336,8 +336,8 @@ pub fn find(
 
 const SAVE_RENDER_R8 = "\x4c\x89\x04\x24"; // mov [rsp], r8
 const RESTORE_RENDER_R8 = "\x4c\x8b\x04\x24"; // mov r8, [rsp]
-const LEA_RCX_RBP_DISP32 = "\x48\x8d\x8d"; // lea rcx, [rbp+disp32] (operand follows)
-const HEAP_SETUP_SIZE = SAVE_RENDER_R8.len + LEA_RCX_RBP_DISP32.len + 4 + 7 +
+const HEAP_OBJECT_LEA_SIZE = encoder.leaBase(.rcx, .rbp, @as(i32, 0)).len;
+const HEAP_SETUP_SIZE = SAVE_RENDER_R8.len + HEAP_OBJECT_LEA_SIZE + 7 +
     x86_constants.MOV_R8D_IMM32_PREFIX.len + 4 + 5 + RESTORE_RENDER_R8.len;
 
 /// Constructs an owned heap string inside the original function and preserves the renderer's incoming R8 argument.
@@ -345,7 +345,7 @@ fn writeHeap(executable: []u8, candidate: Candidate, target: u64, length: u32) !
     const constructor = candidate.heap_constructor orelse return error.InvalidStringReference;
     const storage = memory(candidate.store[0..candidate.store_len], x86_constants.MOVUPS_STORE_PREFIX, 0).?;
     const object = SAVE_RENDER_R8.len;
-    const payload = object + LEA_RCX_RBP_DISP32.len + 4;
+    const payload = object + HEAP_OBJECT_LEA_SIZE;
     const size = payload + 7;
     const operand = size + x86_constants.MOV_R8D_IMM32_PREFIX.len;
     const call = operand + 4;
@@ -358,8 +358,8 @@ fn writeHeap(executable: []u8, candidate: Candidate, target: u64, length: u32) !
     @memset(code, x86_constants.NOP_OPCODE);
     // The verified constructor uses the other three home slots and keeps this spill intact.
     @memcpy(code[0..SAVE_RENDER_R8.len], SAVE_RENDER_R8);
-    @memcpy(code[object..][0..LEA_RCX_RBP_DISP32.len], LEA_RCX_RBP_DISP32);
-    std.mem.writeInt(i32, code[object + LEA_RCX_RBP_DISP32.len ..][0..4], @intCast(storage.displacement), .little);
+    const object_lea = encoder.leaBase(.rcx, .rbp, @as(i32, @intCast(storage.displacement)));
+    @memcpy(code[object..][0..object_lea.len], &object_lea);
     @memcpy(code[payload..][0..x86_constants.LEA_RDX_RIP_PREFIX.len], x86_constants.LEA_RDX_RIP_PREFIX);
     std.mem.writeInt(i32, code[payload + x86_constants.LEA_RDX_RIP_PREFIX.len ..][0..4], displacement, .little);
     @memcpy(code[size..][0..x86_constants.MOV_R8D_IMM32_PREFIX.len], x86_constants.MOV_R8D_IMM32_PREFIX);

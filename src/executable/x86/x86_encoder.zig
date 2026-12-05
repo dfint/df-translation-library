@@ -6,6 +6,74 @@ const encoding = @import("x86_encoding_common.zig");
 const x86 = @import("x86_constants.zig");
 const executable_layout = @import("../common/executable_layout.zig");
 
+const Gpr = @import("x86_registers.zig").Gpr;
+
+/// Encodes ModRM and the optional no-index SIB for a base register with a signed displacement.
+fn baseOperand(comptime base: Gpr, comptime reg_field: u3, comptime Displacement: type) []const u8 {
+    return comptime blk: {
+        const mode: u8 = switch (Displacement) {
+            i8 => 0x40,
+            i32 => 0x80,
+            else => @compileError("expected i8 or i32 x86 displacement"),
+        };
+        const rm = base.encoding() & 7;
+        const modrm = mode | (@as(u8, reg_field) << 3) | rm;
+        break :blk if (rm == Gpr.rsp.encoding()) &.{ modrm, x86.RSP_SIB } else &.{modrm};
+    };
+}
+
+/// Builds a 64-bit LEA prefix with a base register and an explicitly sized displacement.
+pub fn leaBasePrefix(comptime dest: Gpr, comptime base: Gpr, comptime Displacement: type) []const u8 {
+    return comptime blk: {
+        const rex = 0x48 | ((dest.encoding() >> 3) << 2) | (base.encoding() >> 3);
+        const operand = baseOperand(base, @truncate(dest.encoding()), Displacement);
+        break :blk &([_]u8{ rex, x86.LEA_OPCODE } ++ operand[0..operand.len].*);
+    };
+}
+
+/// Encodes 64-bit LEA with the displacement width specified by the operand type.
+pub fn leaBase(
+    comptime dest: Gpr,
+    comptime base: Gpr,
+    displacement: anytype,
+) [leaBasePrefix(dest, base, @TypeOf(displacement)).len + @sizeOf(@TypeOf(displacement))]u8 {
+    const Displacement = @TypeOf(displacement);
+    const prefix = comptime leaBasePrefix(dest, base, Displacement);
+    var instruction: [prefix.len + @sizeOf(Displacement)]u8 = undefined;
+    @memcpy(instruction[0..prefix.len], prefix);
+    std.mem.writeInt(Displacement, instruction[prefix.len..], displacement, .little);
+    return instruction;
+}
+
+/// Builds a MOV byte store prefix from the base register and displacement width.
+fn movByteImmediatePrefix(comptime base: Gpr, comptime Displacement: type) []const u8 {
+    return comptime blk: {
+        const rex: []const u8 = if (base.encoding() >= 8) &.{0x41} else &.{};
+        const operand = baseOperand(base, 0, Displacement);
+        break :blk &(rex[0..rex.len].* ++ [_]u8{x86.MOV_IMM8_TO_RM8_OPCODE} ++ operand[0..operand.len].*);
+    };
+}
+
+/// Returns the byte length of a MOV immediate byte store with the given operand form.
+pub fn movByteImmediateSize(comptime base: Gpr, comptime Displacement: type) usize {
+    return movByteImmediatePrefix(base, Displacement).len + @sizeOf(Displacement) + 1;
+}
+
+/// Encodes MOV byte ptr [base + displacement], immediate. Operands may be supplied at runtime.
+pub fn movByteImmediate(
+    comptime base: Gpr,
+    displacement: anytype,
+    immediate: u8,
+) [movByteImmediateSize(base, @TypeOf(displacement))]u8 {
+    const Displacement = @TypeOf(displacement);
+    const prefix = comptime movByteImmediatePrefix(base, Displacement);
+    var instruction: [movByteImmediateSize(base, Displacement)]u8 = undefined;
+    @memcpy(instruction[0..prefix.len], prefix);
+    std.mem.writeInt(Displacement, instruction[prefix.len..][0..@sizeOf(Displacement)], displacement, .little);
+    instruction[instruction.len - 1] = immediate;
+    return instruction;
+}
+
 /// Encodes a near jump after verifying that the destination fits in a signed rel32.
 pub fn writeNearJump(code: *[encoding.NEAR_JUMP_SIZE]u8, address: u64, target: u64) !void {
     const displacement = encoding.rel32(address, target, encoding.NEAR_JUMP_SIZE) orelse
@@ -140,4 +208,31 @@ test "x86_encoder: writes near jumps only within signed rel32 limits" {
         try std.testing.expectError(error.InvalidStringReference, writeNearJump(&code, source, target));
         try std.testing.expectEqualSlices(u8, &saved, &code);
     }
+}
+
+test "x86_encoder: encodes LEA prefixes with explicit displacement widths and no-index SIB" {
+    try std.testing.expectEqualSlices(u8, "\x4d\x8d\x7d", leaBasePrefix(.r15, .r13, i8));
+    try std.testing.expectEqualSlices(u8, "\x4d\x8d\xbd", leaBasePrefix(.r15, .r13, i32));
+    try std.testing.expectEqualSlices(u8, "\x4c\x8d\x44\x24", leaBasePrefix(.r8, .rsp, i8));
+}
+
+test "x86_encoder: writes the displacement in a complete base-relative LEA" {
+    const stack = leaBase(.rdx, .rsp, @as(i8, 0x70));
+    const object = leaBase(.rcx, .rbp, @as(i32, -0x150));
+    try std.testing.expectEqualSlices(u8, "\x48\x8d\x54\x24\x70", &stack);
+    try std.testing.expectEqualSlices(u8, "\x48\x8d\x8d\xb0\xfe\xff\xff", &object);
+}
+
+test "x86_encoder: encodes immediate byte stores at signed displacement boundaries" {
+    const short = movByteImmediate(.rax, @as(i8, 127), 'a');
+    const wide = movByteImmediate(.rax, @as(i32, 128), 'b');
+    const extended = movByteImmediate(.r12, @as(i8, -128), 'c');
+    try std.testing.expectEqualSlices(u8, "\xc6\x40\x7f" ++ "a", &short);
+    try std.testing.expectEqualSlices(u8, "\xc6\x80\x80\x00\x00\x00" ++ "b", &wide);
+    try std.testing.expectEqualSlices(u8, "\x41\xc6\x44\x24\x80" ++ "c", &extended);
+
+    const decoded = try decoder.decode(&extended, 0);
+    try std.testing.expectEqual(Gpr.r12.slot(), decoded.effects.memory_base);
+    try std.testing.expectEqual(@as(i64, -128), decoded.effects.displacement);
+    try std.testing.expect(decoded.effects.immediate_source);
 }

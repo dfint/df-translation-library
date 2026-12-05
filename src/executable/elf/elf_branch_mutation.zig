@@ -24,7 +24,7 @@ const MUTATE_ARGUMENT_SETUP =
 const SLOW_SIZE = x86.MOV_R8D_IMM32_PREFIX.len + 4 + MUTATE_ARGUMENT_SETUP.len;
 const CALL_SIZE = 5;
 const JUMP_SIZE = 5;
-const BYTE_STORE_SIZE = x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX.len + 2;
+const BYTE_STORE_SIZE = encoder.movByteImmediateSize(.rax, i8);
 const CHECK_HEAD =
     "\x48\x8b\x45\x00" ++ // mov rax, QWORD PTR [rbp+0x0]
     "\x48\x8d\x55\x10" ++ // lea rdx, [rbp+0x10]
@@ -190,7 +190,7 @@ const STACK_MIRROR_SLOW_PREFIX = STACK_MIRROR_SLOW_ARGUMENTS + STACK_MIRROR_SLOW
 
 const STACK_MIRROR_POINTER_SIZE = x86.MOV_RAX_RSP_DISP32_PREFIX.len + @sizeOf(i32);
 const STACK_MIRROR_VECTOR_LOAD_SIZE = x86.MOVDQA_XMM0_RIP_PREFIX.len + @sizeOf(i32);
-const WIDE_BYTE_STORE_SIZE = BYTE_STORE_SIZE + @sizeOf(i32) - @sizeOf(i8);
+const WIDE_BYTE_STORE_SIZE = encoder.movByteImmediateSize(.rax, i32);
 
 const MirrorGuard = struct {
     pointer: []const u8,
@@ -206,10 +206,13 @@ const MirrorGuard = struct {
     }
 };
 
+const mirror_lea_disp8 = encoder.leaBasePrefix(.r15, .r13, i8);
+const mirror_lea_disp32 = encoder.leaBasePrefix(.r15, .r13, i32);
+
 const rax_mirror_guard: MirrorGuard = .{
     .pointer = x86.MOV_RAX_RSP_DISP32_PREFIX,
     .capacity = "\xba\x0f\x00\x00\x00" ++ // mov edx, 15
-        x86.LEA_R15_R13_DISP8_PREFIX, // lea r15, [r13+disp8]
+        mirror_lea_disp8[0..mirror_lea_disp8.len], // lea r15, [r13+disp8]
     .length_bytes = 1,
     .compare = "\x48\x39\xe8" ++ // cmp rax, rbp
         x86.CMOVNE_RDX_RSP_DISP32_PREFIX, // cmovne rdx, [rsp+disp32]
@@ -219,7 +222,7 @@ const rax_mirror_guard: MirrorGuard = .{
 const wide_mirror_guard: MirrorGuard = .{
     .pointer = rax_mirror_guard.pointer,
     .capacity = "\xba\x0f\x00\x00\x00" ++ // mov edx, 15
-        x86.LEA_R15_R13_DISP32_PREFIX, // lea r15, [r13+disp32]
+        mirror_lea_disp32[0..mirror_lea_disp32.len], // lea r15, [r13+disp32]
     .length_bytes = 4,
     .compare = rax_mirror_guard.compare,
     .branch = rax_mirror_guard.branch,
@@ -228,7 +231,7 @@ const wide_mirror_guard: MirrorGuard = .{
 const scalar_mirror_guard: MirrorGuard = .{
     .pointer = x86.MOV_RDX_RSP_DISP32_PREFIX,
     .capacity = "\xb8\x0f\x00\x00\x00" ++ // mov eax, 15
-        x86.LEA_R15_R13_DISP8_PREFIX, // lea r15, [r13+disp8]
+        mirror_lea_disp8[0..mirror_lea_disp8.len], // lea r15, [r13+disp8]
     .length_bytes = 1,
     .compare = "\x48\x39\xea" ++ // cmp rdx, rbp
         x86.CMOVNE_RAX_RSP_DISP32_PREFIX, // cmovne rax, [rsp+disp32]
@@ -1065,14 +1068,19 @@ fn discardsCopyWrites(path: tracer.Path, general: u16, vector: u32) bool {
     return pending == 0 and pending_vector == 0;
 }
 
-/// Copies literal bytes through RAX without borrowing any additional registers.
-fn writeImmediateCopy(code: []u8, translation: []const u8) void {
-    const prefix = x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX;
-    for (translation, 0..) |byte, index| {
-        const store = code[index * BYTE_STORE_SIZE ..][0..BYTE_STORE_SIZE];
-        @memcpy(store[0..prefix.len], prefix); // mov byte ptr [rax+disp8], imm8
-        store[prefix.len] = @intCast(index);
-        store[prefix.len + 1] = byte;
+/// Emits one immediate store per byte without borrowing another register.
+fn writeImmediateCopy(comptime base: Gpr, code: []u8, translation: []const u8) void {
+    const short = @min(translation.len, @as(usize, std.math.maxInt(i8)) + 1);
+    const short_store = encoder.movByteImmediateSize(base, i8);
+    const wide_store = encoder.movByteImmediateSize(base, i32);
+    for (translation[0..short], 0..) |byte, index| {
+        const store = encoder.movByteImmediate(base, @as(i8, @intCast(index)), byte);
+        @memcpy(code[index * short_store ..][0..short_store], &store);
+    }
+    const wide = code[short * short_store ..];
+    for (translation[short..], 0..) |byte, index| {
+        const store = encoder.movByteImmediate(base, @as(i32, @intCast(short + index)), byte);
+        @memcpy(wide[index * wide_store ..][0..wide_store], &store);
     }
 }
 
@@ -1095,17 +1103,10 @@ fn writeStackMirror(
         ) orelse return error.InvalidStringReference;
         std.mem.writeInt(i32, code[x86.MOVDQA_XMM0_RIP_PREFIX.len..][0..4], displacement, .little);
     }
-    const short = @min(translation.len, 128);
-    const overwrite = code[mirror.span..];
-    writeImmediateCopy(overwrite, translation[0..short]);
-    for (0..short) |index| overwrite[index * BYTE_STORE_SIZE + 1] |= mirror.destination.encoding();
-    for (translation[short..], 0..) |byte, index| {
-        const store = overwrite[short * BYTE_STORE_SIZE + index * WIDE_BYTE_STORE_SIZE ..][0..WIDE_BYTE_STORE_SIZE];
-        @memcpy(store[0..2], x86.MOV_BYTE_AT_RAX_DISP32_IMM8_PREFIX); // mov byte [rax+disp32], imm8
-        store[1] |= mirror.destination.encoding();
-        std.mem.writeInt(i32, store[2..6], @intCast(short + index), .little);
-        store[6] = byte;
-    }
+    if (mirror.destination == .rdx)
+        writeImmediateCopy(.rdx, code[mirror.span..], translation)
+    else
+        writeImmediateCopy(.rax, code[mirror.span..], translation);
     const exit = mirror.span + mirror.overwriteSize();
     try copied.writeJump(code[exit..][0..JUMP_SIZE], stub.address + exit, candidate.rejoin);
     try copied.writeJump(original[0..JUMP_SIZE], candidate.fast_copy, stub.address);
@@ -1119,7 +1120,7 @@ fn writeIndexedPayload(
     translation: []const u8,
     rejoin: u64,
 ) !u64 {
-    writeImmediateCopy(code, translation);
+    writeImmediateCopy(.rax, code, translation);
     const final_offset = translation.len * BYTE_STORE_SIZE;
     const final = code[final_offset..][0..INDEXED_FINAL_SIZE];
     @memcpy(final[0..RSI_INDEXED_FINALIZE.len], RSI_INDEXED_FINALIZE);

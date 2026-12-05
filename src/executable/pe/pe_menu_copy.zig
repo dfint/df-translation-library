@@ -7,6 +7,7 @@ const decoder = @import("../x86/x86_decoder.zig");
 const encoding = @import("../x86/x86_encoding_common.zig");
 const inline_copy = @import("pe_inline_copy.zig");
 const pe = @import("pe.zig");
+const encoder = @import("../x86/x86_encoder.zig");
 const executable_layout = @import("../common/executable_layout.zig");
 
 const DISPATCH =
@@ -15,7 +16,8 @@ const DISPATCH =
 const TABLE_JUMP =
     "\x49\x03\xc9" ++ // add rcx, r9
     "\xff\xe1"; // jmp rcx
-const BUFFER_LEA_SIZE = x86.LEA_RBX_R8_DISP32_PREFIX.len + @sizeOf(i32);
+const BUFFER_LEA = encoder.leaBasePrefix(.rbx, .r8, i32);
+const BUFFER_LEA_SIZE = BUFFER_LEA.len + @sizeOf(i32);
 const DISPATCH_LIMIT = 16;
 const ARM_WINDOW = 2048;
 const MAX_ORIGINAL = 33;
@@ -34,12 +36,12 @@ const CENTER_LABEL_CODE =
     "\x41\x8b\xd7"; // mov edx, r15d
 const CONSTRUCT =
     "\x48\x8b\xd3" ++ // mov rdx, rbx
-    "\x48\x8d\x4d"; // lea rcx, [rbp+disp8] (operand follows)
+    encoder.leaBasePrefix(.rcx, .rbp, i8); // lea rcx, [rbp+disp8] (operand follows)
 const DRAW =
     x86.NOP_1_BYTE ++ // nop
     "\x45\x33\xc9" ++ // xor r9d, r9d
     "\x41\xb0\x01" ++ // mov r8b, 0x1
-    "\x48\x8d\x55"; // lea rdx, [rbp+disp8] (operand follows)
+    encoder.leaBasePrefix(.rdx, .rbp, i8); // lea rdx, [rbp+disp8] (operand follows)
 
 const Chunk = struct { load: []const u8, store: []const u8, width: usize, offset: usize };
 const chunks = [_]Chunk{
@@ -97,8 +99,8 @@ pub fn find(
             const target = std.mem.readInt(u32, table[i * 4 ..][0..4], .little);
             if (target <= address or target - address > ARM_WINDOW) break;
             const case = (try pe.codeAt(executable, target)) orelse break;
-            if (case.len < BUFFER_LEA_SIZE or !std.mem.startsWith(u8, case, x86.LEA_RBX_R8_DISP32_PREFIX)) break;
-            const displacement = std.mem.readInt(i32, case[x86.LEA_RBX_R8_DISP32_PREFIX.len..][0..4], .little);
+            if (case.len < BUFFER_LEA_SIZE or !std.mem.startsWith(u8, case, BUFFER_LEA)) break;
+            const displacement = std.mem.readInt(i32, case[BUFFER_LEA.len..][0..4], .little);
             if (field != null and field != displacement) break;
             field = displacement;
             const start = case[BUFFER_LEA_SIZE..];

@@ -12,10 +12,11 @@ const pe = @import("pe.zig");
 const executable_layout = @import("../common/executable_layout.zig");
 const Dictionary = @import("../../Dictionary.zig");
 
-const LEA_RCX_AT_RBX_MINUS_ONE = "\x48\x8d\x4b\xff";
-const LEA_RAX_AT_RBX_MINUS_ONE = "\x48\x8d\x43\xff";
+const LEA_RCX_AT_RBX_MINUS_ONE = encoder.leaBase(.rcx, .rbx, @as(i8, -1));
+const LEA_RAX_AT_RBX_MINUS_ONE = encoder.leaBase(.rax, .rbx, @as(i8, -1));
 
-const BUFFER_BASE_LEA_SIZE = x86_constants.LEA_RBX_R14_DISP32_PREFIX.len + @sizeOf(i32);
+const BUFFER_BASE_LEA = encoder.leaBasePrefix(.rbx, .r14, i32);
+const BUFFER_BASE_LEA_SIZE = BUFFER_BASE_LEA.len + @sizeOf(i32);
 const RANDOM_FUNCTION_PREFIX =
     "\x40\x53" ++ // rex push rbx
     "\x48\x83\xec\x10" ++ // sub rsp, 0x10
@@ -110,8 +111,8 @@ pub fn plan(
     var families: std.ArrayList(Family) = .empty;
     defer families.deinit(allocator);
     var cursor: usize = 0;
-    while (std.mem.indexOfPos(u8, code, cursor, x86_constants.LEA_RBX_R14_DISP32_PREFIX)) |start| {
-        cursor = start + x86_constants.LEA_RBX_R14_DISP32_PREFIX.len;
+    while (std.mem.indexOfPos(u8, code, cursor, BUFFER_BASE_LEA)) |start| {
+        cursor = start + BUFFER_BASE_LEA.len;
         const body = code[start..][0..@min(MAX_SPAN, code.len - start)];
         const family = try matchFamily(
             executable,
@@ -315,9 +316,9 @@ fn scanEnd(code: []const u8, address: u64, start: usize, family: *Family) ?Scan 
     const register: Gpr = if (std.mem.startsWith(
         u8,
         tail,
-        LEA_RCX_AT_RBX_MINUS_ONE,
-    )) .rcx else if (std.mem.startsWith(u8, tail, LEA_RAX_AT_RBX_MINUS_ONE)) .rax else return null;
-    var cursor = start + 4;
+        &LEA_RCX_AT_RBX_MINUS_ONE,
+    )) .rcx else if (std.mem.startsWith(u8, tail, &LEA_RAX_AT_RBX_MINUS_ONE)) .rax else return null;
+    var cursor = start + LEA_RCX_AT_RBX_MINUS_ONE.len;
     const nop_encodings = [_][]const u8{
         x86_constants.NOP_2_BYTES,
         x86_constants.NOP_5_BYTES,
@@ -472,10 +473,22 @@ fn encode(base_offset: usize, address: u64, fragment: Fragment, translation: []c
     while (offset < end) {
         const remaining = end - offset;
         const width: usize = if (remaining >= 4) 4 else if (remaining >= 2) 2 else 1;
+        if (width == 1) {
+            // A single byte can only be the trailing NUL after at least one translated byte.
+            const displacement: i8 = @intCast(offset);
+            const store = switch (fragment.register) {
+                inline .rax, .rbx, .rcx => |base| encoder.movByteImmediate(base, displacement, 0),
+                else => return null,
+            };
+            if (store.len > edit.code.len - cursor) return null;
+            @memcpy(edit.code[cursor..][0..store.len], &store);
+            cursor += store.len;
+            break;
+        }
         const opcode: []const u8 = switch (width) {
             4 => x86_constants.MOV_IMM_TO_RM_PREFIX,
             2 => x86_constants.MOV_WORD_IMM_TO_RM_PREFIX,
-            else => x86_constants.MOV_BYTE_IMM_TO_RM_PREFIX,
+            else => unreachable,
         };
         const mode: u8 = if (offset == 0) 0 else 0x40;
         const size = opcode.len + 1 + @as(usize, @intFromBool(offset != 0)) + width;
@@ -582,4 +595,16 @@ test "pe_append_copy: moves a fragment out of line and returns after its stores"
     );
     const continuation = try decoder.decode(image[original_size + 20 ..], 0x3000 + 20);
     try std.testing.expectEqual(@as(?u64, 0x1000 + original_size), continuation.branch_target);
+}
+
+test "pe_append_copy: emits the final single-byte terminator at its original displacement" {
+    var fragment: Fragment = .{ .offset = 0, .span = 12, .register = .rax, .text = @splat(0), .len = 7 };
+    const through_rax = encode(0, 0x1000, fragment, "ABCD").?;
+    try std.testing.expectEqualSlices(u8, "\xc7\x00ABCD\xc6\x40\x04\x00", through_rax.code[0..through_rax.code_size]);
+    fragment.register = .rcx;
+    const through_rcx = encode(0, 0x1000, fragment, "ABCD").?;
+    try std.testing.expectEqualSlices(u8, "\xc7\x01ABCD\xc6\x41\x04\x00", through_rcx.code[0..through_rcx.code_size]);
+    fragment.register = .rbx;
+    const through_rbx = encode(0, 0x1000, fragment, "ABCD").?;
+    try std.testing.expectEqualSlices(u8, "\xc7\x03ABCD\xc6\x43\x04\x00", through_rbx.code[0..through_rbx.code_size]);
 }
