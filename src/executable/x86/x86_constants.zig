@@ -34,6 +34,7 @@ pub const NOP_3_BYTES = MULTIBYTE_NOP_PREFIX ++ "\x00";
 pub const NOP_4_BYTES = "\x0f\x1f\x40\x00";
 pub const NOP_5_BYTES = "\x0f\x1f\x44\x00\x00";
 pub const NOP_6_BYTES = "\x66\x0f\x1f\x44\x00\x00";
+pub const NOP_7_BYTES = "\x0f\x1f\x80\x00\x00\x00\x00";
 pub const NOP_8_BYTES = "\x0f\x1f\x84\x00\x00\x00\x00\x00";
 
 pub const MOV_EAX_RCX_RAX_SCALE4_DISP32_PREFIX = "\x8b\x84\x81";

@@ -94,6 +94,7 @@ pub const Candidate = struct {
     sso_allocator: ?u64 = null,
     inline_paragraph: ?InlineParagraph = null,
     sso_immediate: bool = false,
+    sso_dword_store: ?u64 = null,
     inline_object: ?i32 = null,
     inline_frame: bool = false,
     dialogue_heap: ?DialogueHeap = null,
@@ -406,8 +407,11 @@ fn sizedDeleteTargetWithInlineBuffer(
     const after_call = call + CALL_SIZE;
     if (code.len < after_call or code[call] != x86.CALL_REL32_OPCODE) return null;
     const skip_target = capacity_start + @as(usize, code[skip + 1]);
-    if (skip_target != after_call and !(allow_padding and skip_target == after_call + 1 and
-        after_call < code.len and code[after_call] == x86.NOP_OPCODE)) return null;
+    if (skip_target != after_call) {
+        if (!allow_padding or skip_target < after_call or skip_target > code.len) return null;
+        const padding = code[after_call..skip_target];
+        if (!(padding.len == 1 and padding[0] == x86.NOP_OPCODE) and !std.mem.eql(u8, padding, x86.NOP_7_BYTES)) return null;
+    }
     const instruction = decoder.decode(code[call..], address + call) catch return null;
     return instruction.branch_target;
 }
@@ -1206,9 +1210,163 @@ fn collectImmediateSso(
     }
 }
 
+const ShortSso = struct {
+    length_operand: usize,
+    call_offset: usize,
+};
+
+/// Checks whether the instruction writes the original trailing NUL into the inline buffer.
+fn shortSsoNul(instruction: decoder.Instruction, displacement: i64) bool {
+    const effects = instruction.effects;
+    return effects.writes_memory and effects.immediate_source and effects.memory_base == Gpr.rsp.slot() and
+        effects.displacement == displacement and effects.memory_width == 1 and
+        (if (instruction.immediates[0]) |immediate| immediate.value == 0 else false);
+}
+
+/// Finds the length and terminator stores of a four-byte inline stack string before its renderer call.
+fn shortSsoFields(code: []const u8, address: u64, head: decoder.Instruction, early_nul: bool) ?ShortSso {
+    const buffer = head.effects.displacement;
+    var nul = early_nul;
+    var length_operand: ?usize = null;
+    var cursor: usize = head.length;
+    while (cursor < 48 and cursor < code.len) {
+        const instruction = decoder.decode(code[cursor..], address + cursor) catch return null;
+        if (instruction.flow == .call and code[cursor] == x86.CALL_REL32_OPCODE and nul) {
+            return .{ .length_operand = length_operand orelse return null, .call_offset = cursor };
+        }
+        if (instruction.flow != .next) return null;
+        const effects = instruction.effects;
+        if (shortSsoNul(instruction, buffer + 4)) {
+            if (nul) return null;
+            nul = true;
+        } else if (effects.writes_memory and effects.memory_base == Gpr.rsp.slot()) {
+            const immediate = instruction.immediates[0] orelse return null;
+            if (length_operand != null or effects.displacement != buffer - 8 or effects.memory_width != 8 or
+                !effects.immediate_source or immediate.bit_size != 32 or immediate.value != 4) return null;
+            length_operand = cursor + immediate.byte_offset;
+        } else if (effects.registers_accessed & (Gpr.rsp.mask() | Gpr.rsi.mask()) != 0 or
+            (effects.writes_memory and instruction.rip_relative_address == null)) return null;
+        cursor += instruction.length;
+    }
+    return null;
+}
+
+/// Proves that the renderer receives the stack object and its pointer names the inline buffer.
+fn shortSsoSetup(code: []const u8, address: u64, buffer: i64, inline_reg: Gpr) bool {
+    const object = buffer - 16;
+    var pointer = false;
+    var argument = false;
+    var cursor: usize = 0;
+    while (cursor < code.len) {
+        const tail = code[cursor..];
+        const instruction = decoder.decode(tail, address + cursor) catch return false;
+        const effects = instruction.effects;
+        if ((instruction.flow != .next and instruction.flow != .conditional) or
+            effects.registers_written & (Gpr.rsp.mask() | inline_reg.mask()) != 0) return false;
+        if (effects.registers_written & Gpr.rsi.mask() != 0) {
+            const lea = effects.base_address orelse return false;
+            if (effects.destination_register != Gpr.rsi.slot() or effects.move_width != 8 or
+                lea.register != Gpr.rsp.slot() or lea.displacement != object) return false;
+            argument = true;
+        }
+        if (effects.writes_memory and effects.memory_base == Gpr.rsp.slot() and
+            effects.displacement < object + 16 and effects.displacement + effects.memory_width > object)
+        {
+            if (effects.displacement != object or effects.memory_width != 8 or
+                effects.source_register != inline_reg.slot()) return false;
+            pointer = true;
+        } else if (effects.writes_memory and effects.memory_base != Gpr.rsp.slot() and
+            instruction.rip_relative_address == null) return false;
+        cursor += instruction.length;
+    }
+    return pointer and argument;
+}
+
+/// Finds bounded inline text edits followed by a known renderer and matching string cleanup.
+fn collectShortSso(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    text: executable_layout.Section,
+    dictionary: *const Dictionary,
+    render_slots: []const ?u64,
+    delete_slot: u64,
+    candidates: *std.ArrayList(Candidate),
+) !void {
+    const code = executable[text.offset..][0..text.size];
+    var cursor: usize = 0;
+    var previous: usize = 0;
+    var origin: ?struct { start: usize, end: usize, field: StackStore, register: Gpr } = null;
+    while (cursor < code.len) {
+        const start = cursor;
+        const address = text.address + start;
+        const tail = code[start..];
+        const scan = decoder.scanAddresses(tail, address) catch {
+            cursor += 1;
+            previous = cursor;
+            origin = null;
+            continue;
+        };
+        cursor += scan.length;
+        const before = previous;
+        previous = start;
+        if (stackOperand(tail, x86.LEA_OPCODE, Gpr.rbx.encoding())) |field|
+            origin = .{ .start = start, .end = cursor, .field = field, .register = .rbx };
+        if (stackOperandWithRex(tail, 0x4c, x86.LEA_OPCODE, Gpr.r13.encoding() & 7)) |field|
+            origin = .{ .start = start, .end = cursor, .field = field, .register = .r13 };
+        if (tail[0] != x86.MOV_IMM_TO_RM_OPCODE) continue;
+        const head = decoder.decode(tail, address) catch continue;
+        const effects = head.effects;
+        const immediate = head.immediates[0] orelse continue;
+        if (!effects.writes_memory or !effects.immediate_source or effects.memory_base != Gpr.rsp.slot() or
+            effects.displacement < 16 or effects.memory_width != 4 or immediate.bit_size != 32) continue;
+        const original = tail[immediate.byte_offset..][0..4];
+        if (std.mem.indexOfScalar(u8, original, 0) != null) continue;
+        const entry = dictionary.entries.getEntry(.{ .original_string = original }) orelse continue;
+        if (entry.value_ptr.len > original.len) continue;
+        const setup = origin orelse continue;
+        if (start - setup.end > 96 or setup.field.displacement != effects.displacement or
+            !shortSsoSetup(code[setup.end..start], text.address + setup.end, effects.displacement, setup.register))
+            continue;
+        const early_nul = if (before < start) blk: {
+            const prior = decoder.decode(code[before..start], text.address + before) catch break :blk false;
+            break :blk shortSsoNul(prior, effects.displacement + 4);
+        } else false;
+        const fields = shortSsoFields(tail, address, head, early_nul) orelse continue;
+        const call = decoder.decode(tail[fields.call_offset..], address + fields.call_offset) catch continue;
+        if (!try isConsumer(executable, call.branch_target orelse continue, render_slots)) continue;
+        const cleanup = fields.call_offset + call.length;
+        const delete = sizedDeleteTargetWithInlineBuffer(
+            tail[cleanup..],
+            address + cleanup,
+            effects.displacement - 16,
+            setup.register.mask(),
+            true,
+        ) orelse continue;
+        if (!try elf.isImportThunk(executable, delete, delete_slot)) continue;
+        try candidates.append(allocator, .{
+            .block = text.address + setup.start,
+            .address = address,
+            .span = fields.call_offset,
+            .load_file_offset = text.offset + start + immediate.byte_offset,
+            .length_file_offset = text.offset + start + fields.length_operand,
+            .original = entry.key_ptr.original_string,
+            .sso_immediate = true,
+            .sso_dword_store = address,
+        });
+    }
+}
+
 /// Updates the immediate bytes and length while leaving the verified stack object inline.
 pub fn writeImmediateSso(executable: []u8, candidate: Candidate, translation: []const u8) !void {
     const body = executable[candidate.load_file_offset..];
+    if (candidate.sso_dword_store != null) {
+        if (translation.len > 4 or !std.mem.eql(u8, body[0..4], candidate.original))
+            return error.InvalidStringReference;
+        @memset(body[0..4], 0);
+        @memcpy(body[0..translation.len], translation);
+        std.mem.writeInt(u32, executable[candidate.length_file_offset..][0..FIELD_SIZE], @intCast(translation.len), .little);
+        return;
+    }
     if (translation.len > SSO_IMMEDIATE_LENGTH or matchImmediateSso(body) == null)
         return error.InvalidStringReference;
     var content: [SSO_IMMEDIATE_LENGTH]u8 = @splat(0);
@@ -1884,6 +2042,23 @@ pub fn find(
             render_slot,
             &candidates,
         );
+
+    if (delete_import) |delete_slot| {
+        const top_render = try elf.findImportSlot(
+            executable,
+            "_ZN9graphicst9top_addstERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE13justificationi",
+        );
+        const render_slots = [_]?u64{ slots[1], top_render };
+        if (slots[1] != null or top_render != null) try collectShortSso(
+            allocator,
+            executable,
+            code_section,
+            dictionary,
+            &render_slots,
+            delete_slot,
+            &candidates,
+        );
+    }
 
     if (slots[1]) |render_slot| {
         if (delete_import) |delete_slot| try collectImmediateSso(
@@ -3030,4 +3205,40 @@ test "elf_allocated_copy: uses the final vector store when paragraph length is w
     try std.testing.expectEqual(capacity.len + length.len + tail.len, shape.call_offset);
     const expected = CapacityStore{ .offset = capacity.len + length.len, .size = tail.len };
     try std.testing.expectEqual(expected, shape.paragraph_tail.?);
+}
+
+test "elf_allocated_copy: short inline render updates the length and terminates the translation" {
+    const setup =
+        "\x48\x8d\x74\x24\x30" ++ // lea rsi, [rsp + 0x30]
+        "\x48\x89\x5c\x24\x30"; // mov [rsp + 0x30], rbx
+    const early_nul = "\xc6\x44\x24\x44\x00"; // mov byte [rsp + 0x44], 0
+    const stores =
+        "\xc7\x44\x24\x40Okay" ++ // mov dword [rsp + 0x40], 0x79616b4f
+        "\x48\xc7\x44\x24\x38\x04\x00\x00\x00"; // mov qword [rsp + 0x38], 4
+    const call = "\xe8\x00\x00\x00\x00"; // call rel32
+    try std.testing.expect(shortSsoSetup(setup, 0, 0x40, .rbx));
+    try std.testing.expect(!shortSsoSetup(setup, 0, 0x40, .r13));
+    try std.testing.expect(!shortSsoSetup(setup, 0, 0x41, .rbx));
+
+    var code = (stores ++ early_nul ++ call).*;
+    const head = try decoder.decode(&code, 0);
+    const fields = shortSsoFields(&code, 0, head, false).?;
+    try std.testing.expectEqual(stores.len + early_nul.len, fields.call_offset);
+    try std.testing.expect(shortSsoFields(stores ++ call, 0, head, false) == null);
+    try std.testing.expect(shortSsoFields(stores ++ call, 0, head, true) != null);
+    const candidate: Candidate = .{
+        .block = 0,
+        .address = 0,
+        .span = fields.call_offset + call.len,
+        .load_file_offset = head.immediates[0].?.byte_offset,
+        .length_file_offset = fields.length_operand,
+        .original = "Okay",
+        .sso_immediate = true,
+        .sso_dword_store = 0,
+    };
+    try std.testing.expectError(error.InvalidStringReference, writeImmediateSso(&code, candidate, "Longer"));
+    try writeImmediateSso(&code, candidate, " OK");
+    try std.testing.expectEqualSlices(u8, " OK\x00", code[candidate.load_file_offset..][0..4]);
+    try std.testing.expectEqualSlices(u8, "\x03\x00\x00\x00", code[fields.length_operand..][0..4]);
+    try std.testing.expectEqualSlices(u8, early_nul ++ call, code[stores.len..]);
 }

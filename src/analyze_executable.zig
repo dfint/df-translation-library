@@ -212,6 +212,7 @@ pub fn analyzeExecutable(
         &dictionary,
         &seen,
         &totals,
+        relocation_plan,
     );
     const missing_count = try reportMissingEntries(writer, &dictionary, &seen);
     try reportSummary(
@@ -649,16 +650,27 @@ fn reportAssembledStrings(
     dictionary: *const Dictionary,
     seen: *std.StringHashMap(void),
     totals: *Totals,
+    plan: *const relocation.Plan,
 ) !void {
     const matches = try elf.findAssembledStrings(allocator, executable, dictionary);
     defer allocator.free(matches);
+    var short_stores = std.AutoHashMap(u64, void).init(allocator);
+    defer short_stores.deinit();
+    for (plan.allocated_copies.items) |copy| {
+        if (copy.candidate.sso_dword_store) |address| try short_stores.put(address, {});
+    }
     for (matches) |match| {
         const entry = try seen.getOrPut(match.text);
         if (!entry.found_existing) totals.dictionary_entries_found_by_assembly += 1;
         totals.assembled_string_candidates += 1;
+        const status: Status = if (short_stores.contains(match.first_store) and !match.multiple_text_stores)
+            .patchable
+        else
+            .immediate_patch_not_supported;
+        totals.statuses.getPtr(status).* += 1;
         try emit(writer, .{
             .kind = "assembled_string",
-            .status = Status.immediate_patch_not_supported,
+            .status = status,
             .text = match.text,
             .translation_bytes = match.translation_bytes,
             .first_store = match.first_store,
