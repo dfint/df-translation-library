@@ -1392,6 +1392,7 @@ test "elf_relocation_patch: separates a full translation from an interior refere
         );
         try std.testing.expect(std.mem.indexOf(u8, report.written(), "\"status\":\"relocated\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, report.written(), "\"relocated\":1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, report.written(), "\"elf_relocation\":\"redirected\"") != null);
         const interior_instruction = bytes[557..564].*;
         var input = bytes;
         const result = try patch_executable.patchWithRelocation(allocator, &input, example.csv);

@@ -9,6 +9,9 @@ const tracer = @import("executable/x86/x86_trace.zig");
 const intersections = @import("executable/common/trace_intersections.zig");
 const padding_patch = patch.padding_patch;
 const stack = @import("executable/x86/x86_stack_values.zig");
+const relocation = @import("executable/common/relocation_patch.zig");
+const encoding = @import("executable/x86/x86_encoding_common.zig");
+const encoder = @import("executable/x86/x86_encoder.zig");
 const Section = @import("executable/common/executable_layout.zig").Section;
 
 const Status = enum {
@@ -73,6 +76,8 @@ const LiteralContext = struct {
     shared: *const std.AutoHashMap(u64, void),
     trace_index: *const intersections.Index,
     skip_untranslated: bool,
+    elf_plan: ?*const relocation.Plan,
+    elf_redirects: *const std.AutoHashMap(u64, void),
 };
 const Totals = struct {
     statuses: std.EnumArray(Status, usize) = .initFill(0),
@@ -149,6 +154,16 @@ pub fn analyzeExecutable(
     );
     var seen = std.StringHashMap(void).init(allocator);
     defer seen.deinit();
+    var elf_redirects = std.AutoHashMap(u64, void).init(allocator);
+    defer elf_redirects.deinit();
+    if (is_elf) {
+        for (prepared.relocation_plan.replacements.items) |replacement| {
+            for (replacement.edits) |edit| try elf_redirects.put(edit.reference.source, {});
+        }
+        for (prepared.relocation_plan.mutation_copies.items) |copy| {
+            try elf_redirects.put(copy.candidate.ref.source, {});
+        }
+    }
     var totals: Totals = .{};
     try reportLiterals(
         allocator,
@@ -161,6 +176,8 @@ pub fn analyzeExecutable(
             .trace_index = &trace_index,
             .c_string_imports = try patch.findCStringImports(executable),
             .skip_untranslated = skip_untranslated,
+            .elf_plan = if (is_elf) &prepared.relocation_plan else null,
+            .elf_redirects = &elf_redirects,
         },
         &seen,
         &totals,
@@ -262,6 +279,58 @@ fn reportIntersections(
     return overlap_count;
 }
 
+const ElfReferenceDecision = enum {
+    redirected,
+    literal_patched_in_place,
+    ambiguous_literal,
+    pointer_table,
+    unsupported_reference,
+    shared_pointer_instruction,
+    alternate_length_entry,
+    shared_length_operand,
+    relocation_layout_unavailable,
+    no_verified_relocation,
+};
+
+/// Reports planned redirects first, then checks independently identifiable relocation blockers.
+fn elfReferenceDecision(
+    executable: []const u8,
+    context: LiteralContext,
+    literal: Literal,
+    ref: padding_patch.Reference,
+    target_text: []const u8,
+) !ElfReferenceDecision {
+    if (context.elf_redirects.contains(ref.source)) return .redirected;
+    if (ref.target == literal.address) {
+        if (context.entries.get(literal.text)) |entry| {
+            switch (entry.decision(literal.text.len)) {
+                .ambiguous => return .ambiguous_literal,
+                .pointer_table => return .pointer_table,
+                .resized, .in_place => return .literal_patched_in_place,
+                else => {},
+            }
+        }
+    }
+    if (ref.pointer_table) return .pointer_table;
+    const width = encoding.RIP_LEA_SIZE;
+    if (ref.kind != .rip_relative or ref.instruction_length != width or ref.code_remaining < width or
+        !encoding.isRipLea(executable[ref.file_offset..][0..width])) return .unsupported_reference;
+    if (context.trace_index.touchesOtherOwner(ref.source, width, literal.address)) return .shared_pointer_instruction;
+
+    const plan = context.elf_plan.?;
+    if (plan.elf_payload) |payload| {
+        const base = payload.data_only orelse return .relocation_layout_unavailable;
+        if (encoder.ripLeaDisplacement(ref.source, base) == null) return .relocation_layout_unavailable;
+    }
+    if (try padding_patch.elfReplaceLengthOperand(executable, ref, target_text.len, &.{})) |operand| {
+        if (try padding_patch.elfReplaceLengthOperand(executable, ref, target_text.len, plan.elf_branches) == null)
+            return .alternate_length_entry;
+        if (context.trace_index.touchesOtherOwner(operand.address, @sizeOf(u32), literal.address))
+            return .shared_length_operand;
+    }
+    return .no_verified_relocation;
+}
+
 /// Emits records for each literal and its references in file order.
 fn reportLiterals(
     allocator: std.mem.Allocator,
@@ -300,12 +369,20 @@ fn reportLiterals(
         }
         for (literal.references) |ref| {
             const target_text = text[@intCast(ref.target - address)..];
-            if (!include_parent and (try context.dictionary.get(.{ .original_string = target_text })) == null) continue;
+            const target_translation = if (ref.target == address)
+                translation
+            else
+                try context.dictionary.get(.{ .original_string = target_text });
+            if (!include_parent and target_translation == null) continue;
             try emit(writer, .{
                 .kind = "reference",
                 .text = text,
                 .target_text = target_text,
                 .reference_kind = ref.kind,
+                .elf_relocation = if (input.is_elf and target_translation != null)
+                    @tagName(try elfReferenceDecision(input.executable, context, literal, ref, target_text))
+                else
+                    null,
                 .pe_relocation = if (!input.is_elf and translation != null and translation.?.len > text.len)
                     @tagName(try patch.assessPeReference(
                         input.executable,

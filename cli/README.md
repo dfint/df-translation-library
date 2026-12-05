@@ -119,6 +119,11 @@ For ELF, `protected_interior` marks a parent literal whose bytes must be preserv
 its interior. If the patcher can redirect independent uses to a translation while preserving those bytes,
 the analyzer reports `relocated`. The summary counts the two outcomes separately.
 
+ELF `reference` records for dictionary matches include `elf_relocation`. It reports planned redirects,
+in-place literal edits, and identifiable blockers such as shared pointer instructions, unavailable relocation
+layouts, and alternate entries or shared length operands in the recognized `_M_replace` pattern.
+`no_verified_relocation` means the plan kept the reference and the report has no more specific diagnosis.
+
 An `interior_string` record identifies a referenced suffix and its parent literal. It reports the suffix offset and length, whether it has a dictionary translation, and the number of references. A suffix with a translation appears even if `--skip_untranslated` hides its untranslated parent. For references and forward traces, `text` is the full literal and `target_text` starts at the referenced byte. A reference into a literal can also be a partial read.
 
 For literals whose translation is shorter than the original, `shorter_c_string` marks strings that can end at the translated length because every reference uses a recognized C-string consumer. The summary counts these under `shorter_c_strings`.
