@@ -124,6 +124,7 @@ pub const MOV_RM_TO_REG_OPCODE: u8 = 0x8b;
 pub const MOV_IMM8_TO_RM8_OPCODE: u8 = 0xc6;
 pub const MOV_IMM_TO_RM_OPCODE: u8 = 0xc7;
 pub const CMP_REG_TO_RM_OPCODE: u8 = 0x39;
+pub const JAE_REL8_OPCODE = 0x73;
 pub const JE_REL8_OPCODE: u8 = 0x74;
 pub const LEA_OPCODE: u8 = 0x8d;
 pub const MOV_RBX_RSI = "\x48\x89\xf3";

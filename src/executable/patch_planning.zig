@@ -164,7 +164,9 @@ fn planEdits(
         @as([]pe_append.Edit, &.{});
     errdefer allocator.free(append_edits);
     var accepted: usize = 0;
-    for (append_edits) |edit| {
+    for (append_edits) |candidate| {
+        var edit = candidate;
+        if (!try plan.recordPeAppendPayload(&edit)) continue;
         if (edit.needsStub()) {
             if (!try plan.canRecordPeStub(edit.address, null)) continue;
             try plan.recordPeAppendStub(edit);
