@@ -9,10 +9,19 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    if (target.result.os.tag == .linux) {
+        lib_mod.linkSystemLibrary("dl", .{});
+    }
 
     const zydis = b.dependency("zydis", .{});
+    const zycore = b.dependency("zycore", .{});
     const zydis_flags = &.{
         "-DZYDIS_STATIC_BUILD",
+        "-DZYCORE_STATIC_BUILD",
+        "-DZYAN_NO_LIBC",
+    };
+    const zycore_flags = &.{
+        "-DZYCORE_STATIC_BUILD",
         "-DZYAN_NO_LIBC",
     };
     const translate_zydis = b.addTranslateC(.{
@@ -22,9 +31,55 @@ pub fn build(b: *std.Build) void {
         .link_libc = false,
     });
     const zydis_module = translate_zydis.createModule();
-    zydis_module.addIncludePath(zydis.path("."));
+    zydis_module.addIncludePath(zydis.path("include"));
+    zydis_module.addIncludePath(zydis.path("src"));
+    zydis_module.addIncludePath(zycore.path("include"));
+    zydis_module.addIncludePath(zycore.path("src"));
+
+    const zydis_sources = .{
+        "src/MetaInfo.c",
+        "src/Mnemonic.c",
+        "src/Register.c",
+        "src/Segment.c",
+        "src/SharedData.c",
+        "src/String.c",
+        "src/Utils.c",
+        "src/Zydis.c",
+        "src/Decoder.c",
+        "src/DecoderData.c",
+        "src/Encoder.c",
+        "src/EncoderData.c",
+        "src/Disassembler.c",
+        "src/Formatter.c",
+        "src/FormatterBuffer.c",
+        "src/FormatterATT.c",
+        "src/FormatterBase.c",
+        "src/FormatterIntel.c",
+    };
+    inline for (zydis_sources) |source| {
+        zydis_module.addCSourceFile(.{ .file = zydis.path(source), .flags = zydis_flags });
+    }
+
+    const zycore_sources = .{
+        "src/API/Memory.c",
+        "src/API/Process.c",
+        "src/API/Synchronization.c",
+        "src/API/Terminal.c",
+        "src/API/Thread.c",
+        "src/Allocator.c",
+        "src/ArgParse.c",
+        "src/Bitset.c",
+        "src/Format.c",
+        "src/List.c",
+        "src/String.c",
+        "src/Vector.c",
+        "src/Zycore.c",
+    };
+    inline for (zycore_sources) |source| {
+        zydis_module.addCSourceFile(.{ .file = zycore.path(source), .flags = zycore_flags });
+    }
+
     zydis_module.addCSourceFile(.{ .file = b.path("src/executable/x86/zydis_bridge.c"), .flags = zydis_flags });
-    zydis_module.addCSourceFile(.{ .file = zydis.path("Zydis.c"), .flags = zydis_flags });
     lib_mod.addImport("zydis_c", zydis_module);
 
     const lib = b.addLibrary(.{

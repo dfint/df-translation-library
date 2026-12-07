@@ -1,6 +1,8 @@
 const std = @import("std");
 
-const library = @import("df_translation_library");
+const BackupManager = @import("BackupManager.zig");
+const CsvRowWriter = @import("CsvRowWriter.zig");
+const patch_executable = @import("patch_executable.zig");
 
 /// Patches an executable in place with a backup, or writes a separate copy.
 pub fn patchExecutable(
@@ -12,6 +14,7 @@ pub fn patchExecutable(
     untranslated_path: ?[]const u8,
     show_timings: bool,
     coverage_path: ?[]const u8,
+    print_summary: bool,
 ) !void {
     const cwd = std.Io.Dir.cwd();
     if (untranslated_path) |path| {
@@ -25,7 +28,7 @@ pub fn patchExecutable(
         );
     }
     const in_place = output_path == null;
-    var backup = try library.BackupManager.initKeepingExtension(io, allocator, cwd, source_path);
+    var backup = try BackupManager.initKeepingExtension(io, allocator, cwd, source_path);
     defer backup.deinit();
     const lock = if (in_place) try backup.lock() else null;
     defer if (lock) |file| file.close(io);
@@ -41,7 +44,7 @@ pub fn patchExecutable(
     defer allocator.free(executable);
     const identity = if (in_place) try backup.identify(executable) else null;
 
-    var timings: library.patch_executable.Timings = .{ .io = io };
+    var timings: patch_executable.Timings = .{ .io = io };
     var coverage = if (coverage_path) |path|
         try cwd.createFileAtomic(io, path, .{})
     else
@@ -53,8 +56,8 @@ pub fn patchExecutable(
     defer if (untranslated) |*file| file.deinit(io);
     var csv_buffer: [4096]u8 = undefined;
     var csv_report = if (untranslated) |*file| file.file.writer(io, &csv_buffer) else null;
-    const csv_writer: ?library.CsvRowWriter = if (csv_report) |*writer| .{ .output = &writer.interface } else null;
-    const result = try library.patch_executable.patchWithReports(
+    const csv_writer: ?CsvRowWriter = if (csv_report) |*writer| .{ .output = &writer.interface } else null;
+    const result = try patch_executable.patchWithReports(
         allocator,
         executable,
         csv,
@@ -88,40 +91,42 @@ pub fn patchExecutable(
         }
     }
 
-    var stdout = std.Io.File.stdout().writer(io, &.{});
-    try stdout.interface.print(
-        "Processed executable strings: total {d}, patched {d} (using padding {d}, relocat" ++
-            "ed {d}), skipped {d} (too long {d}, ambiguous {d}, pointer table {d}, interior reference {d})\n",
-        .{
-            stats.total(),
-            stats.patched,
-            stats.patched_with_padding,
-            stats.relocated,
-            stats.skipped(),
-            stats.too_long,
-            stats.ambiguous,
-            stats.pointer_table,
-            stats.protected_interior,
-        },
-    );
-    try stdout.interface.print(
-        "Shorter translations: padded with spaces {d}, without added spaces {d}\n",
-        .{ stats.shortened_with_spaces, stats.shortened_without_spaces },
-    );
-    if (stats.inline_copies != 0) try stdout.interface.print("Inline string copies: {d}\n", .{stats.inline_copies});
-    if (stats.out_of_line_copies != 0) try stdout.interface.print(
-        "Out-of-line string copies: {d}\n",
-        .{stats.out_of_line_copies},
-    );
-    if (show_timings) try stdout.interface.print(
-        "Patch timings (ms): references {d}, traces {d}, intersections {d}, planning {d}\n",
-        .{
-            timings.references.toMilliseconds(),
-            timings.traces.toMilliseconds(),
-            timings.intersections.toMilliseconds(),
-            timings.planning.toMilliseconds(),
-        },
-    );
+    if (print_summary) {
+        var stdout = std.Io.File.stdout().writer(io, &.{});
+        try stdout.interface.print(
+            "Processed executable strings: total {d}, patched {d} (using padding {d}, relocat" ++
+                "ed {d}), skipped {d} (too long {d}, ambiguous {d}, pointer table {d}, interior reference {d})\n",
+            .{
+                stats.total(),
+                stats.patched,
+                stats.patched_with_padding,
+                stats.relocated,
+                stats.skipped(),
+                stats.too_long,
+                stats.ambiguous,
+                stats.pointer_table,
+                stats.protected_interior,
+            },
+        );
+        try stdout.interface.print(
+            "Shorter translations: padded with spaces {d}, without added spaces {d}\n",
+            .{ stats.shortened_with_spaces, stats.shortened_without_spaces },
+        );
+        if (stats.inline_copies != 0) try stdout.interface.print("Inline string copies: {d}\n", .{stats.inline_copies});
+        if (stats.out_of_line_copies != 0) try stdout.interface.print(
+            "Out-of-line string copies: {d}\n",
+            .{stats.out_of_line_copies},
+        );
+        if (show_timings) try stdout.interface.print(
+            "Patch timings (ms): references {d}, traces {d}, intersections {d}, planning {d}\n",
+            .{
+                timings.references.toMilliseconds(),
+                timings.traces.toMilliseconds(),
+                timings.intersections.toMilliseconds(),
+                timings.planning.toMilliseconds(),
+            },
+        );
+    }
 }
 
 /// Rejects occupied report paths and paths shared with another output before publishing the patch.
@@ -191,6 +196,7 @@ test "patch_executable: rejects occupied and aliased untranslated paths before c
         source,
         false,
         null,
+        false,
     ));
     try std.testing.expectError(error.ConflictingReportPath, patchExecutable(
         io,
@@ -201,6 +207,7 @@ test "patch_executable: rejects occupied and aliased untranslated paths before c
         alias,
         false,
         null,
+        false,
     ));
     const reserved_names = [_][]const u8{ "game.bak", "game.bak.lock", "game.bak.patch-id", "game.patch-recovery" };
     for (reserved_names) |name| {
@@ -215,6 +222,7 @@ test "patch_executable: rejects occupied and aliased untranslated paths before c
             sidecar,
             false,
             null,
+            false,
         ));
         try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, name, .{}));
     }
@@ -223,6 +231,7 @@ test "patch_executable: rejects occupied and aliased untranslated paths before c
 }
 
 test "patch_executable: clean restores the original after the first patch fails" {
+    const clean_game = @import("clean_game.zig");
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var temp = std.testing.tmpDir(.{});
@@ -243,8 +252,9 @@ test "patch_executable: clean restores the original after the first patch fails"
         null,
         false,
         null,
+        false,
     ));
-    try library.cleanGame(io, allocator, std.fs.path.dirname(source).?);
+    try clean_game.cleanGame(io, allocator, std.fs.path.dirname(source).?);
     const restored = try temp.dir.readFileAlloc(io, "game", allocator, .unlimited);
     defer allocator.free(restored);
     try std.testing.expectEqualStrings(original, restored);
