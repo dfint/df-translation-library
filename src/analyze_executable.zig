@@ -143,6 +143,20 @@ pub fn analyzeExecutable(
         .alignment = section.literal_alignment,
     });
 
+    var seen = std.StringHashMap(void).init(allocator);
+    defer seen.deinit();
+    for (prepared.edits.append_edits) |*edit| {
+        try seen.put(edit.original[0..edit.original_len], {});
+        try emit(writer, .{
+            .kind = "pe_append_copy",
+            .text = edit.original[0..edit.original_len],
+            .address = edit.address,
+            .file_offset = edit.offset,
+            .span = edit.span,
+            .strategy = if (edit.needsStub()) "stub" else if (edit.payload != null) "inline_load" else "inline_stores",
+        });
+    }
+
     var shared = std.AutoHashMap(u64, void).init(allocator);
     defer shared.deinit();
     const overlap_count = try reportIntersections(
@@ -153,8 +167,6 @@ pub fn analyzeExecutable(
         &shared,
         skip_untranslated,
     );
-    var seen = std.StringHashMap(void).init(allocator);
-    defer seen.deinit();
     var redirects = std.AutoHashMap(u64, void).init(allocator);
     defer redirects.deinit();
     const relocation_plan = &prepared.relocation_plan;

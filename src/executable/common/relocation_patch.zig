@@ -840,6 +840,15 @@ pub const Plan = struct {
         return pe.supportsStubFrame(bytes, origin, second_entry);
     }
 
+    /// Records the read-only bytes for an inline subtitle copy.
+    pub fn recordPeAppendPayload(self: *Plan, edit: *pe_append.Edit) !bool {
+        const payload = edit.payload orelse return true;
+        const layout = self.pe_layout orelse return false;
+        if (!edit.bindPayload(@as(u64, layout.address) + self.payload.items.len)) return false;
+        try self.payload.appendSlice(self.allocator, &payload);
+        return true;
+    }
+
     /// Reserves executable space for an append fragment that outgrows its instructions.
     pub fn recordPeAppendStub(self: *Plan, edit: pe_append.Edit) !void {
         const code_size = try std.math.add(usize, self.inline_code_size, pe_append.stubSize(edit));
