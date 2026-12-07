@@ -1,5 +1,5 @@
 #include "zydis_bridge.h"
-#include <Zydis.h>
+#include <Zydis/Zydis.h>
 
 /* Maps x86 register aliases to a one-based general-purpose register slot. */
 static uint8_t register_slot(ZydisRegister reg)

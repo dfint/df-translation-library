@@ -7,8 +7,12 @@
 
     .dependencies = .{
         .zydis = .{
-            .url = "https://github.com/zyantific/zydis/releases/download/v4.1.0/zydis-amalgamated.tar.gz",
-            .hash = "N-V-__8AANgevAA_MlB9r5LN6He6DC_DdjP0uDcQkiuBVOj-",
+            .url = "git+https://github.com/zyantific/zydis.git#569320ad3c4856da13b9dbf1f0d9e20bda63870e",
+            .hash = "N-V-__8AAG_f3ADsgtXR-6KT0oPilS_pRzH13KCfebN3aFmV",
+        },
+        .zycore = .{
+            .url = "git+https://github.com/zyantific/zycore-c.git#74620eefd233bec20daeb66e78e744ff06e273b7",
+            .hash = "N-V-__8AAOV4BwAQKJ-oHUpZyjV4gxIQJ58HDu3MsYzRq5FP",
         },
     },
 
