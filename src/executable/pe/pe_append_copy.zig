@@ -86,7 +86,7 @@ const Family = struct {
     arms: [ARMS]Fragment,
     separator: ?Fragment = null,
     second: ?[SECOND_ARMS]Fragment = null,
-    second_table_rva: ?u32 = null,
+    first_end: ?u64 = null,
     edges: [3 * ARMS + 2 + 2 * SECOND_ARMS + 1]Edge = @splat(.{ .source = 0, .target = 0 }),
     edge_count: usize = 0,
     blocked: bool = false,
@@ -94,13 +94,21 @@ const Family = struct {
     /// Blocks any direct entry that can bypass the shortened prefix or the scans.
     pub fn blocksBranch(self: Family, source: u64, target: u64) bool {
         if (target <= self.address or target >= self.end) return false;
-        if (self.second_table_rva) |table| {
-            // The PE sweep can decode RVA data as a direct branch.
-            if (source >= table and source < @as(u64, table) + SECOND_TABLE_SIZE) return false;
-        }
         for (self.edges[0..self.edge_count]) |edge| {
             if (edge.source == source and edge.target == target) return false;
         }
+        return true;
+    }
+
+    /// Keeps the first selection eligible when the extended range has an unverified entry.
+    /// A table RVA may decode as a branch, but the matcher cannot prove that no code executes it.
+    fn firstOnly(self: *Family) bool {
+        if (!self.blocked) return false;
+        const end = self.first_end orelse return false;
+        self.end = end;
+        self.first_end = null;
+        self.second = null;
+        self.blocked = false;
         return true;
     }
 };
@@ -163,7 +171,11 @@ pub fn plan(
 
     var edits: std.ArrayList(Edit) = .empty;
     defer edits.deinit(allocator);
-    for (families.items) |family| try planFamily(allocator, family, dictionary, can_write_stub, &edits);
+    for (families.items, 0..) |*family, i| {
+        if (family.firstOnly())
+            try branches.markInlineBranchEntries(allocator, executable, Family, families.items[i..][0..1]);
+        try planFamily(allocator, family.*, dictionary, can_write_stub, &edits);
+    }
     return edits.toOwnedSlice(allocator);
 }
 
@@ -389,7 +401,7 @@ fn matchSecond(
         if (!merges(body, address, arms[i].offset + arms[i].span, join, family)) return false;
     }
     family.second = arms;
-    family.second_table_rva = table_rva;
+    family.first_end = family.end;
     family.end = address + join;
     return true;
 }
@@ -869,10 +881,13 @@ test "pe_append_copy: validates every RVA in the second selection table" {
     try std.testing.expectEqualStrings(data[0 .. data.len - 1], family.second.?[0].text[0 .. data.len - 1]);
     const table_rva = address + join + 1;
     const branch_target = address + dispatch.len;
+    try std.testing.expect(family.blocksBranch(table_rva, branch_target));
+    family.first_end = address + head.len;
+    family.blocked = true;
+    try std.testing.expect(family.firstOnly());
     try std.testing.expect(!family.blocksBranch(table_rva, branch_target));
-    try std.testing.expect(!family.blocksBranch(table_rva + SECOND_TABLE_SIZE - 1, branch_target));
-    try std.testing.expect(family.blocksBranch(table_rva - 1, branch_target));
-    try std.testing.expect(family.blocksBranch(table_rva + SECOND_TABLE_SIZE, branch_target));
+    try std.testing.expect(family.blocksBranch(table_rva, address + 1));
+    try std.testing.expect(family.second == null);
 
     std.mem.writeInt(u32, code[join + 1 ..][0..4], address + join, .little);
     family = initial;
