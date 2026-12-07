@@ -8,7 +8,7 @@
     .dependencies = .{
         .zydis = .{
             .url = "https://github.com/zyantific/zydis/releases/download/v4.1.0/zydis-amalgamated.tar.gz",
-            .hash = "N-V-__8AANgevAAQNhKc9x4DHcrcBSzalFjaHTIvGGcjwpmY",
+            .hash = "N-V-__8AANgevAA_MlB9r5LN6He6DC_DdjP0uDcQkiuBVOj-",
         },
     },
 
