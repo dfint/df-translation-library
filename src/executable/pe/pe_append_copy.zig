@@ -38,6 +38,7 @@ const CHOICE = REDUCE_RANDOM ++
     "\x85\xd2"; // test edx, edx
 const ARMS = 5;
 const SECOND_ARMS = 12;
+const SECOND_TABLE_SIZE = SECOND_ARMS * @sizeOf(u32);
 const MAX_SPAN = 1024;
 const SECOND_BOUNDS =
     "\x81\xf9\x04\x00\x00\x80"; // cmp ecx, 0x80000004
@@ -85,6 +86,7 @@ const Family = struct {
     arms: [ARMS]Fragment,
     separator: ?Fragment = null,
     second: ?[SECOND_ARMS]Fragment = null,
+    second_table_rva: ?u32 = null,
     edges: [3 * ARMS + 2 + 2 * SECOND_ARMS + 1]Edge = @splat(.{ .source = 0, .target = 0 }),
     edge_count: usize = 0,
     blocked: bool = false,
@@ -92,6 +94,10 @@ const Family = struct {
     /// Blocks any direct entry that can bypass the shortened prefix or the scans.
     pub fn blocksBranch(self: Family, source: u64, target: u64) bool {
         if (target <= self.address or target >= self.end) return false;
+        if (self.second_table_rva) |table| {
+            // The PE sweep can decode RVA data as a direct branch.
+            if (source >= table and source < @as(u64, table) + SECOND_TABLE_SIZE) return false;
+        }
         for (self.edges[0..self.edge_count]) |edge| {
             if (edge.source == source and edge.target == target) return false;
         }
@@ -359,8 +365,9 @@ fn matchSecond(
     if (join <= first_arm) return false;
 
     const table_rva = std.mem.readInt(u32, tail[operand..][0..4], .little);
+    if (table_rva < address + join and @as(u64, table_rva) + SECOND_TABLE_SIZE > address) return false;
     const table = (try pe.codeAt(executable, table_rva)) orelse return false;
-    if (table.len < SECOND_ARMS * @sizeOf(u32)) return false;
+    if (table.len < SECOND_TABLE_SIZE) return false;
     var targets: [SECOND_ARMS]usize = undefined;
     for (&targets, 0..) |*target, i| {
         const rva = std.mem.readInt(u32, table[i * 4 ..][0..4], .little);
@@ -382,6 +389,7 @@ fn matchSecond(
         if (!merges(body, address, arms[i].offset + arms[i].span, join, family)) return false;
     }
     family.second = arms;
+    family.second_table_rva = table_rva;
     family.end = address + join;
     return true;
 }
@@ -859,6 +867,13 @@ test "pe_append_copy: validates every RVA in the second selection table" {
     var family = initial;
     try std.testing.expect(try matchSecond(&image, code, 0, data, data_address, &family));
     try std.testing.expectEqualStrings(data[0 .. data.len - 1], family.second.?[0].text[0 .. data.len - 1]);
+    const table_rva = address + join + 1;
+    const branch_target = address + dispatch.len;
+    try std.testing.expect(!family.blocksBranch(table_rva, branch_target));
+    try std.testing.expect(!family.blocksBranch(table_rva + SECOND_TABLE_SIZE - 1, branch_target));
+    try std.testing.expect(family.blocksBranch(table_rva - 1, branch_target));
+    try std.testing.expect(family.blocksBranch(table_rva + SECOND_TABLE_SIZE, branch_target));
+
     std.mem.writeInt(u32, code[join + 1 ..][0..4], address + join, .little);
     family = initial;
     try std.testing.expect(!try matchSecond(&image, code, 0, data, data_address, &family));
