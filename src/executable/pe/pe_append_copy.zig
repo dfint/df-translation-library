@@ -14,6 +14,19 @@ const Dictionary = @import("../../Dictionary.zig");
 const LEA_RCX_AT_RBX_MINUS_ONE = encoder.leaBase(.rcx, .rbx, @as(i8, -1));
 const LEA_RAX_AT_RBX_MINUS_ONE = encoder.leaBase(.rax, .rbx, @as(i8, -1));
 
+const NUL_SCAN_RCX =
+    "\x48\x8d\x49\x01" ++ // lea rcx, [rcx + 1]
+    "\x80\x39\x00" ++ // cmp byte ptr [rcx], 0
+    "\x75\xf7"; // jne to the lea
+const NUL_SCAN_RAX =
+    "\x48\x8d\x40\x01" ++ // lea rax, [rax + 1]
+    "\x80\x38\x00" ++ // cmp byte ptr [rax], 0
+    "\x75\xf7"; // jne to the lea
+const NUL_SCAN_RBX =
+    "\x48\x8d\x5b\x01" ++ // lea rbx, [rbx + 1]
+    "\x80\x3b\x00" ++ // cmp byte ptr [rbx], 0
+    "\x75\xf7"; // jne to the lea
+
 const BUFFER_BASE_LEA = encoder.leaBasePrefix(.rbx, .r14, i32);
 const BUFFER_BASE_LEA_SIZE = BUFFER_BASE_LEA.len + @sizeOf(i32);
 const RANDOM_FUNCTION_PREFIX =
@@ -471,9 +484,9 @@ fn scanEnd(code: []const u8, address: u64, start: usize, family: *Family) ?Scan 
         }
     }
     const loop = switch (register) {
-        .rcx => "\x48\x8d\x49\x01\x80\x39\x00\x75\xf7",
-        .rax => "\x48\x8d\x40\x01\x80\x38\x00\x75\xf7",
-        .rbx => "\x48\x8d\x5b\x01\x80\x3b\x00\x75\xf7",
+        .rcx => NUL_SCAN_RCX,
+        .rax => NUL_SCAN_RAX,
+        .rbx => NUL_SCAN_RBX,
         else => unreachable,
     };
     if (!std.mem.startsWith(u8, code[cursor..], loop)) return null;
@@ -836,9 +849,7 @@ test "pe_append_copy: validates every RVA in the second selection table" {
     const scan =
         "\x48\xff\xcb" ++ // dec rbx
         x86_constants.NOP_7_BYTES ++
-        "\x48\x8d\x5b\x01" ++ // lea rbx, [rbx+1]
-        "\x80\x3b\x00" ++ // cmp byte ptr [rbx], 0
-        "\x75\xf7"; // jne to lea
+        NUL_SCAN_RBX;
     const head = REDUCE_RANDOM ++ SECOND_BOUNDS ++ "\x0f\x83" ++ "\x00\x00\x00\x00" ++ SECOND_INDEX;
     const dispatch = head ++ x86_constants.LEA_RDX_RIP_PREFIX ++ "\x00\x00\x00\x00" ++
         SECOND_TABLE_LOAD ++ "\x00\x00\x00\x00" ++ SECOND_TABLE_JUMP;

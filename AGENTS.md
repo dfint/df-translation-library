@@ -52,7 +52,8 @@ This repository is a Zig library and CLI for processing Dwarf Fortress translati
   test the reported outcome against the patcher on the same executable and dictionary.
 - Define individual x86 opcodes and instruction prefixes in `src/executable/x86/x86_constants.zig` and reuse them
   across formats. Sequences of multiple instructions may stay with their recognizers.
-- Write machine-code blocks with one instruction per line and comment each line with its assembly instruction.
+- Put machine-code blocks in named constants. Write one instruction per line and comment each line
+  with its assembly instruction.
 - Recognize instruction patterns and executable structures. Derive addresses, offsets, and branch targets from the input binary. Do not hard-code addresses or layout offsets specific to a Dwarf Fortress build.
 - Aim to support current Dwarf Fortress releases across the supported executable formats. Use the local test build to verify the implementation. Record the versions actually tested.
 - Specific addresses and offsets may appear in analysis notes and tests for particular binaries.
