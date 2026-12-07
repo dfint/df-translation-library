@@ -135,6 +135,25 @@ test {
     _ = analysis;
 }
 
+/// Records its input to verify argument forwarding through `runCAbi`.
+fn cAbiSuccessStub(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    value: usize,
+    received: *usize,
+) !void {
+    _ = io;
+    _ = allocator;
+    received.* = value;
+}
+
+/// Returns a deterministic error to verify `runCAbi` failure mapping.
+fn cAbiFailureStub(io: std.Io, allocator: std.mem.Allocator) !void {
+    _ = io;
+    _ = allocator;
+    return error.TestOperationFailed;
+}
+
 test "root: C ABI methods reject null required arguments" {
     try std.testing.expectEqual(@as(c_int, 2), patch_executable_file(null, null, null, null));
     try std.testing.expectEqual(@as(c_int, 2), restore_executable(null));
@@ -142,4 +161,14 @@ test "root: C ABI methods reject null required arguments" {
     try std.testing.expectEqual(@as(c_int, 2), restore_external_files(null));
     try std.testing.expectEqual(@as(c_int, 2), translate_external_files(null, null, null, null));
     try std.testing.expectEqual(@as(c_int, 2), translate_external_files("game", null, null, null));
+}
+
+test "root: runCAbi forwards arguments and maps operation results" {
+    var received: usize = 0;
+    try std.testing.expectEqual(
+        @as(c_int, 0),
+        runCAbi("test", cAbiSuccessStub, .{ 42, &received }),
+    );
+    try std.testing.expectEqual(@as(usize, 42), received);
+    try std.testing.expectEqual(@as(c_int, 1), runCAbi("test", cAbiFailureStub, .{}));
 }
