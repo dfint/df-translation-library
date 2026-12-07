@@ -15,7 +15,10 @@
 The shared library exports C ABI functions for the regular CLI operations.
 All path arguments are null-terminated strings. Functions return `0` on
 success, `1` when an operation fails, and `2` when a required argument is
-null. Operation failures are also written to stderr.
+null. Operation failures are written to stderr and, when called from a DLL/SO,
+appended to `df-translation-library.log` beside the loaded library. The CLI
+does not create this log. Each entry starts with a UTC timestamp in ISO 8601
+format (`YYYY-MM-DDTHH:MM:SSZ`).
 
 ```c
 int patch_executable_file(

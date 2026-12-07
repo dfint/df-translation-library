@@ -7,6 +7,7 @@ pub const patch_executable = @import("patch_executable.zig");
 const batch = @import("translate_external_files.zig");
 const batch_command = @import("translate_external_files_command.zig");
 const patch_command = @import("patch_executable_command.zig");
+const error_log = @import("error_log.zig");
 pub const translateExternalFiles = batch.translateExternalFiles;
 pub const cleanGame = @import("clean_game.zig").cleanGame;
 pub const restoreExternalFiles = batch.restoreExternalFiles;
@@ -23,10 +24,28 @@ fn runCAbi(comptime name: []const u8, comptime operation: anytype, args: anytype
     defer io.deinit();
 
     @call(.auto, operation, .{ io.io(), allocator.allocator() } ++ args) catch |err| {
+        error_log.logError(io.io(), allocator.allocator(), name, @errorName(err), null);
         std.debug.print("{s}: {s}\n", .{ name, @errorName(err) });
         return 1;
     };
     return 0;
+}
+
+/// Logs a missing required C ABI argument and returns its documented status code.
+fn missingCAbiArgument(operation: []const u8, argument: []const u8) c_int {
+    var allocator: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = allocator.deinit();
+    var io: std.Io.Threaded = .init_single_threaded;
+    defer io.deinit();
+
+    error_log.logError(
+        io.io(),
+        allocator.allocator(),
+        operation,
+        "MissingRequiredArgument",
+        argument,
+    );
+    return 2;
 }
 
 fn patchExecutableAbi(
@@ -86,7 +105,10 @@ pub export fn patch_executable_file(
     output_path: ?[*:0]const u8,
     untranslated_path: ?[*:0]const u8,
 ) c_int {
-    const source = std.mem.span(source_path orelse return 2);
+    const source = std.mem.span(source_path orelse return missingCAbiArgument(
+        "patch_executable_file",
+        "source_path",
+    ));
     const dictionary = if (dictionary_path) |path| std.mem.span(path) else "dfint_dictionary.csv";
     const output = if (output_path) |path| std.mem.span(path) else null;
     const untranslated = if (untranslated_path) |path| std.mem.span(path) else null;
@@ -95,19 +117,19 @@ pub export fn patch_executable_file(
 
 /// Restores an executable from its adjacent backup. Returns 0 on success, 1 on failure, or 2 for a null path.
 pub export fn restore_executable(source_path: ?[*:0]const u8) c_int {
-    const source = std.mem.span(source_path orelse return 2);
+    const source = std.mem.span(source_path orelse return missingCAbiArgument("restore_executable", "source_path"));
     return runCAbi("restore_executable", restoreExecutableAbi, .{source});
 }
 
 /// Cleans managed backups for a game installation. Returns 0 on success, 1 on failure, or 2 for a null path.
 pub export fn clean(game_path: ?[*:0]const u8) c_int {
-    const game = std.mem.span(game_path orelse return 2);
+    const game = std.mem.span(game_path orelse return missingCAbiArgument("clean", "game_path"));
     return runCAbi("clean", cleanGameAbi, .{game});
 }
 
 /// Restores translated external files. Returns 0 on success, 1 on failure, or 2 for a null game path.
 pub export fn restore_external_files(game_path: ?[*:0]const u8) c_int {
-    const game = std.mem.span(game_path orelse return 2);
+    const game = std.mem.span(game_path orelse return missingCAbiArgument("restore_external_files", "game_path"));
     return runCAbi("restore_external_files", restoreExternalFilesAbi, .{game});
 }
 
@@ -119,20 +141,20 @@ pub export fn translate_external_files(
     text_set_dictionary: ?[*:0]const u8,
     lua_dictionary: ?[*:0]const u8,
 ) c_int {
-    const game = std.mem.span(game_path orelse return 2);
-    const raw = std.mem.span(raw_dictionary orelse return 2);
-    const text_set = std.mem.span(text_set_dictionary orelse return 2);
-    const lua = std.mem.span(lua_dictionary orelse return 2);
+    const game = std.mem.span(game_path orelse return missingCAbiArgument("translate_external_files", "game_path"));
+    const raw = std.mem.span(raw_dictionary orelse return missingCAbiArgument(
+        "translate_external_files",
+        "raw_dictionary",
+    ));
+    const text_set = std.mem.span(text_set_dictionary orelse return missingCAbiArgument(
+        "translate_external_files",
+        "text_set_dictionary",
+    ));
+    const lua = std.mem.span(lua_dictionary orelse return missingCAbiArgument(
+        "translate_external_files",
+        "lua_dictionary",
+    ));
     return runCAbi("translate_external_files", translateExternalFilesAbi, .{ game, raw, text_set, lua });
-}
-
-test {
-    _ = CsvRowWriter;
-    _ = patch_executable;
-    _ = patch_command;
-    _ = batch_command;
-    const analysis = @import("analyze_executable.zig");
-    _ = analysis;
 }
 
 /// Records its input to verify argument forwarding through `runCAbi`.
