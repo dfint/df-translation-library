@@ -1,0 +1,25 @@
+name: VirusTotal release scan
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Scan release assets
+        uses: crazy-max/ghaction-virustotal@v5
+        with:
+          vt_api_key: ${{ secrets.VIRUSTOTAL_API_KEY }}
+          update_release_body: true
+          files: |
+            ^df_translation_cli$
+            ^df_translation_cli\.exe$
+            ^libdf_translation_library\.so$
+            ^libdf_translation_library\.dll$

@@ -91,10 +91,3 @@ jobs:
             dist/libdf_translation_library.so
             dist/df_translation_cli.exe
             dist/df_translation_library.dll
-
-      - name: VirusTotal Scan
-        uses: crazy-max/ghaction-virustotal@v5
-        with:
-          vt_api_key: ${{ secrets.VIRUSTOTAL_API_KEY }}
-          files: |
-            ./dist/*
