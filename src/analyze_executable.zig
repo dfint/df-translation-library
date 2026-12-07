@@ -143,7 +143,10 @@ pub fn analyzeExecutable(
         .alignment = section.literal_alignment,
     });
 
-    for (prepared.edits.append_edits) |edit| {
+    var seen = std.StringHashMap(void).init(allocator);
+    defer seen.deinit();
+    for (prepared.edits.append_edits) |*edit| {
+        try seen.put(edit.original[0..edit.original_len], {});
         try emit(writer, .{
             .kind = "pe_append_copy",
             .text = edit.original[0..edit.original_len],
@@ -164,8 +167,6 @@ pub fn analyzeExecutable(
         &shared,
         skip_untranslated,
     );
-    var seen = std.StringHashMap(void).init(allocator);
-    defer seen.deinit();
     var redirects = std.AutoHashMap(u64, void).init(allocator);
     defer redirects.deinit();
     const relocation_plan = &prepared.relocation_plan;
