@@ -127,36 +127,23 @@ fn procMapsPath(line: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Decodes the octal pathname escapes emitted by `/proc/self/maps`.
+/// Decodes the newline escape emitted by `/proc/self/maps`.
 fn decodeProcMapsPath(allocator: std.mem.Allocator, escaped_path: []const u8) std.mem.Allocator.Error![]u8 {
     var decoded: std.ArrayList(u8) = .empty;
     errdefer decoded.deinit(allocator);
 
     var index: usize = 0;
     while (index < escaped_path.len) {
-        if (escaped_path[index] == '\\' and index + 3 < escaped_path.len) {
-            const digits = escaped_path[index + 1 ..][0..3];
-            if (isOctalDigit(digits[0]) and isOctalDigit(digits[1]) and isOctalDigit(digits[2])) {
-                const value: u16 = (@as(u16, digits[0] - '0') << 6) |
-                    (@as(u16, digits[1] - '0') << 3) |
-                    @as(u16, digits[2] - '0');
-                if (value <= std.math.maxInt(u8)) {
-                    try decoded.append(allocator, @intCast(value));
-                    index += 4;
-                    continue;
-                }
-            }
+        if (std.mem.startsWith(u8, escaped_path[index..], "\\012")) {
+            try decoded.append(allocator, '\n');
+            index += 4;
+            continue;
         }
 
         try decoded.append(allocator, escaped_path[index]);
         index += 1;
     }
     return decoded.toOwnedSlice(allocator);
-}
-
-/// Checks whether a byte is an octal digit.
-fn isOctalDigit(character: u8) bool {
-    return character >= '0' and character <= '7';
 }
 
 /// Resolves a Windows DLL path from an address in its code.
@@ -309,9 +296,19 @@ test "error_log: resolves mapped Linux paths independently of current directory"
     defer std.testing.allocator.free(path);
     try std.testing.expectEqualStrings("/opt/plugin dir/libtranslation.so", path);
 
-    const decoded = try decodeProcMapsPath(std.testing.allocator, "/opt/plugin\\040dir/libtranslation.so");
-    defer std.testing.allocator.free(decoded);
-    try std.testing.expectEqualStrings("/opt/plugin dir/libtranslation.so", decoded);
+    const literal_escape = try decodeProcMapsPath(
+        std.testing.allocator,
+        "/opt/plugin\\040dir/libtranslation.so",
+    );
+    defer std.testing.allocator.free(literal_escape);
+    try std.testing.expectEqualStrings("/opt/plugin\\040dir/libtranslation.so", literal_escape);
+
+    const escaped_newline = try decodeProcMapsPath(
+        std.testing.allocator,
+        "/opt/plugin\\012dir/libtranslation.so",
+    );
+    defer std.testing.allocator.free(escaped_newline);
+    try std.testing.expectEqualStrings("/opt/plugin\ndir/libtranslation.so", escaped_newline);
 }
 
 test "error_log: appends errors beside DLLs and shared objects only" {
