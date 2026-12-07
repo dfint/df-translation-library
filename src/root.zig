@@ -37,7 +37,17 @@ fn patchExecutableAbi(
     output: ?[]const u8,
     untranslated: ?[]const u8,
 ) !void {
-    try patchExecutable(io, allocator, source, dictionary, output, untranslated, false, null);
+    try patchExecutable(
+        io,
+        allocator,
+        source,
+        dictionary,
+        output,
+        untranslated,
+        false,
+        null,
+        false,
+    );
 }
 
 fn restoreExecutableAbi(io: std.Io, allocator: std.mem.Allocator, source: []const u8) !void {
@@ -65,7 +75,7 @@ fn translateExternalFilesAbi(
         .raw_dictionary = raw_dictionary,
         .text_set_dictionary = text_set_dictionary,
         .lua_dictionary = lua_dictionary,
-    });
+    }, false);
 }
 
 /// Patches an executable, returning 0 on success, 1 on failure, or 2 for a missing source.

@@ -75,6 +75,7 @@ pub fn main(init: std.process.Init) !void {
                 opts.untranslated,
                 if (dev) opts.timings else false,
                 if (dev) opts.coverage else null,
+                true,
             ),
             .restore_executable => |opts| try library.patch_executable.restoreExecutable(
                 io,
@@ -85,7 +86,7 @@ pub fn main(init: std.process.Init) !void {
             .restore_external_files => |opts| {
                 try library.restoreExternalFiles(io, init.gpa, opts.game orelse return error.MissingGamePath);
             },
-            .translate_external_files => |opts| try library.translateGameFiles(io, init.gpa, opts),
+            .translate_external_files => |opts| try library.translateGameFiles(io, init.gpa, opts, true),
             .analyze_executable => |opts| if (dev) try analyzeExecutable(
                 io,
                 init.gpa,

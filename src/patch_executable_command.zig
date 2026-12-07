@@ -14,6 +14,7 @@ pub fn patchExecutable(
     untranslated_path: ?[]const u8,
     show_timings: bool,
     coverage_path: ?[]const u8,
+    print_summary: bool,
 ) !void {
     const cwd = std.Io.Dir.cwd();
     if (untranslated_path) |path| {
@@ -90,40 +91,42 @@ pub fn patchExecutable(
         }
     }
 
-    var stdout = std.Io.File.stdout().writer(io, &.{});
-    try stdout.interface.print(
-        "Processed executable strings: total {d}, patched {d} (using padding {d}, relocat" ++
-            "ed {d}), skipped {d} (too long {d}, ambiguous {d}, pointer table {d}, interior reference {d})\n",
-        .{
-            stats.total(),
-            stats.patched,
-            stats.patched_with_padding,
-            stats.relocated,
-            stats.skipped(),
-            stats.too_long,
-            stats.ambiguous,
-            stats.pointer_table,
-            stats.protected_interior,
-        },
-    );
-    try stdout.interface.print(
-        "Shorter translations: padded with spaces {d}, without added spaces {d}\n",
-        .{ stats.shortened_with_spaces, stats.shortened_without_spaces },
-    );
-    if (stats.inline_copies != 0) try stdout.interface.print("Inline string copies: {d}\n", .{stats.inline_copies});
-    if (stats.out_of_line_copies != 0) try stdout.interface.print(
-        "Out-of-line string copies: {d}\n",
-        .{stats.out_of_line_copies},
-    );
-    if (show_timings) try stdout.interface.print(
-        "Patch timings (ms): references {d}, traces {d}, intersections {d}, planning {d}\n",
-        .{
-            timings.references.toMilliseconds(),
-            timings.traces.toMilliseconds(),
-            timings.intersections.toMilliseconds(),
-            timings.planning.toMilliseconds(),
-        },
-    );
+    if (print_summary) {
+        var stdout = std.Io.File.stdout().writer(io, &.{});
+        try stdout.interface.print(
+            "Processed executable strings: total {d}, patched {d} (using padding {d}, relocat" ++
+                "ed {d}), skipped {d} (too long {d}, ambiguous {d}, pointer table {d}, interior reference {d})\n",
+            .{
+                stats.total(),
+                stats.patched,
+                stats.patched_with_padding,
+                stats.relocated,
+                stats.skipped(),
+                stats.too_long,
+                stats.ambiguous,
+                stats.pointer_table,
+                stats.protected_interior,
+            },
+        );
+        try stdout.interface.print(
+            "Shorter translations: padded with spaces {d}, without added spaces {d}\n",
+            .{ stats.shortened_with_spaces, stats.shortened_without_spaces },
+        );
+        if (stats.inline_copies != 0) try stdout.interface.print("Inline string copies: {d}\n", .{stats.inline_copies});
+        if (stats.out_of_line_copies != 0) try stdout.interface.print(
+            "Out-of-line string copies: {d}\n",
+            .{stats.out_of_line_copies},
+        );
+        if (show_timings) try stdout.interface.print(
+            "Patch timings (ms): references {d}, traces {d}, intersections {d}, planning {d}\n",
+            .{
+                timings.references.toMilliseconds(),
+                timings.traces.toMilliseconds(),
+                timings.intersections.toMilliseconds(),
+                timings.planning.toMilliseconds(),
+            },
+        );
+    }
 }
 
 /// Rejects occupied report paths and paths shared with another output before publishing the patch.
@@ -193,6 +196,7 @@ test "patch_executable: rejects occupied and aliased untranslated paths before c
         source,
         false,
         null,
+        false,
     ));
     try std.testing.expectError(error.ConflictingReportPath, patchExecutable(
         io,
@@ -203,6 +207,7 @@ test "patch_executable: rejects occupied and aliased untranslated paths before c
         alias,
         false,
         null,
+        false,
     ));
     const reserved_names = [_][]const u8{ "game.bak", "game.bak.lock", "game.bak.patch-id", "game.patch-recovery" };
     for (reserved_names) |name| {
@@ -217,6 +222,7 @@ test "patch_executable: rejects occupied and aliased untranslated paths before c
             sidecar,
             false,
             null,
+            false,
         ));
         try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, name, .{}));
     }
@@ -246,6 +252,7 @@ test "patch_executable: clean restores the original after the first patch fails"
         null,
         false,
         null,
+        false,
     ));
     try clean_game.cleanGame(io, allocator, std.fs.path.dirname(source).?);
     const restored = try temp.dir.readFileAlloc(io, "game", allocator, .unlimited);

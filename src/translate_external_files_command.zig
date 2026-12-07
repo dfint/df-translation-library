@@ -8,8 +8,13 @@ pub const Options = struct {
     lua_dictionary: ?[]const u8 = null,
 };
 
-/// Translates external game files and reports totals, including partial failures.
-pub fn translateExternalFiles(io: std.Io, allocator: std.mem.Allocator, opts: Options) !void {
+/// Translates external game files and optionally reports totals, including partial failures.
+pub fn translateExternalFiles(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    opts: Options,
+    print_summary: bool,
+) !void {
     var stats: batch.TranslationStats = .{};
     const result = batch.translateExternalFiles(
         io,
@@ -22,11 +27,15 @@ pub fn translateExternalFiles(io: std.Io, allocator: std.mem.Allocator, opts: Op
         },
         &stats,
     );
-    var stdout = std.Io.File.stdout().writer(io, &.{});
-    const summary = stdout.interface.print(
-        "Processed files: total {d}, failed {d}, succeeded by type: RAW {d}, TEXT_SET {d}, Lua {d}\n",
-        .{ stats.total(), stats.failed, stats.raw, stats.text_set, stats.lua },
-    );
-    try result;
-    try summary;
+    if (print_summary) {
+        var stdout = std.Io.File.stdout().writer(io, &.{});
+        const summary = stdout.interface.print(
+            "Processed files: total {d}, failed {d}, succeeded by type: RAW {d}, TEXT_SET {d}, Lua {d}\n",
+            .{ stats.total(), stats.failed, stats.raw, stats.text_set, stats.lua },
+        );
+        try result;
+        try summary;
+    } else {
+        try result;
+    }
 }
