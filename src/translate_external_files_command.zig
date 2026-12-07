@@ -1,5 +1,5 @@
 const std = @import("std");
-const library = @import("df_translation_library");
+const batch = @import("translate_external_files.zig");
 
 pub const Options = struct {
     game: ?[]const u8 = null,
@@ -10,8 +10,8 @@ pub const Options = struct {
 
 /// Translates external game files and reports totals, including partial failures.
 pub fn translateExternalFiles(io: std.Io, allocator: std.mem.Allocator, opts: Options) !void {
-    var stats: library.TranslationStats = .{};
-    const result = library.translateExternalFiles(
+    var stats: batch.TranslationStats = .{};
+    const result = batch.translateExternalFiles(
         io,
         allocator,
         opts.game orelse return error.MissingGamePath,

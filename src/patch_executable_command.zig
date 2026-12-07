@@ -1,6 +1,8 @@
 const std = @import("std");
 
-const library = @import("df_translation_library");
+const BackupManager = @import("BackupManager.zig");
+const CsvRowWriter = @import("CsvRowWriter.zig");
+const patch_executable = @import("patch_executable.zig");
 
 /// Patches an executable in place with a backup, or writes a separate copy.
 pub fn patchExecutable(
@@ -25,7 +27,7 @@ pub fn patchExecutable(
         );
     }
     const in_place = output_path == null;
-    var backup = try library.BackupManager.initKeepingExtension(io, allocator, cwd, source_path);
+    var backup = try BackupManager.initKeepingExtension(io, allocator, cwd, source_path);
     defer backup.deinit();
     const lock = if (in_place) try backup.lock() else null;
     defer if (lock) |file| file.close(io);
@@ -41,7 +43,7 @@ pub fn patchExecutable(
     defer allocator.free(executable);
     const identity = if (in_place) try backup.identify(executable) else null;
 
-    var timings: library.patch_executable.Timings = .{ .io = io };
+    var timings: patch_executable.Timings = .{ .io = io };
     var coverage = if (coverage_path) |path|
         try cwd.createFileAtomic(io, path, .{})
     else
@@ -53,8 +55,8 @@ pub fn patchExecutable(
     defer if (untranslated) |*file| file.deinit(io);
     var csv_buffer: [4096]u8 = undefined;
     var csv_report = if (untranslated) |*file| file.file.writer(io, &csv_buffer) else null;
-    const csv_writer: ?library.CsvRowWriter = if (csv_report) |*writer| .{ .output = &writer.interface } else null;
-    const result = try library.patch_executable.patchWithReports(
+    const csv_writer: ?CsvRowWriter = if (csv_report) |*writer| .{ .output = &writer.interface } else null;
+    const result = try patch_executable.patchWithReports(
         allocator,
         executable,
         csv,
@@ -223,6 +225,7 @@ test "patch_executable: rejects occupied and aliased untranslated paths before c
 }
 
 test "patch_executable: clean restores the original after the first patch fails" {
+    const clean_game = @import("clean_game.zig");
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var temp = std.testing.tmpDir(.{});
@@ -244,7 +247,7 @@ test "patch_executable: clean restores the original after the first patch fails"
         false,
         null,
     ));
-    try library.cleanGame(io, allocator, std.fs.path.dirname(source).?);
+    try clean_game.cleanGame(io, allocator, std.fs.path.dirname(source).?);
     const restored = try temp.dir.readFileAlloc(io, "game", allocator, .unlimited);
     defer allocator.free(restored);
     try std.testing.expectEqualStrings(original, restored);

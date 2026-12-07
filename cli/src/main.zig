@@ -2,9 +2,6 @@ const std = @import("std");
 const argsParser = @import("zig_args");
 
 const analyzeExecutable = @import("analyze_executable.zig").analyzeExecutable;
-const translation = @import("translate_external_files.zig");
-const executable_patch = @import("patch_executable.zig");
-
 const library = @import("df_translation_library");
 
 const dev = @import("build_options").dev;
@@ -30,7 +27,7 @@ const DevVerbs = union(enum) {
     restore_external_files: struct {
         game: ?[]const u8 = null,
     },
-    translate_external_files: translation.Options,
+    translate_external_files: library.TranslationOptions,
 };
 
 const Verbs = if (dev) DevVerbs else union(enum) {
@@ -69,7 +66,7 @@ pub fn main(init: std.process.Init) !void {
             inline else => |opts, tag| @unionInit(DevVerbs, @tagName(tag), opts),
         };
         switch (verb) {
-            .patch_executable => |opts| try executable_patch.patchExecutable(
+            .patch_executable => |opts| try library.patchExecutable(
                 io,
                 init.gpa,
                 opts.source orelse return error.MissingExecutablePath,
@@ -88,7 +85,7 @@ pub fn main(init: std.process.Init) !void {
             .restore_external_files => |opts| {
                 try library.restoreExternalFiles(io, init.gpa, opts.game orelse return error.MissingGamePath);
             },
-            .translate_external_files => |opts| try translation.translateExternalFiles(io, init.gpa, opts),
+            .translate_external_files => |opts| try library.translateGameFiles(io, init.gpa, opts),
             .analyze_executable => |opts| if (dev) try analyzeExecutable(
                 io,
                 init.gpa,
