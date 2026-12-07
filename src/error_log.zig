@@ -24,7 +24,7 @@ extern "kernel32" fn GetModuleFileNameW(
 const ModulePathError = std.mem.Allocator.Error || error{
     ModulePathUnavailable,
     ModulePathTooLong,
-};
+} || std.Io.Dir.ReadFileAllocError;
 
 /// Appends a C ABI error to the log beside the loaded DLL or SO.
 pub fn logError(
@@ -36,7 +36,7 @@ pub fn logError(
 ) void {
     if (builtin.os.tag != .windows and builtin.os.tag != .linux) return;
 
-    const module_path = getModulePath(allocator) catch |err| {
+    const module_path = getModulePath(io, allocator) catch |err| {
         std.debug.print("Unable to locate library for error log: {s}\n", .{@errorName(err)});
         return;
     };
@@ -48,22 +48,115 @@ pub fn logError(
 }
 
 /// Resolves the path of the module containing this code.
-fn getModulePath(allocator: std.mem.Allocator) ModulePathError![]u8 {
-    const return_address = @returnAddress();
+fn getModulePath(io: std.Io, allocator: std.mem.Allocator) ModulePathError![]u8 {
+    const module_address = @intFromPtr(&logError);
     return switch (builtin.os.tag) {
-        .windows => getWindowsModulePath(allocator, return_address),
-        .linux => getLinuxModulePath(allocator, return_address),
+        .windows => getWindowsModulePath(allocator, module_address),
+        .linux => getLinuxModulePath(io, allocator, module_address),
         else => error.ModulePathUnavailable,
     };
 }
 
 /// Resolves a Linux shared object's path from an address in its code.
-fn getLinuxModulePath(allocator: std.mem.Allocator, address: usize) ModulePathError![]u8 {
+fn getLinuxModulePath(io: std.Io, allocator: std.mem.Allocator, address: usize) ModulePathError![]u8 {
     // SAFETY: dladdr initializes the output structure before reporting success.
     var info: DlInfo = undefined;
     if (dladdr(@ptrFromInt(address), &info) == 0) return error.ModulePathUnavailable;
     const file_name = info.file_name orelse return error.ModulePathUnavailable;
-    return allocator.dupe(u8, std.mem.span(file_name));
+    const module_path = std.mem.span(file_name);
+    if (std.fs.path.isAbsolute(module_path) or !isSharedLibrary(module_path)) {
+        return allocator.dupe(u8, module_path);
+    }
+
+    var maps_file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/maps", .{});
+    defer maps_file.close(io);
+    var read_buffer: [4096]u8 = undefined;
+    var maps_reader = maps_file.readerStreaming(io, &read_buffer);
+    const maps = maps_reader.interface.allocRemaining(allocator, .unlimited) catch |err| switch (err) {
+        error.ReadFailed => return maps_reader.err.?,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => return error.StreamTooLong,
+    };
+    defer allocator.free(maps);
+    return findMappedFilePath(allocator, maps, address);
+}
+
+/// Finds and decodes the absolute mapped pathname for an address in `/proc/self/maps`.
+fn findMappedFilePath(
+    allocator: std.mem.Allocator,
+    maps: []const u8,
+    address: usize,
+) ModulePathError![]u8 {
+    var lines = std.mem.splitScalar(u8, maps, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeScalar(u8, line, ' ');
+        const range = fields.next() orelse continue;
+        const separator = std.mem.indexOfScalar(u8, range, '-') orelse continue;
+        const start = std.fmt.parseInt(usize, range[0..separator], 16) catch continue;
+        const end = std.fmt.parseInt(usize, range[separator + 1 ..], 16) catch continue;
+        if (address < start or address >= end) continue;
+
+        const path = procMapsPath(line) orelse return error.ModulePathUnavailable;
+        if (!std.fs.path.isAbsolute(path)) return error.ModulePathUnavailable;
+        return decodeProcMapsPath(allocator, path);
+    }
+    return error.ModulePathUnavailable;
+}
+
+/// Returns the pathname after the five fixed fields in a `/proc/self/maps` row.
+fn procMapsPath(line: []const u8) ?[]const u8 {
+    var index: usize = 0;
+    var field_count: usize = 0;
+    while (index < line.len) {
+        while (index < line.len and line[index] == ' ') : (index += 1) {}
+        if (index == line.len) return null;
+        field_count += 1;
+        while (index < line.len and line[index] != ' ') : (index += 1) {}
+        if (field_count == 5) {
+            while (index < line.len and line[index] == ' ') : (index += 1) {}
+            if (index == line.len) return null;
+
+            const path = line[index..];
+            const deleted_suffix = " (deleted)";
+            return if (std.mem.endsWith(u8, path, deleted_suffix))
+                path[0 .. path.len - deleted_suffix.len]
+            else
+                path;
+        }
+    }
+    return null;
+}
+
+/// Decodes the octal pathname escapes emitted by `/proc/self/maps`.
+fn decodeProcMapsPath(allocator: std.mem.Allocator, escaped_path: []const u8) std.mem.Allocator.Error![]u8 {
+    var decoded: std.ArrayList(u8) = .empty;
+    errdefer decoded.deinit(allocator);
+
+    var index: usize = 0;
+    while (index < escaped_path.len) {
+        if (escaped_path[index] == '\\' and index + 3 < escaped_path.len) {
+            const digits = escaped_path[index + 1 ..][0..3];
+            if (isOctalDigit(digits[0]) and isOctalDigit(digits[1]) and isOctalDigit(digits[2])) {
+                const value: u16 = (@as(u16, digits[0] - '0') << 6) |
+                    (@as(u16, digits[1] - '0') << 3) |
+                    @as(u16, digits[2] - '0');
+                if (value <= std.math.maxInt(u8)) {
+                    try decoded.append(allocator, @intCast(value));
+                    index += 4;
+                    continue;
+                }
+            }
+        }
+
+        try decoded.append(allocator, escaped_path[index]);
+        index += 1;
+    }
+    return decoded.toOwnedSlice(allocator);
+}
+
+/// Checks whether a byte is an octal digit.
+fn isOctalDigit(character: u8) bool {
+    return character >= '0' and character <= '7';
 }
 
 /// Resolves a Windows DLL path from an address in its code.
@@ -205,6 +298,20 @@ fn expectLogEntry(line: []const u8, expected_message: []const u8) !void {
 test "error_log: formats Unix timestamps as ISO 8601 UTC" {
     try std.testing.expectEqualStrings("1970-01-01T00:00:00Z", &formatIsoUtcTimestamp(0));
     try std.testing.expectEqualStrings("2021-06-05T20:28:26Z", &formatIsoUtcTimestamp(1622924906));
+}
+
+test "error_log: resolves mapped Linux paths independently of current directory" {
+    const maps =
+        \\1000-2000 r--p 00000000 08:02 100 /usr/lib/unrelated.so
+        \\7f1000-7f2000 r-xp 00001000 08:02 200 /opt/plugin dir/libtranslation.so
+    ;
+    const path = try findMappedFilePath(std.testing.allocator, maps, 0x7f1001);
+    defer std.testing.allocator.free(path);
+    try std.testing.expectEqualStrings("/opt/plugin dir/libtranslation.so", path);
+
+    const decoded = try decodeProcMapsPath(std.testing.allocator, "/opt/plugin\\040dir/libtranslation.so");
+    defer std.testing.allocator.free(decoded);
+    try std.testing.expectEqualStrings("/opt/plugin dir/libtranslation.so", decoded);
 }
 
 test "error_log: appends errors beside DLLs and shared objects only" {
