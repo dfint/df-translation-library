@@ -14,6 +14,7 @@ pub fn build(b: *std.Build) void {
     const zycore = b.dependency("zycore", .{});
     const zydis_flags = &.{
         "-DZYDIS_STATIC_BUILD",
+        "-DZYCORE_STATIC_BUILD",
         "-DZYAN_NO_LIBC",
     };
     const zycore_flags = &.{
