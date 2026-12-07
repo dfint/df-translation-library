@@ -22,4 +22,4 @@ jobs:
             ^df_translation_cli$
             ^df_translation_cli\.exe$
             ^libdf_translation_library\.so$
-            ^libdf_translation_library\.dll$
+            ^df_translation_library\.dll$
