@@ -196,7 +196,9 @@ fn translateFile(
         .known => |file_type| {
             if (dictionaries.forType(file_type) == null) return null;
         },
-        .needs_contents => {},
+        .needs_contents => {
+            if (dictionaries.raw == null and dictionaries.text_set == null) return null;
+        },
         .unsupported => return null,
     }
 
@@ -354,6 +356,38 @@ test "translate_external_files: translates only types with a dictionary" {
     try std.testing.expectEqual(@as(usize, 1), stats.raw);
     try std.testing.expectEqual(@as(usize, 0), stats.text_set);
     try std.testing.expectEqual(@as(usize, 0), stats.lua);
+}
+
+test "translate_external_files: skips object candidates without object dictionaries" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{ .iterate = true });
+    defer temp.cleanup();
+    try temp.dir.createDirPath(io, "data/vanilla/vanilla_test/objects");
+    const vanilla = try temp.dir.openDir(io, "data/vanilla", .{ .iterate = true });
+    defer vanilla.close(io);
+    const objects = try temp.dir.openDir(io, "data/vanilla/vanilla_test/objects", .{});
+    defer objects.close(io);
+    try objects.writeFile(io, .{
+        .sub_path = "creature.txt",
+        .data = "[OBJECT:CREATURE]\n[CREATURE:DWARF]\n",
+    });
+    try objects.createDir(io, "creature.txt.bak", .default_dir);
+    var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "", .context_free);
+    defer dictionary.deinit();
+    const dictionaries: Dictionaries = .{ .raw = null, .text_set = null, .lua = &dictionary };
+
+    var stats: TranslationStats = .{};
+    const failure = try processTree(
+        io,
+        allocator,
+        vanilla,
+        "data/vanilla",
+        true,
+        .{ .translate = .{ .dictionaries = dictionaries, .stats = &stats } },
+    );
+    try std.testing.expect(failure == null);
+    try std.testing.expectEqual(@as(usize, 0), stats.total());
 }
 
 test "translate_external_files: managed files keep their original type for conflict checks" {
