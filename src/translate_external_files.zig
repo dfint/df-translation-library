@@ -210,44 +210,76 @@ fn translateFile(
             error.FileNotFound => null,
             else => return err,
         };
-        if (stat == null or stat.?.kind != .file) try backup.ensureNoRecovery(entry.basename);
+        if (stat) |source_stat| {
+            if (source_stat.kind == .file) return null;
+        }
+        const original = backup.readBackup() catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        defer if (original) |contents| allocator.free(contents);
+        if (original) |contents| {
+            switch (getFileType(target, contents)) {
+                .known => |file_type| {
+                    if (dictionaries.forType(file_type) == null) return null;
+                },
+                .unsupported => {},
+                .needs_contents => unreachable,
+            }
+        }
+        try backup.ensureNoRecovery(entry.basename);
         return null;
     }
     const recovery = try std.mem.concat(allocator, u8, &.{ target, ".patch-recovery" });
     defer allocator.free(recovery);
-    try backup.ensureNoRecovery(recovery);
-    const existing_original: ?[]u8 = backup.readBackup() catch |err| switch (err) {
+    var original: ?[]u8 = backup.readBackup() catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
-
-    const original = existing_original orelse first_run: {
-        if (path_type == .needs_contents) {
-            const current = try entry.dir.readFileAlloc(io, target, allocator, .unlimited);
-            defer allocator.free(current);
-            const current_type = switch (getFileType(target, current)) {
-                .known => |file_type| file_type,
-                .unsupported => return null,
-                .needs_contents => unreachable,
-            };
-            if (dictionaries.forType(current_type) == null) return null;
-        }
-        try backup.createTranslationBackup();
-        break :first_run try backup.readBackup();
+    defer if (original) |contents| allocator.free(contents);
+    var selected_type: ?FileType = switch (path_type) {
+        .known => |file_type| file_type,
+        .needs_contents => null,
+        .unsupported => unreachable,
     };
-    defer allocator.free(original);
-    const file_type = switch (getFileType(target, original)) {
+    if (original) |contents| {
+        selected_type = switch (getFileType(target, contents)) {
+            .known => |file_type| file_type,
+            .unsupported => null,
+            .needs_contents => unreachable,
+        };
+    } else if (path_type == .needs_contents) {
+        const current = try entry.dir.readFileAlloc(io, target, allocator, .unlimited);
+        defer allocator.free(current);
+        selected_type = switch (getFileType(target, current)) {
+            .known => |file_type| file_type,
+            .unsupported => null,
+            .needs_contents => unreachable,
+        };
+    }
+    if (selected_type) |file_type| {
+        if (dictionaries.forType(file_type) == null) return null;
+    }
+    try backup.ensureNoRecovery(recovery);
+
+    if (original == null) {
+        if (selected_type == null) return null;
+        try backup.createTranslationBackup();
+        original = try backup.readBackup();
+    }
+    const source = original orelse unreachable;
+    const file_type = switch (getFileType(target, source)) {
         .known => |file_type| file_type,
         .unsupported => return null,
         .needs_contents => unreachable,
     };
     const dictionary = dictionaries.forType(file_type) orelse return null;
 
-    const identity = try backup.identify(original);
+    const identity = try backup.identify(source);
     const translated = switch (file_type) {
-        .lua => try translate_lua.translateLuaFile(allocator, original, dictionary),
-        .text_set => try translate_text_set.translateTextSet(allocator, original, dictionary),
-        .raw => try translate_raw.translateRawFile(allocator, original, dictionary),
+        .lua => try translate_lua.translateLuaFile(allocator, source, dictionary),
+        .text_set => try translate_text_set.translateTextSet(allocator, source, dictionary),
+        .raw => try translate_raw.translateRawFile(allocator, source, dictionary),
         .language => unreachable,
     };
     defer allocator.free(translated);
@@ -414,6 +446,72 @@ test "translate_external_files: reports pending recovery once for absent, regula
         try std.testing.expectEqual(@as(usize, 1), stats.total());
         try std.testing.expectEqual(@as(usize, 1), stats.failed);
     }
+}
+
+test "translate_external_files: skips recovery for unselected TEXT_SET files" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{ .iterate = true });
+    defer temp.cleanup();
+    try temp.dir.createDirPath(io, "vanilla_test/objects");
+    const objects = try temp.dir.openDir(io, "vanilla_test/objects", .{ .iterate = true });
+    defer objects.close(io);
+    try objects.writeFile(io, .{
+        .sub_path = "phrases.txt",
+        .data = "[OBJECT:TEXT_SET]\n[TEXT_SET:EXAMPLE]\nOriginal phrase\n",
+    });
+    var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "", .context_free);
+    defer dictionary.deinit();
+    const text_set_dictionaries: Dictionaries = .{ .raw = null, .text_set = &dictionary, .lua = null };
+    const initial_failure = try processTree(
+        io,
+        allocator,
+        temp.dir,
+        "data/vanilla",
+        true,
+        .{ .translate = .{ .dictionaries = text_set_dictionaries, .stats = null } },
+    );
+    try std.testing.expect(initial_failure == null);
+    try objects.createDir(io, "phrases.txt.patch-recovery", .default_dir);
+
+    var selected_stats: TranslationStats = .{};
+    const selected_failure = try processTree(
+        io,
+        allocator,
+        temp.dir,
+        "data/vanilla",
+        true,
+        .{ .translate = .{ .dictionaries = text_set_dictionaries, .stats = &selected_stats } },
+    );
+    try std.testing.expect(selected_failure != null);
+    try std.testing.expectEqual(@as(anyerror, error.ExecutableRecoveryPending), selected_failure.?);
+    try std.testing.expectEqual(@as(usize, 1), selected_stats.failed);
+
+    const raw_dictionaries: Dictionaries = .{ .raw = &dictionary, .text_set = null, .lua = null };
+    var skipped_stats: TranslationStats = .{};
+    const skipped_failure = try processTree(
+        io,
+        allocator,
+        temp.dir,
+        "data/vanilla",
+        true,
+        .{ .translate = .{ .dictionaries = raw_dictionaries, .stats = &skipped_stats } },
+    );
+    try std.testing.expect(skipped_failure == null);
+    try std.testing.expectEqual(@as(usize, 0), skipped_stats.total());
+
+    try objects.deleteFile(io, "phrases.txt");
+    skipped_stats = .{};
+    const missing_source_failure = try processTree(
+        io,
+        allocator,
+        temp.dir,
+        "data/vanilla",
+        true,
+        .{ .translate = .{ .dictionaries = raw_dictionaries, .stats = &skipped_stats } },
+    );
+    try std.testing.expect(missing_source_failure == null);
+    try std.testing.expectEqual(@as(usize, 0), skipped_stats.total());
 }
 
 test "translate_external_files: clean removes a managed backup after the first translation fails" {
