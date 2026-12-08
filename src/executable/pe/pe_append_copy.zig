@@ -159,11 +159,26 @@ pub fn plan(
     dictionary: *const Dictionary,
     can_write_stub: bool,
 ) ![]Edit {
-    const text = (try pe.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Edit, 0);
+    const families = try findFamilies(allocator, branches, executable, section);
+    defer allocator.free(families);
+    var edits: std.ArrayList(Edit) = .empty;
+    defer edits.deinit(allocator);
+    for (families) |family| try planFamily(allocator, family, dictionary, can_write_stub, &edits);
+    return edits.toOwnedSlice(allocator);
+}
+
+/// Finds append families and checks their incoming branches using the patcher's rules.
+fn findFamilies(
+    allocator: std.mem.Allocator,
+    branches: *BranchIndex,
+    executable: []const u8,
+    section: executable_layout.Section,
+) ![]Family {
+    const text = (try pe.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Family, 0);
     const code = executable[text.offset..][0..text.size];
     const data = executable[section.offset..][0..section.size];
     var families: std.ArrayList(Family) = .empty;
-    defer families.deinit(allocator);
+    errdefer families.deinit(allocator);
     var cursor: usize = 0;
     while (std.mem.indexOfPos(u8, code, cursor, BUFFER_BASE_LEA)) |start| {
         cursor = start + BUFFER_BASE_LEA.len;
@@ -182,14 +197,37 @@ pub fn plan(
     }
     if (families.items.len != 0) try branches.markInlineBranchEntries(allocator, executable, Family, families.items);
 
-    var edits: std.ArrayList(Edit) = .empty;
-    defer edits.deinit(allocator);
     for (families.items, 0..) |*family, i| {
         if (family.firstOnly())
             try branches.markInlineBranchEntries(allocator, executable, Family, families.items[i..][0..1]);
-        try planFamily(allocator, family.*, dictionary, can_write_stub, &edits);
     }
-    return edits.toOwnedSlice(allocator);
+    return families.toOwnedSlice(allocator);
+}
+
+/// Visits the original fragments of recognized append families in discovery order.
+pub fn collectOriginals(
+    allocator: std.mem.Allocator,
+    branches: *BranchIndex,
+    executable: []const u8,
+    section: executable_layout.Section,
+    sink: anytype,
+) !void {
+    const families = try findFamilies(allocator, branches, executable, section);
+    defer allocator.free(families);
+    for (families) |*family| {
+        if (family.blocked) continue;
+        try collectFragment(sink, family.file_offset, &family.prefix);
+        for (&family.arms) |*arm| try collectFragment(sink, family.file_offset, arm);
+        if (family.separator) |*separator| try collectFragment(sink, family.file_offset, separator);
+        if (family.second) |*second| {
+            for (second) |*arm| try collectFragment(sink, family.file_offset, arm);
+        }
+    }
+}
+
+/// Reports the bytes and instruction position of a reconstructed fragment.
+fn collectFragment(sink: anytype, file_offset: usize, fragment: *const Fragment) !void {
+    try sink.add(file_offset + fragment.offset, fragment.text[0..fragment.len]);
 }
 
 /// Plans edits using the longest original write and all possible first selections.

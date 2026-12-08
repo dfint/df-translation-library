@@ -139,7 +139,7 @@ const FragmentScan = struct {
     allocator: std.mem.Allocator,
     data: []const u8,
     data_address: u64,
-    dictionary: *const Dictionary,
+    dictionary: ?*const Dictionary,
     matches: *std.ArrayList(assembled.Match),
 };
 
@@ -269,12 +269,13 @@ fn startsAtInstruction(code: []const u8, address: u64, target: u64) bool {
 }
 
 /// Finds recognized complete SSO initializers and checks their control-flow entries.
+/// Supply an arena allocator when scanning without a dictionary.
 pub fn find(
     allocator: std.mem.Allocator,
     branches: *BranchIndex,
     executable: []const u8,
     strings: layout.Section,
-    dictionary: *const Dictionary,
+    dictionary: ?*const Dictionary,
 ) ![]Candidate {
     const text = (try pe.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
     const code = executable[text.offset..][0..text.size];
@@ -309,7 +310,8 @@ pub fn find(
         const function = (try pe.codeAt(executable, entry)) orelse continue;
         if (!startsAtInstruction(function, entry, candidate.address)) continue;
         const original = candidate.original[0..candidate.original_len];
-        if (try dictionary.get(.{ .original_string = original })) |translation| {
+        const translation_value = if (dictionary) |keys| try keys.get(.{ .original_string = original }) else null;
+        if (translation_value) |translation| {
             if (translation.len >= PAYLOAD_SIZE and candidate.span >= HEAP_SETUP_SIZE and
                 try pe.supportsStubFrame(executable, candidate.address, null) and
                 try verifiesHeapCleanup(

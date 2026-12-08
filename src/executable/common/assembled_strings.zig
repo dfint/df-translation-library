@@ -1,4 +1,4 @@
-//! Finds dictionary candidates in straight-line constant writes to a machine-code buffer.
+//! Finds string candidates in straight-line constant writes to a machine-code buffer.
 
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
@@ -72,7 +72,7 @@ const Buffer = struct {
 
 const Scan = struct {
     allocator: std.mem.Allocator,
-    dictionary: *const Dictionary,
+    dictionary: ?*const Dictionary,
     data: []const u8,
     data_address: u64,
     matches: *std.ArrayList(Match),
@@ -104,7 +104,7 @@ const Scan = struct {
         self.active &= ~mask;
     }
 
-    /// Compares maximal printable byte runs with exact dictionary keys.
+    /// Reports maximal printable runs, matching exact keys when a dictionary is supplied.
     fn report(self: *Scan, buffer: *const Buffer, base: u8) !void {
         var cursor: usize = 0;
         var text: [BUFFER_SIZE]u8 = undefined;
@@ -123,13 +123,17 @@ const Scan = struct {
                 last = @max(last, cell.store);
             }
             const length = cursor - start;
-            if (length < MIN_TEXT_LENGTH) continue;
-            const entry = self.dictionary.entries.getEntry(.{ .original_string = text[0..length] }) orelse continue;
+            if (self.dictionary != null and length < MIN_TEXT_LENGTH) continue;
+            const original = text[0..length];
+            const entry = if (self.dictionary) |dictionary|
+                dictionary.entries.getEntry(.{ .original_string = original }) orelse continue
+            else
+                null;
             const terminator = if (cursor < BUFFER_SIZE) buffer.cells[cursor] else null;
             const terminated = if (terminator) |cell| cell.byte == 0 else false;
             try self.matches.append(self.allocator, .{
-                .text = entry.key_ptr.original_string,
-                .translation_bytes = entry.value_ptr.len,
+                .text = if (entry) |item| item.key_ptr.original_string else try self.allocator.dupe(u8, original),
+                .translation_bytes = if (entry) |item| item.value_ptr.len else 0,
                 .first_store = first,
                 .last_store = last,
                 .base_register_slot = base,
@@ -323,13 +327,14 @@ fn scalarSource(instruction: decoder.Instruction, registers: *const [REGISTER_CO
 }
 
 /// Appends matches found by a linear sweep, resetting state at control transfers.
+/// Supply an arena allocator when scanning without a dictionary to own the reconstructed text.
 pub fn scanCode(
     allocator: std.mem.Allocator,
     code: []const u8,
     code_address: u64,
     data: []const u8,
     data_address: u64,
-    dictionary: *const Dictionary,
+    dictionary: ?*const Dictionary,
     matches: *std.ArrayList(Match),
 ) !void {
     return scanCodeWithBackfill(
@@ -351,7 +356,7 @@ pub fn scanCodeWithBackfill(
     code_address: u64,
     data: []const u8,
     data_address: u64,
-    dictionary: *const Dictionary,
+    dictionary: ?*const Dictionary,
     matches: *std.ArrayList(Match),
     backfill_register: ?u8,
 ) !void {
