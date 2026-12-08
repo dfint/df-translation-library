@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const utils = @import("utils.zig");
+const utils = @import("../common/utils.zig");
 
 /// Iterates over colon-separated fields in a bracketed RAW tag without allocating.
 ///

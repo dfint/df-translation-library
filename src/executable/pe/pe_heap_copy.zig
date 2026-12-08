@@ -12,7 +12,7 @@ const Xmm = registers.Xmm;
 const x86 = @import("../x86/x86_constants.zig");
 const pe = @import("pe.zig");
 const inline_copy = @import("pe_inline_copy.zig");
-const Dictionary = @import("../../Dictionary.zig");
+const Dictionary = @import("../../dictionary/Dictionary.zig");
 
 const CALL_SIZE = 5;
 const WRITE_LENGTH_SIZE = x86.MOV_QWORD_RBP_DISP32_IMM32_PREFIX.len + 2 * @sizeOf(u32);

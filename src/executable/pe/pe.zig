@@ -1180,7 +1180,7 @@ pub fn usesNullTerminator(bytes: []const u8, source: u64, code: []const u8) !boo
 
 test "pe: shortens a recognized C string only if RDX is untouched" {
     const pe_fixture = @import("pe_fixture.zig");
-    const patch_executable = @import("../../patch_executable.zig");
+    const patch_executable = @import("../patch_executable.zig");
     const body = C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00" ++ STRING_ASSIGN_PREFIX;
     for ([_]bool{ false, true }) |uses_rdx| {
         var bytes: [768]u8 = undefined;
@@ -1197,7 +1197,7 @@ test "pe: shortens a recognized C string only if RDX is untouched" {
 
 test "pe: relocates strings passed to a heap wrapper only with the verified NUL scan and assignment" {
     const pe_fixture = @import("pe_fixture.zig");
-    const patch_executable = @import("../../patch_executable.zig");
+    const patch_executable = @import("../patch_executable.zig");
     const allocator = std.testing.allocator;
     const call = x86_constants.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
     const wrapper =
@@ -1230,7 +1230,7 @@ test "pe: relocates strings passed to a heap wrapper only with the verified NUL 
 
 test "pe: relocates a concatenation prefix only when the measured length reaches memcpy" {
     const pe_fixture = @import("pe_fixture.zig");
-    const patch_executable = @import("../../patch_executable.zig");
+    const patch_executable = @import("../patch_executable.zig");
     const allocator = std.testing.allocator;
     const call = x86_constants.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
     const body = C_STRING_CONCAT_SCAN ++ "\x00\x00\x00\x00" ++ C_STRING_CONCAT_ALLOCATE ++ call ++
@@ -1421,7 +1421,7 @@ pub fn addTranslationSections(
 
 test "pe: relocates a long C-string translation into an aligned read-only section" {
     const pe_fixture = @import("pe_fixture.zig");
-    const patch_executable = @import("../../patch_executable.zig");
+    const patch_executable = @import("../patch_executable.zig");
     const allocator = std.testing.allocator;
     var original: [768]u8 = undefined;
     const wrapper = C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00" ++ STRING_ASSIGN_PREFIX;
@@ -1448,7 +1448,7 @@ test "pe: relocates a long C-string translation into an aligned read-only sectio
 
 test "pe: relocates C strings on independent paths to a single consumer" {
     const pe_fixture = @import("pe_fixture.zig");
-    const patch_executable = @import("../../patch_executable.zig");
+    const patch_executable = @import("../patch_executable.zig");
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
     try pe_fixture.buildJoinedStringCalls(&bytes, C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00" ++ STRING_ASSIGN_PREFIX);
@@ -1466,7 +1466,7 @@ test "pe: relocates C strings on independent paths to a single consumer" {
 
 test "pe: stream consumer must pass the measured length to its write" {
     const pe_fixture = @import("pe_fixture.zig");
-    const patch_executable = @import("../../patch_executable.zig");
+    const patch_executable = @import("../patch_executable.zig");
     const write_offset = 0x10d;
     const body_size = write_offset + C_STRING_STREAM_WRITE.len + @sizeOf(i32);
     var body: [body_size]u8 = @splat(x86_constants.NOP_OPCODE);
@@ -1700,7 +1700,7 @@ pub fn collectBranches(
 
 test "pe: relocates a full C string without changing an interior reference" {
     const pe_fixture = @import("pe_fixture.zig");
-    const patch_executable = @import("../../patch_executable.zig");
+    const patch_executable = @import("../patch_executable.zig");
     const allocator = std.testing.allocator;
     var original: [768]u8 = undefined;
     const wrapper = C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00" ++ STRING_ASSIGN_PREFIX;
@@ -1780,7 +1780,7 @@ test "pe: R8 constructor requires memcpy on both buffer paths" {
 
 test "pe: separates an explicit-length full literal from its interior reference" {
     const pe_fixture = @import("pe_fixture.zig");
-    const patch_executable = @import("../../patch_executable.zig");
+    const patch_executable = @import("../patch_executable.zig");
     const allocator = std.testing.allocator;
     const translation = "A much longer translation";
     const interior_pointer = "\x48\x8d\x05\xfa\x0f\x00\x00\xc3";
@@ -1816,7 +1816,7 @@ test "pe: separates an explicit-length full literal from its interior reference"
 
 test "pe: relocates the UI label passed through a saved R8 argument" {
     const pe_fixture = @import("pe_fixture.zig");
-    const patch_executable = @import("../../patch_executable.zig");
+    const patch_executable = @import("../patch_executable.zig");
     const call = x86_constants.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
     const rip_displacement = "\x00\x00\x00\x00";
     const thunk = x86_constants.JMP_INDIRECT_RIP_PREFIX ++ rip_displacement;

@@ -3,7 +3,7 @@
 const branch_index = @import("common/branch_index.zig");
 const BranchIndex = branch_index.BranchIndex;
 const std = @import("std");
-const Dictionary = @import("../Dictionary.zig");
+const Dictionary = @import("../dictionary/Dictionary.zig");
 
 const elf = @import("elf/elf.zig");
 const elf_translation_section = @import("elf/elf_translation_section.zig");
@@ -1342,7 +1342,7 @@ fn collectSharedAddresses(allocator: std.mem.Allocator, index: *trace_intersecti
 }
 
 test "patch_planning: splits a checked append from other references to a short suffix" {
-    const load_csv_dictionary = @import("../load_csv_dictionary.zig");
+    const load_csv_dictionary = @import("../dictionary/load_csv_dictionary.zig");
     const allocator = std.testing.allocator;
     const lea = "\x48\x8d\x35\x00\x00\x00\x00";
     const executable = lea ++ lea;
@@ -1400,7 +1400,7 @@ test "patch_planning: splits a checked append from other references to a short s
 }
 
 test "patch_planning: an unreachable ELF stack mirror keeps its in-place translation" {
-    const load_csv_dictionary = @import("../load_csv_dictionary.zig");
+    const load_csv_dictionary = @import("../dictionary/load_csv_dictionary.zig");
     const allocator = std.testing.allocator;
     var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "Hello,World", .context_free);
     defer dictionary.deinit();

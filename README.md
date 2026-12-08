@@ -4,6 +4,7 @@
 [![zig build test](https://github.com/dfint/df-translation-library/actions/workflows/zig-build-test.yml/badge.svg)](https://github.com/dfint/df-translation-library/actions/workflows/zig-build-test.yml)
 
 - [CLI for the library](cli/)
+- [Project documentation](docs/index.md)
 
 - Reference implementations:
     - [df-translation-toolkit](https://github.com/dfint/df-translation-toolkit)

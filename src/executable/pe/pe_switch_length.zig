@@ -483,7 +483,7 @@ test "pe_switch_length: shared length arm sets its own pointer and length" {
 
 test "pe_switch_length: shared R15 arms keep the original temporary and set the translated length" {
     const fixture = @import("pe_fixture.zig");
-    const patch_executable = @import("../../patch_executable.zig");
+    const patch_executable = @import("../patch_executable.zig");
     const allocator = std.testing.allocator;
     var original: [768]u8 = undefined;
     try fixture.buildSharedR15LengthArms(&original, pe.STRING_APPEND_PREFIX, true);
@@ -509,7 +509,7 @@ test "pe_switch_length: shared R15 arms keep the original temporary and set the 
 
 test "pe_switch_length: shared R13 arms preserve the R12 join load" {
     const fixture = @import("pe_fixture.zig");
-    const patch_executable = @import("../../patch_executable.zig");
+    const patch_executable = @import("../patch_executable.zig");
     const allocator = std.testing.allocator;
     var original: [768]u8 = undefined;
     try fixture.buildSharedR13LengthArms(&original, pe.STRING_APPEND_PREFIX);
@@ -539,7 +539,7 @@ test "pe_switch_length: shared R13 arms preserve the R12 join load" {
 
 test "pe_switch_length: shared R15 transfer keeps the existing RCX argument" {
     const fixture = @import("pe_fixture.zig");
-    const patch_executable = @import("../../patch_executable.zig");
+    const patch_executable = @import("../patch_executable.zig");
     const allocator = std.testing.allocator;
     var original: [768]u8 = undefined;
     try fixture.buildSharedR15LengthArms(&original, pe.STRING_APPEND_PREFIX, false);
@@ -587,7 +587,7 @@ test "pe_switch_length: preceding length patch guards entries that bypass the lo
 
 test "pe_switch_length: translates a shared-length arm while preserving the other reference" {
     const fixture = @import("pe_fixture.zig");
-    const patch_executable = @import("../../patch_executable.zig");
+    const patch_executable = @import("../patch_executable.zig");
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
     try fixture.buildSharedImmediateLengthArms(&bytes, pe.STRING_APPEND_PREFIX, true);

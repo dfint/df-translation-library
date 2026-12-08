@@ -1091,7 +1091,7 @@ const unverified_assign_prefix =
     x86.CALL_REL32_PREFIX; // call rel32
 
 test "elf_relocation_patch: preserves original width for assignment with an unverified measurement call" {
-    const patch_executable = @import("../../patch_executable.zig");
+    const patch_executable = @import("../patch_executable.zig");
     const elf_fixture = @import("elf_fixture.zig");
     for ([_]bool{ false, true }) |tail_jump| {
         for ([_]bool{ false, true }) |interior| {
@@ -1150,7 +1150,7 @@ test "elf_relocation_patch: stack mutation requires matching size and terminator
 }
 
 test "elf_relocation_patch: shortens the literal and finalizes its stack mutation" {
-    const patch_executable = @import("../../patch_executable.zig");
+    const patch_executable = @import("../patch_executable.zig");
     const elf_fixture = @import("elf_fixture.zig");
     var bytes: [768]u8 = undefined;
     try elf_fixture.buildStackMutation(&bytes, padding.ELF_CONSUMER);
@@ -1369,9 +1369,9 @@ test "elf_relocation_patch: growth through stream insertion requires the matchin
 
 test "elf_relocation_patch: separates a full translation from an interior reference" {
     const elf_fixture = @import("elf_fixture.zig");
-    const patch_executable = @import("../../patch_executable.zig");
+    const patch_executable = @import("../patch_executable.zig");
     const executable_layout = @import("../common/executable_layout.zig");
-    const analysis = @import("../../analyze_executable.zig");
+    const analysis = @import("../analyze_executable.zig");
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
     try elf_fixture.buildCStringCandidate(&bytes, elf_constants.C_STRING_CONSTRUCTOR_PREFIX, true, false);
