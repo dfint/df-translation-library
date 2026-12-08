@@ -98,7 +98,7 @@ test "parse_raws: getContextFromTag tracks object header and definition" {
     try std.testing.expectEqualStrings("CREATURE:DWARF", object_definition.object_definition);
 
     const regular_tag = getContextFromTag("[NAME:singular]", context.header.?);
-    try std.testing.expect(regular_tag == .regular_tag);
+    try std.testing.expectEqual(.regular_tag, regular_tag);
 }
 
 test "parse_raws: TagPartsIterator parses fields" {

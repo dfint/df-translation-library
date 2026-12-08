@@ -73,6 +73,10 @@ This repository is a Zig library and CLI for processing Dwarf Fortress translati
 - Add documentation for every new function.
 - Prefer implementing pure, easily testable functions.
 - Add tests for new functions when their behavior can be meaningfully tested in isolation.
+- Prefer `std.testing.expectEqual(expected, actual)` over `std.testing.expect(actual == expected)` for value equality.
+  For pointer-identity checks, prefer `std.testing.expect(left.ptr == right.ptr)` to avoid unhelpful
+  address diagnostics.
+  Keep `std.testing.expect(value == null)` or `std.testing.expect(value != null)` for null checks.
 - Prefer breaking large, complex functions into smaller, clear functions.
 - Prefix test names with the module name (without the `.zig` extension) and a colon, for example `parse_csv: ...`.
 - Avoid unnecessary memory allocations when a simpler allocation-free approach is practical.

@@ -272,8 +272,8 @@ test "translate_external_files: identifies LANGUAGE objects" {
 }
 
 test "translate_external_files: distinguishes undetermined and unsupported file types" {
-    try std.testing.expect(getFileType("objects.txt", null) == .needs_contents);
-    try std.testing.expect(getFileType("objects.txt", "unrecognized content") == .unsupported);
+    try std.testing.expectEqual(.needs_contents, getFileType("objects.txt", null));
+    try std.testing.expectEqual(.unsupported, getFileType("objects.txt", "unrecognized content"));
 }
 
 test "translate_external_files: translates only types with a dictionary" {
@@ -361,7 +361,8 @@ test "translate_external_files: managed files keep their original type for confl
         true,
         .{ .translate = .{ .dictionaries = dictionaries, .stats = &stats } },
     );
-    try std.testing.expect(failure != null and failure.? == error.ExecutableBackupMismatch);
+    try std.testing.expect(failure != null);
+    try std.testing.expectEqual(@as(anyerror, error.ExecutableBackupMismatch), failure.?);
     try std.testing.expectEqual(@as(usize, 1), stats.failed);
 }
 
@@ -408,7 +409,8 @@ test "translate_external_files: reports pending recovery once for absent, regula
             false,
             .{ .translate = .{ .dictionaries = dictionaries, .stats = &stats } },
         );
-        try std.testing.expect(failure != null and failure.? == error.ExecutableRecoveryPending);
+        try std.testing.expect(failure != null);
+        try std.testing.expectEqual(@as(anyerror, error.ExecutableRecoveryPending), failure.?);
         try std.testing.expectEqual(@as(usize, 1), stats.total());
         try std.testing.expectEqual(@as(usize, 1), stats.failed);
     }
@@ -436,7 +438,8 @@ test "translate_external_files: clean removes a managed backup after the first t
         true,
         .{ .translate = .{ .dictionaries = dictionaries, .stats = null } },
     );
-    try std.testing.expect(failure != null and failure.? == error.UnterminatedLuaLiteral);
+    try std.testing.expect(failure != null);
+    try std.testing.expectEqual(@as(anyerror, error.UnterminatedLuaLiteral), failure.?);
     const path = try temp.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(path);
     try clean_game.cleanGame(io, allocator, path);
