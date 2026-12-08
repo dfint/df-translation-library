@@ -5,7 +5,7 @@ for developer diagnostics. Either build accepts the usual `-Doptimize` option.
 
 ## translate_external_files
 
-Translate a game installation in place using a separate CSV dictionary for each file type. Pass the game root as `--game`. The command searches `data/vanilla/vanilla_*/objects` for RAW and TEXT_SET files and searches `data/vanilla` and `data/init` for Lua scripts. It skips LANGUAGE objects and `language.lua`.
+Translate a game installation in place using a separate CSV dictionary for each file type. Pass the game root as `--game` and at least one dictionary option. Omitted dictionary options skip that file type. The command searches `data/vanilla/vanilla_*/objects` for RAW and TEXT_SET files and searches `data/vanilla` and `data/init` for Lua scripts. It skips LANGUAGE objects and `language.lua`.
 The CSV columns are `original`, `context`, and `translation`, with no header row. Leave the context empty for a context-free entry.
 
 Each eligible file gets a backup beside it before translation, such as `creature.txt.bak`. Subsequent runs translate from the existing backups using the current dictionaries. Per-file errors are reported with the path, and the command continues through the remaining files before exiting with an error. The summary shows the total including failed files, the number of failures, and the number of successfully processed files of each type.

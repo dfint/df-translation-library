@@ -15,15 +15,18 @@ pub fn translateExternalFiles(
     opts: Options,
     print_summary: bool,
 ) !void {
+    if (opts.raw_dictionary == null and opts.text_set_dictionary == null and opts.lua_dictionary == null)
+        return error.MissingDictionaries;
+
     var stats: batch.TranslationStats = .{};
     const result = batch.translateExternalFiles(
         io,
         allocator,
         opts.game orelse return error.MissingGamePath,
         .{
-            .raw = opts.raw_dictionary orelse return error.MissingRawDictionaryPath,
-            .text_set = opts.text_set_dictionary orelse return error.MissingTextSetDictionaryPath,
-            .lua = opts.lua_dictionary orelse return error.MissingLuaDictionaryPath,
+            .raw = opts.raw_dictionary,
+            .text_set = opts.text_set_dictionary,
+            .lua = opts.lua_dictionary,
         },
         &stats,
     );
