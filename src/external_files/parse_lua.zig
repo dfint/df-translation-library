@@ -54,6 +54,7 @@ pub const Iterator = struct {
         self.line_number += 1;
 
         const full_line = self.raw[self.line_offset..end];
+        // Game data has no `--` inside quoted literals, so this lightweight parser treats it as a comment marker.
         self.line = full_line[0 .. std.mem.indexOf(u8, full_line, "--") orelse full_line.len];
         self.cursor = self.line.len;
         const stripped = std.mem.trim(u8, self.line, whitespace);
