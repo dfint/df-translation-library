@@ -189,10 +189,9 @@ fn translateFile(
     dictionaries: Dictionaries,
 ) !?FileType {
     const is_lua = std.ascii.eqlIgnoreCase(std.fs.path.extension(target), ".lua");
+    if (is_lua and dictionaries.lua == null) return null;
     if (entry.kind != .directory) {
-        if (is_lua) {
-            if (dictionaries.lua == null) return null;
-        } else if (dictionaries.raw == null or dictionaries.text_set == null) {
+        if (!is_lua and (dictionaries.raw == null or dictionaries.text_set == null)) {
             const current = try entry.dir.readFileAlloc(io, target, allocator, .unlimited);
             defer allocator.free(current);
             if (classifyObject(current)) |current_type| {
@@ -322,6 +321,18 @@ test "translate_external_files: reports pending recovery once for absent, regula
     var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "", .context_free);
     defer dictionary.deinit();
     const dictionaries: Dictionaries = .{ .raw = &dictionary, .text_set = &dictionary, .lua = &dictionary };
+    const dictionaries_without_lua: Dictionaries = .{ .raw = &dictionary, .text_set = &dictionary, .lua = null };
+    var skipped_stats: TranslationStats = .{};
+    const skipped_failure = try processTree(
+        io,
+        allocator,
+        temp.dir,
+        "data/init",
+        false,
+        .{ .translate = .{ .dictionaries = dictionaries_without_lua, .stats = &skipped_stats } },
+    );
+    try std.testing.expect(skipped_failure == null);
+    try std.testing.expectEqual(@as(usize, 0), skipped_stats.total());
     for (0..3) |iteration| {
         if (iteration == 1) try temp.dir.writeFile(io, .{ .sub_path = "dialog.lua", .data = "" });
         if (iteration == 2) {
