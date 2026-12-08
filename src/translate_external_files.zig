@@ -27,6 +27,7 @@ pub const TranslationStats = struct {
 };
 
 const FileType = enum { raw, text_set, lua, language };
+const FileTypeDetection = union(enum) { needs_contents, unsupported, known: FileType };
 
 const Dictionaries = struct {
     raw: ?*const Dictionary,
@@ -191,8 +192,12 @@ fn translateFile(
     dictionaries: Dictionaries,
 ) !?FileType {
     const path_type = getFileType(target, null);
-    if (path_type) |file_type| {
-        if (dictionaries.forType(file_type) == null) return null;
+    switch (path_type) {
+        .known => |file_type| {
+            if (dictionaries.forType(file_type) == null) return null;
+        },
+        .needs_contents => {},
+        .unsupported => return null,
     }
 
     var backup = try BackupManager.initKeepingExtension(io, allocator, entry.dir, target);
@@ -217,17 +222,25 @@ fn translateFile(
     };
 
     const original = existing_original orelse first_run: {
-        if (path_type == null) {
+        if (path_type == .needs_contents) {
             const current = try entry.dir.readFileAlloc(io, target, allocator, .unlimited);
             defer allocator.free(current);
-            const current_type = getFileType(target, current) orelse return null;
+            const current_type = switch (getFileType(target, current)) {
+                .known => |file_type| file_type,
+                .unsupported => return null,
+                .needs_contents => unreachable,
+            };
             if (dictionaries.forType(current_type) == null) return null;
         }
         try backup.createTranslationBackup();
         break :first_run try backup.readBackup();
     };
     defer allocator.free(original);
-    const file_type = getFileType(target, original) orelse return null;
+    const file_type = switch (getFileType(target, original)) {
+        .known => |file_type| file_type,
+        .unsupported => return null,
+        .needs_contents => unreachable,
+    };
     const dictionary = dictionaries.forType(file_type) orelse return null;
 
     const identity = try backup.identify(original);
@@ -243,22 +256,24 @@ fn translateFile(
     return file_type;
 }
 
-/// Determines whether a path and optional contents represent a supported file type.
-/// A null `raw` means the type is not yet determinable from the path alone; non-Lua types require contents.
-fn getFileType(target: []const u8, raw: ?[]const u8) ?FileType {
-    if (std.ascii.eqlIgnoreCase(std.fs.path.extension(target), ".lua")) return .lua;
-    const contents = raw orelse return null;
-    const object_type = translate_external_file.getObjectType(contents) orelse return null;
-    if (std.mem.eql(u8, object_type, "LANGUAGE")) return .language;
-    if (std.mem.eql(u8, object_type, "TEXT_SET")) return .text_set;
-    return .raw;
+/// Detects Lua from the path and RAW/TEXT_SET/LANGUAGE from contents.
+/// Returns .needs_contents when a non-Lua path is provided without contents and .unsupported when contents are unrecognized.
+fn getFileType(target: []const u8, raw: ?[]const u8) FileTypeDetection {
+    if (std.ascii.eqlIgnoreCase(std.fs.path.extension(target), ".lua")) return .{ .known = .lua };
+    const contents = raw orelse return .needs_contents;
+    const object_type = translate_external_file.getObjectType(contents) orelse return .unsupported;
+    if (std.mem.eql(u8, object_type, "LANGUAGE")) return .{ .known = .language };
+    if (std.mem.eql(u8, object_type, "TEXT_SET")) return .{ .known = .text_set };
+    return .{ .known = .raw };
 }
 
 test "translate_external_files: identifies LANGUAGE objects" {
-    try std.testing.expectEqual(
-        FileType.language,
-        getFileType("language.txt", "[OBJECT:LANGUAGE]\n").?,
-    );
+    try std.testing.expectEqual(FileType.language, getFileType("language.txt", "[OBJECT:LANGUAGE]\n").known);
+}
+
+test "translate_external_files: distinguishes undetermined and unsupported file types" {
+    try std.testing.expect(getFileType("objects.txt", null) == .needs_contents);
+    try std.testing.expect(getFileType("objects.txt", "unrecognized content") == .unsupported);
 }
 
 test "translate_external_files: translates only types with a dictionary" {
