@@ -1,6 +1,6 @@
 const std = @import("std");
 const executable_layout = @import("common/executable_layout.zig");
-const LiteralIterator = @import("common/literal_iterator.zig");
+const LiteralIterator = @import("common/LiteralIterator.zig");
 const branch_index = @import("common/branch_index.zig");
 const padding_patch = @import("common/padding_patch.zig");
 const planning = @import("patch_planning.zig");

@@ -25,7 +25,7 @@ const trace_intersections = @import("common/trace_intersections.zig");
 const executable_layout = @import("common/executable_layout.zig");
 const padding_patch = @import("common/padding_patch.zig");
 
-const LiteralIterator = @import("common/literal_iterator.zig");
+const LiteralIterator = @import("common/LiteralIterator.zig");
 
 pub const LiteralDecision = enum {
     ambiguous,
