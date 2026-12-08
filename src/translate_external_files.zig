@@ -188,8 +188,10 @@ fn translateFile(
     target: []const u8,
     dictionaries: Dictionaries,
 ) !?FileType {
-    const is_lua = std.ascii.eqlIgnoreCase(std.fs.path.extension(target), ".lua");
-    if (is_lua and dictionaries.lua == null) return null;
+    const path_type = getFileType(target, null);
+    if (path_type) |file_type| {
+        if (dictionaries.forType(file_type) == null) return null;
+    }
 
     var backup = try BackupManager.initKeepingExtension(io, allocator, entry.dir, target);
     defer backup.deinit();
@@ -213,17 +215,17 @@ fn translateFile(
     };
 
     const original = existing_original orelse first_run: {
-        if (!is_lua) {
+        if (path_type == null) {
             const current = try entry.dir.readFileAlloc(io, target, allocator, .unlimited);
             defer allocator.free(current);
-            const current_type = classifyObject(current) orelse return null;
+            const current_type = getFileType(target, current) orelse return null;
             if (dictionaries.forType(current_type) == null) return null;
         }
         try backup.createTranslationBackup();
         break :first_run try backup.readBackup();
     };
     defer allocator.free(original);
-    const file_type: FileType = if (is_lua) .lua else classifyObject(original) orelse return null;
+    const file_type = getFileType(target, original) orelse return null;
     const dictionary = dictionaries.forType(file_type) orelse return null;
 
     const identity = try backup.identify(original);
@@ -238,9 +240,11 @@ fn translateFile(
     return file_type;
 }
 
-/// Classifies a supported RAW or TEXT_SET object file.
-fn classifyObject(raw: []const u8) ?FileType {
-    const object_type = translate_external_file.getObjectType(raw) orelse return null;
+/// Determines whether a path and optional contents represent a supported file type.
+fn getFileType(target: []const u8, raw: ?[]const u8) ?FileType {
+    if (std.ascii.eqlIgnoreCase(std.fs.path.extension(target), ".lua")) return .lua;
+    const contents = raw orelse return null;
+    const object_type = translate_external_file.getObjectType(contents) orelse return null;
     if (std.mem.eql(u8, object_type, "LANGUAGE")) return null;
     if (std.mem.eql(u8, object_type, "TEXT_SET")) return .text_set;
     return .raw;
