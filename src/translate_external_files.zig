@@ -26,7 +26,7 @@ pub const TranslationStats = struct {
     }
 };
 
-const FileType = enum { raw, text_set, lua };
+const FileType = enum { raw, text_set, lua, language };
 
 const Dictionaries = struct {
     raw: ?*const Dictionary,
@@ -39,6 +39,7 @@ const Dictionaries = struct {
             .raw => self.raw,
             .text_set => self.text_set,
             .lua => self.lua,
+            .language => null,
         };
     }
 };
@@ -174,6 +175,7 @@ fn processFile(
                     .raw => counts.raw += 1,
                     .text_set => counts.text_set += 1,
                     .lua => counts.lua += 1,
+                    .language => unreachable,
                 }
             }
         },
@@ -233,6 +235,7 @@ fn translateFile(
         .lua => try translate_lua.translateLuaFile(allocator, original, dictionary),
         .text_set => try translate_text_set.translateTextSet(allocator, original, dictionary),
         .raw => try translate_raw.translateRawFile(allocator, original, dictionary),
+        .language => unreachable,
     };
     defer allocator.free(translated);
 
@@ -245,9 +248,16 @@ fn getFileType(target: []const u8, raw: ?[]const u8) ?FileType {
     if (std.ascii.eqlIgnoreCase(std.fs.path.extension(target), ".lua")) return .lua;
     const contents = raw orelse return null;
     const object_type = translate_external_file.getObjectType(contents) orelse return null;
-    if (std.mem.eql(u8, object_type, "LANGUAGE")) return null;
+    if (std.mem.eql(u8, object_type, "LANGUAGE")) return .language;
     if (std.mem.eql(u8, object_type, "TEXT_SET")) return .text_set;
     return .raw;
+}
+
+test "translate_external_files: identifies LANGUAGE objects" {
+    try std.testing.expectEqual(
+        FileType.language,
+        getFileType("language.txt", "[OBJECT:LANGUAGE]\n").?,
+    );
 }
 
 test "translate_external_files: translates only types with a dictionary" {
