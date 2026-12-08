@@ -9,9 +9,9 @@ const translate_raw = @import("translate_raw.zig");
 const translate_text_set = @import("translate_text_set.zig");
 
 pub const DictionaryPaths = struct {
-    raw: []const u8,
-    text_set: []const u8,
-    lua: []const u8,
+    raw: ?[]const u8 = null,
+    text_set: ?[]const u8 = null,
+    lua: ?[]const u8 = null,
 };
 
 pub const TranslationStats = struct {
@@ -29,9 +29,18 @@ pub const TranslationStats = struct {
 const FileType = enum { raw, text_set, lua };
 
 const Dictionaries = struct {
-    raw: *const Dictionary,
-    text_set: *const Dictionary,
-    lua: *const Dictionary,
+    raw: ?*const Dictionary,
+    text_set: ?*const Dictionary,
+    lua: ?*const Dictionary,
+
+    /// Returns the dictionary for a file type, or null when that type was not selected.
+    fn forType(self: Dictionaries, file_type: FileType) ?*const Dictionary {
+        return switch (file_type) {
+            .raw => self.raw,
+            .text_set => self.text_set,
+            .lua => self.lua,
+        };
+    }
 };
 
 const Operation = union(enum) {
@@ -54,14 +63,29 @@ pub fn translateExternalFiles(
     stats: ?*TranslationStats,
 ) !void {
     if (stats) |counts| counts.* = .{};
+    if (paths.raw == null and paths.text_set == null and paths.lua == null)
+        return error.MissingDictionaries;
 
-    var raw = try load_csv_dictionary.loadFromFile(io, allocator, paths.raw);
-    defer raw.deinit();
-    var text_set = try load_csv_dictionary.loadFromFile(io, allocator, paths.text_set);
-    defer text_set.deinit();
-    var lua = try load_csv_dictionary.loadFromFile(io, allocator, paths.lua);
-    defer lua.deinit();
-    const dictionaries: Dictionaries = .{ .raw = &raw, .text_set = &text_set, .lua = &lua };
+    var raw: ?Dictionary = if (paths.raw) |path|
+        try load_csv_dictionary.loadFromFile(io, allocator, path)
+    else
+        null;
+    defer if (raw) |*dictionary| dictionary.deinit();
+    var text_set: ?Dictionary = if (paths.text_set) |path|
+        try load_csv_dictionary.loadFromFile(io, allocator, path)
+    else
+        null;
+    defer if (text_set) |*dictionary| dictionary.deinit();
+    var lua: ?Dictionary = if (paths.lua) |path|
+        try load_csv_dictionary.loadFromFile(io, allocator, path)
+    else
+        null;
+    defer if (lua) |*dictionary| dictionary.deinit();
+    const dictionaries: Dictionaries = .{
+        .raw = if (raw) |*dictionary| dictionary else null,
+        .text_set = if (text_set) |*dictionary| dictionary else null,
+        .lua = if (lua) |*dictionary| dictionary else null,
+    };
 
     try processGame(io, allocator, game_path, .{ .translate = .{
         .dictionaries = dictionaries,
@@ -164,6 +188,19 @@ fn translateFile(
     target: []const u8,
     dictionaries: Dictionaries,
 ) !?FileType {
+    const is_lua = std.ascii.eqlIgnoreCase(std.fs.path.extension(target), ".lua");
+    if (entry.kind != .directory) {
+        if (is_lua) {
+            if (dictionaries.lua == null) return null;
+        } else if (dictionaries.raw == null or dictionaries.text_set == null) {
+            const current = try entry.dir.readFileAlloc(io, target, allocator, .unlimited);
+            defer allocator.free(current);
+            if (classifyObject(current)) |current_type| {
+                if (dictionaries.forType(current_type) == null) return null;
+            }
+        }
+    }
+
     var backup = try BackupManager.initKeepingExtension(io, allocator, entry.dir, target);
     defer backup.deinit();
     const lock = try backup.lock();
@@ -185,24 +222,27 @@ fn translateFile(
         else => return err,
     };
 
-    const is_lua = std.ascii.eqlIgnoreCase(std.fs.path.extension(target), ".lua");
     const original = existing_original orelse first_run: {
-        if (!is_lua) {
+        if (is_lua) {
+            if (dictionaries.lua == null) return null;
+        } else {
             const current = try entry.dir.readFileAlloc(io, target, allocator, .unlimited);
             defer allocator.free(current);
-            if (classifyObject(current) == null) return null;
+            const current_type = classifyObject(current) orelse return null;
+            if (dictionaries.forType(current_type) == null) return null;
         }
         try backup.createTranslationBackup();
         break :first_run try backup.readBackup();
     };
     defer allocator.free(original);
     const file_type: FileType = if (is_lua) .lua else classifyObject(original) orelse return null;
+    const dictionary = dictionaries.forType(file_type) orelse return null;
 
     const identity = try backup.identify(original);
     const translated = switch (file_type) {
-        .lua => try translate_lua.translateLuaFile(allocator, original, dictionaries.lua),
-        .text_set => try translate_text_set.translateTextSet(allocator, original, dictionaries.text_set),
-        .raw => try translate_raw.translateRawFile(allocator, original, dictionaries.raw),
+        .lua => try translate_lua.translateLuaFile(allocator, original, dictionary),
+        .text_set => try translate_text_set.translateTextSet(allocator, original, dictionary),
+        .raw => try translate_raw.translateRawFile(allocator, original, dictionary),
     };
     defer allocator.free(translated);
 
@@ -216,6 +256,61 @@ fn classifyObject(raw: []const u8) ?FileType {
     if (std.mem.eql(u8, object_type, "LANGUAGE")) return null;
     if (std.mem.eql(u8, object_type, "TEXT_SET")) return .text_set;
     return .raw;
+}
+
+test "translate_external_files: translates only types with a dictionary" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{ .iterate = true });
+    defer temp.cleanup();
+    try temp.dir.createDirPath(io, "data/vanilla/vanilla_test/objects");
+    try temp.dir.createDirPath(io, "data/init");
+    const objects = try temp.dir.openDir(io, "data/vanilla/vanilla_test/objects", .{});
+    defer objects.close(io);
+    const init = try temp.dir.openDir(io, "data/init", .{});
+    defer init.close(io);
+    const raw = "[OBJECT:CREATURE]\n[CREATURE:DWARF]\n[NAME:singular]\n";
+    const text_set = "[OBJECT:TEXT_SET]\n[TEXT_SET:EXAMPLE]\nOriginal phrase\n";
+    const lua = "return \"Original Lua phrase\"\n";
+    try objects.writeFile(io, .{ .sub_path = "creature.txt", .data = raw });
+    try objects.writeFile(io, .{ .sub_path = "phrases.txt", .data = text_set });
+    try init.writeFile(io, .{ .sub_path = "common.lua", .data = lua });
+    try temp.dir.writeFile(io, .{
+        .sub_path = "raw.csv",
+        .data = "[NAME:singular],CREATURE:DWARF,[NAME:translated]\n",
+    });
+
+    const game_path = try temp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(game_path);
+    const raw_dictionary = try std.fs.path.join(allocator, &.{ game_path, "raw.csv" });
+    defer allocator.free(raw_dictionary);
+    var stats: TranslationStats = .{};
+    try translateExternalFiles(io, allocator, game_path, .{ .raw = raw_dictionary }, &stats);
+
+    const translated_raw = try objects.readFileAlloc(io, "creature.txt", allocator, .unlimited);
+    defer allocator.free(translated_raw);
+    try std.testing.expectEqualStrings(
+        "[OBJECT:CREATURE]\n[CREATURE:DWARF]\n[NAME:translated]\n",
+        translated_raw,
+    );
+    const unchanged_text_set = try objects.readFileAlloc(io, "phrases.txt", allocator, .unlimited);
+    defer allocator.free(unchanged_text_set);
+    try std.testing.expectEqualStrings(text_set, unchanged_text_set);
+    const unchanged_lua = try init.readFileAlloc(io, "common.lua", allocator, .unlimited);
+    defer allocator.free(unchanged_lua);
+    try std.testing.expectEqualStrings(lua, unchanged_lua);
+    try std.testing.expectError(error.FileNotFound, objects.statFile(io, "phrases.txt.bak", .{}));
+    try std.testing.expectError(error.FileNotFound, init.statFile(io, "common.lua.bak", .{}));
+    try std.testing.expectEqual(@as(usize, 1), stats.raw);
+    try std.testing.expectEqual(@as(usize, 0), stats.text_set);
+    try std.testing.expectEqual(@as(usize, 0), stats.lua);
+}
+
+test "translate_external_files: requires at least one dictionary" {
+    try std.testing.expectError(
+        error.MissingDictionaries,
+        translateExternalFiles(std.testing.io, std.testing.allocator, "missing-game", .{}, null),
+    );
 }
 
 test "translate_external_files: reports pending recovery once for absent, regular, and nonregular sources" {
