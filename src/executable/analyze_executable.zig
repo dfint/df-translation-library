@@ -1,19 +1,19 @@
 const std = @import("std");
-const Dictionary = @import("Dictionary.zig");
-const load_csv_dictionary = @import("load_csv_dictionary.zig");
-const planning = @import("executable/patch_planning.zig");
+const Dictionary = @import("../dictionary/Dictionary.zig");
+const load_csv_dictionary = @import("../dictionary/load_csv_dictionary.zig");
+const planning = @import("patch_planning.zig");
 const patch = @import("patch_executable.zig");
-const elf = @import("executable/elf/elf.zig");
-const pe = @import("executable/pe/pe.zig");
-const tracer = @import("executable/x86/x86_trace.zig");
-const intersections = @import("executable/common/trace_intersections.zig");
+const elf = @import("elf/elf.zig");
+const pe = @import("pe/pe.zig");
+const tracer = @import("x86/x86_trace.zig");
+const intersections = @import("common/trace_intersections.zig");
 const padding_patch = patch.padding_patch;
-const stack = @import("executable/x86/x86_stack_values.zig");
-const relocation = @import("executable/common/relocation_patch.zig");
-const x86 = @import("executable/x86/x86_constants.zig");
-const decoder = @import("executable/x86/x86_decoder.zig");
-const encoder = @import("executable/x86/x86_encoder.zig");
-const Section = @import("executable/common/executable_layout.zig").Section;
+const stack = @import("x86/x86_stack_values.zig");
+const relocation = @import("common/relocation_patch.zig");
+const x86 = @import("x86/x86_constants.zig");
+const decoder = @import("x86/x86_decoder.zig");
+const encoder = @import("x86/x86_encoder.zig");
+const Section = @import("common/executable_layout.zig").Section;
 
 const Status = enum {
     patchable,
@@ -873,7 +873,7 @@ test "analyze_executable: rejects a truncated image before writing report record
 }
 
 test "analyze_executable: ELF interior references protect equal-length replacements" {
-    const fixture = @import("executable/elf/elf_fixture.zig");
+    const fixture = @import("elf/elf_fixture.zig");
     const allocator = std.testing.allocator;
     const csv = "Hello,World";
     for ([_]bool{ false, true }) |interior| {
@@ -897,7 +897,7 @@ test "analyze_executable: ELF interior references protect equal-length replaceme
 }
 
 test "analyze_executable: PE report filters preserve full patch statistics" {
-    const fixture = @import("executable/pe/pe_fixture.zig");
+    const fixture = @import("pe/pe_fixture.zig");
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
     try fixture.buildPointerTable(&bytes);

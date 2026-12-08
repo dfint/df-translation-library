@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const Dictionary = @import("Dictionary.zig");
-const utils = @import("utils.zig");
+const Dictionary = @import("../dictionary/Dictionary.zig");
+const utils = @import("../common/utils.zig");
 const TagPartsIterator = @import("parse_raws.zig").TagPartsIterator;
 const RawTokenizer = @import("parse_raws.zig").StringTokenizer;
 const getContextFromTag = @import("parse_raws.zig").getContextFromTag;

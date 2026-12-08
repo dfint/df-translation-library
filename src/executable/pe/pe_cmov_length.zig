@@ -259,7 +259,7 @@ pub fn writeStub(
 
 test "pe_cmov_length: preserves the shared default and translates both selected arguments" {
     const fixture = @import("pe_fixture.zig");
-    const patch_executable = @import("../../patch_executable.zig");
+    const patch_executable = @import("../patch_executable.zig");
     const allocator = std.testing.allocator;
     var original: [768]u8 = undefined;
     try fixture.buildCmovLengthCall(&original, pe.STRING_APPEND_PREFIX);
@@ -296,7 +296,7 @@ test "pe_cmov_length: preserves the shared default and translates both selected 
 
 test "pe_cmov_length: SETcc pair preserves flags and keeps an untranslated alternative" {
     const fixture = @import("pe_fixture.zig");
-    const patch_executable = @import("../../patch_executable.zig");
+    const patch_executable = @import("../patch_executable.zig");
     const allocator = std.testing.allocator;
     var original: [768]u8 = undefined;
     try fixture.buildSetccLengthCall(&original, pe.STRING_APPEND_PREFIX);

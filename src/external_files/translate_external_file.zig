@@ -1,11 +1,11 @@
 const std = @import("std");
 
-const Dictionary = @import("Dictionary.zig");
+const Dictionary = @import("../dictionary/Dictionary.zig");
 const parse_raws = @import("parse_raws.zig");
 const translate_lua = @import("translate_lua.zig");
 const translate_raw = @import("translate_raw.zig");
 const translate_text_set = @import("translate_text_set.zig");
-const utils = @import("utils.zig");
+const utils = @import("../common/utils.zig");
 
 /// Returns the type named by the first OBJECT header, if present.
 pub fn getObjectType(raw: []const u8) ?[]const u8 {

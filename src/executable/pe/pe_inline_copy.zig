@@ -8,7 +8,7 @@ const encoder = @import("../x86/x86_encoder.zig");
 const pe = @import("pe.zig");
 const assembled = @import("../common/assembled_strings.zig");
 const layout = @import("../common/executable_layout.zig");
-const Dictionary = @import("../../Dictionary.zig");
+const Dictionary = @import("../../dictionary/Dictionary.zig");
 const registers = @import("../x86/x86_registers.zig");
 const Gpr = registers.Gpr;
 const Xmm = registers.Xmm;
@@ -411,7 +411,7 @@ test "pe_inline_copy: rejects an initializer inside an instruction operand" {
 }
 
 test "pe_inline_copy: reconstructs split RIP-relative inline text" {
-    const load_csv = @import("../../load_csv_dictionary.zig");
+    const load_csv = @import("../../dictionary/load_csv_dictionary.zig");
     const sample =
         x86_constants.XORPS_XMM0_XMM0 ++ // xorps xmm0, xmm0
         "\x0f\x11\x45\xd8" ++ // movups [rbp-0x28], xmm0

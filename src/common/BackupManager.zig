@@ -2,7 +2,7 @@
 
 const std = @import("std");
 
-const testing_utils = @import("testing_utils.zig");
+const testing_utils = @import("../testing/testing_utils.zig");
 const TestDataEntry = testing_utils.TestDataEntry;
 
 io: std.Io,

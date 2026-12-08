@@ -1,5 +1,5 @@
 const std = @import("std");
-const BackupManager = @import("BackupManager.zig");
+const BackupManager = @import("../common/BackupManager.zig");
 const external = @import("external_file_paths.zig");
 
 /// Cleans managed files in the game root and both external translation trees.

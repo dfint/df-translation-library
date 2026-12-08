@@ -9,7 +9,7 @@ const encoder = @import("../x86/x86_encoder.zig");
 const Gpr = registers.Gpr;
 const pe = @import("pe.zig");
 const executable_layout = @import("../common/executable_layout.zig");
-const Dictionary = @import("../../Dictionary.zig");
+const Dictionary = @import("../../dictionary/Dictionary.zig");
 
 const LEA_RCX_AT_RBX_MINUS_ONE = encoder.leaBase(.rcx, .rbx, @as(i8, -1));
 const LEA_RAX_AT_RBX_MINUS_ONE = encoder.leaBase(.rax, .rbx, @as(i8, -1));
@@ -806,7 +806,7 @@ fn fixtureFragment(original: []const u8, offset: usize, span: usize, register: G
 }
 
 test "pe_append_copy: both groups use exact CSV bytes within the original write budget" {
-    const load = @import("../../load_csv_dictionary.zig");
+    const load = @import("../../dictionary/load_csv_dictionary.zig");
     const allocator = std.testing.allocator;
     const csv =
         "\"Histories of \",\"Histories\"\n" ++

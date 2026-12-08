@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const Dictionary = @import("Dictionary.zig");
+const Dictionary = @import("../dictionary/Dictionary.zig");
 const LuaIterator = @import("parse_lua.zig").Iterator;
 
 const escape_codes = "abfnrtv\\'\"";

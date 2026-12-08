@@ -10,7 +10,7 @@ const encoder = @import("../x86/x86_encoder.zig");
 const Gpr = registers.Gpr;
 const Xmm = registers.Xmm;
 const assembled = @import("../common/assembled_strings.zig");
-const Dictionary = @import("../../Dictionary.zig");
+const Dictionary = @import("../../dictionary/Dictionary.zig");
 const executable_layout = @import("../common/executable_layout.zig");
 
 pub const PAYLOAD_SIZE = 16;
@@ -3139,7 +3139,7 @@ test "elf_allocated_copy: keeps immediate paragraph setup on guard failure" {
 
 test "elf_allocated_copy: recovers split inline text beginning with a dword store" {
     const allocator = std.testing.allocator;
-    const csv = @import("../../load_csv_dictionary.zig");
+    const csv = @import("../../dictionary/load_csv_dictionary.zig");
     var dictionary = try csv.loadFromBytes(allocator, " Wait,Pause", .context_free);
     defer dictionary.deinit();
     const code =

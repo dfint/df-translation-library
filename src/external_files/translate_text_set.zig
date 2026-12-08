@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const Dictionary = @import("Dictionary.zig");
+const Dictionary = @import("../dictionary/Dictionary.zig");
 const TextSetLines = @import("parse_text_set.zig").LineIterator;
 
 /// Translates whole TEXT_SET body lines using context-free dictionary keys.

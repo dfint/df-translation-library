@@ -1,20 +1,20 @@
 //! In-place localization of null-delimited literals in ELF64 and PE32+ files.
 
 const std = @import("std");
-const BackupManager = @import("BackupManager.zig");
-const load_csv_dictionary = @import("load_csv_dictionary.zig");
-const patch_planning = @import("executable/patch_planning.zig");
-const executable_layout = @import("executable/common/executable_layout.zig");
-const relocation = @import("executable/common/relocation_patch.zig");
-const elf = @import("executable/elf/elf.zig");
-const pe = @import("executable/pe/pe.zig");
-const pe_spec = @import("executable/pe/pe_constants.zig");
+const BackupManager = @import("../common/BackupManager.zig");
+const load_csv_dictionary = @import("../dictionary/load_csv_dictionary.zig");
+const patch_planning = @import("patch_planning.zig");
+const executable_layout = @import("common/executable_layout.zig");
+const relocation = @import("common/relocation_patch.zig");
+const elf = @import("elf/elf.zig");
+const pe = @import("pe/pe.zig");
+const pe_spec = @import("pe/pe_constants.zig");
 
 const Entries = patch_planning.Entries;
 
 pub const assessPeReference = relocation.assessPeReference;
 pub const assessPeTarget = relocation.assessPeTarget;
-pub const padding_patch = @import("executable/common/padding_patch.zig");
+pub const padding_patch = @import("common/padding_patch.zig");
 pub const Timings = patch_planning.Timings;
 pub const CStringImports = patch_planning.CStringImports;
 pub const findCStringImports = patch_planning.findCStringImports;
@@ -189,7 +189,7 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) void
 }
 
 test "patch_executable: patches unique literals in a moved section without changing terminators" {
-    const pe_fixture = @import("executable/pe/pe_fixture.zig");
+    const pe_fixture = @import("pe/pe_fixture.zig");
     const originals = "Hello\x00\x00\x00Game\x00\x00\x00\x00No\x00\x00Dup\x00Dup\x00empty\x00\x00\x00pr" ++
         "efixSuffix\x00Game\x00";
     const csv = "Hello,\x91\x92\r\nGame,Play\r\nNo,Long\r\nDup,OK\r\nempty,\r\nSuffix,Text";
@@ -216,7 +216,7 @@ test "patch_executable: patches unique literals in a moved section without chang
 }
 
 test "patch_executable: rejects a truncated string section before altering the image" {
-    const pe_fixture = @import("executable/pe/pe_fixture.zig");
+    const pe_fixture = @import("pe/pe_fixture.zig");
     var bytes: [264]u8 = undefined;
     pe_fixture.build(&bytes, 256, "Hello\x00");
     const before = bytes;
@@ -225,7 +225,7 @@ test "patch_executable: rejects a truncated string section before altering the i
 }
 
 test "patch_executable: finds an unaligned ELF literal using the section name table" {
-    const elf_fixture = @import("executable/elf/elf_fixture.zig");
+    const elf_fixture = @import("elf/elf_fixture.zig");
     const offset = 288;
     const strings = "\x00Hello\x00Game\x00";
     var bytes: [336]u8 = undefined;
@@ -252,7 +252,7 @@ test "patch_executable: applies both replacement types within their planned byte
 }
 
 test "patch_executable: protects every PE table target while translating an isolated pointer target" {
-    const pe_fixture = @import("executable/pe/pe_fixture.zig");
+    const pe_fixture = @import("pe/pe_fixture.zig");
     var bytes: [768]u8 = undefined;
     try pe_fixture.buildPointerTable(&bytes);
 
@@ -262,7 +262,7 @@ test "patch_executable: protects every PE table target while translating an isol
 }
 
 test "patch_executable: coverage counts original keys with identical translations separately" {
-    const pe_fixture = @import("executable/pe/pe_fixture.zig");
+    const pe_fixture = @import("pe/pe_fixture.zig");
     var bytes: [384]u8 = undefined;
     pe_fixture.build(&bytes, 256, "One\x00Two\x00Dup\x00Dup\x00");
     var buffer: [1024]u8 = undefined;
@@ -286,9 +286,9 @@ test "patch_executable: coverage counts original keys with identical translation
 }
 
 test "patch_executable: passes skipped originals and translations once on ELF and PE" {
-    const elf_fixture = @import("executable/elf/elf_fixture.zig");
-    const pe_fixture = @import("executable/pe/pe_fixture.zig");
-    const MockRowWriter = @import("testing_utils.zig").MockRowWriter;
+    const elf_fixture = @import("elf/elf_fixture.zig");
+    const pe_fixture = @import("pe/pe_fixture.zig");
+    const MockRowWriter = @import("../testing/testing_utils.zig").MockRowWriter;
     const originals = "A,\"\x00A,\"\x00Yes\x00";
     const csv = "\"A,\"\"\",\"line\n\"\"quoted\"\"\"\nYes,Oui\nAbsent,Ignored";
     for ([_]bool{ true, false }) |is_elf| {
@@ -310,8 +310,8 @@ test "patch_executable: passes skipped originals and translations once on ELF an
 }
 
 test "patch_executable: reports a skipped literal even when its SETcc use is relocated" {
-    const pe_fixture = @import("executable/pe/pe_fixture.zig");
-    const MockRowWriter = @import("testing_utils.zig").MockRowWriter;
+    const pe_fixture = @import("pe/pe_fixture.zig");
+    const MockRowWriter = @import("../testing/testing_utils.zig").MockRowWriter;
     var bytes: [768]u8 = undefined;
     try pe_fixture.buildSetccLengthCall(&bytes, pe.STRING_APPEND_PREFIX);
     var writer = MockRowWriter{ .expected = &.{&.{ "Hello", "Good morning" }} };

@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const BackupManager = @import("BackupManager.zig");
-const CsvRowWriter = @import("CsvRowWriter.zig");
+const BackupManager = @import("../common/BackupManager.zig");
+const CsvRowWriter = @import("../dictionary/CsvRowWriter.zig");
 const patch_executable = @import("patch_executable.zig");
 
 /// Patches an executable in place with a backup, or writes a separate copy.
@@ -231,7 +231,7 @@ test "patch_executable: rejects occupied and aliased untranslated paths before c
 }
 
 test "patch_executable: clean restores the original after the first patch fails" {
-    const clean_game = @import("clean_game.zig");
+    const clean_game = @import("../external_files/clean_game.zig");
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var temp = std.testing.tmpDir(.{});

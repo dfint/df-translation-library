@@ -3,7 +3,7 @@
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
 const x86 = @import("../x86/x86_constants.zig");
-const Dictionary = @import("../../Dictionary.zig");
+const Dictionary = @import("../../dictionary/Dictionary.zig");
 
 const REGISTER_COUNT = 16;
 const VECTOR_COUNT = 32;
@@ -382,7 +382,7 @@ pub fn scanCodeWithBackfill(
 }
 
 test "assembled_strings: reconstructs scalar and RIP-relative SIMD buffers" {
-    const load_csv_dictionary = @import("../../load_csv_dictionary.zig");
+    const load_csv_dictionary = @import("../../dictionary/load_csv_dictionary.zig");
     const allocator = std.testing.allocator;
     var dictionary = try load_csv_dictionary.loadFromBytes(
         allocator,
@@ -422,7 +422,7 @@ test "assembled_strings: reconstructs scalar and RIP-relative SIMD buffers" {
 }
 
 test "assembled_strings: does not join writes across jumps or base changes" {
-    const load_csv_dictionary = @import("../../load_csv_dictionary.zig");
+    const load_csv_dictionary = @import("../../dictionary/load_csv_dictionary.zig");
     const allocator = std.testing.allocator;
     var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "ABC,translation\n", .context_free);
     defer dictionary.deinit();

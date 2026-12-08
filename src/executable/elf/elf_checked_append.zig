@@ -10,7 +10,7 @@ const Gpr = registers.Gpr;
 const trace = @import("../x86/x86_trace.zig");
 const inline_copy = @import("elf_inline_copy.zig");
 const executable_layout = @import("../common/executable_layout.zig");
-const Dictionary = @import("../../Dictionary.zig");
+const Dictionary = @import("../../dictionary/Dictionary.zig");
 const Plan = @import("../common/relocation_patch.zig").Plan;
 
 const STORE_AX_AT_RBP_PLUS_12 = "\x66\x89\x45\x0c";

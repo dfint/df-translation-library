@@ -1,15 +1,15 @@
 const std = @import("std");
 
-pub const CsvRowWriter = @import("CsvRowWriter.zig");
-pub const BackupManager = @import("BackupManager.zig");
-pub const analyzeExecutable = @import("analyze_executable.zig").analyzeExecutable;
-pub const patch_executable = @import("patch_executable.zig");
-const batch = @import("translate_external_files.zig");
-const batch_command = @import("translate_external_files_command.zig");
-const patch_command = @import("patch_executable_command.zig");
-const error_log = @import("error_log.zig");
+pub const CsvRowWriter = @import("dictionary/CsvRowWriter.zig");
+pub const BackupManager = @import("common/BackupManager.zig");
+pub const analyzeExecutable = @import("executable/analyze_executable.zig").analyzeExecutable;
+pub const patch_executable = @import("executable/patch_executable.zig");
+const batch = @import("external_files/translate_external_files.zig");
+const batch_command = @import("external_files/translate_external_files_command.zig");
+const patch_command = @import("executable/patch_executable_command.zig");
+const error_log = @import("common/error_log.zig");
 pub const translateExternalFiles = batch.translateExternalFiles;
-pub const cleanGame = @import("clean_game.zig").cleanGame;
+pub const cleanGame = @import("external_files/clean_game.zig").cleanGame;
 pub const restoreExternalFiles = batch.restoreExternalFiles;
 pub const TranslationStats = batch.TranslationStats;
 pub const TranslationOptions = batch_command.Options;

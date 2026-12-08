@@ -2,7 +2,7 @@
 
 const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
-const Dictionary = @import("../../Dictionary.zig");
+const Dictionary = @import("../../dictionary/Dictionary.zig");
 const decoder = @import("../x86/x86_decoder.zig");
 const encoder = @import("../x86/x86_encoder.zig");
 const elf = @import("../elf/elf.zig");
