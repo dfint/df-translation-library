@@ -25,6 +25,8 @@ const trace_intersections = @import("common/trace_intersections.zig");
 const executable_layout = @import("common/executable_layout.zig");
 const padding_patch = @import("common/padding_patch.zig");
 
+const LiteralIterator = @import("common/LiteralIterator.zig");
+
 pub const LiteralDecision = enum {
     ambiguous,
     pointer_table,
@@ -63,17 +65,15 @@ pub const Entries = std.StringHashMap(Entry);
 
 /// Searches complete null-delimited literals and records duplicate occurrences.
 fn findLiterals(data: []const u8, alignment: usize, dictionary: *const Dictionary, entries: *Entries) !void {
-    var start: usize = 0;
-    while (std.mem.indexOfScalarPos(u8, data, start, 0)) |end| {
-        defer start = end + 1;
-        if (start % alignment != 0) continue;
-        if (dictionary.entries.getEntry(.{ .original_string = data[start..end] })) |translation| {
+    var literals: LiteralIterator = .{ .data = data, .alignment = alignment };
+    while (literals.next()) |literal| {
+        if (dictionary.entries.getEntry(.{ .original_string = literal.text })) |translation| {
             const item = try entries.getOrPut(translation.key_ptr.original_string);
             if (item.found_existing) {
                 item.value_ptr.ambiguous = true;
                 item.value_ptr.occurrences += 1;
             } else {
-                item.value_ptr.* = .{ .translation = translation.value_ptr.*, .offset = start };
+                item.value_ptr.* = .{ .translation = translation.value_ptr.*, .offset = literal.offset };
             }
         }
     }
@@ -843,11 +843,34 @@ fn planPeCmovPairs(
 }
 
 /// Returns a complete literal at the requested address in the string section.
-fn literalAt(data: []const u8, section_address: u64, address: u64) ?[]const u8 {
+pub fn literalAt(data: []const u8, section_address: u64, address: u64) ?[]const u8 {
     if (address < section_address or address - section_address >= data.len) return null;
     const start: usize = @intCast(address - section_address);
     const end = std.mem.indexOfScalarPos(u8, data, start, 0) orelse return null;
     return data[start..end];
+}
+
+/// Finds SETcc alternatives whose original lengths match both literals.
+pub fn findPeSetccPairs(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    section: executable_layout.Section,
+    refs: []const padding_patch.Reference,
+) ![]pe_cmov.Candidate {
+    const data = executable[section.offset..][0..section.size];
+    const section_address = section.address;
+    var candidates: std.ArrayList(pe_cmov.Candidate) = .empty;
+    errdefer candidates.deinit(allocator);
+    for (refs) |ref| {
+        if (ref.kind != .rip_relative or ref.instruction_length != 7) continue;
+        const candidate = (try pe_cmov.recognizeSetcc(executable, ref)) orelse continue;
+        const original = literalAt(data, section_address, ref.target) orelse continue;
+        if (original.len != candidate.alternate_length + 1) continue;
+        const other = literalAt(data, section_address, candidate.alternate_target) orelse continue;
+        if (other.len != candidate.alternate_length or candidate.alternate_target == ref.target) continue;
+        try candidates.append(allocator, candidate);
+    }
+    return candidates.toOwnedSlice(allocator);
 }
 
 /// Plans both SETcc alternatives locally, preserving other users of the same literals.
@@ -859,20 +882,11 @@ fn planPeSetccPairs(
 ) !usize {
     const section = context.section;
     const data = context.executable[section.offset..][0..section.size];
-    var candidates: std.ArrayList(pe_cmov.Candidate) = .empty;
-    defer candidates.deinit(allocator);
-    for (refs) |ref| {
-        if (ref.kind != .rip_relative or ref.instruction_length != 7) continue;
-        const candidate = (try pe_cmov.recognizeSetcc(context.executable, ref)) orelse continue;
-        const original = literalAt(data, section.address, ref.target) orelse continue;
-        if (original.len != candidate.alternate_length + 1) continue;
-        const other = literalAt(data, section.address, candidate.alternate_target) orelse continue;
-        if (other.len != candidate.alternate_length or candidate.alternate_target == ref.target) continue;
-        try candidates.append(allocator, candidate);
-    }
-    try context.branches.markInlineBranchEntries(allocator, context.executable, pe_cmov.Candidate, candidates.items);
+    const candidates = try findPeSetccPairs(allocator, context.executable, section, refs);
+    defer allocator.free(candidates);
+    try context.branches.markInlineBranchEntries(allocator, context.executable, pe_cmov.Candidate, candidates);
     var count: usize = 0;
-    for (candidates.items) |candidate| {
+    for (candidates) |candidate| {
         const first = literalAt(data, section.address, candidate.first.target).?;
         const second = literalAt(data, section.address, candidate.alternate_target).?;
         const first_translation = try context.dictionary.get(.{ .original_string = first });

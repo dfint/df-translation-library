@@ -216,12 +216,13 @@ fn reachesAppend(executable: []const u8, code: []const u8, address: u64, slot: i
 
 /// Collects a complete chain of consecutive constant loads and writes.
 fn match(
+    allocator: std.mem.Allocator,
     executable: []const u8,
     code: []const u8,
     address: u64,
     file_offset: usize,
     strings: layout.Section,
-    dictionary: *const Dictionary,
+    dictionary: ?*const Dictionary,
 ) !?Candidate {
     const object = (try readObject(executable, code, address, strings)) orelse return null;
     var cursor = object.copy;
@@ -285,7 +286,10 @@ fn match(
             zero.effects.source_register != Gpr.r13.slot() or
             !try reachesAppend(executable, code[cursor..], address + cursor, object.slot)) return null;
     }
-    const entry = dictionary.entries.getEntry(.{ .original_string = text[0..count] }) orelse return null;
+    const entry = if (dictionary) |keys|
+        keys.entries.getEntry(.{ .original_string = text[0..count] }) orelse return null
+    else
+        null;
     const inline_render: ?InlineRender = if (object.consumer != .append_string and
         cursor - object.fields >= 2 * WRITE_LENGTH_SIZE + STUB_SIZE - JMP_REL32_SIZE)
         .{
@@ -309,18 +313,19 @@ fn match(
             std.math.cast(i32, object.slot + 16) orelse return null
         else
             null,
-        .original = entry.key_ptr.original_string,
+        .original = if (entry) |item| item.key_ptr.original_string else try allocator.dupe(u8, text[0..count]),
         .inline_render = inline_render,
     };
 }
 
 /// Finds and guards complete heap string initializers.
+/// Supply an arena allocator when scanning without a dictionary to own the reconstructed text.
 pub fn find(
     allocator: std.mem.Allocator,
     index: *branches.BranchIndex,
     executable: []const u8,
     strings: layout.Section,
-    dictionary: *const Dictionary,
+    dictionary: ?*const Dictionary,
 ) ![]Candidate {
     const text = (try pe.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
     const code = executable[text.offset..][0..text.size];
@@ -330,6 +335,7 @@ pub fn find(
     while (std.mem.indexOfPos(u8, code, cursor, x86.MOV_ECX_IMM32_PREFIX)) |start| {
         cursor = start + x86.MOV_ECX_IMM32_PREFIX.len;
         const candidate = (try match(
+            allocator,
             executable,
             code[start..],
             text.address +

@@ -94,6 +94,22 @@ permissions, and keeps the backup.
 zig build run -- restore_executable --source "path/to/Dwarf Fortress.exe"
 ```
 
+## extract_executable_strings
+
+Use the developer build to extract potential translation keys from a Windows x86-64 PE32+ executable.
+Pass the executable with `--source` and a new text file path with `--output`. The command reads the supplied
+executable directly and needs no dictionary.
+
+```shell
+zig build run -Ddev=true -Doptimize=ReleaseFast -- extract_executable_strings \
+  --source "path/to/Dwarf Fortress.exe" --output executable-strings.txt
+```
+
+The UTF-8 file contains one candidate per line, in order of first occurrence in the executable.
+The scan includes aligned literals, referenced text, targets of pointer tables and text recovered from
+recognized instructions. It keeps printable ASCII strings with at least one letter and excludes strings
+containing `$`, `^` or `@`. Leading and trailing spaces are preserved.
+
 ## analyze_executable
 
 This developer-only command inspects a PE32+ or ELF64 executable and writes a JSON Lines report to standard output. Pass the exact file to inspect with `--source`. Use the original or its `.bak` to compare against the original strings in the dictionary.

@@ -1,0 +1,222 @@
+const std = @import("std");
+const executable_layout = @import("common/executable_layout.zig");
+const LiteralIterator = @import("common/LiteralIterator.zig");
+const branch_index = @import("common/branch_index.zig");
+const padding_patch = @import("common/padding_patch.zig");
+const planning = @import("patch_planning.zig");
+const pe = @import("pe/pe.zig");
+const pe_append = @import("pe/pe_append_copy.zig");
+const pe_heap = @import("pe/pe_heap_copy.zig");
+const pe_inline = @import("pe/pe_inline_copy.zig");
+const pe_menu = @import("pe/pe_menu_copy.zig");
+
+const Candidate = struct {
+    offset: usize,
+    text: []const u8,
+
+    /// Orders occurrences by their position in the executable.
+    fn lessThan(_: void, left: Candidate, right: Candidate) bool {
+        return left.offset < right.offset;
+    }
+};
+
+const Candidates = struct {
+    allocator: std.mem.Allocator,
+    items: std.ArrayList(Candidate) = .empty,
+
+    /// Retains a text candidate and its file offset for ordered output.
+    pub fn add(self: *Candidates, offset: usize, text: []const u8) !void {
+        if (!looksLikeText(text)) return;
+        try self.items.append(self.allocator, .{ .offset = offset, .text = try self.allocator.dupe(u8, text) });
+    }
+
+    /// Writes each candidate at its first occurrence, preserving discovery order for equal offsets.
+    fn write(self: *Candidates, writer: *std.Io.Writer) !void {
+        std.mem.sort(Candidate, self.items.items, {}, Candidate.lessThan);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(self.allocator);
+        for (self.items.items) |candidate| {
+            const entry = try seen.getOrPut(self.allocator, candidate.text);
+            if (entry.found_existing) continue;
+            try writer.writeAll(candidate.text);
+            try writer.writeByte('\n');
+        }
+    }
+};
+
+/// Applies the printable ASCII and letter checks used by the reference extractor.
+fn looksLikeText(text: []const u8) bool {
+    var has_letter = false;
+    for (text) |byte| {
+        if (!std.ascii.isPrint(byte) or byte == '$' or byte == '^' or byte == '@') return false;
+        has_letter = has_letter or std.ascii.isAlphabetic(byte);
+    }
+    return has_letter;
+}
+
+/// Adds a string starting at a referenced address in the PE string section.
+fn addTarget(
+    candidates: *Candidates,
+    data: []const u8,
+    section: executable_layout.Section,
+    address: u64,
+) !void {
+    const text = planning.literalAt(data, section.address, address) orelse return;
+    try candidates.add(section.offset + @as(usize, @intCast(address - section.address)), text);
+}
+
+/// Collects complete aligned strings, referenced suffixes and both SETcc alternatives.
+fn collectData(
+    candidates: *Candidates,
+    executable: []const u8,
+    section: executable_layout.Section,
+    refs: []const padding_patch.Reference,
+) !void {
+    const data = executable[section.offset..][0..section.size];
+    var literals: LiteralIterator = .{ .data = data, .alignment = section.literal_alignment };
+    while (literals.next()) |literal| try candidates.add(section.offset + literal.offset, literal.text);
+
+    var previous: ?u64 = null;
+    for (refs) |ref| {
+        if (previous == ref.target) continue;
+        previous = ref.target;
+        try addTarget(candidates, data, section, ref.target);
+    }
+
+    const pairs = try planning.findPeSetccPairs(candidates.allocator, executable, section, refs);
+    defer candidates.allocator.free(pairs);
+    for (pairs) |pair| try addTarget(candidates, data, section, pair.alternate_target);
+}
+
+/// Collects text reconstructed by the PE patcher's instruction recognizers.
+fn collectCode(
+    candidates: *Candidates,
+    branches: *branch_index.BranchIndex,
+    executable: []const u8,
+    section: executable_layout.Section,
+) !void {
+    const allocator = candidates.allocator;
+    const heap = try pe_heap.find(allocator, branches, executable, section, null);
+    for (heap) |candidate| {
+        const start = candidate.file_offset - @as(usize, @intCast(candidate.address - candidate.block));
+        try candidates.add(start, candidate.original);
+    }
+
+    const inline_copies = try pe_inline.find(allocator, branches, executable, section, null);
+    for (inline_copies) |*candidate|
+        try candidates.add(candidate.file_offset, candidate.original[0..candidate.original_len]);
+
+    const menu = try pe_menu.find(allocator, branches, executable, section);
+    for (menu) |*candidate|
+        try candidates.add(candidate.file_offset, candidate.original[0..candidate.original_len]);
+
+    try pe_append.collectOriginals(allocator, branches, executable, section, candidates);
+}
+
+/// Extracts potential translation keys from an AMD64 PE32+ executable without a dictionary.
+pub fn extractExecutableStrings(allocator: std.mem.Allocator, executable: []const u8, writer: *std.Io.Writer) !void {
+    const section = try pe.stringSection(executable);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    var direct_branches: std.ArrayList(branch_index.DirectBranch) = .empty;
+    const refs = try padding_patch.collectReferencesAndBranches(
+        scratch,
+        executable,
+        section,
+        false,
+        &direct_branches,
+    );
+    var branches: branch_index.BranchIndex = .{ .collect = pe.collectBranches };
+    if (section.size != 0) try branches.adopt(scratch, &direct_branches);
+
+    var candidates: Candidates = .{ .allocator = scratch };
+    try collectData(&candidates, executable, section, refs);
+    try collectCode(&candidates, &branches, executable, section);
+    try candidates.write(writer);
+}
+
+test "extract_executable_strings: extracts data, pointer table suffixes and split inline text without a dictionary" {
+    const fixture = @import("pe/pe_fixture.zig");
+    const encoder = @import("x86/x86_encoder.zig");
+    const x86 = @import("x86/x86_constants.zig");
+    const coff = std.coff;
+    const directories = 64 + coff.pe_signature.len + @sizeOf(coff.Header) + @sizeOf(coff.OptionalHeader.@"PE32+");
+    const text_header = directories + 6 * @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
+    const reloc_header = text_header + @sizeOf(coff.SectionHeader);
+    const text_offset = 640;
+    const text_address = 0x1000;
+    const renderer_offset = 64;
+    const runtime_offset = 592;
+
+    const setup =
+        x86.XORPS_XMM0_XMM0 ++ // xorps xmm0, xmm0
+        "\x0f\x11\x45\xd8" ++ // movups [rbp-0x28], xmm0
+        "\x48\xc7\x45\xe8\x05\x00\x00\x00" ++ // mov qword ptr [rbp-0x18], 5
+        "\x48\xc7\x45\xf0\x0f\x00\x00\x00"; // mov qword ptr [rbp-0x10], 15
+    const load = x86.MOV_EAX_RIP_PREFIX ++ "\x00\x00\x00\x00"; // mov eax, [rip + disp32]
+    const tail =
+        "\x89\x45\xd8" ++ // mov [rbp-0x28], eax
+        "\xc6\x45\xdc!" ++ // mov byte ptr [rbp-0x24], '!'
+        "\xc6\x45\xdd\x00" ++ // mov byte ptr [rbp-0x23], 0
+        "\x45\x33\xc9" ++ // xor r9d, r9d
+        "\x48\x8d\x55\xd8" ++ // lea rdx, [rbp-0x28]
+        "\x48\x8d\x0d\x00\x00\x00\x00"; // lea rcx, [rip]
+    const renderer =
+        "\x40\x53\x56\x57\x48\x83\xec\x50" ++ // push rbx/rsi/rdi; sub rsp, 0x50
+        "\x48\x8b\x05\x00\x00\x00\x00" ++ // mov rax, [rip]
+        "\x48\x33\xc4" ++ // xor rax, rsp
+        "\x48\x89\x44\x24\x40" ++ // mov [rsp+0x40], rax
+        "\x49\x63\xd9" ++ // movsxd rbx, r9d
+        "\x48\x8b\xf9" ++ // mov rdi, rcx
+        "\x48\x83\x7a\x10\x00"; // cmp qword ptr [rdx+0x10], 0
+    const call_offset = setup.len + load.len + tail.len;
+    var image: [768]u8 = undefined;
+    try fixture.buildPointerTable(&image);
+    @memcpy(image[528..536], "Zed\x00Raw\x00");
+    @memcpy(image[text_offset..][0..setup.len], setup);
+    @memcpy(image[text_offset + setup.len ..][0..load.len], load);
+    const displacement = 0x2008 - (text_address + setup.len + load.len);
+    executable_layout.writeFixture(u32, &image, text_offset + setup.len + x86.MOV_EAX_RIP_PREFIX.len, displacement);
+    @memcpy(image[text_offset + setup.len + load.len ..][0..tail.len], tail);
+    try encoder.writeNearCall(image[text_offset + call_offset ..][0..5], text_address + call_offset, text_address +
+        renderer_offset);
+    image[text_offset + call_offset + 5] = x86.RET_NEAR_OPCODE;
+    @memcpy(image[text_offset + renderer_offset ..][0..renderer.len], renderer);
+
+    var text = try executable_layout.read(coff.SectionHeader, &image, text_header);
+    text.virtual_size = renderer_offset + renderer.len;
+    text.size_of_raw_data = text.virtual_size;
+    executable_layout.writeFixture(coff.SectionHeader, &image, text_header, text);
+    var reloc = try executable_layout.read(coff.SectionHeader, &image, reloc_header);
+    reloc.virtual_size += 12;
+    reloc.size_of_raw_data = reloc.virtual_size;
+    executable_layout.writeFixture(coff.SectionHeader, &image, reloc_header, reloc);
+    executable_layout.writeFixture(coff.ImageDataDirectory, &image, directories + 3 * @sizeOf(coff.ImageDataDirectory), .{
+        .virtual_address = reloc.virtual_address + runtime_offset - reloc.pointer_to_raw_data,
+        .size = 12,
+    });
+    executable_layout.writeFixture(u32, &image, runtime_offset, text_address);
+    executable_layout.writeFixture(u32, &image, runtime_offset + 4, text_address + renderer_offset);
+    var buffer: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try extractExecutableStrings(std.testing.allocator, &image, &writer);
+    try std.testing.expectEqualStrings("One\nTwo\nThree\nree\nZed\nRaw\nThre!\n", writer.buffered());
+}
+
+test "extract_executable_strings: keeps first file occurrences, original spaces and equal-offset discovery order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var candidates: Candidates = .{ .allocator = arena.allocator() };
+    try candidates.add(300, "Zebra");
+    try candidates.add(100, "Zebra");
+    try candidates.add(200, "  Apple  ");
+    try candidates.add(200, "Again");
+    for ([_][]const u8{ "123", "$abc", "abc^", "a@b", "a\tb", "a\x7f", "a\xff" }) |text|
+        try candidates.add(0, text);
+    var buffer: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try candidates.write(&writer);
+    try std.testing.expectEqualStrings("Zebra\n  Apple  \nAgain\n", writer.buffered());
+}
