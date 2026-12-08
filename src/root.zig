@@ -85,9 +85,9 @@ fn translateExternalFilesAbi(
     io: std.Io,
     allocator: std.mem.Allocator,
     game: []const u8,
-    raw_dictionary: []const u8,
-    text_set_dictionary: []const u8,
-    lua_dictionary: []const u8,
+    raw_dictionary: ?[]const u8,
+    text_set_dictionary: ?[]const u8,
+    lua_dictionary: ?[]const u8,
 ) !void {
     try batch_command.translateExternalFiles(io, allocator, .{
         .game = game,
@@ -133,8 +133,8 @@ pub export fn restore_external_files(game_path: ?[*:0]const u8) c_int {
     return runCAbi("restore_external_files", restoreExternalFilesAbi, .{game});
 }
 
-/// Translates external game files through the C ABI using four null-terminated paths.
-/// Returns 0 on success, 1 on failure, or 2 for a null argument.
+/// Translates external game files through the C ABI. Null dictionary paths skip their file types.
+/// Returns 0 on success, 1 on failure, or 2 for a null game path.
 pub export fn translate_external_files(
     game_path: ?[*:0]const u8,
     raw_dictionary: ?[*:0]const u8,
@@ -142,18 +142,9 @@ pub export fn translate_external_files(
     lua_dictionary: ?[*:0]const u8,
 ) c_int {
     const game = std.mem.span(game_path orelse return missingCAbiArgument("translate_external_files", "game_path"));
-    const raw = std.mem.span(raw_dictionary orelse return missingCAbiArgument(
-        "translate_external_files",
-        "raw_dictionary",
-    ));
-    const text_set = std.mem.span(text_set_dictionary orelse return missingCAbiArgument(
-        "translate_external_files",
-        "text_set_dictionary",
-    ));
-    const lua = std.mem.span(lua_dictionary orelse return missingCAbiArgument(
-        "translate_external_files",
-        "lua_dictionary",
-    ));
+    const raw = if (raw_dictionary) |path| std.mem.span(path) else null;
+    const text_set = if (text_set_dictionary) |path| std.mem.span(path) else null;
+    const lua = if (lua_dictionary) |path| std.mem.span(path) else null;
     return runCAbi("translate_external_files", translateExternalFilesAbi, .{ game, raw, text_set, lua });
 }
 
@@ -176,13 +167,14 @@ fn cAbiFailureStub(io: std.Io, allocator: std.mem.Allocator) !void {
     return error.TestOperationFailed;
 }
 
-test "root: C ABI methods reject null required arguments" {
+test "root: C ABI methods validate required paths and allow null dictionaries" {
     try std.testing.expectEqual(@as(c_int, 2), patch_executable_file(null, null, null, null));
     try std.testing.expectEqual(@as(c_int, 2), restore_executable(null));
     try std.testing.expectEqual(@as(c_int, 2), clean(null));
     try std.testing.expectEqual(@as(c_int, 2), restore_external_files(null));
     try std.testing.expectEqual(@as(c_int, 2), translate_external_files(null, null, null, null));
-    try std.testing.expectEqual(@as(c_int, 2), translate_external_files("game", null, null, null));
+    try std.testing.expectEqual(@as(c_int, 1), translate_external_files("game", null, null, null));
+    try std.testing.expectEqual(@as(c_int, 1), translate_external_files("game", "dictionary.csv", null, null));
 }
 
 test "root: runCAbi forwards arguments and maps operation results" {
