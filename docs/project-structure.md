@@ -9,7 +9,8 @@ This repository contains a Zig library for Dwarf Fortress translation data and a
 - `common/` holds shared infrastructure such as backup management and utilities.
 - `dictionary/` handles translation dictionaries and their CSV representation.
 - `external_files/` parses and translates RAW, TEXT_SET, and Lua files, including single-file and batch operations.
-- `executable/` analyzes and patches game executables, with shared code and format-specific implementations for ELF and PE.
+- `executable/` analyzes and patches game executables with shared code and format-specific implementations
+  for ELF and PE. See the [executable patching documentation](executable-patching.md).
 - `testing/` contains helpers shared by library tests.
 - `root.zig` exposes the library's public API.
 
