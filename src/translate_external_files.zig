@@ -190,15 +190,6 @@ fn translateFile(
 ) !?FileType {
     const is_lua = std.ascii.eqlIgnoreCase(std.fs.path.extension(target), ".lua");
     if (is_lua and dictionaries.lua == null) return null;
-    if (entry.kind != .directory) {
-        if (!is_lua and (dictionaries.raw == null or dictionaries.text_set == null)) {
-            const current = try entry.dir.readFileAlloc(io, target, allocator, .unlimited);
-            defer allocator.free(current);
-            if (classifyObject(current)) |current_type| {
-                if (dictionaries.forType(current_type) == null) return null;
-            }
-        }
-    }
 
     var backup = try BackupManager.initKeepingExtension(io, allocator, entry.dir, target);
     defer backup.deinit();
@@ -222,9 +213,7 @@ fn translateFile(
     };
 
     const original = existing_original orelse first_run: {
-        if (is_lua) {
-            if (dictionaries.lua == null) return null;
-        } else {
+        if (!is_lua) {
             const current = try entry.dir.readFileAlloc(io, target, allocator, .unlimited);
             defer allocator.free(current);
             const current_type = classifyObject(current) orelse return null;
@@ -303,6 +292,47 @@ test "translate_external_files: translates only types with a dictionary" {
     try std.testing.expectEqual(@as(usize, 1), stats.raw);
     try std.testing.expectEqual(@as(usize, 0), stats.text_set);
     try std.testing.expectEqual(@as(usize, 0), stats.lua);
+}
+
+test "translate_external_files: managed files keep their original type for conflict checks" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{ .iterate = true });
+    defer temp.cleanup();
+    try temp.dir.createDirPath(io, "vanilla_test/objects");
+    const objects = try temp.dir.openDir(io, "vanilla_test/objects", .{ .iterate = true });
+    defer objects.close(io);
+    const original = "[OBJECT:CREATURE]\n[CREATURE:DWARF]\n[NAME:singular]\n";
+    try objects.writeFile(io, .{ .sub_path = "creature.txt", .data = original });
+    var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "", .contextual);
+    defer dictionary.deinit();
+    const dictionaries: Dictionaries = .{ .raw = &dictionary, .text_set = null, .lua = null };
+
+    const initial_failure = try processTree(
+        io,
+        allocator,
+        temp.dir,
+        "data/vanilla",
+        true,
+        .{ .translate = .{ .dictionaries = dictionaries, .stats = null } },
+    );
+    try std.testing.expect(initial_failure == null);
+    try objects.writeFile(io, .{
+        .sub_path = "creature.txt",
+        .data = "[OBJECT:TEXT_SET]\n[TEXT_SET:EXAMPLE]\nChanged type\n",
+    });
+
+    var stats: TranslationStats = .{};
+    const failure = try processTree(
+        io,
+        allocator,
+        temp.dir,
+        "data/vanilla",
+        true,
+        .{ .translate = .{ .dictionaries = dictionaries, .stats = &stats } },
+    );
+    try std.testing.expect(failure != null and failure.? == error.ExecutableBackupMismatch);
+    try std.testing.expectEqual(@as(usize, 1), stats.failed);
 }
 
 test "translate_external_files: requires at least one dictionary" {
