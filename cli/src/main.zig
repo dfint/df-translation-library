@@ -2,6 +2,7 @@ const std = @import("std");
 const argsParser = @import("zig_args");
 
 const analyzeExecutable = @import("analyze_executable.zig").analyzeExecutable;
+const extractExecutableStrings = @import("extract_executable_strings.zig").extractExecutableStrings;
 const library = @import("df_translation_library");
 
 const dev = @import("build_options").dev;
@@ -11,6 +12,10 @@ const DevVerbs = union(enum) {
         source: ?[]const u8 = null,
         dictionary: ?[]const u8 = null,
         skip_untranslated: bool = false,
+    },
+    extract_executable_strings: struct {
+        source: ?[]const u8 = null,
+        output: ?[]const u8 = null,
     },
     patch_executable: struct {
         source: ?[]const u8 = null,
@@ -87,6 +92,12 @@ pub fn main(init: std.process.Init) !void {
                 try library.restoreExternalFiles(io, init.gpa, opts.game orelse return error.MissingGamePath);
             },
             .translate_external_files => |opts| try library.translateGameFiles(io, init.gpa, opts, true),
+            .extract_executable_strings => |opts| if (dev) try extractExecutableStrings(
+                io,
+                init.gpa,
+                opts.source orelse return error.MissingExecutablePath,
+                opts.output orelse return error.MissingOutputPath,
+            ) else unreachable,
             .analyze_executable => |opts| if (dev) try analyzeExecutable(
                 io,
                 init.gpa,
