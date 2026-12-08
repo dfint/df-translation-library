@@ -18,6 +18,11 @@ const Candidate = struct {
     fn lessThan(_: void, left: Candidate, right: Candidate) bool {
         return left.offset < right.offset;
     }
+
+    /// Compares a target offset with the start of a candidate for binary search.
+    fn compareOffset(offset: usize, candidate: Candidate) std.math.Order {
+        return std.math.order(offset, candidate.offset);
+    }
 };
 
 const Candidates = struct {
@@ -54,18 +59,27 @@ fn looksLikeText(text: []const u8) bool {
     return has_letter;
 }
 
-/// Adds a string starting at a referenced address in the PE string section.
+/// Adds a referenced string unless its address is inside a complete literal already collected.
 fn addTarget(
     candidates: *Candidates,
     data: []const u8,
     section: executable_layout.Section,
     address: u64,
+    literal_count: usize,
 ) !void {
+    if (address < section.address or address - section.address >= data.len) return;
+    const offset = section.offset + @as(usize, @intCast(address - section.address));
+    const literals = candidates.items.items[0..literal_count];
+    const index = std.sort.lowerBound(Candidate, literals, offset, Candidate.compareOffset);
+    if (index > 0) {
+        const previous = literals[index - 1];
+        if (offset - previous.offset < previous.text.len) return;
+    }
     const text = planning.literalAt(data, section.address, address) orelse return;
-    try candidates.add(section.offset + @as(usize, @intCast(address - section.address)), text);
+    try candidates.add(offset, text);
 }
 
-/// Collects complete aligned strings, referenced suffixes and both SETcc alternatives.
+/// Collects aligned literals and referenced text, including SETcc alternatives.
 fn collectData(
     candidates: *Candidates,
     executable: []const u8,
@@ -75,17 +89,18 @@ fn collectData(
     const data = executable[section.offset..][0..section.size];
     var literals: LiteralIterator = .{ .data = data, .alignment = section.literal_alignment };
     while (literals.next()) |literal| try candidates.add(section.offset + literal.offset, literal.text);
+    const literal_count = candidates.items.items.len;
 
     var previous: ?u64 = null;
     for (refs) |ref| {
         if (previous == ref.target) continue;
         previous = ref.target;
-        try addTarget(candidates, data, section, ref.target);
+        try addTarget(candidates, data, section, ref.target, literal_count);
     }
 
     const pairs = try planning.findPeSetccPairs(candidates.allocator, executable, section, refs);
     defer candidates.allocator.free(pairs);
-    for (pairs) |pair| try addTarget(candidates, data, section, pair.alternate_target);
+    for (pairs) |pair| try addTarget(candidates, data, section, pair.alternate_target, literal_count);
 }
 
 /// Collects text reconstructed by the PE patcher's instruction recognizers.
@@ -137,7 +152,7 @@ pub fn extractExecutableStrings(allocator: std.mem.Allocator, executable: []cons
     try candidates.write(writer);
 }
 
-test "extract_executable_strings: extracts data, pointer table suffixes and split inline text without a dictionary" {
+test "extract_executable_strings: keeps complete data and split inline text while skipping interior references" {
     const fixture = @import("pe/pe_fixture.zig");
     const encoder = @import("x86/x86_encoder.zig");
     const x86 = @import("x86/x86_constants.zig");
@@ -202,7 +217,7 @@ test "extract_executable_strings: extracts data, pointer table suffixes and spli
     var buffer: [128]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     try extractExecutableStrings(std.testing.allocator, &image, &writer);
-    try std.testing.expectEqualStrings("One\nTwo\nThree\nree\nZed\nRaw\nThre!\n", writer.buffered());
+    try std.testing.expectEqualStrings("One\nTwo\nThree\nZed\nRaw\nThre!\n", writer.buffered());
 }
 
 test "extract_executable_strings: keeps first file occurrences, original spaces and equal-offset discovery order" {
