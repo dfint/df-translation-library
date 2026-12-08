@@ -8,8 +8,14 @@ description: Measure translation dictionary coverage for Dwarf Fortress executab
 Take one or more paths to original executables and a path to a CSV dictionary.
 Use explicitly supplied paths first and resolve them to absolute paths before changing directories.
 
-For a request to check local builds with omitted paths, discover the missing inputs in the sibling
-`ai-metarepo` checkout:
+For a request to check local builds with omitted paths, locate the `ai-metarepo` root
+relative to the library repository root:
+
+- In a checkout under `ai-metarepo/repos/df-translation-library`, use `../..`.
+- In a standalone checkout next to `ai-metarepo`, use `../ai-metarepo`.
+
+Check that the files needed for the omitted inputs exist under the selected root.
+If a needed file is missing, ask for the corresponding path. Resolve only the omitted inputs:
 
 - Read `game-installations.local.toml` for installation paths. Look for `dwarfort` on Linux
   and `Dwarf Fortress.exe` on Windows. Determine the installed platform and version for Steam.
