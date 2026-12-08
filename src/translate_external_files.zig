@@ -192,46 +192,72 @@ fn translateFile(
     dictionaries: Dictionaries,
 ) !?FileType {
     const path_type = getFileType(target, null);
-    switch (path_type) {
-        .known => |file_type| {
-            if (dictionaries.forType(file_type) == null) return null;
-        },
-        .needs_contents => {
-            if (dictionaries.raw == null and dictionaries.text_set == null) return null;
-        },
-        .unsupported => return null,
-    }
+    if (!hasSelectedDictionary(path_type, dictionaries)) return null;
 
     var backup = try BackupManager.initKeepingExtension(io, allocator, entry.dir, target);
     defer backup.deinit();
     const lock = try backup.lock();
     defer lock.close(io);
     if (entry.kind == .directory) {
-        // The regular source entry handles this target when both names are present.
-        const stat: ?std.Io.File.Stat = entry.dir.statFile(io, target, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => return err,
-        };
-        if (stat) |source_stat| {
-            if (source_stat.kind == .file) return null;
-        }
-        const original = backup.readBackup() catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => return err,
-        };
-        defer if (original) |contents| allocator.free(contents);
-        if (original) |contents| {
-            switch (getFileType(target, contents)) {
-                .known => |file_type| {
-                    if (dictionaries.forType(file_type) == null) return null;
-                },
-                .unsupported => {},
-                .needs_contents => unreachable,
-            }
-        }
-        try backup.ensureNoRecovery(entry.basename);
+        try processRecoveryDirectory(io, allocator, entry, target, dictionaries, &backup);
         return null;
     }
+    return try translateRegularFile(io, allocator, entry, target, path_type, dictionaries, &backup);
+}
+
+/// Checks whether the detected type, or a possible RAW/TEXT_SET type, has a dictionary.
+fn hasSelectedDictionary(path_type: FileTypeDetection, dictionaries: Dictionaries) bool {
+    return switch (path_type) {
+        .known => |file_type| dictionaries.forType(file_type) != null,
+        .needs_contents => dictionaries.raw != null or dictionaries.text_set != null,
+        .unsupported => false,
+    };
+}
+
+/// Handles a `.patch-recovery` directory entry without treating it as a source file.
+fn processRecoveryDirectory(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    entry: std.Io.Dir.Walker.Entry,
+    target: []const u8,
+    dictionaries: Dictionaries,
+    backup: *BackupManager,
+) !void {
+    // The regular source entry handles this target when both names are present.
+    const stat: ?std.Io.File.Stat = entry.dir.statFile(io, target, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (stat) |source_stat| {
+        if (source_stat.kind == .file) return;
+    }
+    const original = backup.readBackup() catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (original) |contents| allocator.free(contents);
+    if (original) |contents| {
+        switch (getFileType(target, contents)) {
+            .known => |file_type| {
+                if (dictionaries.forType(file_type) == null) return;
+            },
+            .unsupported => {},
+            .needs_contents => unreachable,
+        }
+    }
+    try backup.ensureNoRecovery(entry.basename);
+}
+
+/// Translates a regular source entry using its backup and publishes the translated contents.
+fn translateRegularFile(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    entry: std.Io.Dir.Walker.Entry,
+    target: []const u8,
+    path_type: FileTypeDetection,
+    dictionaries: Dictionaries,
+    backup: *BackupManager,
+) !?FileType {
     const recovery = try std.mem.concat(allocator, u8, &.{ target, ".patch-recovery" });
     defer allocator.free(recovery);
     var original: ?[]u8 = backup.readBackup() catch |err| switch (err) {
@@ -239,26 +265,7 @@ fn translateFile(
         else => return err,
     };
     defer if (original) |contents| allocator.free(contents);
-    var selected_type: ?FileType = switch (path_type) {
-        .known => |file_type| file_type,
-        .needs_contents => null,
-        .unsupported => unreachable,
-    };
-    if (original) |contents| {
-        selected_type = switch (getFileType(target, contents)) {
-            .known => |file_type| file_type,
-            .unsupported => null,
-            .needs_contents => unreachable,
-        };
-    } else if (path_type == .needs_contents) {
-        const current = try entry.dir.readFileAlloc(io, target, allocator, .unlimited);
-        defer allocator.free(current);
-        selected_type = switch (getFileType(target, current)) {
-            .known => |file_type| file_type,
-            .unsupported => null,
-            .needs_contents => unreachable,
-        };
-    }
+    const selected_type = try detectSelectedFileType(io, allocator, entry, target, path_type, original);
     if (selected_type) |file_type| {
         if (dictionaries.forType(file_type) == null) return null;
     }
@@ -276,7 +283,49 @@ fn translateFile(
         .needs_contents => unreachable,
     };
     const dictionary = dictionaries.forType(file_type) orelse return null;
+    try translateAndPublish(allocator, file_type, source, dictionary, backup);
+    return file_type;
+}
 
+/// Determines the selected type from the backup, or from the current file before its first backup.
+fn detectSelectedFileType(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    entry: std.Io.Dir.Walker.Entry,
+    target: []const u8,
+    path_type: FileTypeDetection,
+    original: ?[]const u8,
+) !?FileType {
+    if (original) |contents| {
+        return switch (getFileType(target, contents)) {
+            .known => |file_type| file_type,
+            .unsupported => null,
+            .needs_contents => unreachable,
+        };
+    }
+    return switch (path_type) {
+        .known => |file_type| file_type,
+        .unsupported => null,
+        .needs_contents => {
+            const current = try entry.dir.readFileAlloc(io, target, allocator, .unlimited);
+            defer allocator.free(current);
+            return switch (getFileType(target, current)) {
+                .known => |file_type| file_type,
+                .unsupported => null,
+                .needs_contents => unreachable,
+            };
+        },
+    };
+}
+
+/// Translates the saved source bytes and atomically publishes them beside the source file.
+fn translateAndPublish(
+    allocator: std.mem.Allocator,
+    file_type: FileType,
+    source: []const u8,
+    dictionary: *const Dictionary,
+    backup: *BackupManager,
+) !void {
     const identity = try backup.identify(source);
     const translated = switch (file_type) {
         .lua => try translate_lua.translateLuaFile(allocator, source, dictionary),
@@ -287,7 +336,6 @@ fn translateFile(
     defer allocator.free(translated);
 
     try backup.publishTranslation(identity, translated);
-    return file_type;
 }
 
 /// Detects Lua from the path and RAW/TEXT_SET/LANGUAGE from contents.
