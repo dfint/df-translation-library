@@ -244,6 +244,7 @@ fn translateFile(
 }
 
 /// Determines whether a path and optional contents represent a supported file type.
+/// A null `raw` means the type is not yet determinable from the path alone; non-Lua types require contents.
 fn getFileType(target: []const u8, raw: ?[]const u8) ?FileType {
     if (std.ascii.eqlIgnoreCase(std.fs.path.extension(target), ".lua")) return .lua;
     const contents = raw orelse return null;
