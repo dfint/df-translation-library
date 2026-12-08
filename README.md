@@ -5,7 +5,6 @@
 
 - [CLI for the library](cli/)
 - [Project documentation](docs/index.md)
-
 - Reference implementations:
     - [df-translation-toolkit](https://github.com/dfint/df-translation-toolkit)
     - [dfint64_patch](https://github.com/dfint/dfint64_patch)
