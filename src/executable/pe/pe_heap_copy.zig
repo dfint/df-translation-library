@@ -180,7 +180,16 @@ fn readObject(
         cursor += store.length;
     }
     if (size_operand == 0 or capacity_operand == 0) return null;
-    if (field_base.? != pointer_base and capacity_displacement != size_displacement + 8) return null;
+    if (field_base.? != pointer_base) {
+        const frame_offset = (try pe.framePointerOffset(executable, address)) orelse return null;
+        const pointer_rsp = if (pointer_base == Gpr.rsp.slot()) slot else slot + frame_offset;
+        const size_rsp = if (field_base.? == Gpr.rsp.slot()) size_displacement else size_displacement + frame_offset;
+        const capacity_rsp = if (field_base.? == Gpr.rsp.slot())
+            capacity_displacement
+        else
+            capacity_displacement + frame_offset;
+        if (size_rsp != pointer_rsp + 16 or capacity_rsp != pointer_rsp + 24) return null;
+    }
     return .{
         .pointer_base = pointer_base,
         .slot = slot,
@@ -681,8 +690,8 @@ test "pe_heap_copy: finds rsp-backed heap string passed to widget with destructo
     bytes[pos] = x86.CALL_REL32_OPCODE;
     std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], @as(i32, @intCast(alloc_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5)), .little);
     pos += 5;
-    // mov rcx, rax; mov [rsp+0x78], rax
-    @memcpy(bytes[pos..][0..8], "\x48\x8b\xc8\x48\x89\x44\x24\x78");
+    // mov rcx, rax; mov [rsp+0x58], rax
+    @memcpy(bytes[pos..][0..8], "\x48\x8b\xc8\x48\x89\x44\x24\x58");
     pos += 8;
     // mov qword ptr [rbp-0x78], 0x2e; mov qword ptr [rbp-0x70], 0x2f
     @memcpy(bytes[pos..][0..16], "\x48\xc7\x45\x88\x2e\x00\x00\x00\x48\xc7\x45\x90\x2f\x00\x00\x00");
@@ -722,19 +731,35 @@ test "pe_heap_copy: finds rsp-backed heap string passed to widget with destructo
     // mov byte [rcx+0x2e], 0
     @memcpy(bytes[pos..][0..4], "\xc6\x41\x2e\x00");
     pos += 4;
-    // mov r8d, 0x31; lea rdx, [rsp+0x78]; mov rcx, rdi; call widget_rva; nop; lea rcx, [rsp+0x78]; call dtor_rva
-    @memcpy(bytes[pos..][0..14], "\x41\xb8\x31\x00\x00\x00\x48\x8d\x54\x24\x78\x48\x8b\xcf");
+    // mov r8d, 0x31; lea rdx, [rsp+0x58]; mov rcx, rdi; call widget_rva; nop; lea rcx, [rsp+0x58]; call dtor_rva
+    @memcpy(bytes[pos..][0..14], "\x41\xb8\x31\x00\x00\x00\x48\x8d\x54\x24\x58\x48\x8b\xcf");
     pos += 14;
     bytes[pos] = x86.CALL_REL32_OPCODE;
     std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], @as(i32, @intCast(widget_rva)) - (cur_rva(site_start, pos, site_rva) + 5), .little);
     pos += 5;
     bytes[pos] = x86.NOP_OPCODE;
     pos += 1;
-    @memcpy(bytes[pos..][0..5], "\x48\x8d\x4c\x24\x78");
+    @memcpy(bytes[pos..][0..5], "\x48\x8d\x4c\x24\x58");
     pos += 5;
     bytes[pos] = x86.CALL_REL32_OPCODE;
     std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], @as(i32, @intCast(dtor_rva)) - (cur_rva(site_start, pos, site_rva) + 5), .little);
     pos += 5;
+
+    // Append RUNTIME_FUNCTION + UNWIND_INFO (rbp = rsp + 0xe0, so rbp - 0x78 == rsp + 0x58 + 0x10).
+    const pdata_pos = pos;
+    const pdata_rva: u32 = @intCast(cur_rva(site_start, pdata_pos, site_rva));
+    const unwind_rva: u32 = pdata_rva + 12;
+    std.mem.writeInt(u32, bytes[pos..][0..4], site_rva, .little);
+    std.mem.writeInt(u32, bytes[pos + 4 ..][0..4], pdata_rva, .little);
+    std.mem.writeInt(u32, bytes[pos + 8 ..][0..4], unwind_rva, .little);
+    pos += 12;
+    const unwind_pos = pos;
+    bytes[pos..][0..4].* = .{ 1, 0, 0, (14 << 4) | Gpr.rbp.slot() };
+    pos += 4;
+    const directory_offset = 64 + std.coff.pe_signature.len + @sizeOf(std.coff.Header) +
+        @sizeOf(std.coff.OptionalHeader.@"PE32+");
+    std.mem.writeInt(u32, bytes[directory_offset + 3 * @sizeOf(std.coff.ImageDataDirectory) ..][0..4], pdata_rva, .little);
+    std.mem.writeInt(u32, bytes[directory_offset + 3 * @sizeOf(std.coff.ImageDataDirectory) + 4 ..][0..4], 12, .little);
 
     // Update section sizes in PE headers by locating section headers.
     const rdata_hdr = std.mem.indexOf(u8, bytes[0..512], ".rdata\x00\x00").?;
@@ -763,4 +788,10 @@ test "pe_heap_copy: finds rsp-backed heap string passed to widget with destructo
     try std.testing.expectEqual(@as(u32, 64), std.mem.readInt(u32, bytes[found[0].allocation..][0..4], .little));
     try std.testing.expectEqual(@as(u32, 48), std.mem.readInt(u32, bytes[found[0].size..][0..4], .little));
     try std.testing.expectEqual(@as(u32, 63), std.mem.readInt(u32, bytes[found[0].capacity..][0..4], .little));
+
+    // A mismatched rbp/rsp frame offset must reject the mixed-base candidate.
+    bytes[unwind_pos + 3] = (15 << 4) | Gpr.rbp.slot();
+    const rejected = try find(std.testing.allocator, &branches_index, &bytes, strings, null);
+    defer std.testing.allocator.free(rejected);
+    try std.testing.expectEqual(@as(usize, 0), rejected.len);
 }
