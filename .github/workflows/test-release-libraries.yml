@@ -1,0 +1,31 @@
+name: Test release libraries
+
+on: workflow_call
+
+permissions:
+  contents: read
+
+jobs:
+  load-library:
+    name: Load ${{ matrix.os }} release library
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: Linux
+            runner: ubuntu-latest
+            artifact: release-x86_64-linux-musl
+            library: libdf_translation_library.so
+          - os: Windows
+            runner: windows-2022
+            artifact: release-x86_64-windows-gnu
+            library: df_translation_library.dll
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist
+      - name: Load shared library and resolve exports
+        run: python scripts/test_shared_library.py dist/${{ matrix.library }}

@@ -7,23 +7,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.manifest.outputs.version }}
-      zig: ${{ steps.manifest.outputs.minimum_zig_version }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install ZON parser
-        run: python -m pip install pyzon==0.1.2
-      - name: Read library package metadata
-        id: manifest
-        run: python .github/scripts/read_versions.py
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: ${{ steps.manifest.outputs.minimum_zig_version }}
-      - run: zig build test
-      - run: zig build test
-        working-directory: cli
+    uses: ./.github/workflows/zig-build-test.yml
 
   build:
     needs: test
@@ -51,9 +35,6 @@ jobs:
         working-directory: cli
       - name: Collect release binaries
         run: bash .github/scripts/collect_binaries.sh "${{ matrix.target }}"
-      - name: Check Linux shared library loads in glibc
-        if: matrix.target == 'x86_64-linux-musl'
-        run: python3 scripts/test_shared_library.py dist/libdf_translation_library.so
       - uses: actions/attest@v4
         with:
           subject-path: dist/*
@@ -63,20 +44,12 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  test-windows-dll:
+  test-release-libraries:
     needs: build
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-x86_64-windows-gnu
-          path: dist
-      - name: Check Windows DLL loads
-        run: python scripts/test_shared_library.py dist/df_translation_library.dll
+    uses: ./.github/workflows/test-release-libraries.yml
 
   release:
-    needs: [test, build, test-windows-dll]
+    needs: [test, test-release-libraries]
     runs-on: ubuntu-latest
     concurrency: release-v${{ needs.test.outputs.version }}
     permissions:
