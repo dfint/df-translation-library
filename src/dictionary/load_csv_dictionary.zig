@@ -3,7 +3,7 @@ const std = @import("std");
 const Dictionary = @import("Dictionary.zig");
 const parse_csv = @import("parse_csv.zig");
 
-pub const Layout = enum { contextual, context_free };
+pub const Layout = enum { contextual, context_free, text_set };
 
 const CsvDictionaryIterator = struct {
     parser: *parse_csv.CsvParser,
@@ -34,6 +34,8 @@ const CsvDictionaryIterator = struct {
                 return error.InvalidExecutableDictionaryRow;
             return .{ .{ .original_string = original }, translation };
         }
+        if (self.layout == .text_set and values.len == 2)
+            return .{ .{ .original_string = values[0] }, values[1] };
         if (values.len < 3) return error.InvalidCsvDictionaryRow;
 
         return .{
@@ -46,13 +48,18 @@ const CsvDictionaryIterator = struct {
     }
 };
 
-/// Loads a three-column CSV dictionary, owning all strings independently of the CSV.
-pub fn loadFromFile(io: std.Io, allocator: std.mem.Allocator, dictionary_path: []const u8) !Dictionary {
+/// Loads a CSV dictionary in the selected layout and owns its strings.
+pub fn loadFromFile(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    dictionary_path: []const u8,
+    layout: Layout,
+) !Dictionary {
     const cwd = std.Io.Dir.cwd();
     const csv = try cwd.readFileAlloc(io, dictionary_path, allocator, .unlimited);
     defer allocator.free(csv);
 
-    return loadFromBytes(allocator, csv, .contextual);
+    return loadFromBytes(allocator, csv, layout);
 }
 
 /// Loads a CSV dictionary with the specified column layout and owns its strings.
