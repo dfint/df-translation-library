@@ -53,7 +53,7 @@ jobs:
         run: bash .github/scripts/collect_binaries.sh "${{ matrix.target }}"
       - name: Check Linux shared library loads in glibc
         if: matrix.target == 'x86_64-linux-musl'
-        run: python3 .github/scripts/check_shared_library.py dist/libdf_translation_library.so
+        run: python3 scripts/test_shared_library.py dist/libdf_translation_library.so
       - uses: actions/attest@v4
         with:
           subject-path: dist/*
