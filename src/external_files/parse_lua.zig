@@ -35,6 +35,8 @@ pub const Iterator = struct {
     line_number: usize = 0,
     context: ?[]const u8 = null,
     nesting: usize = 0,
+    long_bracket_level: ?usize = null,
+    ignore_tokens: bool = false,
 
     /// Yields the next double-quoted literal and its position and context.
     /// Returns an error for an unterminated literal or an escaped double quote.
@@ -53,48 +55,114 @@ pub const Iterator = struct {
         self.position = if (end < self.raw.len) end + 1 else end;
         self.line_number += 1;
 
-        const full_line = self.raw[self.line_offset..end];
-        // Game data has no `--` inside quoted literals, so this lightweight parser treats it as a comment marker.
-        self.line = full_line[0 .. std.mem.indexOf(u8, full_line, "--") orelse full_line.len];
-        self.cursor = self.line.len;
-        const stripped = std.mem.trim(u8, self.line, whitespace);
+        self.line = self.raw[self.line_offset..end];
+        self.cursor = 0;
+        self.ignore_tokens = false;
+        if (self.long_bracket_level != null) return;
+
+        const code = self.line[0 .. std.mem.indexOf(u8, self.line, "--") orelse self.line.len];
+        const stripped = std.mem.trim(u8, code, whitespace);
         for (ignored_line_starts) |prefix| {
-            if (std.mem.startsWith(u8, stripped, prefix)) return;
+            if (std.mem.startsWith(u8, stripped, prefix)) {
+                self.ignore_tokens = true;
+                return;
+            }
         }
 
         if (self.context != null) {
-            self.nesting += std.mem.count(u8, self.line, "{");
-            self.nesting -|= std.mem.count(u8, self.line, "}");
+            self.nesting += std.mem.count(u8, code, "{");
+            self.nesting -|= std.mem.count(u8, code, "}");
             if (self.nesting == 0) self.context = null;
         }
         if (tableName(stripped)) |name| {
             self.context = name;
             self.nesting = 1;
-            return;
         }
-        self.cursor = 0;
     }
 
-    /// Finds a literal on the current line and checks for a preceding comparison.
+    /// Finds the next double-quoted string outside other Lua literals and comments.
     fn nextOnLine(self: *Iterator) ParseError!?Token {
-        const start = std.mem.indexOfScalarPos(u8, self.line, self.cursor, '"') orelse return null;
-        const end = std.mem.indexOfScalarPos(u8, self.line, start + 1, '"') orelse return error.UnterminatedLuaLiteral;
-        var backslash_start = end;
-        while (backslash_start > start + 1 and self.line[backslash_start - 1] == '\\') {
-            backslash_start -= 1;
+        while (self.cursor < self.line.len) {
+            if (self.long_bracket_level) |level| {
+                self.skipLongBracket(level);
+                continue;
+            }
+            const start = self.cursor;
+            const byte = self.line[start];
+            self.cursor += 1;
+            switch (byte) {
+                '-' => {
+                    if (self.cursor == self.line.len or self.line[self.cursor] != '-') continue;
+                    self.cursor += 1;
+                    if (!self.openLongBracket()) self.cursor = self.line.len;
+                },
+                '[' => {
+                    self.cursor = start;
+                    if (!self.openLongBracket()) self.cursor = start + 1;
+                },
+                '\'' => {
+                    while (self.cursor < self.line.len) {
+                        const current = self.line[self.cursor];
+                        self.cursor += 1;
+                        if (current == '\'') break;
+                        if (current == '\\' and self.cursor < self.line.len) self.cursor += 1;
+                    }
+                },
+                '"' => {
+                    const end = std.mem.indexOfScalarPos(u8, self.line, self.cursor, '"') orelse
+                        return error.UnterminatedLuaLiteral;
+                    var backslash_start = end;
+                    while (backslash_start > start + 1 and self.line[backslash_start - 1] == '\\') {
+                        backslash_start -= 1;
+                    }
+                    if ((end - backslash_start) % 2 != 0) return error.EscapedLuaQuote;
+                    const prefix = std.mem.trimEnd(u8, self.line[0..start], whitespace);
+                    self.cursor = end + 1;
+                    if (self.ignore_tokens) continue;
+                    return Token{
+                        .offset = self.line_offset + start + 1,
+                        .text = self.line[start + 1 .. end],
+                        .context = self.context,
+                        .line_number = self.line_number,
+                        .is_condition = std.mem.endsWith(u8, prefix, "==") or std.mem.endsWith(u8, prefix, "~="),
+                    };
+                },
+                else => {},
+            }
         }
-        if ((end - backslash_start) % 2 != 0) return error.EscapedLuaQuote;
-        const prefix = std.mem.trimEnd(u8, self.line[self.cursor..start], whitespace);
-        self.cursor = end + 1;
-        return Token{
-            .offset = self.line_offset + start + 1,
-            .text = self.line[start + 1 .. end],
-            .context = self.context,
-            .line_number = self.line_number,
-            .is_condition = std.mem.endsWith(u8, prefix, "==") or std.mem.endsWith(u8, prefix, "~="),
-        };
+        return null;
+    }
+
+    /// Consumes a long-bracket opener at the cursor when present.
+    fn openLongBracket(self: *Iterator) bool {
+        if (self.cursor == self.line.len or self.line[self.cursor] != '[') return false;
+        const level = bracketLevel(self.line[self.cursor..], '[') orelse return false;
+        self.long_bracket_level = level;
+        self.cursor += level + 2;
+        return true;
+    }
+
+    /// Skips the body of a long literal or comment up to its matching delimiter.
+    fn skipLongBracket(self: *Iterator, level: usize) void {
+        while (std.mem.indexOfScalarPos(u8, self.line, self.cursor, ']')) |start| {
+            self.cursor = start + 1;
+            if (bracketLevel(self.line[start..], ']') == level) {
+                self.cursor = start + level + 2;
+                self.long_bracket_level = null;
+                return;
+            }
+        }
+        self.cursor = self.line.len;
     }
 };
+
+/// Returns the number of equals signs between the brackets of a Lua delimiter.
+fn bracketLevel(input: []const u8, bracket: u8) ?usize {
+    var end: usize = 1;
+    while (end < input.len and input[end] == '=') end += 1;
+    if (end < input.len and input[end] == bracket) return end - 1;
+    return null;
+}
 
 /// Returns the name from a line containing only a table assignment opener.
 fn tableName(line: []const u8) ?[]const u8 {
@@ -207,11 +275,11 @@ test "parse_lua: parses table names and filters tags in the game fixture" {
     try std.testing.expect(found_raw_tag);
 }
 
-test "parse_lua: reports a missing closing quote before a comment or line ending" {
-    for ([_][]const u8{ "print(\"hello -- world\")", "print(\"hello\n\"world\")" }) |raw| {
-        var iterator = Iterator{ .raw = raw };
-        try std.testing.expectError(error.UnterminatedLuaLiteral, iterator.next());
-    }
+test "parse_lua: distinguishes comment markers in quoted strings from unterminated literals" {
+    var valid = Iterator{ .raw = "print(\"hello -- world\")" };
+    try std.testing.expectEqualStrings("hello -- world", (try valid.next()).?.text);
+    var invalid = Iterator{ .raw = "print(\"hello\n\"world\")" };
+    try std.testing.expectError(error.UnterminatedLuaLiteral, invalid.next());
 }
 
 test "parse_lua: reports escaped double quotes inside literals" {

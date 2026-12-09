@@ -291,7 +291,7 @@ test "translate_external_file: propagates an unterminated Lua literal after a re
     var dictionary = try Dictionary.loadFromIterator(allocator, &iterator);
     defer dictionary.deinit();
 
-    const raw = "print(\"hello\")\nprint(\"hello -- world\")";
+    const raw = "print(\"hello\")\nprint(\"hello -- world)";
     try std.testing.expectError(
         error.UnterminatedLuaLiteral,
         translateExternalFileByPath(allocator, "dialog.lua", raw, &dictionary),
