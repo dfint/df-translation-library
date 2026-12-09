@@ -61,3 +61,23 @@ fn appendEscaped(allocator: std.mem.Allocator, output: *std.ArrayList(u8), value
         try output.append(allocator, byte);
     }
 }
+
+test "translate_lua: translates short strings after long strings and comments" {
+    const allocator = std.testing.allocator;
+    const load_csv = @import("../dictionary/load_csv_dictionary.zig");
+    var dictionary = try load_csv.loadFromBytes(allocator, "hello,,world\n", .contextual);
+    defer dictionary.deinit();
+
+    const prefix =
+        \\local glyph = [["]]
+        \\local single = '"'
+        \\--[=[
+        \\ " ignored ]]
+        \\]=]
+        \\local description = [=[ "long" ]=] ..
+    ;
+    const result = try translateLuaFile(allocator, prefix ++ " \"hello\"\n", &dictionary);
+    defer allocator.free(result);
+
+    try std.testing.expectEqualStrings(prefix ++ " \"world\"\n", result);
+}
