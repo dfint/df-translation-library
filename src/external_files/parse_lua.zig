@@ -37,6 +37,7 @@ pub const Iterator = struct {
     nesting: usize = 0,
     long_bracket_level: ?usize = null,
     ignore_tokens: bool = false,
+    comparison_pending: bool = false,
 
     /// Yields the next double-quoted literal and its position and context.
     /// Returns an error for an unterminated literal or an escaped double quote.
@@ -90,11 +91,21 @@ pub const Iterator = struct {
             const start = self.cursor;
             const byte = self.line[start];
             self.cursor += 1;
+            if (std.mem.indexOfScalar(u8, whitespace, byte) != null) continue;
+            if (byte == '-' and self.cursor < self.line.len and self.line[self.cursor] == '-') {
+                self.cursor += 1;
+                if (!self.openLongBracket()) self.cursor = self.line.len;
+                continue;
+            }
+
+            const is_condition = self.comparison_pending;
+            self.comparison_pending = false;
             switch (byte) {
-                '-' => {
-                    if (self.cursor == self.line.len or self.line[self.cursor] != '-') continue;
-                    self.cursor += 1;
-                    if (!self.openLongBracket()) self.cursor = self.line.len;
+                '=', '~' => {
+                    if (self.cursor < self.line.len and self.line[self.cursor] == '=') {
+                        self.cursor += 1;
+                        self.comparison_pending = true;
+                    }
                 },
                 '[' => {
                     self.cursor = start;
@@ -116,7 +127,6 @@ pub const Iterator = struct {
                         backslash_start -= 1;
                     }
                     if ((end - backslash_start) % 2 != 0) return error.EscapedLuaQuote;
-                    const prefix = std.mem.trimEnd(u8, self.line[0..start], whitespace);
                     self.cursor = end + 1;
                     if (self.ignore_tokens) continue;
                     return Token{
@@ -124,7 +134,7 @@ pub const Iterator = struct {
                         .text = self.line[start + 1 .. end],
                         .context = self.context,
                         .line_number = self.line_number,
-                        .is_condition = std.mem.endsWith(u8, prefix, "==") or std.mem.endsWith(u8, prefix, "~="),
+                        .is_condition = is_condition,
                     };
                 },
                 else => {},
@@ -234,6 +244,28 @@ test "parse_lua: filters comparisons and service strings" {
     for ([_][]const u8{ "cond", "item42", "two_words", "[TAG:foo] text", "[lowercase]", "UPPER" }) |value| {
         try std.testing.expect(!isTranslatableText(value));
     }
+}
+
+test "parse_lua: protects comparison operands across comments" {
+    const raw =
+        \\if x == --[[ note ]] "match" then print("first") end
+        \\if y ~= --[=[ multiline
+        \\note ]=] "other" then
+        \\    print("second")
+        \\end
+        \\if z == -- line comment
+        \\    "third match" then print("third") end
+    ;
+    var iterator = Iterator{ .raw = raw };
+    const messages = [_][]const u8{ "first", "second", "third" };
+    for (messages) |message| {
+        const comparison = (try iterator.next()).?;
+        try std.testing.expect(!comparison.isTranslatable(comparison.text));
+        const words = (try iterator.next()).?;
+        try std.testing.expectEqualStrings(message, words.text);
+        try std.testing.expect(words.isTranslatable(words.text));
+    }
+    try std.testing.expect(try iterator.next() == null);
 }
 
 test "parse_lua: parses table names and filters tags in the game fixture" {
