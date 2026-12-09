@@ -902,7 +902,7 @@ test "analyze_executable: PE report filters preserve full patch statistics" {
     var bytes: [768]u8 = undefined;
     try fixture.buildPointerTable(&bytes);
     const original = bytes;
-    const csv = "One,Uno\nTwo,Dos\nThree,Third\nFour,Cinq";
+    const csv = "One,Ones\nTwo,Do\nThree,Threes\nFour,Cinq";
     const result = try patch.patchWithRelocation(allocator, &bytes, csv);
     defer if (result.expanded_image) |image| allocator.free(image);
     for ([_]bool{ false, true }) |filtered| {

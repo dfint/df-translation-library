@@ -52,12 +52,12 @@ const Entry = struct {
     /// Resolves the final action after all planning passes have updated this literal.
     pub fn decision(self: Entry, size: usize) LiteralDecision {
         if (self.ambiguous) return .ambiguous;
-        if (self.pointer_table) return .pointer_table;
         if (self.relocated) return .relocated;
         if (self.protected_interior) return .protected_interior;
         if (self.length_operand != null or self.shorten_at_nul) return .resized;
-        if (self.translation.len > size) return .too_long;
-        return .in_place;
+        if (self.translation.len <= size) return .in_place;
+        if (self.pointer_table) return .pointer_table;
+        return .too_long;
     }
 };
 
