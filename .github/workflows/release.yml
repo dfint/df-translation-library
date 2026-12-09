@@ -34,19 +34,39 @@ jobs:
       attestations: write
     strategy:
       matrix:
-        target: [x86_64-linux-musl, x86_64-windows-gnu]
+        include:
+          - target: x86_64-linux-musl
+            library_target: x86_64-linux-gnu.2.28
+          - target: x86_64-windows-gnu
+            library_target: x86_64-windows-gnu
     steps:
       - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ needs.test.outputs.zig }}
       - name: Build shared library
-        run: zig build -Doptimize=ReleaseSafe -Dtarget="${{ matrix.target }}" --prefix "$RUNNER_TEMP/package"
+        run: zig build -Doptimize=ReleaseSafe -Dtarget="${{ matrix.library_target }}" --prefix "$RUNNER_TEMP/package"
       - name: Build executable
         run: zig build -Doptimize=ReleaseSafe -Dtarget="${{ matrix.target }}" --prefix "$RUNNER_TEMP/package"
         working-directory: cli
       - name: Collect release binaries
         run: bash .github/scripts/collect_binaries.sh "${{ matrix.target }}"
+      - name: Check Linux shared library loads in glibc
+        if: matrix.target == 'x86_64-linux-musl'
+        run: |
+          python3 - <<'PYTHON'
+          import ctypes
+
+          library = ctypes.CDLL("./dist/libdf_translation_library.so")
+          for name in (
+              "patch_executable_file",
+              "restore_executable",
+              "clean",
+              "restore_external_files",
+              "translate_external_files",
+          ):
+              getattr(library, name)
+          PYTHON
       - uses: actions/attest@v4
         with:
           subject-path: dist/*
