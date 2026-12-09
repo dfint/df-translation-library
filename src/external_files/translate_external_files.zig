@@ -48,17 +48,17 @@ pub fn translateExternalFiles(
         return error.MissingDictionaries;
 
     var raw: ?Dictionary = if (paths.raw) |path|
-        try load_csv_dictionary.loadFromFile(io, allocator, path)
+        try load_csv_dictionary.loadFromFile(io, allocator, path, .contextual)
     else
         null;
     defer if (raw) |*dictionary| dictionary.deinit();
     var text_set: ?Dictionary = if (paths.text_set) |path|
-        try load_csv_dictionary.loadFromFile(io, allocator, path)
+        try load_csv_dictionary.loadFromFile(io, allocator, path, .context_free)
     else
         null;
     defer if (text_set) |*dictionary| dictionary.deinit();
     var lua: ?Dictionary = if (paths.lua) |path|
-        try load_csv_dictionary.loadFromFile(io, allocator, path)
+        try load_csv_dictionary.loadFromFile(io, allocator, path, .contextual)
     else
         null;
     defer if (lua) |*dictionary| dictionary.deinit();
@@ -208,6 +208,22 @@ test "translate_external_files: translates only types with a dictionary" {
     try std.testing.expectEqual(@as(usize, 1), stats.raw);
     try std.testing.expectEqual(@as(usize, 0), stats.text_set);
     try std.testing.expectEqual(@as(usize, 0), stats.lua);
+
+    try temp.dir.writeFile(io, .{ .sub_path = "text_set.csv", .data = "Original phrase,Translated phrase\n" });
+    const text_set_dictionary = try std.fs.path.join(allocator, &.{ game_path, "text_set.csv" });
+    defer allocator.free(text_set_dictionary);
+    try translateExternalFiles(io, allocator, game_path, .{ .text_set = text_set_dictionary }, &stats);
+
+    const translated_text_set = try objects.readFileAlloc(io, "phrases.txt", allocator, .unlimited);
+    defer allocator.free(translated_text_set);
+    try std.testing.expectEqualStrings("[OBJECT:TEXT_SET]\n[TEXT_SET:EXAMPLE]\nTranslated phrase\n", translated_text_set);
+    try std.testing.expectEqual(@as(usize, 1), stats.text_set);
+
+    try temp.dir.writeFile(io, .{ .sub_path = "text_set.csv", .data = "Original phrase,,Translated phrase\n" });
+    try std.testing.expectError(
+        error.InvalidCsvDictionaryRow,
+        translateExternalFiles(io, allocator, game_path, .{ .text_set = text_set_dictionary }, &stats),
+    );
 }
 
 test "translate_external_files: skips object candidates without object dictionaries" {

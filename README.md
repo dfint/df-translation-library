@@ -42,6 +42,8 @@ For `patch_executable_file`, a null dictionary path selects
 `dfint_dictionary.csv`; the output and untranslated-report paths are optional.
 For `translate_external_files`, null dictionary paths skip that file type, but
 at least one of the RAW, TEXT_SET, or Lua dictionaries must be provided.
+RAW and Lua CSVs use source, context, and translation columns. TEXT_SET CSVs
+use source and translation columns.
 The analysis command and diagnostic options are developer-only and are not
 exported through this ABI.
 
