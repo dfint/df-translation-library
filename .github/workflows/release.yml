@@ -63,8 +63,20 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  test-windows-dll:
+    needs: build
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-x86_64-windows-gnu
+          path: dist
+      - name: Check Windows DLL loads
+        run: python scripts/test_shared_library.py dist/df_translation_library.dll
+
   release:
-    needs: [test, build]
+    needs: [test, build, test-windows-dll]
     runs-on: ubuntu-latest
     concurrency: release-v${{ needs.test.outputs.version }}
     permissions:

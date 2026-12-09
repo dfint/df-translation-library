@@ -9,7 +9,8 @@ def main() -> None:
     parser.add_argument("library", type=Path)
     args = parser.parse_args()
 
-    library = ctypes.CDLL(args.library.resolve())
+    path = args.library.resolve()
+    library = ctypes.CDLL(str(path))
     for name in (
         "patch_executable_file",
         "restore_executable",
@@ -18,6 +19,7 @@ def main() -> None:
         "translate_external_files",
     ):
         getattr(library, name)
+    print(f"Loaded {path.name} and verified all patcher exports.")
 
 
 if __name__ == "__main__":
