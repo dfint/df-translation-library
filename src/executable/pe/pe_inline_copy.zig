@@ -232,6 +232,14 @@ const STRING_DESTRUCTOR_PREFIX =
 const RENDER_CALL_SETUP_SIZE = 3;
 const DESTRUCTOR_CALL_OFFSET = STRING_DESTRUCTOR_PREFIX.len + 24;
 
+/// Confirms the call target matches the MSVC std::string capacity-based destructor.
+pub fn isStringDestructor(executable: []const u8, target: u64) !bool {
+    const destructor = (try pe.codeAt(executable, target)) orelse return false;
+    return destructor.len > DESTRUCTOR_CALL_OFFSET and
+        std.mem.startsWith(u8, destructor, STRING_DESTRUCTOR_PREFIX) and
+        destructor[DESTRUCTOR_CALL_OFFSET] == x86_constants.CALL_REL32_OPCODE;
+}
+
 /// Checks the immediate renderer cleanup against the object's capacity-based destructor.
 pub fn verifiesHeapCleanup(executable: []const u8, code: []const u8, address: u64, slot: i64) !bool {
     if (code.len < RENDER_CALL_SETUP_SIZE) return false;
@@ -243,10 +251,7 @@ pub fn verifiesHeapCleanup(executable: []const u8, code: []const u8, address: u6
     if (object.displacement != slot) return false;
     const call = decoder.decode(code[cleanup + object.end ..], address + cleanup + object.end) catch return false;
     if (call.flow != .call) return false;
-    const destructor = (try pe.codeAt(executable, call.branch_target orelse return false)) orelse return false;
-    return destructor.len > DESTRUCTOR_CALL_OFFSET and
-        std.mem.startsWith(u8, destructor, STRING_DESTRUCTOR_PREFIX) and
-        destructor[DESTRUCTOR_CALL_OFFSET] == x86_constants.CALL_REL32_OPCODE;
+    return isStringDestructor(executable, call.branch_target orelse return false);
 }
 
 /// Recognizes the shared Win64 text rendering consumer.
