@@ -53,7 +53,7 @@ pub fn translateExternalFiles(
         null;
     defer if (raw) |*dictionary| dictionary.deinit();
     var text_set: ?Dictionary = if (paths.text_set) |path|
-        try load_csv_dictionary.loadFromFile(io, allocator, path, .text_set)
+        try load_csv_dictionary.loadFromFile(io, allocator, path, .context_free)
     else
         null;
     defer if (text_set) |*dictionary| dictionary.deinit();
@@ -218,6 +218,12 @@ test "translate_external_files: translates only types with a dictionary" {
     defer allocator.free(translated_text_set);
     try std.testing.expectEqualStrings("[OBJECT:TEXT_SET]\n[TEXT_SET:EXAMPLE]\nTranslated phrase\n", translated_text_set);
     try std.testing.expectEqual(@as(usize, 1), stats.text_set);
+
+    try temp.dir.writeFile(io, .{ .sub_path = "text_set.csv", .data = "Original phrase,,Translated phrase\n" });
+    try std.testing.expectError(
+        error.InvalidCsvDictionaryRow,
+        translateExternalFiles(io, allocator, game_path, .{ .text_set = text_set_dictionary }, &stats),
+    );
 }
 
 test "translate_external_files: skips object candidates without object dictionaries" {
