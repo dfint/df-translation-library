@@ -15,11 +15,11 @@ jobs:
         include:
           - os: Linux
             runner: ubuntu-latest
-            artifact: release-x86_64-linux-musl
+            artifact: release-linux-library
             library: libdf_translation_library.so
           - os: Windows
             runner: windows-2022
-            artifact: release-x86_64-windows-gnu
+            artifact: release-windows-library
             library: df_translation_library.dll
     steps:
       - uses: actions/checkout@v7

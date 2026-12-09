@@ -19,28 +19,40 @@ jobs:
     strategy:
       matrix:
         include:
-          - target: x86_64-linux-musl
-            library_target: x86_64-linux-gnu.2.28
-          - target: x86_64-windows-gnu
-            library_target: x86_64-windows-gnu
+          - artifact: release-linux-library
+            target: x86_64-linux-gnu.2.28
+            directory: .
+            binary: lib/libdf_translation_library.so
+          - artifact: release-linux-cli
+            target: x86_64-linux-musl
+            directory: cli
+            binary: bin/df_translation_cli
+          - artifact: release-windows-library
+            target: x86_64-windows-gnu
+            directory: .
+            binary: bin/df_translation_library.dll
+          - artifact: release-windows-cli
+            target: x86_64-windows-gnu
+            directory: cli
+            binary: bin/df_translation_cli.exe
     steps:
       - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ needs.test.outputs.zig }}
-      - name: Build shared library
-        run: zig build -Doptimize=ReleaseSafe -Dtarget="${{ matrix.library_target }}" --prefix "$RUNNER_TEMP/package"
-      - name: Build executable
+      - name: Build ${{ matrix.artifact }}
         run: zig build -Doptimize=ReleaseSafe -Dtarget="${{ matrix.target }}" --prefix "$RUNNER_TEMP/package"
-        working-directory: cli
-      - name: Collect release binaries
-        run: bash .github/scripts/collect_binaries.sh "${{ matrix.target }}"
+        working-directory: ${{ matrix.directory }}
+      - name: Stage release binary
+        run: |
+          mkdir -p dist
+          cp "$RUNNER_TEMP/package/${{ matrix.binary }}" dist/
       - uses: actions/attest@v4
         with:
           subject-path: dist/*
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
+          name: ${{ matrix.artifact }}
           path: dist/*
           if-no-files-found: error
 
