@@ -1,6 +1,13 @@
 name: zig build test
 
 on:
+  workflow_call:
+    outputs:
+      version:
+        value: ${{ jobs.test.outputs.version }}
+      zig:
+        value: ${{ jobs.test.outputs.zig }}
+
   push:
     branches: [ "main" ]
     paths:
@@ -20,19 +27,20 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        zig-version: 
-          - "0.17.1"
-          # - "master"
-
     name: Build and Test
+    outputs:
+      version: ${{ steps.manifest.outputs.version }}
+      zig: ${{ steps.manifest.outputs.minimum_zig_version }}
     steps:
       - uses: actions/checkout@v7
+      - name: Install ZON parser
+        run: python -m pip install pyzon==0.1.2
+      - name: Read library package metadata
+        id: manifest
+        run: python .github/scripts/read_versions.py
       - uses: mlugg/setup-zig@v2
         with:
-          version: ${{ matrix.zig-version }}
+          version: ${{ steps.manifest.outputs.minimum_zig_version }}
 
       - name: Check formatting
         run: zig fmt --check .
@@ -46,5 +54,10 @@ jobs:
       - name: Run tests
         run: zig build test
 
-      - name: Build cli
-        run: cd cli && zig build
+      - name: Run CLI tests
+        run: zig build test
+        working-directory: cli
+
+      - name: Build CLI
+        run: zig build
+        working-directory: cli
