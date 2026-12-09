@@ -43,16 +43,8 @@ cleanup again after success is safe. The persistent `.bak.lock` files allow conc
 
 Patch strings in a Windows PE32+ or Linux ELF64 game executable. The dictionary has two columns, original and translation. If omitted, `--dictionary` defaults to `dfint_dictionary.csv` in the current directory.
 
-Linux must include the [kernel fix for `AT_PHDR` in unusual ELF files](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=0da1d5002745cdc721bc018b582a8a9704d56c42)
-to run patched executables with relocated program headers. This requirement is met by upstream Linux 5.18
-and later, and by the following stable backports and later releases in the same series:
-
-- [Linux 5.10.110](https://cdn.kernel.org/pub/linux/kernel/v5.x/ChangeLog-5.10.110)
-- [Linux 5.15.33](https://cdn.kernel.org/pub/linux/kernel/v5.x/ChangeLog-5.15.33)
-- [Linux 5.17.2](https://cdn.kernel.org/pub/linux/kernel/v5.x/ChangeLog-5.17.2)
-
-Other kernel builds can also run the patched executable if they include the fix. For distribution kernels,
-check the distribution's kernel changelog for the backport.
+See [Linux kernel compatibility](../docs/executable-patching-elf.md#linux-kernel-compatibility)
+for running patched Linux executables.
 
 Without `--output`, the command creates a backup next to the source before replacing it. For example, `Dwarf Fortress.exe` gets a backup named `Dwarf Fortress.exe.bak`. Subsequent runs read the original bytes from the existing backup and apply the current dictionary from scratch.
 An adjacent `.bak.patch-id` records the original and patched file identities. If a game update leaves an old

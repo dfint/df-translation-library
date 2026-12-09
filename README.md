@@ -47,5 +47,5 @@ exported through this ABI.
 
 ## Linux executable patches
 
-Running a patched ELF requires Linux 5.18 or later, or a kernel with the `AT_PHDR` fix backported.
-See the [CLI documentation](cli/README.md#patch_executable) for stable backport versions.
+See [Linux kernel compatibility](docs/executable-patching-elf.md#linux-kernel-compatibility)
+for kernel requirements and stable backport versions.

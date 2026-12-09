@@ -18,8 +18,21 @@ all relevant consumers have been verified.
 Relocated strings are stored in `.dftr`, mapped read-only. When patch code is needed, `.dfcp` is added in a
 separate executable segment. Existing segment addresses are preserved.
 
-Patched executables with relocated program headers require the Linux `AT_PHDR` fix for unusual ELF files.
-Upstream Linux 5.18 and later include the fix; older or distribution kernels need an equivalent backport.
+## Linux kernel compatibility
+
+Linux must include the [kernel fix for `AT_PHDR` in unusual ELF files][at-phdr-fix]
+to run patched executables with relocated program headers. This requirement is met by upstream Linux 5.18
+and later, and by the following stable backports and later releases in the same series:
+
+- [Linux 5.10.110](https://cdn.kernel.org/pub/linux/kernel/v5.x/ChangeLog-5.10.110)
+- [Linux 5.15.33](https://cdn.kernel.org/pub/linux/kernel/v5.x/ChangeLog-5.15.33)
+- [Linux 5.17.2](https://cdn.kernel.org/pub/linux/kernel/v5.x/ChangeLog-5.17.2)
+
+Other kernel builds can also run the patched executable if they include the fix. For distribution kernels,
+check the distribution's kernel changelog for the backport.
+
+[at-phdr-fix]:
+  https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=0da1d5002745cdc721bc018b582a8a9704d56c42
 
 ## Recognized assembled strings
 
