@@ -139,6 +139,14 @@ pub fn hasPointerTableReference(refs: []const Reference) bool {
     return false;
 }
 
+/// Returns whether any PE pointer-table reference targets an interior byte of the literal at `address`.
+pub fn hasInteriorPointerTableReference(refs: []const Reference, address: u64) bool {
+    for (refs) |ref| {
+        if (ref.pointer_table and ref.target > address) return true;
+    }
+    return false;
+}
+
 /// Checks sorted references for a target strictly inside the literal, excluding its terminator.
 pub fn hasInteriorReference(refs: []const Reference, address: u64, length: usize) bool {
     const index = std.sort.upperBound(Reference, refs, address, targetOrder);
