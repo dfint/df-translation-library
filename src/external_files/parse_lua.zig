@@ -111,15 +111,12 @@ pub const Iterator = struct {
                     self.cursor = start;
                     if (!self.openLongBracket()) self.cursor = start + 1;
                 },
-                '\'' => {
-                    while (self.cursor < self.line.len) {
-                        const current = self.line[self.cursor];
-                        self.cursor += 1;
-                        if (current == '\'') break;
-                        if (current == '\\' and self.cursor < self.line.len) self.cursor += 1;
-                    }
-                },
+                '\'' => self.skipQuotedLiteral('\''),
                 '"' => {
+                    if (self.ignore_tokens) {
+                        self.skipQuotedLiteral('"');
+                        continue;
+                    }
                     const end = std.mem.indexOfScalarPos(u8, self.line, self.cursor, '"') orelse
                         return error.UnterminatedLuaLiteral;
                     var backslash_start = end;
@@ -128,7 +125,6 @@ pub const Iterator = struct {
                     }
                     if ((end - backslash_start) % 2 != 0) return error.EscapedLuaQuote;
                     self.cursor = end + 1;
-                    if (self.ignore_tokens) continue;
                     return Token{
                         .offset = self.line_offset + start + 1,
                         .text = self.line[start + 1 .. end],
@@ -141,6 +137,16 @@ pub const Iterator = struct {
             }
         }
         return null;
+    }
+
+    /// Skips a non-translatable short string without applying translation-specific escape rules.
+    fn skipQuotedLiteral(self: *Iterator, quote: u8) void {
+        while (self.cursor < self.line.len) {
+            const current = self.line[self.cursor];
+            self.cursor += 1;
+            if (current == quote) return;
+            if (current == '\\' and self.cursor < self.line.len) self.cursor += 1;
+        }
     }
 
     /// Consumes a long-bracket opener at the cursor when present.
@@ -320,6 +326,19 @@ test "parse_lua: reports escaped double quotes inside literals" {
     ;
     var iterator = Iterator{ .raw = raw };
     try std.testing.expectError(error.EscapedLuaQuote, iterator.next());
+}
+
+test "parse_lua: skips escaped quotes on ignored lines" {
+    const raw =
+        \\log("escaped \"quote\"")
+        \\require("more \"quotes\"")
+        \\return "hello"
+    ;
+    var iterator = Iterator{ .raw = raw };
+    const token = (try iterator.next()).?;
+    try std.testing.expectEqualStrings("hello", token.text);
+    try std.testing.expect(token.isTranslatable(token.text));
+    try std.testing.expect(try iterator.next() == null);
 }
 
 test "parse_lua: accepts a closing quote after an escaped backslash" {
