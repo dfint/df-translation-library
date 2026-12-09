@@ -117,8 +117,8 @@ fn readObject(
         pointer.effects.memory_width != 8 or pointer.effects.source_register != Gpr.rax.slot()) return null;
     const slot = pointer.effects.displacement;
     var cursor = pointer_offset + pointer.length;
+    if (consumer != .append_string and pointer_base != Gpr.rbp.slot()) return null;
     if (consumer == .render_packed) {
-        if (pointer_base != Gpr.rbp.slot()) return null;
         return readRenderObject(
             executable,
             code[cursor..],
