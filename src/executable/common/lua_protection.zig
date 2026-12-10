@@ -67,6 +67,7 @@ pub const CodeRange = struct {
 /// Holds the detected Lua code ranges and protected string addresses.
 pub const Protected = struct {
     addresses: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    unresolved_sources: std.AutoHashMapUnmanaged(u64, void) = .empty,
     sorted_addresses: []u64 = &.{},
     code_ranges: []CodeRange = &.{},
     has_lua: bool = false,
@@ -75,12 +76,13 @@ pub const Protected = struct {
     pub fn deinit(self: *Protected, allocator: std.mem.Allocator) void {
         if (self.sorted_addresses.len != 0) allocator.free(self.sorted_addresses);
         if (self.code_ranges.len != 0) allocator.free(self.code_ranges);
+        self.unresolved_sources.deinit(allocator);
         self.addresses.deinit(allocator);
     }
 
     /// Returns whether any verified Lua code ranges were recorded.
     pub fn hasCodeRange(self: *const Protected) bool {
-        return self.code_ranges.len != 0;
+        return self.code_ranges.len != 0 or self.unresolved_sources.count() != 0;
     }
 
     /// Returns whether `address` is referenced by embedded Lua tables or Lua code.
@@ -98,9 +100,11 @@ pub const Protected = struct {
         return index < self.sorted_addresses.len and self.sorted_addresses[index] < end;
     }
 
-    /// Returns whether `source` falls within a verified embedded Lua function range.
+    /// Returns whether `source` falls within a verified embedded Lua function range or anchor instruction.
     pub fn isLuaCode(self: *const Protected, source: u64) bool {
-        if (!self.has_lua or self.code_ranges.len == 0) return false;
+        if (!self.has_lua) return false;
+        if (self.unresolved_sources.contains(source)) return true;
+        if (self.code_ranges.len == 0) return false;
         var low: usize = 0;
         var high: usize = self.code_ranges.len;
         while (low < high) {
@@ -125,7 +129,7 @@ pub const Protected = struct {
     }
 };
 
-/// Appends the enclosing function bounds for `address` to `ranges`.
+/// Appends the enclosing function bounds for `address` to `ranges`, or records an unresolved source.
 fn appendCodeRangeForAddress(
     allocator: std.mem.Allocator,
     executable: []const u8,
@@ -133,6 +137,7 @@ fn appendCodeRangeForAddress(
     is_elf: bool,
     is_entry: bool,
     ranges: *std.ArrayList(CodeRange),
+    unresolved: *std.AutoHashMapUnmanaged(u64, void),
 ) !void {
     if (is_elf) {
         if (elf.functionBoundsAt(executable, address, is_entry) catch null) |bounds| {
@@ -151,7 +156,7 @@ fn appendCodeRangeForAddress(
             }
         }
     }
-    try ranges.append(allocator, .{ .begin = address, .end = address +| 1 });
+    try unresolved.put(allocator, address, {});
 }
 
 /// Sorts and merges overlapping or adjacent verified Lua function ranges.
@@ -403,7 +408,15 @@ fn protectLuaRegTable(
         const name_addr = ptr_src.readAt(slot).?;
         const fn_addr = ptr_src.readAt(slot + @sizeOf(u64)).?;
         try result.addresses.put(allocator, name_addr, {});
-        try appendCodeRangeForAddress(allocator, executable, fn_addr, is_elf, true, ranges);
+        try appendCodeRangeForAddress(
+            allocator,
+            executable,
+            fn_addr,
+            is_elf,
+            true,
+            ranges,
+            &result.unresolved_sources,
+        );
     }
     if (ptr_src.readAt(slot)) |name_addr| {
         if (ptr_src.readAt(slot + @sizeOf(u64)) == null) {
@@ -528,7 +541,16 @@ pub fn findProtected(
         if (ref.kind != .rip_relative) continue;
         const text = literalPrefixInSection(data, section.address, ref.target, MAX_CODE_ANCHOR_LEN) orelse continue;
         if (matchesAny(text, &lua_code_anchors)) {
-            try appendCodeRangeForAddress(allocator, executable, ref.source, is_elf, false, &raw_ranges);
+            try result.addresses.put(allocator, ref.target, {});
+            try appendCodeRangeForAddress(
+                allocator,
+                executable,
+                ref.source,
+                is_elf,
+                false,
+                &raw_ranges,
+                &result.unresolved_sources,
+            );
         }
     }
 
