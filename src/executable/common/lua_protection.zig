@@ -113,10 +113,11 @@ fn appendCodeRangeForAddress(
     executable: []const u8,
     address: u64,
     is_elf: bool,
+    is_entry: bool,
     ranges: *std.ArrayList(CodeRange),
 ) !void {
     if (is_elf) {
-        if (elf.functionBoundsAt(executable, address) catch null) |bounds| {
+        if (elf.functionBoundsAt(executable, address, is_entry) catch null) |bounds| {
             try ranges.append(allocator, .{ .begin = bounds.begin, .end = bounds.end });
             return;
         }
@@ -124,6 +125,12 @@ fn appendCodeRangeForAddress(
         if (pe.runtimeFunctionBounds(executable, address) catch null) |bounds| {
             try ranges.append(allocator, .{ .begin = bounds.begin, .end = bounds.end });
             return;
+        }
+        if (is_entry) {
+            if (pe.leafFunctionBoundsAt(executable, address) catch null) |bounds| {
+                try ranges.append(allocator, .{ .begin = bounds.begin, .end = bounds.end });
+                return;
+            }
         }
     }
     try ranges.append(allocator, .{ .begin = address, .end = address +| 1 });
@@ -363,7 +370,7 @@ fn protectLuaRegTable(
         const name_addr = ptr_src.readAt(slot).?;
         const fn_addr = ptr_src.readAt(slot + @sizeOf(u64)).?;
         try result.addresses.put(allocator, name_addr, {});
-        try appendCodeRangeForAddress(allocator, executable, fn_addr, is_elf, ranges);
+        try appendCodeRangeForAddress(allocator, executable, fn_addr, is_elf, true, ranges);
     }
 }
 
@@ -463,7 +470,7 @@ pub fn findProtected(
         if (ref.kind != .rip_relative) continue;
         const text = literalPrefixInSection(data, section.address, ref.target, MAX_CODE_ANCHOR_LEN) orelse continue;
         if (matchesAny(text, &lua_code_anchors)) {
-            try appendCodeRangeForAddress(allocator, executable, ref.source, is_elf, &raw_ranges);
+            try appendCodeRangeForAddress(allocator, executable, ref.source, is_elf, false, &raw_ranges);
         }
     }
 

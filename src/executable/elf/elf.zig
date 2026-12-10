@@ -303,6 +303,7 @@ pub const FunctionBounds = struct {
 pub fn functionBoundsAt(
     bytes: []const u8,
     address: u64,
+    is_entry: bool,
 ) executable_layout.FormatError!?FunctionBounds {
     const image = try readImage(bytes);
     const stride = @sizeOf(SectionHeader);
@@ -323,6 +324,7 @@ pub fn functionBoundsAt(
 
     const eh_bounds = try ehFrameFunctionBounds(bytes, image, address);
     if (eh_bounds) |bounds| return bounds;
+    if (!is_entry) return null;
 
     const section = (try codeSectionAt(bytes, address)) orelse return null;
     const code = try executable_layout.region(bytes, section.offset, section.size);
@@ -335,18 +337,14 @@ pub fn functionBoundsAt(
         const insn = decoder.decode(code[cursor..limit], section.address + cursor) catch break;
         const insn_addr = section.address + cursor;
         cursor += insn.length;
-        if (insn.flow == .conditional or insn.flow == .jump) {
+        if (insn.flow == .conditional) {
             if (insn.branch_target) |target| {
                 if (target > insn_addr and target < section.address + limit) {
                     max_target = @max(max_target, target);
                 }
             }
         }
-        const outside_jump = insn.flow == .jump and
-            (insn.branch_target == null or
-                insn.branch_target.? < address or
-                insn.branch_target.? >= section.address + limit);
-        if ((insn.flow == .ret or insn.flow == .stop or outside_jump) and insn_addr >= max_target) break;
+        if ((insn.flow == .ret or insn.flow == .stop or insn.flow == .jump) and insn_addr >= max_target) break;
     }
     const end_addr = section.address + cursor;
     return .{ .begin = address, .end = if (end_addr > address) end_addr else address + 1 };
@@ -848,7 +846,7 @@ test "elf: functionBoundsAt uses FUNC symbols and skips overflowing extents" {
     sh_symtab.entsize = @sizeOf(Symbol);
     executable_layout.writeFixture(SectionHeader, &bytes, table_offset + 3 * @sizeOf(SectionHeader), sh_symtab);
 
-    const bounds = (try functionBoundsAt(&bytes, 0x1018)).?;
+    const bounds = (try functionBoundsAt(&bytes, 0x1018, false)).?;
     try std.testing.expectEqual(@as(u64, 0x1000), bounds.begin);
     try std.testing.expectEqual(@as(u64, 0x1030), bounds.end);
 }
@@ -925,7 +923,7 @@ test "elf: functionBoundsAt resolves stripped function bounds from .eh_frame_hdr
     executable_layout.writeFixture(SectionHeader, &bytes, table_offset + 3 * @sizeOf(SectionHeader), sh_hdr);
 
     // Querying an address in the middle of the >4096-byte function returns its full [0x1000, 0x2500) bounds.
-    const bounds = (try functionBoundsAt(&bytes, 0x2100)).?;
+    const bounds = (try functionBoundsAt(&bytes, 0x2100, false)).?;
     try std.testing.expectEqual(@as(u64, 0x1000), bounds.begin);
     try std.testing.expectEqual(@as(u64, 0x2500), bounds.end);
 
