@@ -43,6 +43,49 @@ pub fn hasInteriorEntry(branches: []const DirectBranch, start: u64, end: u64) bo
     return first < branches.len and branches[first].target < end;
 }
 
+/// Estimates `[begin, end)` bounds for a function entry when symbol/unwind metadata is absent.
+pub fn scanForwardFunctionBounds(
+    code: []const u8,
+    section_address: u64,
+    entry_address: u64,
+) struct { begin: u64, end: u64 } {
+    const start_offset: usize = @intCast(entry_address - section_address);
+    const limit = @min(code.len, start_offset + 4096);
+    var cursor = start_offset;
+    var max_target = entry_address;
+    while (cursor < limit) {
+        const insn_addr = section_address + cursor;
+        if (insn_addr >= max_target and cursor + 1 < limit and code[cursor] == 0 and code[cursor + 1] == 0) break;
+        const insn = decoder.decode(code[cursor..limit], insn_addr) catch break;
+        cursor += insn.length;
+        if (insn.flow == .conditional) {
+            if (insn.branch_target) |target| {
+                if (target > insn_addr and target < section_address + limit) {
+                    max_target = @max(max_target, target);
+                }
+            }
+        } else if (insn.flow == .jump and insn_addr < max_target) {
+            if (insn.branch_target) |target| {
+                if (target > insn_addr and target < section_address + limit) {
+                    max_target = @max(max_target, target);
+                }
+            }
+        }
+        if ((insn.flow == .ret or insn.flow == .stop or insn.flow == .jump) and insn_addr >= max_target) break;
+    }
+    const end_addr = section_address + cursor;
+    return .{ .begin = entry_address, .end = if (end_addr > entry_address) end_addr else entry_address + 1 };
+}
+
+test "branch_index: scanForwardFunctionBounds decodes reachable zeros and intra-function jumps" {
+    // 0x1000: je +4 (to 0x1006), 0x1002: add [rax],al (00 00), 0x1004: jmp +2 (to 0x1008),
+    // 0x1006: nop, 0x1007: ret, 0x1008: nop, 0x1009: ret, 0x100a: 00 00 (padding)
+    const code = "\x74\x04\x00\x00\xeb\x02\x90\xc3\x90\xc3\x00\x00";
+    const bounds = scanForwardFunctionBounds(code, 0x1000, 0x1000);
+    try std.testing.expectEqual(@as(u64, 0x1000), bounds.begin);
+    try std.testing.expectEqual(@as(u64, 0x100a), bounds.end);
+}
+
 pub const BranchIndex = struct {
     branches: ?[]DirectBranch = null,
     collect: *const fn (std.mem.Allocator, []const u8, *std.ArrayList(DirectBranch)) anyerror!void,

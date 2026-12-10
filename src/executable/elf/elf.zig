@@ -328,26 +328,8 @@ pub fn functionBoundsAt(
 
     const section = (try codeSectionAt(bytes, address)) orelse return null;
     const code = try executable_layout.region(bytes, section.offset, section.size);
-    const start_offset: usize = @intCast(address - section.address);
-    const limit = @min(code.len, start_offset + 4096);
-    var cursor = start_offset;
-    var max_target = address;
-    while (cursor < limit) {
-        if (cursor + 1 < limit and code[cursor] == 0 and code[cursor + 1] == 0) break;
-        const insn = decoder.decode(code[cursor..limit], section.address + cursor) catch break;
-        const insn_addr = section.address + cursor;
-        cursor += insn.length;
-        if (insn.flow == .conditional) {
-            if (insn.branch_target) |target| {
-                if (target > insn_addr and target < section.address + limit) {
-                    max_target = @max(max_target, target);
-                }
-            }
-        }
-        if ((insn.flow == .ret or insn.flow == .stop or insn.flow == .jump) and insn_addr >= max_target) break;
-    }
-    const end_addr = section.address + cursor;
-    return .{ .begin = address, .end = if (end_addr > address) end_addr else address + 1 };
+    const bounds = branch_index.scanForwardFunctionBounds(code, section.address, address);
+    return .{ .begin = bounds.begin, .end = bounds.end };
 }
 
 /// Finds a named ELF section header.
