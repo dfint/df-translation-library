@@ -36,7 +36,7 @@ See [docs/project-structure.md](docs/project-structure.md) for a high-level repo
 - Specific addresses and offsets may appear in analysis notes and tests for particular binaries.
 
 ## Style guide
-- Avoid lines longer than 120 characters.
+- Avoid lines longer than 120 characters in code (not required for Markdown).
 - Avoid splitting string literals mid-word when wrapping; break at a space and keep the trailing space on the preceding line. For binary or test string literals containing escape bytes (such as `\x00`), keep the trailing bytes on the preceding line and move meaningful words to the next line.
 - In multiline boolean conditions, put each top-level operand on its own line, with the connecting
   `and` or `or` at the end of the preceding line.
