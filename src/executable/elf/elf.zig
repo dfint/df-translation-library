@@ -413,13 +413,32 @@ pub const DataPointer = struct {
     }
 };
 
-/// Collects sorted 64-bit data pointers from ELF `R_X86_64_RELATIVE` relocations or non-executable data sections.
+/// Maps a virtual address inside a non-executable allocated `PROGBITS` section to a file offset.
+pub fn dataOffsetAt(bytes: []const u8, address: u64) executable_layout.FormatError!?usize {
+    const image = try readImage(bytes);
+    const stride = @sizeOf(SectionHeader);
+    for (0..image.sections.len / stride) |index| {
+        const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
+        const flags = entry.flags.shf;
+        if (entry.type != .PROGBITS or !flags.ALLOC or flags.EXECINSTR) continue;
+        if (address < entry.addr or address - entry.addr >= entry.size) continue;
+        const rel = address - entry.addr;
+        const data = try executable_layout.region(bytes, entry.offset, entry.size);
+        if (rel + @sizeOf(u64) > data.len) return null;
+        return @intCast(entry.offset + rel);
+    }
+    return null;
+}
+
+/// Collects sorted 64-bit data pointers from ELF `R_X86_64_RELATIVE` relocations and non-executable data sections.
 pub fn collectDataPointers(allocator: std.mem.Allocator, bytes: []const u8) ![]DataPointer {
     const image = try readImage(bytes);
     const stride = @sizeOf(SectionHeader);
     const Rela = std.elf.Elf64.Rela;
     var pointers: std.ArrayList(DataPointer) = .empty;
     errdefer pointers.deinit(allocator);
+    var seen_slots: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer seen_slots.deinit(allocator);
 
     for (0..image.sections.len / stride) |index| {
         const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
@@ -433,24 +452,25 @@ pub fn collectDataPointers(allocator: std.mem.Allocator, bytes: []const u8) ![]D
                 .slot_address = relocation.offset,
                 .target = @intCast(relocation.addend),
             });
+            try seen_slots.put(allocator, relocation.offset, {});
         }
     }
 
-    if (pointers.items.len == 0) {
-        for (0..image.sections.len / stride) |index| {
-            const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
-            const flags = entry.flags.shf;
-            if (entry.type != .PROGBITS or !flags.ALLOC or flags.EXECINSTR) continue;
-            const data = try executable_layout.region(bytes, entry.offset, entry.size);
-            var offset: usize = 0;
-            while (offset + @sizeOf(u64) <= data.len) : (offset += @sizeOf(u64)) {
-                const target = std.mem.readInt(u64, data[offset..][0..@sizeOf(u64)], .little);
-                if (target != 0) {
-                    try pointers.append(allocator, .{
-                        .slot_address = entry.addr + offset,
-                        .target = target,
-                    });
-                }
+    for (0..image.sections.len / stride) |index| {
+        const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
+        const flags = entry.flags.shf;
+        if (entry.type != .PROGBITS or !flags.ALLOC or flags.EXECINSTR) continue;
+        const data = try executable_layout.region(bytes, entry.offset, entry.size);
+        var offset: usize = 0;
+        while (offset + @sizeOf(u64) <= data.len) : (offset += @sizeOf(u64)) {
+            const slot_address = entry.addr + offset;
+            if (seen_slots.contains(slot_address)) continue;
+            const target = std.mem.readInt(u64, data[offset..][0..@sizeOf(u64)], .little);
+            if (target != 0) {
+                try pointers.append(allocator, .{
+                    .slot_address = slot_address,
+                    .target = target,
+                });
             }
         }
     }

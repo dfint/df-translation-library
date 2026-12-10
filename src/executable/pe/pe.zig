@@ -1541,6 +1541,15 @@ pub fn functionStart(bytes: []const u8, address: u64) !?u32 {
     return std.mem.readInt(u32, record[0..4], .little);
 }
 
+/// Resolves the `[begin, end)` RVA bounds of the AMD64 runtime function containing `address`.
+pub fn runtimeFunctionBounds(bytes: []const u8, address: u64) !?struct { begin: u64, end: u64 } {
+    const record = runtimeFunction(try exceptionTable(bytes, try readImage(bytes)), address) orelse return null;
+    const begin = std.mem.readInt(u32, record[0..4], .little);
+    const end = std.mem.readInt(u32, record[4..8], .little);
+    if (end <= begin) return null;
+    return .{ .begin = begin, .end = end };
+}
+
 pub const StubRange = struct {
     origin: u64,
     second_entry: ?u64 = null,
