@@ -2005,3 +2005,33 @@ test "pe: rejects a NUL-scanning wrapper whose callee does not consume the measu
     const code = (try codeAt(&original, address)).?;
     try std.testing.expect(!try isCStringConstructor(&original, address, code));
 }
+
+test "pe: resolves runtimeFunctionBounds and leafFunctionBoundsAt" {
+    const fixture = @import("pe_fixture.zig");
+    var bytes: [1024]u8 = undefined;
+    try fixture.buildWithReferences(&bytes);
+
+    // Without .pdata, runtimeFunctionBounds returns null and leafFunctionBoundsAt scans the leaf body.
+    try std.testing.expect((try runtimeFunctionBounds(&bytes, 0x1000)) == null);
+    @memcpy(bytes[544..546], "\x90\xc3"); // nop; ret
+    const leaf = (try leafFunctionBoundsAt(&bytes, 0x1000)).?;
+    try std.testing.expectEqual(@as(u64, 0x1000), leaf.begin);
+    try std.testing.expectEqual(@as(u64, 0x1002), leaf.end);
+
+    // With .pdata, runtimeFunctionBounds returns the declared [begin, end) RVA range.
+    const image = try readImage(&bytes);
+    const table_rva: u32 = 0x2000;
+    const table_offset = 512;
+    std.mem.writeInt(u32, bytes[table_offset..][0..4], 0x1000, .little);
+    std.mem.writeInt(u32, bytes[table_offset + 4 ..][0..4], 0x1080, .little);
+    std.mem.writeInt(u32, bytes[table_offset + 8 ..][0..4], table_rva + RUNTIME_FUNCTION_SIZE, .little);
+    const directory = @intFromPtr(image.directories.ptr) - @intFromPtr(&bytes) +
+        EXCEPTION_DIRECTORY_INDEX * @sizeOf(coff.ImageDataDirectory);
+    executable_layout.write(coff.ImageDataDirectory, &bytes, directory, .{
+        .virtual_address = table_rva,
+        .size = RUNTIME_FUNCTION_SIZE,
+    });
+    const bounds = (try runtimeFunctionBounds(&bytes, 0x1020)).?;
+    try std.testing.expectEqual(@as(u64, 0x1000), bounds.begin);
+    try std.testing.expectEqual(@as(u64, 0x1080), bounds.end);
+}
