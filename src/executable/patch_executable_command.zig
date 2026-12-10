@@ -94,8 +94,8 @@ pub fn patchExecutable(
     if (print_summary) {
         var stdout = std.Io.File.stdout().writer(io, &.{});
         try stdout.interface.print(
-            "Processed executable strings: total {d}, patched {d} (using padding {d}, relocat" ++
-                "ed {d}), skipped {d} (too long {d}, ambiguous {d}, pointer table {d}, " ++
+            "Processed executable strings: total {d}, patched {d} (using padding {d}, " ++
+                "relocated {d}), skipped {d} (too long {d}, ambiguous {d}, pointer table {d}, " ++
                 "interior reference {d}, lua {d})\n",
             .{
                 stats.total(),

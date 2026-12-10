@@ -190,8 +190,8 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) void
 
 test "patch_executable: patches unique literals in a moved section without changing terminators" {
     const pe_fixture = @import("pe/pe_fixture.zig");
-    const originals = "Hello\x00\x00\x00Game\x00\x00\x00\x00No\x00\x00Dup\x00Dup\x00empty\x00\x00\x00pr" ++
-        "efixSuffix\x00Game\x00";
+    const originals = "Hello\x00\x00\x00Game\x00\x00\x00\x00No\x00\x00Dup\x00Dup\x00empty\x00\x00\x00" ++
+        "prefixSuffix\x00Game\x00";
     const csv = "Hello,\x91\x92\r\nGame,Play\r\nNo,Long\r\nDup,OK\r\nempty,\r\nSuffix,Text";
     for ([_]usize{ 256, 289 }) |offset| {
         var bytes: [384]u8 = undefined;
@@ -207,8 +207,8 @@ test "patch_executable: patches unique literals in a moved section without chang
         try std.testing.expectEqualSlices(u8, before[0..offset], bytes[0..offset]);
         try std.testing.expectEqualSlices(
             u8,
-            "\x91\x92   \x00\x00\x00Play\x00\x00\x00\x00No\x00\x00Dup\x00Dup\x00" ++
-                "empty\x00\x00\x00prefixSuffix\x00Game\x00",
+            "\x91\x92   \x00\x00\x00Play\x00\x00\x00\x00No\x00\x00Dup\x00Dup\x00empty\x00\x00\x00" ++
+                "prefixSuffix\x00Game\x00",
             bytes[offset..][0..originals.len],
         );
         try std.testing.expectEqualSlices(u8, before[offset + originals.len ..], bytes[offset + originals.len ..]);
