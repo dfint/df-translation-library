@@ -936,12 +936,19 @@ fn planPeSetccPairs(
     try context.branches.markInlineBranchEntries(allocator, context.executable, pe_cmov.Candidate, candidates);
     var count: usize = 0;
     for (candidates) |candidate| {
+        if (lua_protected.isLuaCode(candidate.first.source)) continue;
         const first = literalAt(data, section.address, candidate.first.target).?;
         const second = literalAt(data, section.address, candidate.alternate_target).?;
-        if (lua_protected.hasProtectedAddressInSpan(candidate.first.target, first.len) or
-            lua_protected.hasProtectedAddressInSpan(candidate.alternate_target, second.len)) continue;
-        const first_translation = try context.dictionary.get(.{ .original_string = first });
-        const second_translation = try context.dictionary.get(.{ .original_string = second });
+        const first_protected = lua_protected.hasProtectedAddressInSpan(candidate.first.target, first.len);
+        const second_protected = lua_protected.hasProtectedAddressInSpan(candidate.alternate_target, second.len);
+        const first_translation = if (first_protected)
+            null
+        else
+            try context.dictionary.get(.{ .original_string = first });
+        const second_translation = if (second_protected)
+            null
+        else
+            try context.dictionary.get(.{ .original_string = second });
         if (first_translation == null and second_translation == null) continue;
         if (!try plan.recordPeCmovPair(candidate, first_translation orelse first, second_translation orelse second))
             continue;
@@ -1216,16 +1223,17 @@ fn planSuffixes(
         defer offset += text.len + 1;
         const owner = section.address + offset;
         const references = padding_patch.referencesFor(refs, &cursor, owner, text.len);
-        if (lua_protected.hasProtectedAddressInSpan(owner, text.len)) continue;
+        const owner_protected = lua_protected.hasProtectedAddressInSpan(owner, text.len);
+        if (lua_protected.isProtectedAddress(owner)) continue;
         if (plan.pe_layout == null and references.len != 0 and references[references.len - 1].target != owner) {
             const entry = entries.getPtr(text);
             const translate_parent = if (entry) |parent|
-                !parent.ambiguous and !parent.protected_lua and !parent.relocated and
+                !owner_protected and !parent.ambiguous and !parent.protected_lua and !parent.relocated and
                     !parent.shorten_at_nul and parent.offset == offset
             else
                 false;
             const parent_written = if (entry) |parent|
-                !parent.ambiguous and !parent.protected_lua and !parent.protected_interior and
+                !owner_protected and !parent.ambiguous and !parent.protected_lua and !parent.protected_interior and
                     !parent.relocated and (parent.translation.len <= text.len or parent.length_operand != null)
             else
                 false;
@@ -1242,10 +1250,11 @@ fn planSuffixes(
                 shared.contains(owner),
                 parent_written,
                 entry,
+                lua_protected,
             );
             continue;
         }
-        if (shared.contains(owner)) continue;
+        if (owner_protected or shared.contains(owner)) continue;
         if (plan.pe_layout != null and padding_patch.hasPointerTableReference(references)) continue;
         // A suffix with further interior references does not establish one string span.
         var first = references.len;
@@ -1285,6 +1294,7 @@ fn planSharedElfReferences(
     shared_code: bool,
     parent_written: bool,
     parent: ?*Entry,
+    lua_protected: *const lua_protection.Protected,
 ) !usize {
     var count: usize = 0;
     var cursor: usize = 0;
@@ -1293,6 +1303,7 @@ fn planSharedElfReferences(
         const matching = padding_patch.referencesFor(refs, &cursor, address, 1);
         if (address == owner and !translate_parent) continue;
         const suffix = text[@intCast(address - owner)..];
+        if (lua_protected.hasProtectedAddressInSpan(address, suffix.len)) continue;
         const translation = (try dictionary.get(.{ .original_string = suffix })) orelse continue;
         if (translation.len <= suffix.len) {
             if (try plan.recordNonGrowingElfReferences(
@@ -1448,6 +1459,7 @@ test "patch_planning: splits a checked append from other references to a short s
     var plan: relocation.Plan = .{ .allocator = allocator };
     defer plan.deinit();
     const index: trace_intersections.Index = .{};
+    const empty_lua: lua_protection.Protected = .{};
 
     try plan.checked_appends.put(allocator, refs[0].source, 2);
     try std.testing.expectEqual(
@@ -1465,6 +1477,7 @@ test "patch_planning: splits a checked append from other references to a short s
             false,
             false,
             null,
+            &empty_lua,
         ),
     );
     try plan.checked_appends.put(allocator, refs[0].source, 3);
@@ -1483,6 +1496,7 @@ test "patch_planning: splits a checked append from other references to a short s
             false,
             false,
             null,
+            &empty_lua,
         ),
     );
     try std.testing.expectEqualSlices(u8, " X \x00", plan.payload.items);
