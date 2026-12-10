@@ -142,7 +142,7 @@ fn planEdits(
     );
     if (is_elf and relocation_plan != null) {
         try planInlineCopies(allocator, context, plan, &lua_protected);
-        try planAllocatedCopies(allocator, context, plan);
+        try planAllocatedCopies(allocator, context, plan, &lua_protected);
         discardUnreachableMirrors(context, entries, plan);
     }
     if (plan.pe_layout != null) {
@@ -344,6 +344,7 @@ fn planAllocatedCopies(
     allocator: std.mem.Allocator,
     context: *const PatchPlanningContext,
     plan: *relocation.Plan,
+    lua_protected: *const lua_protection.Protected,
 ) !void {
     const candidates = try allocated_copy.find(
         allocator,
@@ -354,6 +355,7 @@ fn planAllocatedCopies(
     );
     defer allocator.free(candidates);
     for (candidates) |candidate| {
+        if (lua_protected.isLuaCode(candidate.address)) continue;
         const translation = (try context.dictionary.get(.{ .original_string = candidate.original })) orelse continue;
         _ = try plan.recordAllocatedCopy(candidate, translation);
     }
