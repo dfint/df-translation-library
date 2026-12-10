@@ -34,19 +34,34 @@ const lua_reg_anchors = [_][]const u8{
     "xpcall",
 };
 
-/// Holds the detected Lua code range and protected string addresses.
+/// Half-open `[begin, end)` virtual address range of a verified Lua function.
+pub const CodeRange = struct {
+    begin: u64,
+    end: u64,
+
+    /// Orders code ranges by starting address for sorting and merging.
+    fn lessThan(_: void, left: CodeRange, right: CodeRange) bool {
+        return if (left.begin == right.begin) left.end < right.end else left.begin < right.begin;
+    }
+};
+
+/// Holds the detected Lua code ranges and protected string addresses.
 pub const Protected = struct {
     addresses: std.AutoHashMapUnmanaged(u64, void) = .empty,
     sorted_addresses: []u64 = &.{},
+    code_ranges: []CodeRange = &.{},
     has_lua: bool = false,
-    has_code_range: bool = false,
-    code_min: u64 = 0,
-    code_max: u64 = 0,
 
-    /// Releases allocated address map and sorted address slice memory.
+    /// Releases allocated address map, sorted address slice, and code-range memory.
     pub fn deinit(self: *Protected, allocator: std.mem.Allocator) void {
         if (self.sorted_addresses.len != 0) allocator.free(self.sorted_addresses);
+        if (self.code_ranges.len != 0) allocator.free(self.code_ranges);
         self.addresses.deinit(allocator);
+    }
+
+    /// Returns whether any verified Lua code ranges were recorded.
+    pub fn hasCodeRange(self: *const Protected) bool {
+        return self.code_ranges.len != 0;
     }
 
     /// Returns whether `address` is referenced by embedded Lua tables or Lua code.
@@ -64,9 +79,21 @@ pub const Protected = struct {
         return index < self.sorted_addresses.len and self.sorted_addresses[index] < end;
     }
 
-    /// Returns whether `source` falls within the detected embedded Lua code range.
+    /// Returns whether `source` falls within a verified embedded Lua function range.
     pub fn isLuaCode(self: *const Protected, source: u64) bool {
-        return self.has_lua and self.has_code_range and source >= self.code_min and source <= self.code_max;
+        if (!self.has_lua or self.code_ranges.len == 0) return false;
+        var low: usize = 0;
+        var high: usize = self.code_ranges.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            if (self.code_ranges[mid].begin <= source) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        if (low == 0) return false;
+        return source < self.code_ranges[low - 1].end;
     }
 
     /// Returns whether sorted `refs` contain at least one RIP-relative reference to `address` outside Lua code.
@@ -77,31 +104,47 @@ pub const Protected = struct {
         }
         return false;
     }
-
-    /// Expands the tracked Lua code range using executable function bounds when available.
-    fn expandCodeRangeForAddress(self: *Protected, executable: []const u8, address: u64, is_elf: bool) void {
-        if (!is_elf) {
-            if (pe.runtimeFunctionBounds(executable, address) catch null) |bounds| {
-                self.expandCodeRange(bounds.begin);
-                self.expandCodeRange(bounds.end - 1);
-                return;
-            }
-        }
-        self.expandCodeRange(address);
-    }
-
-    /// Expands the tracked Lua code range to include `address`.
-    fn expandCodeRange(self: *Protected, address: u64) void {
-        if (!self.has_code_range) {
-            self.has_code_range = true;
-            self.code_min = address;
-            self.code_max = address;
-        } else {
-            self.code_min = @min(self.code_min, address);
-            self.code_max = @max(self.code_max, address);
-        }
-    }
 };
+
+/// Appends the enclosing function bounds for `address` to `ranges`.
+fn appendCodeRangeForAddress(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    address: u64,
+    is_elf: bool,
+    ranges: *std.ArrayList(CodeRange),
+) !void {
+    if (is_elf) {
+        if (elf.functionBoundsAt(executable, address) catch null) |bounds| {
+            try ranges.append(allocator, .{ .begin = bounds.begin, .end = bounds.end });
+            return;
+        }
+    } else {
+        if (pe.runtimeFunctionBounds(executable, address) catch null) |bounds| {
+            try ranges.append(allocator, .{ .begin = bounds.begin, .end = bounds.end });
+            return;
+        }
+    }
+    try ranges.append(allocator, .{ .begin = address, .end = address +| 1 });
+}
+
+/// Sorts and merges overlapping or adjacent verified Lua function ranges.
+fn mergeCodeRanges(allocator: std.mem.Allocator, raw: []CodeRange) ![]CodeRange {
+    if (raw.len == 0) return &.{};
+    std.mem.sort(CodeRange, raw, {}, CodeRange.lessThan);
+    var merged: std.ArrayList(CodeRange) = .empty;
+    errdefer merged.deinit(allocator);
+    try merged.append(allocator, raw[0]);
+    for (raw[1..]) |range| {
+        const last = &merged.items[merged.items.len - 1];
+        if (range.begin <= last.end) {
+            last.end = @max(last.end, range.end);
+        } else {
+            try merged.append(allocator, range);
+        }
+    }
+    return merged.toOwnedSlice(allocator);
+}
 
 /// Orders addresses for binary search.
 fn compareAddress(address: u64, candidate: u64) std.math.Order {
@@ -304,6 +347,7 @@ fn protectLuaRegTable(
     seed_slot: u64,
     is_elf: bool,
     result: *Protected,
+    ranges: *std.ArrayList(CodeRange),
 ) !void {
     const entry_size = 2 * @sizeOf(u64);
     var start = seed_slot;
@@ -318,7 +362,7 @@ fn protectLuaRegTable(
         const name_addr = ptr_src.readAt(slot).?;
         const fn_addr = ptr_src.readAt(slot + @sizeOf(u64)).?;
         try result.addresses.put(allocator, name_addr, {});
-        result.expandCodeRangeForAddress(executable, fn_addr, is_elf);
+        try appendCodeRangeForAddress(allocator, executable, fn_addr, is_elf, ranges);
     }
 }
 
@@ -337,6 +381,8 @@ pub fn findProtected(
 
     var elf_pointers: []elf.DataPointer = &.{};
     defer if (elf_pointers.len != 0) allocator.free(elf_pointers);
+    var raw_ranges: std.ArrayList(CodeRange) = .empty;
+    defer raw_ranges.deinit(allocator);
 
     var pointer_bias: ?u64 = null;
     if (is_elf) {
@@ -364,6 +410,7 @@ pub fn findProtected(
                         dp.slot_address,
                         true,
                         &result,
+                        &raw_ranges,
                     );
                 }
             }
@@ -399,6 +446,7 @@ pub fn findProtected(
                         ref.file_offset,
                         false,
                         &result,
+                        &raw_ranges,
                     );
                     pointer_bias = pointer_bias orelse bias;
                 }
@@ -413,10 +461,13 @@ pub fn findProtected(
     for (refs) |ref| {
         if (ref.kind != .rip_relative) continue;
         const text = literalPrefixInSection(data, section.address, ref.target, MAX_CODE_ANCHOR_LEN) orelse continue;
-        if (matchesAny(text, &lua_code_anchors)) result.expandCodeRangeForAddress(executable, ref.source, is_elf);
+        if (matchesAny(text, &lua_code_anchors)) {
+            try appendCodeRangeForAddress(allocator, executable, ref.source, is_elf, &raw_ranges);
+        }
     }
 
-    if (result.has_code_range) {
+    result.code_ranges = try mergeCodeRanges(allocator, raw_ranges.items);
+    if (result.hasCodeRange()) {
         for (refs) |ref| {
             if (ref.kind == .rip_relative and result.isLuaCode(ref.source)) {
                 try result.addresses.put(allocator, ref.target, {});
@@ -610,7 +661,7 @@ test "lua_protection: detects luaX_tokens, luaL_Reg tables, and Lua code range o
     defer protected.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(true, protected.has_lua);
-    try std.testing.expectEqual(true, protected.has_code_range);
+    try std.testing.expectEqual(true, protected.hasCodeRange());
     try std.testing.expectEqual(false, protected.isLuaCode(0x8000));
     try std.testing.expectEqual(false, protected.isLuaCode(0x45000));
     try std.testing.expectEqual(true, protected.isProtectedAddress(section.address + (strings_offset - rdata_offset)));
@@ -673,7 +724,7 @@ test "lua_protection: discards provisional code ranges when luaX_tokens is absen
     defer protected.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(false, protected.has_lua);
-    try std.testing.expectEqual(false, protected.has_code_range);
+    try std.testing.expectEqual(false, protected.hasCodeRange());
     try std.testing.expectEqual(false, protected.isLuaCode(0x1000));
     try std.testing.expectEqual(false, protected.isProtectedAddress(utf8_rva));
 }
@@ -753,8 +804,16 @@ test "lua_protection: detects luaX_tokens and luaL_Reg via ELF relocations" {
     const utf8_addr = sh_rodata.addr + (cursor - rodata_offset);
     @memcpy(bytes[cursor..][0..4], "utf8");
     cursor += 5;
+    const index_addr = sh_rodata.addr + (cursor - rodata_offset);
+    @memcpy(bytes[cursor..][0..7], "__index");
+    cursor += 8;
     const ui_addr = sh_rodata.addr + (cursor - rodata_offset);
     @memcpy(bytes[cursor..][0..5], "Start");
+
+    // Callback 1 at 0x1000: ret; Callback 2 at 0x1040: nops + lea rdi, [rip+0] at 0x1048 + ret.
+    bytes[text_offset] = 0xc3;
+    @memset(bytes[text_offset + 0x40 ..][0..8], 0x90);
+    @memcpy(bytes[text_offset + 0x48 ..][0..8], "\x48\x8d\x3d\x00\x00\x00\x00\xc3");
 
     // Two luaL_Reg entries in .rela.dyn at 0x3100.
     const reg_relas = [_]struct { slot: u64, addend: i64 }{
@@ -795,15 +854,26 @@ test "lua_protection: detects luaX_tokens and luaL_Reg via ELF relocations" {
             .instruction_length = 7,
             .code_remaining = 7,
         },
+        .{
+            .kind = .rip_relative,
+            .source = 0x1048, // Inside last ELF callback body
+            .file_offset = 0,
+            .target = index_addr,
+            .instruction_length = 7,
+            .code_remaining = 7,
+        },
     };
 
     var protected = try findProtected(std.testing.allocator, &bytes, section, &refs);
     defer protected.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(true, protected.has_lua);
-    try std.testing.expectEqual(true, protected.has_code_range);
+    try std.testing.expectEqual(true, protected.hasCodeRange());
+    try std.testing.expectEqual(false, protected.isLuaCode(0x1020));
+    try std.testing.expectEqual(true, protected.isLuaCode(0x1048));
     try std.testing.expectEqual(true, protected.isProtectedAddress(sh_rodata.addr));
     try std.testing.expectEqual(true, protected.isProtectedAddress(utf8_addr));
+    try std.testing.expectEqual(true, protected.isProtectedAddress(index_addr));
     try std.testing.expectEqual(false, protected.isProtectedAddress(ui_addr));
     try std.testing.expectEqual(true, protected.hasGameCodeReference(&refs, sh_rodata.addr));
     try std.testing.expectEqual(false, protected.hasGameCodeReference(&refs, utf8_addr));

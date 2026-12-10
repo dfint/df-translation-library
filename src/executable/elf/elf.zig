@@ -293,6 +293,55 @@ pub fn codeSectionAt(bytes: []const u8, address: u64) executable_layout.FormatEr
     return null;
 }
 
+/// Resolves the `[begin, end)` virtual address bounds of an ELF function containing `address`.
+pub fn functionBoundsAt(
+    bytes: []const u8,
+    address: u64,
+) executable_layout.FormatError!?struct { begin: u64, end: u64 } {
+    const image = try readImage(bytes);
+    const stride = @sizeOf(SectionHeader);
+    const Symbol = std.elf.Elf64.Sym;
+    for (0..image.sections.len / stride) |index| {
+        const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
+        if ((entry.type != .SYMTAB and entry.type != .DYNSYM) or entry.entsize != @sizeOf(Symbol)) continue;
+        const symbols = try executable_layout.region(bytes, entry.offset, entry.size);
+        for (0..symbols.len / @sizeOf(Symbol)) |i| {
+            const sym = try executable_layout.read(Symbol, symbols, i * @sizeOf(Symbol));
+            if (sym.info.type != .FUNC or sym.size == 0) continue;
+            if (address >= sym.value and address - sym.value < sym.size) {
+                return .{ .begin = sym.value, .end = sym.value + sym.size };
+            }
+        }
+    }
+
+    const section = (try codeSectionAt(bytes, address)) orelse return null;
+    const code = try executable_layout.region(bytes, section.offset, section.size);
+    const start_offset: usize = @intCast(address - section.address);
+    const limit = @min(code.len, start_offset + 4096);
+    var cursor = start_offset;
+    var max_target = address;
+    while (cursor < limit) {
+        if (cursor + 1 < limit and code[cursor] == 0 and code[cursor + 1] == 0) break;
+        const insn = decoder.decode(code[cursor..limit], section.address + cursor) catch break;
+        const insn_addr = section.address + cursor;
+        cursor += insn.length;
+        if (insn.flow == .conditional or insn.flow == .jump) {
+            if (insn.branch_target) |target| {
+                if (target > insn_addr and target < section.address + limit) {
+                    max_target = @max(max_target, target);
+                }
+            }
+        }
+        const outside_jump = insn.flow == .jump and
+            (insn.branch_target == null or
+                insn.branch_target.? < address or
+                insn.branch_target.? >= section.address + limit);
+        if ((insn.flow == .ret or insn.flow == .stop or outside_jump) and insn_addr >= max_target) break;
+    }
+    const end_addr = section.address + cursor;
+    return .{ .begin = address, .end = if (end_addr > address) end_addr else address + 1 };
+}
+
 /// Redirects a decoded RIP-relative LEA without changing its size or destination register.
 pub fn redirectStringReference(bytes: []u8, reference: CrossReference, target_address: u64) !void {
     if (reference.instruction_length != x86_constants.RIP_LEA_SIZE) return error.UnsupportedStringReference;
