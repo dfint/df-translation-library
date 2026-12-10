@@ -26,6 +26,7 @@ const Status = enum {
     immediate_patch_not_supported,
     pointer_table,
     protected_interior,
+    protected_lua,
     relocated,
 };
 
@@ -581,6 +582,7 @@ fn reportLiteral(
             .too_long => .too_long,
             .pointer_table => .pointer_table,
             .protected_interior => .protected_interior,
+            .protected_lua => .protected_lua,
         }
     else
         .unaligned;
@@ -742,6 +744,7 @@ fn reportSummary(
         .pointer_table = totals.statuses.get(.pointer_table),
         .relocated = totals.statuses.get(.relocated),
         .protected_interior = totals.statuses.get(.protected_interior),
+        .protected_lua = totals.statuses.get(.protected_lua),
         .trace_intersections = overlap_count,
         .interior_strings = totals.interior_strings,
         .shorter_c_strings = totals.shorter_c_strings,

@@ -1541,6 +1541,26 @@ pub fn functionStart(bytes: []const u8, address: u64) !?u32 {
     return std.mem.readInt(u32, record[0..4], .little);
 }
 
+/// Resolves the `[begin, end)` RVA bounds of the AMD64 runtime function containing `address`.
+pub fn runtimeFunctionBounds(bytes: []const u8, address: u64) !?struct { begin: u64, end: u64 } {
+    const record = runtimeFunction(try exceptionTable(bytes, try readImage(bytes)), address) orelse return null;
+    const begin = std.mem.readInt(u32, record[0..4], .little);
+    const end = std.mem.readInt(u32, record[4..8], .little);
+    if (end <= begin) return null;
+    return .{ .begin = begin, .end = end };
+}
+
+/// Estimates `[begin, end)` RVA bounds for a leaf PE function entry without `.pdata` unwind info.
+pub fn leafFunctionBoundsAt(
+    bytes: []const u8,
+    entry_rva: u64,
+) executable_layout.FormatError!?struct { begin: u64, end: u64 } {
+    const section = (try codeSectionAt(bytes, entry_rva)) orelse return null;
+    const code = try executable_layout.region(bytes, section.offset, section.size);
+    const bounds = branch_index.scanForwardFunctionBounds(code, section.address, entry_rva);
+    return .{ .begin = bounds.begin, .end = bounds.end };
+}
+
 pub const StubRange = struct {
     origin: u64,
     second_entry: ?u64 = null,
@@ -1984,4 +2004,34 @@ test "pe: rejects a NUL-scanning wrapper whose callee does not consume the measu
     const address = text.virtual_address + wrapper - text.pointer_to_raw_data;
     const code = (try codeAt(&original, address)).?;
     try std.testing.expect(!try isCStringConstructor(&original, address, code));
+}
+
+test "pe: resolves runtimeFunctionBounds and leafFunctionBoundsAt" {
+    const fixture = @import("pe_fixture.zig");
+    var bytes: [1024]u8 = undefined;
+    try fixture.buildWithReferences(&bytes);
+
+    // Without .pdata, runtimeFunctionBounds returns null and leafFunctionBoundsAt scans the leaf body.
+    try std.testing.expect((try runtimeFunctionBounds(&bytes, 0x1000)) == null);
+    @memcpy(bytes[544..546], "\x90\xc3"); // nop; ret
+    const leaf = (try leafFunctionBoundsAt(&bytes, 0x1000)).?;
+    try std.testing.expectEqual(@as(u64, 0x1000), leaf.begin);
+    try std.testing.expectEqual(@as(u64, 0x1002), leaf.end);
+
+    // With .pdata, runtimeFunctionBounds returns the declared [begin, end) RVA range.
+    const image = try readImage(&bytes);
+    const table_rva: u32 = 0x2000;
+    const table_offset = 512;
+    std.mem.writeInt(u32, bytes[table_offset..][0..4], 0x1000, .little);
+    std.mem.writeInt(u32, bytes[table_offset + 4 ..][0..4], 0x1080, .little);
+    std.mem.writeInt(u32, bytes[table_offset + 8 ..][0..4], table_rva + RUNTIME_FUNCTION_SIZE, .little);
+    const directory = @intFromPtr(image.directories.ptr) - @intFromPtr(&bytes) +
+        EXCEPTION_DIRECTORY_INDEX * @sizeOf(coff.ImageDataDirectory);
+    executable_layout.write(coff.ImageDataDirectory, &bytes, directory, .{
+        .virtual_address = table_rva,
+        .size = RUNTIME_FUNCTION_SIZE,
+    });
+    const bounds = (try runtimeFunctionBounds(&bytes, 0x1020)).?;
+    try std.testing.expectEqual(@as(u64, 0x1000), bounds.begin);
+    try std.testing.expectEqual(@as(u64, 0x1080), bounds.end);
 }

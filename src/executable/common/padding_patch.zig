@@ -20,6 +20,7 @@ pub const Reference = struct {
     instruction_length: ?u8,
     code_remaining: usize,
     pointer_table: bool = false,
+    technical_table: bool = false,
     preceding_r8d_distance: u8 = 0,
     previous_instruction_length: u8 = 0,
     next_entry_distance: u8 = std.math.maxInt(u8),
@@ -95,7 +96,7 @@ pub fn collectReferencesAndBranches(
             .preceding_r8d_distance = ref.preceding_r8d_distance,
             .next_entry_distance = ref.next_entry_distance,
         });
-        markPointerTables(refs.items);
+        markPointerTables(refs.items, executable[section.offset..][0..section.size], section.address);
     }
     std.mem.sort(Reference, refs.items, {}, Reference.lessThan);
     return refs.toOwnedSlice(allocator);
@@ -109,8 +110,47 @@ fn sourceOrder(_: void, left: Reference, right: Reference) bool {
     return left.source < right.source;
 }
 
+/// Returns whether `text` is a lowercase ASCII identifier (`[a-z0-9_]+`).
+fn isTechnicalIdentifier(text: []const u8) bool {
+    if (text.len == 0 or text.len > 64) return false;
+    for (text) |byte| {
+        const valid = (byte >= 'a' and byte <= 'z') or (byte >= '0' and byte <= '9') or byte == '_';
+        if (!valid) return false;
+    }
+    return true;
+}
+
+/// Returns the NUL-terminated string at `address` within `data` (up to 64 bytes), or null.
+fn literalInSection(data: []const u8, section_address: u64, address: u64) ?[]const u8 {
+    if (address < section_address) return null;
+    const offset = address - section_address;
+    if (offset >= data.len) return null;
+    const tail = data[@intCast(offset)..];
+    const window = tail[0..@min(tail.len, 65)];
+    const end = std.mem.indexOfScalar(u8, window, 0) orelse return null;
+    return window[0..end];
+}
+
+/// Marks contiguous sub-runs of >= 3 lowercase identifiers containing at least one `snake_case` entry.
+fn markTechnicalRuns(run: []Reference, data: []const u8, section_address: u64) void {
+    var sub_start: usize = 0;
+    while (sub_start < run.len) {
+        var sub_end = sub_start;
+        var has_underscore = false;
+        while (sub_end < run.len) : (sub_end += 1) {
+            const text = literalInSection(data, section_address, run[sub_end].target) orelse break;
+            if (!isTechnicalIdentifier(text)) break;
+            if (std.mem.indexOfScalar(u8, text, '_') != null) has_underscore = true;
+        }
+        if (sub_end - sub_start >= MIN_POINTER_TABLE_CELLS and has_underscore) {
+            for (run[sub_start..sub_end]) |*ref| ref.technical_table = true;
+        }
+        sub_start = if (sub_end > sub_start) sub_end else sub_start + 1;
+    }
+}
+
 /// Marks dense arrays of at least three aligned DIR64 cells targeting string data.
-fn markPointerTables(refs: []Reference) void {
+fn markPointerTables(refs: []Reference, data: []const u8, section_address: u64) void {
     std.mem.sort(Reference, refs, {}, sourceOrder);
     var start: usize = 0;
     while (start < refs.len) {
@@ -125,6 +165,7 @@ fn markPointerTables(refs: []Reference) void {
             }
             if (end - start >= MIN_POINTER_TABLE_CELLS) {
                 for (refs[start..end]) |*ref| ref.pointer_table = true;
+                markTechnicalRuns(refs[start..end], data, section_address);
             }
         }
         start = end;
@@ -135,6 +176,14 @@ fn markPointerTables(refs: []Reference) void {
 pub fn hasPointerTableReference(refs: []const Reference) bool {
     for (refs) |ref| {
         if (ref.pointer_table) return true;
+    }
+    return false;
+}
+
+/// Returns whether any reference in a literal's range belongs to a technical `snake_case` pointer table.
+pub fn hasTechnicalTableReference(refs: []const Reference) bool {
+    for (refs) |ref| {
+        if (ref.technical_table) return true;
     }
     return false;
 }
@@ -900,4 +949,62 @@ test "padding_patch: PE append separates jumping and fallthrough arms from a com
         const continuation = try decoder.decode(stub[13..], address + 13);
         try std.testing.expectEqual(@as(?u64, 0x101a), continuation.branch_target);
     }
+}
+
+test "padding_patch: marks snake_case identifier pointer tables as technical" {
+    const data = "text_set\x00music\x00sound\x00Hello World\x00";
+    const section_address: u64 = 0x2000;
+    var refs = [_]Reference{
+        .{
+            .kind = .dir64,
+            .source = 0x3000,
+            .file_offset = 100,
+            .target = section_address,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = 0x3008,
+            .file_offset = 108,
+            .target = section_address + 9,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = 0x3010,
+            .file_offset = 116,
+            .target = section_address + 15,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = 0x4000,
+            .file_offset = 200,
+            .target = section_address + 21,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = 0x4008,
+            .file_offset = 208,
+            .target = section_address + 9,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = 0x4010,
+            .file_offset = 216,
+            .target = section_address + 15,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+    };
+    markPointerTables(&refs, data, section_address);
+    try std.testing.expectEqual(true, hasTechnicalTableReference(refs[0..3]));
+    try std.testing.expectEqual(false, hasTechnicalTableReference(refs[3..6]));
 }
