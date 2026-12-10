@@ -120,14 +120,15 @@ fn isTechnicalIdentifier(text: []const u8) bool {
     return true;
 }
 
-/// Returns the NUL-terminated string at `address` within `data`, or null if out of bounds.
+/// Returns the NUL-terminated string at `address` within `data` (up to 64 bytes), or null.
 fn literalInSection(data: []const u8, section_address: u64, address: u64) ?[]const u8 {
     if (address < section_address) return null;
     const offset = address - section_address;
     if (offset >= data.len) return null;
     const tail = data[@intCast(offset)..];
-    const end = std.mem.indexOfScalar(u8, tail, 0) orelse return null;
-    return tail[0..end];
+    const window = tail[0..@min(tail.len, 65)];
+    const end = std.mem.indexOfScalar(u8, window, 0) orelse return null;
+    return window[0..end];
 }
 
 /// Marks contiguous sub-runs of >= 3 lowercase identifiers containing at least one `snake_case` entry.
