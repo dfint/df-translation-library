@@ -14,6 +14,13 @@ const lua_keyword_anchors = [_][]const u8{
     "nil",
 };
 
+/// Unambiguous Lua metamethod names used to verify `luaT_eventname` without relying on fixed indices.
+const lua_metamethod_anchors = [_][]const u8{
+    "__index",
+    "__newindex",
+    "__concat",
+};
+
 /// Non-keyword operator and sentinel tokens that follow `"while"` in Lua 5.4's `luaX_tokens`.
 const lua_extra_tokens = [_][]const u8{
     "//",
@@ -262,13 +269,21 @@ fn isKeywordCandidate(text: []const u8) bool {
     return true;
 }
 
-/// Returns the contiguous `[begin, end)` slot range of lowercase keyword pointers around `seed_slot`,
-/// and if all anchors are present, extends `end` across any trailing `lua_extra_tokens`.
-fn findKeywordTableBounds(
+/// Returns whether `text` is a Lua metamethod name candidate (`__` followed by lowercase ASCII).
+fn isMetamethodCandidate(text: []const u8) bool {
+    return text.len >= 4 and text.len <= 16 and std.mem.startsWith(u8, text, "__") and isKeywordCandidate(text[2..]);
+}
+
+/// Returns the contiguous `[scan_start, scan_end)` slot range of matching pointers around `seed_slot`,
+/// and if all `anchors` are present, extends `scan_end` across any trailing `extra_tokens`.
+fn findStringTableBounds(
     ptr_src: PointerSource,
     data: []const u8,
     section_address: u64,
     seed_slot: u64,
+    predicate: *const fn ([]const u8) bool,
+    anchors: []const []const u8,
+    extra_tokens: []const []const u8,
 ) struct { scan_start: u64, scan_end: u64, count: ?usize } {
     const pointer_size = @sizeOf(u64);
     var start = seed_slot;
@@ -276,7 +291,7 @@ fn findKeywordTableBounds(
         const prev = start - pointer_size;
         const addr = ptr_src.readAt(prev) orelse break;
         const text = literalPrefixInSection(data, section_address, addr, MAX_KEYWORD_LEN) orelse break;
-        if (!isKeywordCandidate(text)) break;
+        if (!predicate(text)) break;
         start = prev;
     }
 
@@ -284,15 +299,15 @@ fn findKeywordTableBounds(
     while (true) {
         const addr = ptr_src.readAt(end) orelse break;
         const text = literalPrefixInSection(data, section_address, addr, MAX_KEYWORD_LEN) orelse break;
-        if (!isKeywordCandidate(text)) break;
+        if (!predicate(text)) break;
         end += pointer_size;
     }
 
     const scan_end = end;
     const count: usize = @intCast((end - start) / pointer_size);
-    if (count < lua_keyword_anchors.len) return .{ .scan_start = start, .scan_end = scan_end, .count = null };
+    if (count < anchors.len) return .{ .scan_start = start, .scan_end = scan_end, .count = null };
 
-    for (lua_keyword_anchors) |anchor| {
+    for (anchors) |anchor| {
         var found = false;
         for (0..count) |index| {
             const addr = ptr_src.readAt(start + index * pointer_size).?;
@@ -305,11 +320,13 @@ fn findKeywordTableBounds(
         if (!found) return .{ .scan_start = start, .scan_end = scan_end, .count = null };
     }
 
-    while (true) {
-        const addr = ptr_src.readAt(end) orelse break;
-        const text = literalPrefixInSection(data, section_address, addr, MAX_KEYWORD_LEN) orelse break;
-        if (!matchesAny(text, &lua_extra_tokens)) break;
-        end += pointer_size;
+    if (extra_tokens.len != 0) {
+        while (true) {
+            const addr = ptr_src.readAt(end) orelse break;
+            const text = literalPrefixInSection(data, section_address, addr, MAX_KEYWORD_LEN) orelse break;
+            if (!matchesAny(text, extra_tokens)) break;
+            end += pointer_size;
+        }
     }
     return .{ .scan_start = start, .scan_end = end, .count = @intCast((end - start) / pointer_size) };
 }
@@ -463,12 +480,21 @@ pub fn findProtected(
         const ptr_src: PointerSource = .{ .elf = elf_pointers };
         for (elf_pointers) |dp| {
             const first = literalPrefixInSection(data, section.address, dp.target, MAX_REG_ANCHOR_LEN) orelse continue;
-            if (std.mem.eql(u8, first, "elseif")) {
+            if (std.mem.eql(u8, first, "elseif") or std.mem.eql(u8, first, "__index")) {
                 if (isSlotChecked(checked_runs.items, dp.slot_address)) continue;
-                const bounds = findKeywordTableBounds(ptr_src, data, section.address, dp.slot_address);
+                const is_keywords = std.mem.eql(u8, first, "elseif");
+                const bounds = findStringTableBounds(
+                    ptr_src,
+                    data,
+                    section.address,
+                    dp.slot_address,
+                    if (is_keywords) isKeywordCandidate else isMetamethodCandidate,
+                    if (is_keywords) &lua_keyword_anchors else &lua_metamethod_anchors,
+                    if (is_keywords) &lua_extra_tokens else &.{},
+                );
                 try checked_runs.append(allocator, .{ .begin = bounds.scan_start, .end = bounds.scan_end });
                 if (bounds.count) |count| {
-                    result.has_lua = true;
+                    if (is_keywords) result.has_lua = true;
                     for (0..count) |index| {
                         if (ptr_src.readAt(bounds.scan_start + index * @sizeOf(u64))) |target| {
                             try result.addresses.put(allocator, target, {});
@@ -501,13 +527,24 @@ pub fn findProtected(
             const first = literalPrefixInSection(data, section.address, ref.target, MAX_REG_ANCHOR_LEN) orelse continue;
             const ptr_src: PointerSource = .{ .pe = .{ .executable = executable, .bias = bias } };
 
-            if (std.mem.eql(u8, first, "elseif")) {
+            if (std.mem.eql(u8, first, "elseif") or std.mem.eql(u8, first, "__index")) {
                 if (isSlotChecked(checked_runs.items, ref.file_offset)) continue;
-                const bounds = findKeywordTableBounds(ptr_src, data, section.address, ref.file_offset);
+                const is_keywords = std.mem.eql(u8, first, "elseif");
+                const bounds = findStringTableBounds(
+                    ptr_src,
+                    data,
+                    section.address,
+                    ref.file_offset,
+                    if (is_keywords) isKeywordCandidate else isMetamethodCandidate,
+                    if (is_keywords) &lua_keyword_anchors else &lua_metamethod_anchors,
+                    if (is_keywords) &lua_extra_tokens else &.{},
+                );
                 try checked_runs.append(allocator, .{ .begin = bounds.scan_start, .end = bounds.scan_end });
                 if (bounds.count) |count| {
-                    result.has_lua = true;
-                    pointer_bias = bias;
+                    if (is_keywords) {
+                        result.has_lua = true;
+                        pointer_bias = bias;
+                    }
                     for (0..count) |index| {
                         if (ptr_src.readAt(bounds.scan_start + index * @sizeOf(u64))) |target| {
                             try result.addresses.put(allocator, target, {});
@@ -897,6 +934,15 @@ test "lua_protection: detects luaX_tokens and luaL_Reg via ELF relocations" {
     const index_addr = sh_rodata.addr + (cursor - rodata_offset);
     @memcpy(bytes[cursor..][0..7], "__index");
     cursor += 8;
+    const newindex_addr = sh_rodata.addr + (cursor - rodata_offset);
+    @memcpy(bytes[cursor..][0..10], "__newindex");
+    cursor += 11;
+    const concat_addr = sh_rodata.addr + (cursor - rodata_offset);
+    @memcpy(bytes[cursor..][0..8], "__concat");
+    cursor += 9;
+    const bxor_addr = sh_rodata.addr + (cursor - rodata_offset);
+    @memcpy(bytes[cursor..][0..6], "__bxor");
+    cursor += 7;
     const ui_addr = sh_rodata.addr + (cursor - rodata_offset);
     @memcpy(bytes[cursor..][0..5], "Start");
 
@@ -905,12 +951,16 @@ test "lua_protection: detects luaX_tokens and luaL_Reg via ELF relocations" {
     @memset(bytes[text_offset + 0x40 ..][0..8], 0x90);
     @memcpy(bytes[text_offset + 0x48 ..][0..8], "\x48\x8d\x3d\x00\x00\x00\x00\xc3");
 
-    // Two luaL_Reg entries in .rela.dyn at 0x3100.
+    // Two luaL_Reg entries at 0x3100 and a luaT_eventname metamethod table at 0x3200.
     const reg_relas = [_]struct { slot: u64, addend: i64 }{
         .{ .slot = 0x3100, .addend = @intCast(utf8_addr) },
         .{ .slot = 0x3108, .addend = 0x1000 },
         .{ .slot = 0x3110, .addend = @intCast(sh_rodata.addr) },
         .{ .slot = 0x3118, .addend = 0x1040 },
+        .{ .slot = 0x3200, .addend = @intCast(index_addr) },
+        .{ .slot = 0x3208, .addend = @intCast(newindex_addr) },
+        .{ .slot = 0x3210, .addend = @intCast(concat_addr) },
+        .{ .slot = 0x3218, .addend = @intCast(bxor_addr) },
     };
     for (reg_relas) |entry| {
         executable_layout.writeFixture(Rela, &bytes, rela_cursor, .{
@@ -964,6 +1014,7 @@ test "lua_protection: detects luaX_tokens and luaL_Reg via ELF relocations" {
     try std.testing.expectEqual(true, protected.isProtectedAddress(sh_rodata.addr));
     try std.testing.expectEqual(true, protected.isProtectedAddress(utf8_addr));
     try std.testing.expectEqual(true, protected.isProtectedAddress(index_addr));
+    try std.testing.expectEqual(true, protected.isProtectedAddress(bxor_addr));
     try std.testing.expectEqual(false, protected.isProtectedAddress(ui_addr));
     try std.testing.expectEqual(true, protected.hasGameCodeReference(&refs, sh_rodata.addr));
     try std.testing.expectEqual(false, protected.hasGameCodeReference(&refs, utf8_addr));
