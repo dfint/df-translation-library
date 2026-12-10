@@ -140,17 +140,22 @@ fn collectCode(
     const allocator = candidates.allocator;
     const heap = try pe_heap.find(allocator, branches, executable, section, null);
     for (heap) |candidate| {
+        if (candidates.lua.isLuaCode(candidate.address)) continue;
         const start = candidate.file_offset - @as(usize, @intCast(candidate.address - candidate.block));
         try candidates.add(start, candidate.original);
     }
 
     const inline_copies = try pe_inline.find(allocator, branches, executable, section, null);
-    for (inline_copies) |*candidate|
+    for (inline_copies) |*candidate| {
+        if (candidates.lua.isLuaCode(candidate.address)) continue;
         try candidates.add(candidate.file_offset, candidate.original[0..candidate.original_len]);
+    }
 
     const menu = try pe_menu.find(allocator, branches, executable, section);
-    for (menu) |*candidate|
+    for (menu) |*candidate| {
+        if (candidates.lua.isLuaCode(candidate.address)) continue;
         try candidates.add(candidate.file_offset, candidate.original[0..candidate.original_len]);
+    }
 
     try pe_append.collectOriginals(allocator, branches, executable, section, candidates);
 }
