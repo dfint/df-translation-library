@@ -1115,5 +1115,7 @@ test "padding_patch: marks FMOD biome parameter pointer tables as technical" {
         },
     };
     markPointerTables(&refs, data, section_address);
-    try std.testing.expectEqual(true, hasTechnicalTableReference(&refs));
+    for (refs) |ref| {
+        try std.testing.expectEqual(true, ref.technical_table);
+    }
 }
