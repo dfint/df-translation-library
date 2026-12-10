@@ -692,6 +692,14 @@ pub fn dataOffsetAt(bytes: []const u8, address: u64) executable_layout.FormatErr
     return null;
 }
 
+/// Returns whether `address` falls within any `[begin, end)` range in `ranges`.
+fn isInTargetRanges(ranges: []const FunctionBounds, address: u64) bool {
+    for (ranges) |range| {
+        if (address >= range.begin and address < range.end) return true;
+    }
+    return false;
+}
+
 /// Collects sorted 64-bit data pointers from ELF `R_X86_64_RELATIVE` relocations and non-executable data sections.
 pub fn collectDataPointers(allocator: std.mem.Allocator, bytes: []const u8) ![]DataPointer {
     const image = try readImage(bytes);
@@ -701,9 +709,16 @@ pub fn collectDataPointers(allocator: std.mem.Allocator, bytes: []const u8) ![]D
     errdefer pointers.deinit(allocator);
     var seen_slots: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer seen_slots.deinit(allocator);
+    var target_ranges: std.ArrayList(FunctionBounds) = .empty;
+    defer target_ranges.deinit(allocator);
 
     for (0..image.sections.len / stride) |index| {
         const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
+        const flags = entry.flags.shf;
+        if (entry.type == .PROGBITS and flags.ALLOC and (flags.EXECINSTR or !flags.WRITE) and entry.size > 0) {
+            if (entry.size > std.math.maxInt(u64) - entry.addr) return error.InvalidExecutable;
+            try target_ranges.append(allocator, .{ .begin = entry.addr, .end = entry.addr + entry.size });
+        }
         if (entry.type != .RELA or entry.entsize != @sizeOf(Rela)) continue;
         const relocations = try executable_layout.region(bytes, entry.offset, entry.size);
         for (0..relocations.len / @sizeOf(Rela)) |i| {
@@ -729,7 +744,7 @@ pub fn collectDataPointers(allocator: std.mem.Allocator, bytes: []const u8) ![]D
             const slot_address = entry.addr + offset;
             if (seen_slots.contains(slot_address)) continue;
             const target = std.mem.readInt(u64, data[offset..][0..@sizeOf(u64)], .little);
-            if (target != 0) {
+            if (target != 0 and isInTargetRanges(target_ranges.items, target)) {
                 try pointers.append(allocator, .{
                     .slot_address = slot_address,
                     .target = target,
