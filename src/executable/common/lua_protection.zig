@@ -516,15 +516,22 @@ fn protectLuaRegTable(
     }
 }
 
-/// Returns whether `slot` falls within any already-checked `[begin, end)` slot range.
-fn isSlotChecked(checked_runs: []const CodeRange, slot: u64) bool {
+const StringTableKind = enum { keywords, metamethods, typenames };
+
+const CheckedStringRun = struct {
+    kind: StringTableKind,
+    begin: u64,
+    end: u64,
+};
+
+/// Returns whether `slot` falls within any already-checked `[begin, end)` slot range for `kind`.
+fn isSlotChecked(checked_runs: []const CheckedStringRun, kind: StringTableKind, slot: u64) bool {
     for (checked_runs) |run| {
-        if (slot >= run.begin and slot < run.end) return true;
+        if (run.kind == kind and slot >= run.begin and slot < run.end) return true;
     }
     return false;
 }
 
-/// Scans `refs` (and ELF data pointers) for Lua tables and Lua code references, recording protected addresses.
 /// Detects and protects a Lua string pointer table (`luaX_tokens`, `luaT_eventname`, or `luaT_typenames_`).
 fn tryProtectStringTable(
     allocator: std.mem.Allocator,
@@ -533,33 +540,35 @@ fn tryProtectStringTable(
     section_address: u64,
     slot: u64,
     seed: []const u8,
-    checked_runs: *std.ArrayList(CodeRange),
+    checked_runs: *std.ArrayList(CheckedStringRun),
     result: *Protected,
 ) !bool {
-    const is_keywords = std.mem.eql(u8, seed, "elseif");
-    const is_metamethods = std.mem.eql(u8, seed, "__index");
-    const is_typenames = std.mem.eql(u8, seed, "upvalue");
-    if (!is_keywords and !is_metamethods and !is_typenames) return false;
-    if (isSlotChecked(checked_runs.items, slot)) return true;
+    const kind: StringTableKind = if (std.mem.eql(u8, seed, "elseif"))
+        .keywords
+    else if (std.mem.eql(u8, seed, "__index"))
+        .metamethods
+    else if (std.mem.eql(u8, seed, "upvalue"))
+        .typenames
+    else
+        return false;
+    if (isSlotChecked(checked_runs.items, kind, slot)) return true;
 
-    const predicate: *const fn ([]const u8) bool = if (is_keywords)
-        isKeywordCandidate
-    else if (is_metamethods)
-        isMetamethodCandidate
-    else
-        isTypenameCandidate;
-    const anchors: []const []const u8 = if (is_keywords)
-        &lua_keyword_anchors
-    else if (is_metamethods)
-        &lua_metamethod_anchors
-    else
-        &lua_typename_anchors;
-    const extra: []const []const u8 = if (is_keywords) &lua_extra_tokens else &.{};
+    const predicate: *const fn ([]const u8) bool = switch (kind) {
+        .keywords => isKeywordCandidate,
+        .metamethods => isMetamethodCandidate,
+        .typenames => isTypenameCandidate,
+    };
+    const anchors: []const []const u8 = switch (kind) {
+        .keywords => &lua_keyword_anchors,
+        .metamethods => &lua_metamethod_anchors,
+        .typenames => &lua_typename_anchors,
+    };
+    const extra: []const []const u8 = if (kind == .keywords) &lua_extra_tokens else &.{};
 
     const bounds = findStringTableBounds(ptr_src, data, section_address, slot, predicate, anchors, extra);
-    try checked_runs.append(allocator, .{ .begin = bounds.scan_start, .end = bounds.scan_end });
+    try checked_runs.append(allocator, .{ .kind = kind, .begin = bounds.scan_start, .end = bounds.scan_end });
     if (bounds.count) |count| {
-        if (is_keywords) result.has_lua = true;
+        if (kind == .keywords) result.has_lua = true;
         for (0..count) |index| {
             if (ptr_src.readAt(bounds.scan_start + index * @sizeOf(u64))) |target| {
                 try result.addresses.put(allocator, target, {});
@@ -585,7 +594,7 @@ pub fn findProtected(
     defer if (elf_pointers.len != 0) allocator.free(elf_pointers);
     var raw_ranges: std.ArrayList(CodeRange) = .empty;
     defer raw_ranges.deinit(allocator);
-    var checked_runs: std.ArrayList(CodeRange) = .empty;
+    var checked_runs: std.ArrayList(CheckedStringRun) = .empty;
     defer checked_runs.deinit(allocator);
 
     var pointer_bias: ?u64 = null;
@@ -1245,4 +1254,79 @@ test "lua_protection: protects co_funcs, pk_funcs with NULL entries, and luaT_ty
     try std.testing.expectEqual(true, protected.isProtectedAddress(no_value_addr - 0x140000000));
     try std.testing.expectEqual(true, protected.isProtectedAddress(thread_addr - 0x140000000));
     try std.testing.expectEqual(true, protected.isProtectedAddress(upvalue_addr - 0x140000000));
+}
+
+test "lua_protection: preserves luaX_tokens when luaT_typenames_ is adjacent in either order" {
+    const rdata_offset: u32 = 0x200;
+    const rdata_size: u32 = 0x200;
+    const text_offset: u32 = rdata_offset + rdata_size;
+    const text_size: u32 = 0x100;
+    var bytes: [text_offset + text_size]u8 = @splat(0);
+
+    var cursor: u32 = rdata_offset;
+    const base_va: u64 = 0x140002000;
+    const no_value_addr: u64 = base_va + (cursor - rdata_offset);
+    @memcpy(bytes[cursor..][0..9], "no value\x00");
+    cursor += 16;
+    const userdata_addr: u64 = base_va + (cursor - rdata_offset);
+    @memcpy(bytes[cursor..][0..9], "userdata\x00");
+    cursor += 16;
+    const thread_addr: u64 = base_va + (cursor - rdata_offset);
+    @memcpy(bytes[cursor..][0..7], "thread\x00");
+    cursor += 8;
+    const upvalue_addr: u64 = base_va + (cursor - rdata_offset);
+    @memcpy(bytes[cursor..][0..8], "upvalue\x00");
+    cursor += 8;
+    const elseif_addr: u64 = base_va + (cursor - rdata_offset);
+    @memcpy(bytes[cursor..][0..7], "elseif\x00");
+    cursor += 8;
+    const goto_addr: u64 = base_va + (cursor - rdata_offset);
+    @memcpy(bytes[cursor..][0..5], "goto\x00");
+    cursor += 8;
+    const nil_addr: u64 = base_va + (cursor - rdata_offset);
+    @memcpy(bytes[cursor..][0..4], "nil\x00");
+    cursor += 8;
+
+    // Adjacent luaT_typenames_ immediately followed by luaX_tokens with no gap.
+    const table_start: u32 = cursor;
+    const addrs = [_]u64{
+        no_value_addr,
+        userdata_addr,
+        thread_addr,
+        upvalue_addr,
+        elseif_addr,
+        goto_addr,
+        nil_addr,
+    };
+    for (addrs, 0..) |addr, idx| {
+        std.mem.writeInt(u64, bytes[table_start + idx * 8 ..][0..8], addr, .little);
+    }
+
+    try buildPeLuaFixture(&bytes, rdata_offset, rdata_size, text_offset, text_size);
+    const section: executable_layout.Section = .{
+        .address = 0x2000,
+        .offset = rdata_offset,
+        .size = rdata_size,
+        .literal_alignment = 1,
+    };
+
+    const upvalue_first_refs = [_]padding_patch.Reference{
+        .{ .kind = .dir64, .source = table_start + 24, .file_offset = table_start + 24, .target = upvalue_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
+        .{ .kind = .dir64, .source = table_start + 32, .file_offset = table_start + 32, .target = elseif_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
+    };
+    var upvalue_first = try findProtected(std.testing.allocator, &bytes, section, &upvalue_first_refs);
+    defer upvalue_first.deinit(std.testing.allocator);
+    try std.testing.expectEqual(true, upvalue_first.has_lua);
+    try std.testing.expectEqual(true, upvalue_first.isProtectedAddress(elseif_addr - 0x140000000));
+    try std.testing.expectEqual(true, upvalue_first.isProtectedAddress(upvalue_addr - 0x140000000));
+
+    const elseif_first_refs = [_]padding_patch.Reference{
+        .{ .kind = .dir64, .source = table_start + 32, .file_offset = table_start + 32, .target = elseif_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
+        .{ .kind = .dir64, .source = table_start + 24, .file_offset = table_start + 24, .target = upvalue_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
+    };
+    var elseif_first = try findProtected(std.testing.allocator, &bytes, section, &elseif_first_refs);
+    defer elseif_first.deinit(std.testing.allocator);
+    try std.testing.expectEqual(true, elseif_first.has_lua);
+    try std.testing.expectEqual(true, elseif_first.isProtectedAddress(elseif_addr - 0x140000000));
+    try std.testing.expectEqual(true, elseif_first.isProtectedAddress(upvalue_addr - 0x140000000));
 }
