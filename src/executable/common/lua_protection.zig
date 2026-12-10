@@ -20,7 +20,7 @@ const lua_code_anchors = [_][]const u8{
     "Lua 5.4",
     "PANIC: unprotected error in call to Lua API (%s)\n",
     "break outside loop at line %d",
-    "lua_debug>",
+    "lua_debug> ",
 };
 
 /// Unambiguous Lua C-API function/library names used to seed `luaL_Reg` table scanning.

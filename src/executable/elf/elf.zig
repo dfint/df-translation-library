@@ -461,6 +461,7 @@ pub fn collectDataPointers(allocator: std.mem.Allocator, bytes: []const u8) ![]D
         const flags = entry.flags.shf;
         if (entry.type != .PROGBITS or !flags.ALLOC or flags.EXECINSTR) continue;
         const data = try executable_layout.region(bytes, entry.offset, entry.size);
+        if (entry.size > std.math.maxInt(u64) - entry.addr) return error.InvalidExecutable;
         var offset: usize = 0;
         while (offset + @sizeOf(u64) <= data.len) : (offset += @sizeOf(u64)) {
             const slot_address = entry.addr + offset;
