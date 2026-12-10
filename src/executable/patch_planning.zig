@@ -135,12 +135,13 @@ fn planEdits(
         context,
         entries,
         relocation_plan,
+        allow_relocation and !is_elf,
         &lua_protected,
         timings,
         short_edits,
     );
     if (is_elf and relocation_plan != null) {
-        try planInlineCopies(allocator, context, plan);
+        try planInlineCopies(allocator, context, plan, &lua_protected);
         try planAllocatedCopies(allocator, context, plan);
         discardUnreachableMirrors(context, entries, plan);
     }
@@ -326,10 +327,12 @@ fn planInlineCopies(
     allocator: std.mem.Allocator,
     context: *const PatchPlanningContext,
     plan: *relocation.Plan,
+    lua_protected: *const lua_protection.Protected,
 ) !void {
     const candidates = try inline_copy.find(allocator, context.branches, context.executable, context.section);
     defer allocator.free(candidates);
     for (candidates) |candidate| {
+        if (lua_protected.isLuaCode(candidate.address)) continue;
         const original = candidate.original[0..candidate.original_len];
         const translation = (try context.dictionary.get(.{ .original_string = original })) orelse continue;
         _ = try plan.recordInlineCopy(candidate, translation);
@@ -404,6 +407,7 @@ fn planLiteralEdits(
     context: *const PatchPlanningContext,
     entries: *Entries,
     relocation_plan: ?*relocation.Plan,
+    needs_lua_protection: bool,
     lua_protected: *lua_protection.Protected,
     timings: ?*Timings,
     short_edits: *std.ArrayList(ShorteningEdit),
@@ -415,7 +419,7 @@ fn planLiteralEdits(
     const data = executable[section.offset..][0..section.size];
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     const needs_resize = relocation_plan != null or hasResizeCandidates(data, entries);
-    if (relocation_plan == null and entries.count() == 0) return 0;
+    if (relocation_plan == null and entries.count() == 0 and !needs_lua_protection) return 0;
     var started = timestamp(timings);
     var direct_branches: std.ArrayList(branch_index.DirectBranch) = .empty;
     defer direct_branches.deinit(allocator);
@@ -429,6 +433,7 @@ fn planLiteralEdits(
     defer allocator.free(refs);
     if (timings) |profile| profile.references = started.durationTo(timestamp(timings));
     lua_protected.* = try lua_protection.findProtected(allocator, executable, section, refs);
+    if (relocation_plan == null and entries.count() == 0) return 0;
     markLuaProtectedEntries(section, lua_protected, refs, entries);
     if (is_elf) markInteriorReferences(section, refs, entries) else markTableEntries(section, refs, entries);
     if (!needs_resize) return 0;
