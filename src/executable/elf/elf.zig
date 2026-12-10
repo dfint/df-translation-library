@@ -359,9 +359,11 @@ fn readUleb128(data: []const u8, cursor: *usize) ?u64 {
     while (cursor.* < data.len) {
         const byte = data[cursor.*];
         cursor.* += 1;
-        result |= @as(u64, byte & 0x7f) << shift;
+        const payload = byte & 0x7f;
+        if (shift == 63 and payload > 1) return null;
+        result |= @as(u64, payload) << shift;
         if ((byte & 0x80) == 0) return result;
-        if (shift >= 57) return null;
+        if (shift >= 63) return null;
         shift += 7;
     }
     return null;
@@ -912,4 +914,12 @@ test "elf: functionBoundsAt resolves stripped function bounds from .eh_frame_hdr
     // A zR CIE declaring 0 augmentation bytes must be rejected rather than reading into CFI bytes.
     bytes[frame_offset + 15] = 0;
     try std.testing.expect((try ehFrameFunctionBounds(&bytes, try readImage(&bytes), 0x2100)) == null);
+
+    // ULEB128 rejects a 10th byte with payload > 1 while accepting maxInt(u64).
+    const max_u64_leb = [_]u8{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01 };
+    const overflow_leb = [_]u8{ 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02 };
+    var leb_cursor: usize = 0;
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), readUleb128(&max_u64_leb, &leb_cursor));
+    leb_cursor = 0;
+    try std.testing.expectEqual(@as(?u64, null), readUleb128(&overflow_leb, &leb_cursor));
 }
