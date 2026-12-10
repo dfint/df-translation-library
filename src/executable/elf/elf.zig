@@ -402,6 +402,63 @@ pub fn collectBranches(
     }
 }
 
+/// A 64-bit pointer slot in an ELF data section and its resolved target virtual address.
+pub const DataPointer = struct {
+    slot_address: u64,
+    target: u64,
+
+    /// Orders pointer slots by virtual address for binary search.
+    fn lessThan(_: void, left: DataPointer, right: DataPointer) bool {
+        return left.slot_address < right.slot_address;
+    }
+};
+
+/// Collects sorted 64-bit data pointers from ELF `R_X86_64_RELATIVE` relocations or non-executable data sections.
+pub fn collectDataPointers(allocator: std.mem.Allocator, bytes: []const u8) ![]DataPointer {
+    const image = try readImage(bytes);
+    const stride = @sizeOf(SectionHeader);
+    const Rela = std.elf.Elf64.Rela;
+    var pointers: std.ArrayList(DataPointer) = .empty;
+    errdefer pointers.deinit(allocator);
+
+    for (0..image.sections.len / stride) |index| {
+        const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
+        if (entry.type != .RELA or entry.entsize != @sizeOf(Rela)) continue;
+        const relocations = try executable_layout.region(bytes, entry.offset, entry.size);
+        for (0..relocations.len / @sizeOf(Rela)) |i| {
+            const relocation = try executable_layout.read(Rela, relocations, i * @sizeOf(Rela));
+            if (relocation.info.type != @backingInt(std.elf.R_X86_64.RELATIVE) or
+                relocation.addend <= 0) continue;
+            try pointers.append(allocator, .{
+                .slot_address = relocation.offset,
+                .target = @intCast(relocation.addend),
+            });
+        }
+    }
+
+    if (pointers.items.len == 0) {
+        for (0..image.sections.len / stride) |index| {
+            const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
+            const flags = entry.flags.shf;
+            if (entry.type != .PROGBITS or !flags.ALLOC or flags.EXECINSTR) continue;
+            const data = try executable_layout.region(bytes, entry.offset, entry.size);
+            var offset: usize = 0;
+            while (offset + @sizeOf(u64) <= data.len) : (offset += @sizeOf(u64)) {
+                const target = std.mem.readInt(u64, data[offset..][0..@sizeOf(u64)], .little);
+                if (target != 0) {
+                    try pointers.append(allocator, .{
+                        .slot_address = entry.addr + offset,
+                        .target = target,
+                    });
+                }
+            }
+        }
+    }
+
+    std.mem.sort(DataPointer, pointers.items, {}, DataPointer.lessThan);
+    return pointers.toOwnedSlice(allocator);
+}
+
 test "elf: scans executable sections with an empty name table" {
     const fixture = @import("elf_fixture.zig");
     const allocator = std.testing.allocator;

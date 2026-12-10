@@ -1067,7 +1067,7 @@ fn markLuaProtectedEntries(
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const address = section.address + entry.offset;
-        if (lua_protected.isProtectedAddress(address)) {
+        if (lua_protected.hasProtectedAddressInSpan(address, item.key_ptr.len)) {
             entry.protected_lua = true;
             entry.protected_lua_keyword = lua_protected.hasGameCodeReference(refs, address);
         }
@@ -1211,7 +1211,7 @@ fn planSuffixes(
         defer offset += text.len + 1;
         const owner = section.address + offset;
         const references = padding_patch.referencesFor(refs, &cursor, owner, text.len);
-        if (lua_protected.isProtectedAddress(owner)) continue;
+        if (lua_protected.hasProtectedAddressInSpan(owner, text.len)) continue;
         if (plan.pe_layout == null and references.len != 0 and references[references.len - 1].target != owner) {
             const entry = entries.getPtr(text);
             const translate_parent = if (entry) |parent|
