@@ -257,13 +257,14 @@ fn isKeywordCandidate(text: []const u8) bool {
     return true;
 }
 
-/// Finds the contiguous run of lowercase keyword pointers around `seed_slot` if all anchors are present.
+/// Returns the contiguous `[begin, end)` slot range of lowercase keyword pointers around `seed_slot`,
+/// and if all anchors are present, extends `end` across any trailing `lua_extra_tokens`.
 fn findKeywordTableBounds(
     ptr_src: PointerSource,
     data: []const u8,
     section_address: u64,
     seed_slot: u64,
-) ?struct { start: u64, count: usize } {
+) struct { scan_start: u64, scan_end: u64, count: ?usize } {
     const pointer_size = @sizeOf(u64);
     var start = seed_slot;
     while (start >= pointer_size) {
@@ -282,8 +283,9 @@ fn findKeywordTableBounds(
         end += pointer_size;
     }
 
+    const scan_end = end;
     const count: usize = @intCast((end - start) / pointer_size);
-    if (count < lua_keyword_anchors.len) return null;
+    if (count < lua_keyword_anchors.len) return .{ .scan_start = start, .scan_end = scan_end, .count = null };
 
     for (lua_keyword_anchors) |anchor| {
         var found = false;
@@ -295,7 +297,7 @@ fn findKeywordTableBounds(
                 break;
             }
         }
-        if (!found) return null;
+        if (!found) return .{ .scan_start = start, .scan_end = scan_end, .count = null };
     }
 
     while (true) {
@@ -304,7 +306,7 @@ fn findKeywordTableBounds(
         if (!matchesAny(text, &lua_extra_tokens)) break;
         end += pointer_size;
     }
-    return .{ .start = start, .count = @intCast((end - start) / pointer_size) };
+    return .{ .scan_start = start, .scan_end = end, .count = @intCast((end - start) / pointer_size) };
 }
 
 /// Reads a pointer-sized integer at `file_offset` and removes `pointer_bias` when non-zero.
@@ -325,7 +327,7 @@ fn isLuaRegPair(
     is_elf: bool,
 ) bool {
     const name_addr = ptr_src.readAt(slot) orelse return false;
-    if (!isAddressInSection(data, section_address, name_addr)) return false;
+    if (literalPrefixInSection(data, section_address, name_addr, 64) == null) return false;
     const fn_addr = ptr_src.readAt(slot + @sizeOf(u64)) orelse return false;
     return isCodeAddress(executable, fn_addr, is_elf);
 }
@@ -403,6 +405,23 @@ fn protectLuaRegTable(
         try result.addresses.put(allocator, name_addr, {});
         try appendCodeRangeForAddress(allocator, executable, fn_addr, is_elf, true, ranges);
     }
+    if (ptr_src.readAt(slot)) |name_addr| {
+        if (ptr_src.readAt(slot + @sizeOf(u64)) == null) {
+            if (literalPrefixInSection(data, section_address, name_addr, MAX_REG_ANCHOR_LEN)) |name| {
+                if (std.mem.eql(u8, name, "_VERSION")) {
+                    try result.addresses.put(allocator, name_addr, {});
+                }
+            }
+        }
+    }
+}
+
+/// Returns whether `slot` falls within any already-checked `[begin, end)` slot range.
+fn isSlotChecked(checked_runs: []const CodeRange, slot: u64) bool {
+    for (checked_runs) |run| {
+        if (slot >= run.begin and slot < run.end) return true;
+    }
+    return false;
 }
 
 /// Scans `refs` (and ELF data pointers) for Lua tables and Lua code references, recording protected addresses.
@@ -422,6 +441,8 @@ pub fn findProtected(
     defer if (elf_pointers.len != 0) allocator.free(elf_pointers);
     var raw_ranges: std.ArrayList(CodeRange) = .empty;
     defer raw_ranges.deinit(allocator);
+    var checked_runs: std.ArrayList(CodeRange) = .empty;
+    defer checked_runs.deinit(allocator);
 
     var pointer_bias: ?u64 = null;
     if (is_elf) {
@@ -430,10 +451,13 @@ pub fn findProtected(
         for (elf_pointers) |dp| {
             const first = literalPrefixInSection(data, section.address, dp.target, MAX_REG_ANCHOR_LEN) orelse continue;
             if (std.mem.eql(u8, first, "elseif")) {
-                if (findKeywordTableBounds(ptr_src, data, section.address, dp.slot_address)) |bounds| {
+                if (isSlotChecked(checked_runs.items, dp.slot_address)) continue;
+                const bounds = findKeywordTableBounds(ptr_src, data, section.address, dp.slot_address);
+                try checked_runs.append(allocator, .{ .begin = bounds.scan_start, .end = bounds.scan_end });
+                if (bounds.count) |count| {
                     result.has_lua = true;
-                    for (0..bounds.count) |index| {
-                        if (ptr_src.readAt(bounds.start + index * @sizeOf(u64))) |target| {
+                    for (0..count) |index| {
+                        if (ptr_src.readAt(bounds.scan_start + index * @sizeOf(u64))) |target| {
                             try result.addresses.put(allocator, target, {});
                         }
                     }
@@ -465,11 +489,14 @@ pub fn findProtected(
             const ptr_src: PointerSource = .{ .pe = .{ .executable = executable, .bias = bias } };
 
             if (std.mem.eql(u8, first, "elseif")) {
-                if (findKeywordTableBounds(ptr_src, data, section.address, ref.file_offset)) |bounds| {
+                if (isSlotChecked(checked_runs.items, ref.file_offset)) continue;
+                const bounds = findKeywordTableBounds(ptr_src, data, section.address, ref.file_offset);
+                try checked_runs.append(allocator, .{ .begin = bounds.scan_start, .end = bounds.scan_end });
+                if (bounds.count) |count| {
                     result.has_lua = true;
                     pointer_bias = bias;
-                    for (0..bounds.count) |index| {
-                        if (ptr_src.readAt(bounds.start + index * @sizeOf(u64))) |target| {
+                    for (0..count) |index| {
+                        if (ptr_src.readAt(bounds.scan_start + index * @sizeOf(u64))) |target| {
                             try result.addresses.put(allocator, target, {});
                         }
                     }
