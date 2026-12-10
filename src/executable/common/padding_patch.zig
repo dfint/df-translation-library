@@ -110,12 +110,30 @@ fn sourceOrder(_: void, left: Reference, right: Reference) bool {
     return left.source < right.source;
 }
 
+const fmod_biome_anchors = [_][]const u8{
+    "Fortress",
+    "Mountains",
+    "Lake",
+    "Ocean",
+    "Forest",
+};
+
 /// Returns whether `text` is a lowercase ASCII identifier (`[a-z0-9_]+`).
 fn isTechnicalIdentifier(text: []const u8) bool {
     if (text.len == 0 or text.len > 64) return false;
     for (text) |byte| {
         const valid = (byte >= 'a' and byte <= 'z') or (byte >= '0' and byte <= '9') or byte == '_';
         if (!valid) return false;
+    }
+    return true;
+}
+
+/// Returns whether `text` is a TitleCase ASCII identifier (`[A-Z][a-z]+`).
+fn isTitleIdentifier(text: []const u8) bool {
+    if (text.len < 2 or text.len > 64) return false;
+    if (text[0] < 'A' or text[0] > 'Z') return false;
+    for (text[1..]) |byte| {
+        if (byte < 'a' or byte > 'z') return false;
     }
     return true;
 }
@@ -149,6 +167,39 @@ fn markTechnicalRuns(run: []Reference, data: []const u8, section_address: u64) v
     }
 }
 
+/// Marks contiguous TitleCase pointer tables matching FMOD's `/Biome` parameter enum.
+fn markFmodBiomeRuns(run: []Reference, data: []const u8, section_address: u64) void {
+    var sub_start: usize = 0;
+    while (sub_start < run.len) {
+        var sub_end = sub_start;
+        while (sub_end < run.len) : (sub_end += 1) {
+            const text = literalInSection(data, section_address, run[sub_end].target) orelse break;
+            if (!isTitleIdentifier(text)) break;
+        }
+        if (sub_end - sub_start >= fmod_biome_anchors.len) {
+            var all_found = true;
+            for (fmod_biome_anchors) |anchor| {
+                var found = false;
+                for (run[sub_start..sub_end]) |ref| {
+                    const text = literalInSection(data, section_address, ref.target).?;
+                    if (std.mem.eql(u8, text, anchor)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    all_found = false;
+                    break;
+                }
+            }
+            if (all_found) {
+                for (run[sub_start..sub_end]) |*ref| ref.technical_table = true;
+            }
+        }
+        sub_start = if (sub_end > sub_start) sub_end else sub_start + 1;
+    }
+}
+
 /// Marks dense arrays of at least three aligned DIR64 cells targeting string data.
 fn markPointerTables(refs: []Reference, data: []const u8, section_address: u64) void {
     std.mem.sort(Reference, refs, {}, sourceOrder);
@@ -166,6 +217,7 @@ fn markPointerTables(refs: []Reference, data: []const u8, section_address: u64) 
             if (end - start >= MIN_POINTER_TABLE_CELLS) {
                 for (refs[start..end]) |*ref| ref.pointer_table = true;
                 markTechnicalRuns(refs[start..end], data, section_address);
+                markFmodBiomeRuns(refs[start..end], data, section_address);
             }
         }
         start = end;
@@ -1007,4 +1059,63 @@ test "padding_patch: marks snake_case identifier pointer tables as technical" {
     markPointerTables(&refs, data, section_address);
     try std.testing.expectEqual(true, hasTechnicalTableReference(refs[0..3]));
     try std.testing.expectEqual(false, hasTechnicalTableReference(refs[3..6]));
+}
+
+test "padding_patch: marks FMOD biome parameter pointer tables as technical" {
+    const section_address: u64 = 0x2000;
+    const data = "Fortress\x00Mountains\x00Lake\x00Ocean\x00Forest\x00Glacier\x00";
+    var refs = [_]Reference{
+        .{
+            .kind = .dir64,
+            .source = 0x3000,
+            .file_offset = 100,
+            .target = section_address,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = 0x3008,
+            .file_offset = 108,
+            .target = section_address + 9,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = 0x3010,
+            .file_offset = 116,
+            .target = section_address + 19,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = 0x3018,
+            .file_offset = 124,
+            .target = section_address + 24,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = 0x3020,
+            .file_offset = 132,
+            .target = section_address + 30,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = 0x3028,
+            .file_offset = 140,
+            .target = section_address + 37,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+    };
+    markPointerTables(&refs, data, section_address);
+    for (refs) |ref| {
+        try std.testing.expectEqual(true, ref.technical_table);
+    }
 }
