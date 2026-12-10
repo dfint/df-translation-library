@@ -308,8 +308,9 @@ pub fn functionBoundsAt(
         for (0..symbols.len / @sizeOf(Symbol)) |i| {
             const sym = try executable_layout.read(Symbol, symbols, i * @sizeOf(Symbol));
             if (sym.info.type != .FUNC or sym.size == 0) continue;
-            if (address >= sym.value and address - sym.value < sym.size) {
-                return .{ .begin = sym.value, .end = sym.value + sym.size };
+            const sym_end = std.math.add(u64, sym.value, sym.size) catch continue;
+            if (address >= sym.value and address < sym_end) {
+                return .{ .begin = sym.value, .end = sym_end };
             }
         }
     }
@@ -556,4 +557,71 @@ test "elf: scans executable sections with an empty name table" {
     entry.name = 1;
     executable_layout.writeFixture(SectionHeader, &bytes, offset, entry);
     try std.testing.expectError(error.InvalidExecutable, collectBranches(allocator, &bytes, &branches));
+}
+
+test "elf: functionBoundsAt uses FUNC symbols and skips overflowing extents" {
+    const Symbol = std.elf.Elf64.Sym;
+    var bytes: [1024]u8 = @splat(0);
+    const table_offset = @sizeOf(Header);
+    const shstrtab_offset: u64 = 512;
+    const text_offset: u64 = 640;
+    const symtab_offset: u64 = 768;
+
+    var header = std.mem.zeroes(Header);
+    header.ident.magic = std.elf.MAGIC.*;
+    header.ident.class = .@"64";
+    header.ident.data = .@"2LSB";
+    header.ident.version = spec.IDENT_VERSION;
+    header.type = .DYN;
+    header.machine = .X86_64;
+    header.shoff = table_offset;
+    header.shentsize = @sizeOf(SectionHeader);
+    header.shnum = 4;
+    header.shstrndx = 1;
+    executable_layout.writeFixture(Header, &bytes, 0, header);
+
+    const shstrtab = "\x00.shstrtab\x00.text\x00.symtab\x00";
+    @memcpy(bytes[shstrtab_offset..][0..shstrtab.len], shstrtab);
+
+    var sh_names = std.mem.zeroes(SectionHeader);
+    sh_names.name = 1;
+    sh_names.type = .STRTAB;
+    sh_names.offset = shstrtab_offset;
+    sh_names.size = shstrtab.len;
+    executable_layout.writeFixture(SectionHeader, &bytes, table_offset + @sizeOf(SectionHeader), sh_names);
+
+    var sh_text = std.mem.zeroes(SectionHeader);
+    sh_text.name = 11;
+    sh_text.type = .PROGBITS;
+    sh_text.flags.shf.ALLOC = true;
+    sh_text.flags.shf.EXECINSTR = true;
+    sh_text.addr = 0x1000;
+    sh_text.offset = text_offset;
+    sh_text.size = 64;
+    executable_layout.writeFixture(SectionHeader, &bytes, table_offset + 2 * @sizeOf(SectionHeader), sh_text);
+
+    // Symbol 0: overflowing extent (must be skipped safely); Symbol 1: valid FUNC [0x1000, 0x1030).
+    var overflow_sym = std.mem.zeroes(Symbol);
+    overflow_sym.info.type = .FUNC;
+    overflow_sym.value = std.math.maxInt(u64) - 8;
+    overflow_sym.size = 32;
+    executable_layout.writeFixture(Symbol, &bytes, symtab_offset, overflow_sym);
+
+    var valid_sym = std.mem.zeroes(Symbol);
+    valid_sym.info.type = .FUNC;
+    valid_sym.value = 0x1000;
+    valid_sym.size = 0x30;
+    executable_layout.writeFixture(Symbol, &bytes, symtab_offset + @sizeOf(Symbol), valid_sym);
+
+    var sh_symtab = std.mem.zeroes(SectionHeader);
+    sh_symtab.name = 17;
+    sh_symtab.type = .SYMTAB;
+    sh_symtab.offset = symtab_offset;
+    sh_symtab.size = 2 * @sizeOf(Symbol);
+    sh_symtab.entsize = @sizeOf(Symbol);
+    executable_layout.writeFixture(SectionHeader, &bytes, table_offset + 3 * @sizeOf(SectionHeader), sh_symtab);
+
+    const bounds = (try functionBoundsAt(&bytes, 0x1018)).?;
+    try std.testing.expectEqual(@as(u64, 0x1000), bounds.begin);
+    try std.testing.expectEqual(@as(u64, 0x1030), bounds.end);
 }
