@@ -36,7 +36,6 @@ const lua_extra_tokens = [_][]const u8{
 /// Unambiguous Lua runtime strings used to locate Lua's code range in `.text`.
 const lua_code_anchors = [_][]const u8{
     "__tostring",
-    "_VERSION",
     "Lua 5.4",
     "PANIC: unprotected error in call to Lua API (%s)\n",
     "break outside loop at line %d",
@@ -361,13 +360,19 @@ fn isValidLuaRegSeed(
     section_address: u64,
     slot: u64,
     is_elf: bool,
+    seed_name: []const u8,
 ) bool {
     if (!isLuaRegPair(executable, ptr_src, data, section_address, slot, is_elf)) return false;
     const entry_size = 2 * @sizeOf(u64);
-    if (slot >= entry_size and
-        isLuaRegPair(executable, ptr_src, data, section_address, slot - entry_size, is_elf))
-        return true;
-    if (isLuaRegPair(executable, ptr_src, data, section_address, slot + entry_size, is_elf)) return true;
+    const has_prev = slot >= entry_size and
+        isLuaRegPair(executable, ptr_src, data, section_address, slot - entry_size, is_elf);
+    const has_next = isLuaRegPair(executable, ptr_src, data, section_address, slot + entry_size, is_elf);
+    if (std.mem.eql(u8, seed_name, "_VERSION")) {
+        var end = slot + entry_size;
+        while (isLuaRegPair(executable, ptr_src, data, section_address, end, is_elf)) : (end += entry_size) {}
+        return (has_prev or has_next) and isNullRegPair(executable, ptr_src, end);
+    }
+    if (has_prev or has_next) return true;
     return isNullRegPair(executable, ptr_src, slot + entry_size);
 }
 
@@ -434,7 +439,7 @@ pub fn findProtected(
                     }
                 }
             } else if (matchesAny(first, &lua_reg_anchors)) {
-                if (isValidLuaRegSeed(executable, ptr_src, data, section.address, dp.slot_address, true)) {
+                if (isValidLuaRegSeed(executable, ptr_src, data, section.address, dp.slot_address, true, first)) {
                     try protectLuaRegTable(
                         allocator,
                         executable,
@@ -470,7 +475,7 @@ pub fn findProtected(
                     }
                 }
             } else if (matchesAny(first, &lua_reg_anchors)) {
-                if (isValidLuaRegSeed(executable, ptr_src, data, section.address, ref.file_offset, false)) {
+                if (isValidLuaRegSeed(executable, ptr_src, data, section.address, ref.file_offset, false, first)) {
                     try protectLuaRegTable(
                         allocator,
                         executable,
