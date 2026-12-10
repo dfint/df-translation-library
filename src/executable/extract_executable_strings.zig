@@ -2,6 +2,7 @@ const std = @import("std");
 const executable_layout = @import("common/executable_layout.zig");
 const LiteralIterator = @import("common/LiteralIterator.zig");
 const branch_index = @import("common/branch_index.zig");
+const lua_protection = @import("common/lua_protection.zig");
 const padding_patch = @import("common/padding_patch.zig");
 const planning = @import("patch_planning.zig");
 const pe = @import("pe/pe.zig");
@@ -27,11 +28,23 @@ const Candidate = struct {
 
 const Candidates = struct {
     allocator: std.mem.Allocator,
+    section: executable_layout.Section,
+    lua: *const lua_protection.Protected,
+    refs: []const padding_patch.Reference,
     items: std.ArrayList(Candidate) = .empty,
 
     /// Retains a text candidate and its file offset for ordered output.
     pub fn add(self: *Candidates, offset: usize, text: []const u8) !void {
         if (!looksLikeText(text)) return;
+        const address: ?u64 = if (offset >= self.section.offset and offset - self.section.offset < self.section.size)
+            self.section.address + (offset - self.section.offset)
+        else
+            null;
+        if (self.lua.isProtected(address, text)) {
+            const addr = address orelse return;
+            if (!self.lua.isKeywordAddress(addr) or lua_protection.isStdlibName(text)) return;
+            if (!hasCodeReference(self.refs, addr)) return;
+        }
         try self.items.append(self.allocator, .{ .offset = offset, .text = try self.allocator.dupe(u8, text) });
     }
 
@@ -48,6 +61,20 @@ const Candidates = struct {
         }
     }
 };
+
+/// Returns whether sorted `refs` contain at least one RIP-relative code reference to `address`.
+fn hasCodeReference(refs: []const padding_patch.Reference, address: u64) bool {
+    var index = std.sort.lowerBound(padding_patch.Reference, refs, address, compareRefTarget);
+    while (index < refs.len and refs[index].target == address) : (index += 1) {
+        if (refs[index].kind == .rip_relative) return true;
+    }
+    return false;
+}
+
+/// Orders references by target address for binary search.
+fn compareRefTarget(address: u64, ref: padding_patch.Reference) std.math.Order {
+    return std.math.order(address, ref.target);
+}
 
 /// Applies the printable ASCII and letter checks used by the reference extractor.
 fn looksLikeText(text: []const u8) bool {
@@ -146,7 +173,13 @@ pub fn extractExecutableStrings(allocator: std.mem.Allocator, executable: []cons
     var branches: branch_index.BranchIndex = .{ .collect = pe.collectBranches };
     if (section.size != 0) try branches.adopt(scratch, &direct_branches);
 
-    var candidates: Candidates = .{ .allocator = scratch };
+    const lua = try lua_protection.findProtected(scratch, executable, section, refs);
+    var candidates: Candidates = .{
+        .allocator = scratch,
+        .section = section,
+        .lua = &lua,
+        .refs = refs,
+    };
     try collectData(&candidates, executable, section, refs);
     try collectCode(&candidates, &branches, executable, section);
     try candidates.write(writer);
@@ -223,7 +256,13 @@ test "extract_executable_strings: keeps complete data and split inline text whil
 test "extract_executable_strings: keeps first file occurrences, original spaces and equal-offset discovery order" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var candidates: Candidates = .{ .allocator = arena.allocator() };
+    var empty_lua: lua_protection.Protected = .{};
+    var candidates: Candidates = .{
+        .allocator = arena.allocator(),
+        .section = .{ .address = 0, .offset = 0, .size = 0, .literal_alignment = 1 },
+        .lua = &empty_lua,
+        .refs = &.{},
+    };
     try candidates.add(300, "Zebra");
     try candidates.add(100, "Zebra");
     try candidates.add(200, "  Apple  ");

@@ -228,7 +228,28 @@ pub const Plan = struct {
         old_length: usize,
         translation: []const u8,
     ) !bool {
-        if (refs.len == 0 or refs[0].target < owner or translation.len <= old_length or
+        if (translation.len <= old_length) return false;
+        return self.recordIndependentCodeReferences(
+            executable,
+            refs,
+            index,
+            owner,
+            old_length,
+            translation,
+        );
+    }
+
+    /// Moves verified independent code references while keeping the source literal intact.
+    pub fn recordIndependentCodeReferences(
+        self: *Plan,
+        executable: []const u8,
+        refs: []const padding.Reference,
+        index: *const intersections.Index,
+        owner: u64,
+        old_length: usize,
+        translation: []const u8,
+    ) !bool {
+        if (refs.len == 0 or refs[0].target < owner or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         return self.recordReferences(
             executable,

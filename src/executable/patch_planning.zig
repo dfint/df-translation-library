@@ -23,6 +23,7 @@ const mutation_copy = @import("elf/elf_branch_mutation.zig");
 const elf_relocation = @import("elf/elf_relocation_patch.zig");
 const trace_intersections = @import("common/trace_intersections.zig");
 const executable_layout = @import("common/executable_layout.zig");
+const lua_protection = @import("common/lua_protection.zig");
 const padding_patch = @import("common/padding_patch.zig");
 
 const LiteralIterator = @import("common/LiteralIterator.zig");
@@ -32,6 +33,7 @@ pub const LiteralDecision = enum {
     pointer_table,
     relocated,
     protected_interior,
+    protected_lua,
     resized,
     too_long,
     in_place,
@@ -44,6 +46,8 @@ const Entry = struct {
     occurrences: usize = 1,
     pointer_table: bool = false,
     protected_interior: bool = false,
+    protected_lua: bool = false,
+    protected_lua_keyword: bool = false,
     length_operand: ?usize = null,
     relocated: bool = false,
     shorten_at_nul: bool = false,
@@ -53,6 +57,7 @@ const Entry = struct {
     pub fn decision(self: Entry, size: usize) LiteralDecision {
         if (self.ambiguous) return .ambiguous;
         if (self.relocated) return .relocated;
+        if (self.protected_lua) return .protected_lua;
         if (self.protected_interior) return .protected_interior;
         if (self.length_operand != null or self.shorten_at_nul) return .resized;
         if (self.translation.len <= size) return .in_place;
@@ -121,11 +126,14 @@ fn planEdits(
     else
         plan.pe_layout != null;
     const relocation_plan = if (allow_relocation and can_relocate) plan else null;
+    var lua_protected: lua_protection.Protected = .{};
+    defer lua_protected.deinit(allocator);
     const extra_relocations = try planLiteralEdits(
         allocator,
         context,
         entries,
         relocation_plan,
+        &lua_protected,
         timings,
         short_edits,
     );
@@ -145,11 +153,12 @@ fn planEdits(
         defer allocator.free(heap_copies);
         for (heap_copies) |candidate| {
             const original = candidate.original;
+            if (lua_protected.isProtected(null, original)) continue;
             const translation = (try context.dictionary.get(.{ .original_string = original })) orelse continue;
             try plan.recordPeHeapCopy(candidate, translation);
         }
-        try planPeInlineCopies(allocator, context, plan);
-        try planPeMenuCopies(allocator, context, plan);
+        try planPeInlineCopies(allocator, context, plan, &lua_protected);
+        try planPeMenuCopies(allocator, context, plan, &lua_protected);
     }
     const append_edits = if (allow_relocation and !is_elf)
         try pe_append.plan(
@@ -166,6 +175,7 @@ fn planEdits(
     var accepted: usize = 0;
     for (append_edits) |candidate| {
         var edit = candidate;
+        if (lua_protected.isProtected(null, edit.original[0..edit.original_len])) continue;
         if (!try plan.recordPeAppendPayload(&edit)) continue;
         if (edit.needsStub()) {
             if (!try plan.canRecordPeStub(edit.address, null)) continue;
@@ -193,6 +203,7 @@ pub const Stats = struct {
     ambiguous: usize = 0,
     pointer_table: usize = 0,
     protected_interior: usize = 0,
+    protected_lua: usize = 0,
 
     /// Counts final decisions for complete dictionary literals, including duplicate occurrences.
     pub fn fromLiterals(entries: *const Entries) Stats {
@@ -205,6 +216,7 @@ pub const Stats = struct {
                 .ambiguous => result.ambiguous += entry.occurrences,
                 .pointer_table => result.pointer_table += 1,
                 .protected_interior => result.protected_interior += 1,
+                .protected_lua => result.protected_lua += 1,
                 .too_long => result.too_long += 1,
                 .relocated => {
                     result.patched += 1;
@@ -226,7 +238,7 @@ pub const Stats = struct {
 
     /// Returns the number of matched originals that were skipped.
     pub fn skipped(self: Stats) usize {
-        return self.too_long + self.ambiguous + self.pointer_table + self.protected_interior;
+        return self.too_long + self.ambiguous + self.pointer_table + self.protected_interior + self.protected_lua;
     }
 
     /// Returns the total number of patched and skipped positions.
@@ -347,6 +359,7 @@ fn planPeInlineCopies(
     allocator: std.mem.Allocator,
     context: *const PatchPlanningContext,
     plan: *relocation.Plan,
+    lua_protected: *const lua_protection.Protected,
 ) !void {
     const candidates = try pe_inline.find(
         allocator,
@@ -358,6 +371,7 @@ fn planPeInlineCopies(
     defer allocator.free(candidates);
     for (candidates) |candidate| {
         const original = candidate.original[0..candidate.original_len];
+        if (lua_protected.isProtected(null, original)) continue;
         const translation = (try context.dictionary.get(.{ .original_string = original })) orelse continue;
         _ = try plan.recordPeInlineCopy(candidate, translation);
     }
@@ -368,13 +382,14 @@ fn planPeMenuCopies(
     allocator: std.mem.Allocator,
     context: *const PatchPlanningContext,
     plan: *relocation.Plan,
+    lua_protected: *const lua_protection.Protected,
 ) !void {
     const candidates = try pe_menu.find(allocator, context.branches, context.executable, context.section);
     defer allocator.free(candidates);
     for (candidates) |candidate| {
-        const translation = (try context.dictionary.get(
-            .{ .original_string = candidate.original[0..candidate.original_len] },
-        )) orelse continue;
+        const original = candidate.original[0..candidate.original_len];
+        if (lua_protected.isProtected(null, original)) continue;
+        const translation = (try context.dictionary.get(.{ .original_string = original })) orelse continue;
         try plan.recordPeMenuCopy(candidate, translation);
     }
 }
@@ -387,6 +402,7 @@ fn planLiteralEdits(
     context: *const PatchPlanningContext,
     entries: *Entries,
     relocation_plan: ?*relocation.Plan,
+    lua_protected: *lua_protection.Protected,
     timings: ?*Timings,
     short_edits: *std.ArrayList(ShorteningEdit),
 ) !usize {
@@ -410,6 +426,8 @@ fn planLiteralEdits(
     );
     defer allocator.free(refs);
     if (timings) |profile| profile.references = started.durationTo(timestamp(timings));
+    lua_protected.* = try lua_protection.findProtected(allocator, executable, section, refs);
+    markLuaProtectedEntries(section, lua_protected, entries);
     if (is_elf) markInteriorReferences(section, refs, entries) else markTableEntries(section, refs, entries);
     if (!needs_resize) return 0;
     if (is_elf or (relocation_plan != null and section.size != 0)) try branches.adopt(allocator, &direct_branches);
@@ -498,6 +516,7 @@ fn planLiteralEdits(
                 plan,
                 imports,
                 entries,
+                lua_protected,
             );
         }
     } else if (relocation_plan) |plan| {
@@ -523,7 +542,7 @@ fn planLiteralEdits(
             entries,
             plan,
         );
-        const selected = try planPeSetccPairs(allocator, context, refs, plan);
+        const selected = try planPeSetccPairs(allocator, context, refs, plan, lua_protected);
         return selected + try planSuffixes(
             context,
             refs,
@@ -532,6 +551,7 @@ fn planLiteralEdits(
             plan,
             imports,
             entries,
+            lua_protected,
         );
     }
     return 0;
@@ -558,9 +578,27 @@ fn planLiteralEdit(
     const executable = context.executable;
     const section = context.section;
     const address = section.address + entry.offset;
-    if (entry.ambiguous or entry.pointer_table or entry.translation.len == old_length) return;
     const refs = analysis.refs;
     const index = analysis.index;
+    if (entry.protected_lua) {
+        if (entry.protected_lua_keyword and !entry.ambiguous) {
+            if (relocation_plan) |plan| {
+                var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+                const full = padding_patch.referencesFor(refs, &cursor, address, 1);
+                entry.relocated = try plan.recordIndependentCodeReferences(
+                    executable,
+                    full,
+                    index,
+                    address,
+                    old_length,
+                    entry.translation,
+                );
+            }
+        }
+        return;
+    }
+    if (entry.ambiguous or entry.pointer_table or
+        entry.translation.len == old_length) return;
     const is_elf = analysis.is_elf;
     const shared_code = analysis.shared.contains(address);
     if (entry.translation.len < old_length) {
@@ -650,7 +688,7 @@ fn planElfRemainingLongLiterals(
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const old_length = item.key_ptr.len;
-        if (entry.relocated or entry.ambiguous or entry.length_operand != null or
+        if (entry.relocated or entry.ambiguous or entry.protected_lua or entry.length_operand != null or
             entry.translation.len <= old_length) continue;
         const address = section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
@@ -694,7 +732,7 @@ fn planSwitchArms(
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const length = item.key_ptr.len;
-        if (entry.translation.len <= length or entry.ambiguous or entry.pointer_table or
+        if (entry.translation.len <= length or entry.ambiguous or entry.protected_lua or entry.pointer_table or
             entry.relocated or entry.length_operand != null) continue;
         const address = section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
@@ -756,7 +794,7 @@ fn planPePairs(
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const original = item.key_ptr.*;
-        if (entry.relocated or entry.ambiguous or entry.pointer_table or
+        if (entry.relocated or entry.ambiguous or entry.protected_lua or entry.pointer_table or
             entry.length_operand != null or entry.shorten_at_nul) continue;
         const first = uniqueReference(refs, section.address + entry.offset, original.len) orelse continue;
         const choice = pe_pair.alternate(executable, first) orelse continue;
@@ -765,8 +803,8 @@ fn planPePairs(
         const alternate = std.mem.sliceTo(data[offset..], 0);
         if (alternate.len != original.len) continue;
         const other = entries.get(alternate) orelse continue;
-        if (other.offset != offset or other.relocated or other.ambiguous or other.pointer_table or
-            other.length_operand != null or other.shorten_at_nul) continue;
+        if (other.offset != offset or other.relocated or other.ambiguous or other.protected_lua or
+            other.pointer_table or other.length_operand != null or other.shorten_at_nul) continue;
         const second = uniqueReference(refs, choice.target, alternate.len) orelse continue;
         if (try pe_pair.verify(executable, first, second, original.len)) |candidate|
             try candidates.append(allocator, candidate);
@@ -808,7 +846,7 @@ fn planPeCmovPairs(
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const original = item.key_ptr.*;
-        if (entry.relocated or entry.ambiguous or entry.pointer_table or
+        if (entry.relocated or entry.ambiguous or entry.protected_lua or entry.pointer_table or
             entry.length_operand != null or entry.shorten_at_nul) continue;
         const first = uniqueReference(refs, section.address + entry.offset, original.len) orelse continue;
         const candidate = (try pe_cmov.recognize(executable, first, original.len)) orelse continue;
@@ -818,8 +856,8 @@ fn planPeCmovPairs(
         const alternate = std.mem.sliceTo(data[offset..], 0);
         if (alternate.len != candidate.alternate_length) continue;
         const other = entries.get(alternate) orelse continue;
-        if (other.offset != offset or other.relocated or other.ambiguous or other.pointer_table or
-            other.length_operand != null or other.shorten_at_nul) continue;
+        if (other.offset != offset or other.relocated or other.ambiguous or other.protected_lua or
+            other.pointer_table or other.length_operand != null or other.shorten_at_nul) continue;
         const second = uniqueReference(refs, candidate.alternate_target, alternate.len) orelse continue;
         if (second.source != candidate.alternate_source or second.source == first.source or
             second.target == first.target) continue;
@@ -879,6 +917,7 @@ fn planPeSetccPairs(
     context: *const PatchPlanningContext,
     refs: []const padding_patch.Reference,
     plan: *relocation.Plan,
+    lua_protected: *const lua_protection.Protected,
 ) !usize {
     const section = context.section;
     const data = context.executable[section.offset..][0..section.size];
@@ -889,6 +928,8 @@ fn planPeSetccPairs(
     for (candidates) |candidate| {
         const first = literalAt(data, section.address, candidate.first.target).?;
         const second = literalAt(data, section.address, candidate.alternate_target).?;
+        if (lua_protected.isProtected(candidate.first.target, first) or
+            lua_protected.isProtected(candidate.alternate_target, second)) continue;
         const first_translation = try context.dictionary.get(.{ .original_string = first });
         const second_translation = try context.dictionary.get(.{ .original_string = second });
         if (first_translation == null and second_translation == null) continue;
@@ -960,7 +1001,7 @@ fn planBranchMutations(
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const original = item.key_ptr.*;
-        if (entry.relocated or entry.ambiguous or entry.length_operand != null) continue;
+        if (entry.relocated or entry.ambiguous or entry.protected_lua or entry.length_operand != null) continue;
         const mirror = entry.translation.len <= original.len;
         if (mirror and (entry.decision(original.len) != .in_place or entry.translation.len == 0 or
             std.mem.indexOfScalar(u8, entry.translation, 0) != null)) continue;
@@ -1006,6 +1047,24 @@ fn planBranchMutations(
         const entry = entries.getPtr(original) orelse continue;
         try plan.recordMutationCopy(candidate, entry.translation);
         entry.relocated = true;
+    }
+}
+
+/// Marks dictionary literals that belong to protected Lua tables or globals.
+fn markLuaProtectedEntries(
+    section: executable_layout.Section,
+    lua_protected: *const lua_protection.Protected,
+    entries: *Entries,
+) void {
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        const address = section.address + entry.offset;
+        if (lua_protected.isProtected(address, item.key_ptr.*)) {
+            entry.protected_lua = true;
+            entry.protected_lua_keyword = lua_protected.isKeywordAddress(address) and
+                !lua_protection.isStdlibName(item.key_ptr.*);
+        }
     }
 }
 
@@ -1130,6 +1189,7 @@ fn planSuffixes(
     plan: *relocation.Plan,
     imports: CStringImports,
     entries: *Entries,
+    lua_protected: *const lua_protection.Protected,
 ) !usize {
     const executable = context.executable;
     const section = context.section;
@@ -1144,15 +1204,17 @@ fn planSuffixes(
         defer offset += text.len + 1;
         const owner = section.address + offset;
         const references = padding_patch.referencesFor(refs, &cursor, owner, text.len);
+        if (lua_protected.isProtected(owner, text)) continue;
         if (plan.pe_layout == null and references.len != 0 and references[references.len - 1].target != owner) {
             const entry = entries.getPtr(text);
             const translate_parent = if (entry) |parent|
-                !parent.ambiguous and !parent.relocated and !parent.shorten_at_nul and parent.offset == offset
+                !parent.ambiguous and !parent.protected_lua and !parent.relocated and
+                    !parent.shorten_at_nul and parent.offset == offset
             else
                 false;
             const parent_written = if (entry) |parent|
-                !parent.ambiguous and !parent.protected_interior and !parent.relocated and
-                    (parent.translation.len <= text.len or parent.length_operand != null)
+                !parent.ambiguous and !parent.protected_lua and !parent.protected_interior and
+                    !parent.relocated and (parent.translation.len <= text.len or parent.length_operand != null)
             else
                 false;
             count += try planSharedElfReferences(
