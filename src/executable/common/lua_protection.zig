@@ -14,6 +14,25 @@ const lua_keyword_anchors = [_][]const u8{
     "nil",
 };
 
+/// Non-keyword operator and sentinel tokens that follow `"while"` in Lua 5.4's `luaX_tokens`.
+const lua_extra_tokens = [_][]const u8{
+    "//",
+    "..",
+    "...",
+    "==",
+    ">=",
+    "<=",
+    "~=",
+    "<<",
+    ">>",
+    "::",
+    "<eof>",
+    "<number>",
+    "<integer>",
+    "<name>",
+    "<string>",
+};
+
 /// Unambiguous Lua runtime strings used to locate Lua's code range in `.text`.
 const lua_code_anchors = [_][]const u8{
     "__tostring",
@@ -279,7 +298,14 @@ fn findKeywordTableBounds(
         }
         if (!found) return null;
     }
-    return .{ .start = start, .count = count };
+
+    while (true) {
+        const addr = ptr_src.readAt(end) orelse break;
+        const text = literalPrefixInSection(data, section_address, addr, MAX_KEYWORD_LEN) orelse break;
+        if (!matchesAny(text, &lua_extra_tokens)) break;
+        end += pointer_size;
+    }
+    return .{ .start = start, .count = @intCast((end - start) / pointer_size) };
 }
 
 /// Reads a pointer-sized integer at `file_offset` and removes `pointer_bias` when non-zero.
@@ -568,12 +594,14 @@ test "lua_protection: detects luaX_tokens, luaL_Reg tables, and Lua code range o
     const test_keywords = [_][]const u8{
         "and",      "break",  "do",   "else", "elseif", "end",   "false", "for",
         "function", "goto",   "if",   "in",   "local",  "nil",   "not",   "or",
-        "repeat",   "return", "then", "true", "until",  "while",
+        "repeat",   "return", "then", "true", "until",  "while", "//",    "<eof>",
     };
     var cursor: usize = strings_offset;
+    var eof_rva: u64 = 0;
     for (test_keywords, 0..) |keyword, index| {
         @memcpy(bytes[cursor..][0..keyword.len], keyword);
         const rva = section.address + (cursor - rdata_offset);
+        if (std.mem.eql(u8, keyword, "<eof>")) eof_rva = rva;
         std.mem.writeInt(u64, bytes[table_offset + index * 8 ..][0..8], image_base + rva, .little);
         cursor += keyword.len + 1;
     }
@@ -672,6 +700,7 @@ test "lua_protection: detects luaX_tokens, luaL_Reg tables, and Lua code range o
     try std.testing.expectEqual(false, protected.isLuaCode(0x8000));
     try std.testing.expectEqual(false, protected.isLuaCode(0x45000));
     try std.testing.expectEqual(true, protected.isProtectedAddress(section.address + (strings_offset - rdata_offset)));
+    try std.testing.expectEqual(true, protected.isProtectedAddress(eof_rva));
     try std.testing.expectEqual(true, protected.isProtectedAddress(type_rva));
     try std.testing.expectEqual(false, protected.isProtectedAddress(ui_rva));
     try std.testing.expectEqual(true, protected.hasProtectedAddressInSpan(err_tostring_rva, "Error: __tostring".len));
