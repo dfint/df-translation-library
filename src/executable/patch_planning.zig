@@ -933,8 +933,8 @@ fn planPeSetccPairs(
     for (candidates) |candidate| {
         const first = literalAt(data, section.address, candidate.first.target).?;
         const second = literalAt(data, section.address, candidate.alternate_target).?;
-        if (lua_protected.isProtectedAddress(candidate.first.target) or
-            lua_protected.isProtectedAddress(candidate.alternate_target)) continue;
+        if (lua_protected.hasProtectedAddressInSpan(candidate.first.target, first.len) or
+            lua_protected.hasProtectedAddressInSpan(candidate.alternate_target, second.len)) continue;
         const first_translation = try context.dictionary.get(.{ .original_string = first });
         const second_translation = try context.dictionary.get(.{ .original_string = second });
         if (first_translation == null and second_translation == null) continue;
