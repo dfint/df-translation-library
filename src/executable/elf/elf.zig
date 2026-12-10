@@ -391,6 +391,7 @@ fn ehValueSize(encoding: u8) ?usize {
 
 /// Decodes a DWARF EH pointer or size at `data[cursor.*..]` relative to `field_addr`.
 fn readEhValue(data: []const u8, cursor: *usize, encoding: u8, field_addr: u64) ?u64 {
+    if ((encoding & 0x80) != 0) return null;
     const size = ehValueSize(encoding) orelse return null;
     if (cursor.* + size > data.len) return null;
     const slice = data[cursor.*..][0..size];
@@ -922,4 +923,10 @@ test "elf: functionBoundsAt resolves stripped function bounds from .eh_frame_hdr
     try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), readUleb128(&max_u64_leb, &leb_cursor));
     leb_cursor = 0;
     try std.testing.expectEqual(@as(?u64, null), readUleb128(&overflow_leb, &leb_cursor));
+
+    var eh_cursor: usize = 0;
+    const sample_rel = [_]u8{ 0x10, 0x00, 0x00, 0x00 };
+    try std.testing.expectEqual(@as(?u64, 0x2010), readEhValue(&sample_rel, &eh_cursor, 0x1b, 0x2000));
+    eh_cursor = 0;
+    try std.testing.expectEqual(@as(?u64, null), readEhValue(&sample_rel, &eh_cursor, 0x9b, 0x2000));
 }
