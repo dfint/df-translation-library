@@ -1226,7 +1226,6 @@ fn planSuffixes(
         const owner = section.address + offset;
         const references = padding_patch.referencesFor(refs, &cursor, owner, text.len);
         const owner_protected = lua_protected.hasProtectedAddressInSpan(owner, text.len);
-        if (lua_protected.isProtectedAddress(owner)) continue;
         if (plan.pe_layout == null and references.len != 0 and references[references.len - 1].target != owner) {
             const entry = entries.getPtr(text);
             const translate_parent = if (entry) |parent|
@@ -1256,7 +1255,7 @@ fn planSuffixes(
             );
             continue;
         }
-        if (owner_protected or shared.contains(owner)) continue;
+        if (shared.contains(owner)) continue;
         if (plan.pe_layout != null and padding_patch.hasPointerTableReference(references)) continue;
         // A suffix with further interior references does not establish one string span.
         var first = references.len;
@@ -1264,6 +1263,7 @@ fn planSuffixes(
         if (references.len == 0 or references[first].target == owner) continue;
         const address = references[first].target;
         const suffix = text[@intCast(address - owner)..];
+        if (lua_protected.hasProtectedAddressInSpan(address, suffix.len)) continue;
         const translation = (try dictionary.get(.{ .original_string = suffix })) orelse continue;
         if (translation.len <= suffix.len) continue;
         if (try plan.record(
