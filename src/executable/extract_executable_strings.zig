@@ -40,10 +40,9 @@ const Candidates = struct {
             self.section.address + (offset - self.section.offset)
         else
             null;
-        if (self.lua.isProtected(address, text)) {
+        if (self.lua.isProtectedAddress(address)) {
             const addr = address orelse return;
-            if (!self.lua.isKeywordAddress(addr) or lua_protection.isStdlibName(text)) return;
-            if (!hasCodeReference(self.refs, addr)) return;
+            if (!self.lua.hasGameCodeReference(self.refs, addr)) return;
         }
         try self.items.append(self.allocator, .{ .offset = offset, .text = try self.allocator.dupe(u8, text) });
     }
@@ -61,20 +60,6 @@ const Candidates = struct {
         }
     }
 };
-
-/// Returns whether sorted `refs` contain at least one RIP-relative code reference to `address`.
-fn hasCodeReference(refs: []const padding_patch.Reference, address: u64) bool {
-    var index = std.sort.lowerBound(padding_patch.Reference, refs, address, compareRefTarget);
-    while (index < refs.len and refs[index].target == address) : (index += 1) {
-        if (refs[index].kind == .rip_relative) return true;
-    }
-    return false;
-}
-
-/// Orders references by target address for binary search.
-fn compareRefTarget(address: u64, ref: padding_patch.Reference) std.math.Order {
-    return std.math.order(address, ref.target);
-}
 
 /// Applies the printable ASCII and letter checks used by the reference extractor.
 fn looksLikeText(text: []const u8) bool {

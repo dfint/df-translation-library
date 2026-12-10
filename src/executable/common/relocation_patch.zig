@@ -23,10 +23,14 @@ const branch_index = @import("branch_index.zig");
 const intersections = @import("trace_intersections.zig");
 const elf_translation_section = @import("../elf/elf_translation_section.zig");
 const executable_layout = @import("executable_layout.zig");
+const lua_protection = @import("lua_protection.zig");
 
 const ReferenceSelection = union(enum) {
     all,
-    independent: elf_consumer.CStringImports,
+    independent: struct {
+        imports: elf_consumer.CStringImports,
+        lua_protected: ?*const lua_protection.Protected = null,
+    },
     elf_replace_suffix,
     elf_assign,
 };
@@ -212,7 +216,7 @@ pub const Plan = struct {
             old_length,
             translation,
             .{
-                .independent = imports,
+                .independent = .{ .imports = imports },
             },
             null,
         );
@@ -236,6 +240,7 @@ pub const Plan = struct {
             owner,
             old_length,
             translation,
+            null,
         );
     }
 
@@ -248,6 +253,7 @@ pub const Plan = struct {
         owner: u64,
         old_length: usize,
         translation: []const u8,
+        lua_protected: ?*const lua_protection.Protected,
     ) !bool {
         if (refs.len == 0 or refs[0].target < owner or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
@@ -260,7 +266,10 @@ pub const Plan = struct {
             old_length,
             translation,
             .{
-                .independent = self.elf_relocation_imports,
+                .independent = .{
+                    .imports = self.elf_relocation_imports,
+                    .lua_protected = lua_protected,
+                },
             },
             null,
         );
@@ -347,6 +356,11 @@ pub const Plan = struct {
         var count: usize = 0;
         for (refs) |ref| {
             if (switch_source == ref.source) continue;
+            if (selection == .independent) {
+                if (selection.independent.lua_protected) |lp| {
+                    if (lp.isLuaCode(ref.source)) continue;
+                }
+            }
             const lengths = try self.referenceLengths(
                 executable,
                 ref,
@@ -523,7 +537,11 @@ pub const Plan = struct {
             )) |fields| return fields;
         }
         if (selection == .independent) {
-            if (try elf_consumer.usesNullTerminatorWithImports(executable, ref, selection.independent)) return .{};
+            if (try elf_consumer.usesNullTerminatorWithImports(
+                executable,
+                ref,
+                selection.independent.imports,
+            )) return .{};
         } else if (try elf_consumer.relocationLengths(
             executable,
             ref,

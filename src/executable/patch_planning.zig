@@ -153,7 +153,7 @@ fn planEdits(
         defer allocator.free(heap_copies);
         for (heap_copies) |candidate| {
             const original = candidate.original;
-            if (lua_protected.isProtected(null, original)) continue;
+            if (lua_protected.isLuaCode(candidate.address)) continue;
             const translation = (try context.dictionary.get(.{ .original_string = original })) orelse continue;
             try plan.recordPeHeapCopy(candidate, translation);
         }
@@ -175,7 +175,7 @@ fn planEdits(
     var accepted: usize = 0;
     for (append_edits) |candidate| {
         var edit = candidate;
-        if (lua_protected.isProtected(null, edit.original[0..edit.original_len])) continue;
+        if (lua_protected.isLuaCode(edit.address)) continue;
         if (!try plan.recordPeAppendPayload(&edit)) continue;
         if (edit.needsStub()) {
             if (!try plan.canRecordPeStub(edit.address, null)) continue;
@@ -371,7 +371,7 @@ fn planPeInlineCopies(
     defer allocator.free(candidates);
     for (candidates) |candidate| {
         const original = candidate.original[0..candidate.original_len];
-        if (lua_protected.isProtected(null, original)) continue;
+        if (lua_protected.isLuaCode(candidate.address)) continue;
         const translation = (try context.dictionary.get(.{ .original_string = original })) orelse continue;
         _ = try plan.recordPeInlineCopy(candidate, translation);
     }
@@ -388,7 +388,7 @@ fn planPeMenuCopies(
     defer allocator.free(candidates);
     for (candidates) |candidate| {
         const original = candidate.original[0..candidate.original_len];
-        if (lua_protected.isProtected(null, original)) continue;
+        if (lua_protected.isLuaCode(candidate.address)) continue;
         const translation = (try context.dictionary.get(.{ .original_string = original })) orelse continue;
         try plan.recordPeMenuCopy(candidate, translation);
     }
@@ -427,7 +427,7 @@ fn planLiteralEdits(
     defer allocator.free(refs);
     if (timings) |profile| profile.references = started.durationTo(timestamp(timings));
     lua_protected.* = try lua_protection.findProtected(allocator, executable, section, refs);
-    markLuaProtectedEntries(section, lua_protected, entries);
+    markLuaProtectedEntries(section, lua_protected, refs, entries);
     if (is_elf) markInteriorReferences(section, refs, entries) else markTableEntries(section, refs, entries);
     if (!needs_resize) return 0;
     if (is_elf or (relocation_plan != null and section.size != 0)) try branches.adopt(allocator, &direct_branches);
@@ -479,6 +479,7 @@ fn planLiteralEdits(
         .shared = &shared,
         .imports = imports,
         .is_elf = is_elf,
+        .lua_protected = lua_protected,
     };
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
@@ -563,6 +564,7 @@ const LiteralAnalysis = struct {
     shared: *const std.AutoHashMap(u64, void),
     imports: CStringImports,
     is_elf: bool,
+    lua_protected: *const lua_protection.Protected,
 };
 
 /// Plans shortening or relocation for one literal and records the outcome on its entry.
@@ -592,6 +594,7 @@ fn planLiteralEdit(
                     address,
                     old_length,
                     entry.translation,
+                    analysis.lua_protected,
                 );
             }
         }
@@ -928,8 +931,8 @@ fn planPeSetccPairs(
     for (candidates) |candidate| {
         const first = literalAt(data, section.address, candidate.first.target).?;
         const second = literalAt(data, section.address, candidate.alternate_target).?;
-        if (lua_protected.isProtected(candidate.first.target, first) or
-            lua_protected.isProtected(candidate.alternate_target, second)) continue;
+        if (lua_protected.isProtectedAddress(candidate.first.target) or
+            lua_protected.isProtectedAddress(candidate.alternate_target)) continue;
         const first_translation = try context.dictionary.get(.{ .original_string = first });
         const second_translation = try context.dictionary.get(.{ .original_string = second });
         if (first_translation == null and second_translation == null) continue;
@@ -1050,20 +1053,20 @@ fn planBranchMutations(
     }
 }
 
-/// Marks dictionary literals that belong to protected Lua tables or globals.
+/// Marks dictionary literals that belong to protected Lua tables or code.
 fn markLuaProtectedEntries(
     section: executable_layout.Section,
     lua_protected: *const lua_protection.Protected,
+    refs: []const padding_patch.Reference,
     entries: *Entries,
 ) void {
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const address = section.address + entry.offset;
-        if (lua_protected.isProtected(address, item.key_ptr.*)) {
+        if (lua_protected.isProtectedAddress(address)) {
             entry.protected_lua = true;
-            entry.protected_lua_keyword = lua_protected.isKeywordAddress(address) and
-                !lua_protection.isStdlibName(item.key_ptr.*);
+            entry.protected_lua_keyword = lua_protected.hasGameCodeReference(refs, address);
         }
     }
 }
@@ -1204,7 +1207,7 @@ fn planSuffixes(
         defer offset += text.len + 1;
         const owner = section.address + offset;
         const references = padding_patch.referencesFor(refs, &cursor, owner, text.len);
-        if (lua_protected.isProtected(owner, text)) continue;
+        if (lua_protected.isProtectedAddress(owner)) continue;
         if (plan.pe_layout == null and references.len != 0 and references[references.len - 1].target != owner) {
             const entry = entries.getPtr(text);
             const translate_parent = if (entry) |parent|
