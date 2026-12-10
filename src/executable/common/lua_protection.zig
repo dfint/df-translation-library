@@ -5,6 +5,7 @@ const elf = @import("../elf/elf.zig");
 const executable_layout = @import("executable_layout.zig");
 const padding_patch = @import("padding_patch.zig");
 const pe = @import("../pe/pe.zig");
+const pe_fixture = @import("../pe/pe_fixture.zig");
 
 /// Unambiguous Lua keywords used to verify `luaX_tokens` without relying on fixed table indices.
 const lua_keyword_anchors = [_][]const u8{
@@ -505,7 +506,6 @@ pub fn findProtected(
 fn buildPeLuaFixture(bytes: []u8, rdata_offset: u32, rdata_size: u32, text_offset: u32, text_size: u32) !void {
     const coff = std.coff;
     const OptionalHeader = coff.OptionalHeader.@"PE32+";
-    const pe_fixture = @import("../pe/pe_fixture.zig");
 
     var rdata_copy: [1024]u8 = @splat(0);
     @memcpy(rdata_copy[0..rdata_size], bytes[rdata_offset..][0..rdata_size]);
