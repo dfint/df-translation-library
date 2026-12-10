@@ -159,14 +159,24 @@ fn matchesAny(text: []const u8, list: []const []const u8) bool {
     return false;
 }
 
-/// Returns the NUL-terminated string at `address` inside `section`, or null if out of bounds.
-fn literalInSection(data: []const u8, section_address: u64, address: u64) ?[]const u8 {
+const MAX_KEYWORD_LEN: usize = 16;
+const MAX_REG_ANCHOR_LEN: usize = 16;
+const MAX_CODE_ANCHOR_LEN: usize = 64;
+
+/// Returns the NUL-terminated string at `address` inside `section` within `max_len` bytes, or null.
+fn literalPrefixInSection(data: []const u8, section_address: u64, address: u64, max_len: usize) ?[]const u8 {
     if (address < section_address) return null;
     const offset = address - section_address;
     if (offset >= data.len) return null;
     const tail = data[@intCast(offset)..];
-    const end = std.mem.indexOfScalar(u8, tail, 0) orelse return null;
-    return tail[0..end];
+    const window = tail[0..@min(tail.len, max_len + 1)];
+    const end = std.mem.indexOfScalar(u8, window, 0) orelse return null;
+    return window[0..end];
+}
+
+/// Returns whether `address` points within `section`.
+fn isAddressInSection(data: []const u8, section_address: u64, address: u64) bool {
+    return address >= section_address and address - section_address < data.len;
 }
 
 /// Returns whether `text` is a short lowercase ASCII keyword candidate (`a..z`).
@@ -190,7 +200,7 @@ fn findKeywordTableBounds(
     while (start >= pointer_size) {
         const prev = start - pointer_size;
         const addr = ptr_src.readAt(prev) orelse break;
-        const text = literalInSection(data, section_address, addr) orelse break;
+        const text = literalPrefixInSection(data, section_address, addr, MAX_KEYWORD_LEN) orelse break;
         if (!isKeywordCandidate(text)) break;
         start = prev;
     }
@@ -198,7 +208,7 @@ fn findKeywordTableBounds(
     var end = seed_slot + pointer_size;
     while (true) {
         const addr = ptr_src.readAt(end) orelse break;
-        const text = literalInSection(data, section_address, addr) orelse break;
+        const text = literalPrefixInSection(data, section_address, addr, MAX_KEYWORD_LEN) orelse break;
         if (!isKeywordCandidate(text)) break;
         end += pointer_size;
     }
@@ -210,7 +220,7 @@ fn findKeywordTableBounds(
         var found = false;
         for (0..count) |index| {
             const addr = ptr_src.readAt(start + index * pointer_size).?;
-            const text = literalInSection(data, section_address, addr).?;
+            const text = literalPrefixInSection(data, section_address, addr, MAX_KEYWORD_LEN).?;
             if (std.mem.eql(u8, text, anchor)) {
                 found = true;
                 break;
@@ -239,7 +249,7 @@ fn isLuaRegPair(
     is_elf: bool,
 ) bool {
     const name_addr = ptr_src.readAt(slot) orelse return false;
-    if (literalInSection(data, section_address, name_addr) == null) return false;
+    if (!isAddressInSection(data, section_address, name_addr)) return false;
     const fn_addr = ptr_src.readAt(slot + @sizeOf(u64)) orelse return false;
     return isCodeAddress(executable, fn_addr, is_elf);
 }
@@ -333,7 +343,7 @@ pub fn findProtected(
         elf_pointers = try elf.collectDataPointers(allocator, executable);
         const ptr_src: PointerSource = .{ .elf = elf_pointers };
         for (elf_pointers) |dp| {
-            const first = literalInSection(data, section.address, dp.target) orelse continue;
+            const first = literalPrefixInSection(data, section.address, dp.target, MAX_REG_ANCHOR_LEN) orelse continue;
             if (std.mem.eql(u8, first, "elseif")) {
                 if (findKeywordTableBounds(ptr_src, data, section.address, dp.slot_address)) |bounds| {
                     result.has_lua = true;
@@ -365,7 +375,7 @@ pub fn findProtected(
             const raw_first = std.mem.readInt(u64, executable[ref.file_offset..][0..@sizeOf(u64)], .little);
             if (raw_first < ref.target) continue;
             const bias = raw_first - ref.target;
-            const first = literalInSection(data, section.address, ref.target) orelse continue;
+            const first = literalPrefixInSection(data, section.address, ref.target, MAX_REG_ANCHOR_LEN) orelse continue;
             const ptr_src: PointerSource = .{ .pe = .{ .executable = executable, .bias = bias } };
 
             if (std.mem.eql(u8, first, "elseif")) {
@@ -402,7 +412,7 @@ pub fn findProtected(
 
     for (refs) |ref| {
         if (ref.kind != .rip_relative) continue;
-        const text = literalInSection(data, section.address, ref.target) orelse continue;
+        const text = literalPrefixInSection(data, section.address, ref.target, MAX_CODE_ANCHOR_LEN) orelse continue;
         if (matchesAny(text, &lua_code_anchors)) result.expandCodeRangeForAddress(executable, ref.source, is_elf);
     }
 
@@ -420,7 +430,7 @@ pub fn findProtected(
         if (is_elf) {
             const ptr_src: PointerSource = .{ .elf = elf_pointers };
             for (elf_pointers) |dp| {
-                if (literalInSection(data, section.address, dp.target) == null) continue;
+                if (!isAddressInSection(data, section.address, dp.target)) continue;
                 if (ptr_src.readAt(dp.slot_address + @sizeOf(u64))) |fn_addr| {
                     if (result.isLuaCode(fn_addr)) try result.addresses.put(allocator, dp.target, {});
                 }
