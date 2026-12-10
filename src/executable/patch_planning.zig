@@ -1018,7 +1018,8 @@ fn markTableEntries(section: executable_layout.Section, refs: []const padding_pa
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
         const matching = padding_patch.referencesFor(refs, &cursor, address, item.key_ptr.len);
         entry.pointer_table = padding_patch.hasPointerTableReference(matching);
-        entry.protected_interior = padding_patch.hasInteriorPointerTableReference(matching, address);
+        entry.protected_interior = entry.pointer_table and
+            padding_patch.hasInteriorReference(matching, address, item.key_ptr.len);
     }
 }
 

@@ -258,10 +258,10 @@ test "patch_executable: translates PE table targets in place when they fit and p
 
     const stats = try patch(std.testing.allocator, &bytes, "One,Ones\nTwo,Do\nThree,Threes\nFour,Cinq");
     try std.testing.expectEqualDeep(
-        Stats{ .patched = 2, .shortened_with_spaces = 1, .pointer_table = 1, .protected_interior = 1 },
+        Stats{ .patched = 1, .pointer_table = 1, .protected_interior = 2 },
         stats,
     );
-    try std.testing.expectEqualSlices(u8, "One\x00Do \x00Three\x00\x00\x00Cinq\x00", bytes[512..533]);
+    try std.testing.expectEqualSlices(u8, "One\x00Two\x00Three\x00\x00\x00Cinq\x00", bytes[512..533]);
 }
 
 test "patch_executable: protects PE interior table targets even when translation fits in place" {
@@ -271,7 +271,21 @@ test "patch_executable: protects PE interior table targets even when translation
 
     const stats = try patch(std.testing.allocator, &bytes, "One,One\nTwo,Do\nThree,Thr\nFour,Cinq");
     try std.testing.expectEqualDeep(
-        Stats{ .patched = 3, .shortened_with_spaces = 1, .protected_interior = 1 },
+        Stats{ .patched = 2, .protected_interior = 2 },
+        stats,
+    );
+    try std.testing.expectEqualSlices(u8, "One\x00Two\x00Three\x00\x00\x00Cinq\x00", bytes[512..533]);
+}
+
+test "patch_executable: translates PE table target in place when all references target start" {
+    const pe_fixture = @import("pe/pe_fixture.zig");
+    var bytes: [768]u8 = undefined;
+    try pe_fixture.buildPointerTable(&bytes);
+    @memset(bytes[647..661], 0x90);
+
+    const stats = try patch(std.testing.allocator, &bytes, "One,Ones\nTwo,Do\nThree,Thr\nFour,Cinq");
+    try std.testing.expectEqualDeep(
+        Stats{ .patched = 2, .shortened_with_spaces = 1, .pointer_table = 1, .protected_interior = 1 },
         stats,
     );
     try std.testing.expectEqualSlices(u8, "One\x00Do \x00Three\x00\x00\x00Cinq\x00", bytes[512..533]);
