@@ -40,11 +40,9 @@ const Candidates = struct {
             self.section.address + (offset - self.section.offset)
         else
             null;
-        if (self.lua.isProtectedAddress(address)) {
-            const addr = address orelse return;
-            if (!self.lua.hasGameCodeReference(self.refs, addr)) return;
-        }
         if (address) |addr| {
+            if (self.lua.hasProtectedAddressInSpan(addr, text.len) and
+                !self.lua.hasGameCodeReference(self.refs, addr)) return;
             if (isTechnicalTableTarget(self.refs, addr)) return;
         }
         try self.items.append(self.allocator, .{ .offset = offset, .text = try self.allocator.dupe(u8, text) });
