@@ -293,11 +293,17 @@ pub fn codeSectionAt(bytes: []const u8, address: u64) executable_layout.FormatEr
     return null;
 }
 
+/// Half-open `[begin, end)` virtual address bounds of an ELF function.
+pub const FunctionBounds = struct {
+    begin: u64,
+    end: u64,
+};
+
 /// Resolves the `[begin, end)` virtual address bounds of an ELF function containing `address`.
 pub fn functionBoundsAt(
     bytes: []const u8,
     address: u64,
-) executable_layout.FormatError!?struct { begin: u64, end: u64 } {
+) executable_layout.FormatError!?FunctionBounds {
     const image = try readImage(bytes);
     const stride = @sizeOf(SectionHeader);
     const Symbol = std.elf.Elf64.Sym;
@@ -314,6 +320,9 @@ pub fn functionBoundsAt(
             }
         }
     }
+
+    const eh_bounds = try ehFrameFunctionBounds(bytes, image, address);
+    if (eh_bounds) |bounds| return bounds;
 
     const section = (try codeSectionAt(bytes, address)) orelse return null;
     const code = try executable_layout.region(bytes, section.offset, section.size);
@@ -341,6 +350,191 @@ pub fn functionBoundsAt(
     }
     const end_addr = section.address + cursor;
     return .{ .begin = address, .end = if (end_addr > address) end_addr else address + 1 };
+}
+
+/// Finds a named ELF section header.
+fn namedSection(image: Image, target_name: []const u8) executable_layout.FormatError!?SectionHeader {
+    const stride = @sizeOf(SectionHeader);
+    for (0..image.sections.len / stride) |index| {
+        const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
+        if (entry.name == 0) continue;
+        if (entry.name >= image.names.len) return error.InvalidExecutable;
+        const name = std.mem.sliceTo(image.names[entry.name..], 0);
+        if (std.mem.eql(u8, name, target_name)) return entry;
+    }
+    return null;
+}
+
+/// Adds a signed 32-bit offset to a base virtual address with overflow checking.
+fn addSignedOffset(base: u64, delta: i32) ?u64 {
+    if (delta >= 0) return std.math.add(u64, base, @intCast(delta)) catch null;
+    const mag: u64 = @intCast(-@as(i64, delta));
+    return std.math.sub(u64, base, mag) catch null;
+}
+
+/// Skips an unsigned or signed LEB128 integer and advances `cursor`.
+fn skipLeb128(data: []const u8, cursor: *usize) bool {
+    while (cursor.* < data.len) {
+        const byte = data[cursor.*];
+        cursor.* += 1;
+        if ((byte & 0x80) == 0) return true;
+    }
+    return false;
+}
+
+/// Returns the byte width of a DWARF EH pointer encoding's value format, or null if unsupported.
+fn ehValueSize(encoding: u8) ?usize {
+    return switch (encoding & 0x0f) {
+        0x00, 0x04, 0x0c => 8,
+        0x02, 0x0a => 2,
+        0x03, 0x0b => 4,
+        else => null,
+    };
+}
+
+/// Decodes a DWARF EH pointer or size at `data[cursor.*..]` relative to `field_addr`.
+fn readEhValue(data: []const u8, cursor: *usize, encoding: u8, field_addr: u64) ?u64 {
+    const size = ehValueSize(encoding) orelse return null;
+    if (cursor.* + size > data.len) return null;
+    const slice = data[cursor.*..][0..size];
+    cursor.* += size;
+
+    const is_signed = (encoding & 0x08) != 0;
+    const app = encoding & 0x70;
+    if (app == 0x00) {
+        return switch (size) {
+            2 => std.mem.readInt(u16, slice[0..2], .little),
+            4 => std.mem.readInt(u32, slice[0..4], .little),
+            8 => std.mem.readInt(u64, slice[0..8], .little),
+            else => null,
+        };
+    }
+    if (app == 0x10 and size == 4 and is_signed) {
+        return addSignedOffset(field_addr, std.mem.readInt(i32, slice[0..4], .little));
+    }
+    if (app == 0x10 and size == 8 and is_signed) {
+        const delta = std.mem.readInt(i64, slice[0..8], .little);
+        if (delta >= 0) return std.math.add(u64, field_addr, @intCast(delta)) catch null;
+        if (delta == std.math.minInt(i64)) return null;
+        return std.math.sub(u64, field_addr, @intCast(-delta)) catch null;
+    }
+    return null;
+}
+
+/// Reads the FDE pointer encoding from a DWARF CIE record at `cie_offset` in `eh_frame`.
+fn readCieFdeEncoding(eh_frame: []const u8, cie_offset: usize) ?u8 {
+    if (cie_offset + 9 > eh_frame.len) return null;
+    const cie_len = std.mem.readInt(u32, eh_frame[cie_offset..][0..4], .little);
+    if (cie_len < 5 or cie_len == 0xffffffff) return null;
+    const cie_end = std.math.add(usize, cie_offset + 4, cie_len) catch return null;
+    if (cie_end > eh_frame.len) return null;
+    const cie_id = std.mem.readInt(u32, eh_frame[cie_offset + 4 ..][0..4], .little);
+    if (cie_id != 0) return null;
+
+    var cursor: usize = cie_offset + 8;
+    const version = eh_frame[cursor];
+    cursor += 1;
+    if (version != 1 and version != 3) return null;
+    const aug_start = cursor;
+    const aug_nul = std.mem.indexOfScalarPos(u8, eh_frame[0..cie_end], cursor, 0) orelse return null;
+    const aug = eh_frame[aug_start..aug_nul];
+    cursor = aug_nul + 1;
+
+    if (!skipLeb128(eh_frame[0..cie_end], &cursor)) return null; // code_alignment_factor
+    if (!skipLeb128(eh_frame[0..cie_end], &cursor)) return null; // data_alignment_factor
+    if (version == 1) {
+        if (cursor >= cie_end) return null;
+        cursor += 1;
+    } else if (!skipLeb128(eh_frame[0..cie_end], &cursor)) return null;
+
+    if (aug.len == 0 or aug[0] != 'z') return 0x00;
+    if (!skipLeb128(eh_frame[0..cie_end], &cursor)) return null; // augmentation data length
+    for (aug[1..]) |ch| {
+        switch (ch) {
+            'L' => {
+                if (cursor >= cie_end) return null;
+                cursor += 1;
+            },
+            'P' => {
+                if (cursor >= cie_end) return null;
+                const pers_enc = eh_frame[cursor];
+                cursor += 1;
+                const pers_size = ehValueSize(pers_enc) orelse return null;
+                if (cursor + pers_size > cie_end) return null;
+                cursor += pers_size;
+            },
+            'R' => {
+                if (cursor >= cie_end) return null;
+                return eh_frame[cursor];
+            },
+            else => return null,
+        }
+    }
+    return 0x00;
+}
+
+/// Resolves `[begin, end)` function bounds using `.eh_frame_hdr` and `.eh_frame` when present.
+fn ehFrameFunctionBounds(
+    bytes: []const u8,
+    image: Image,
+    address: u64,
+) executable_layout.FormatError!?FunctionBounds {
+    const hdr_sec = (try namedSection(image, ".eh_frame_hdr")) orelse return null;
+    const frame_sec = (try namedSection(image, ".eh_frame")) orelse return null;
+    const hdr = try executable_layout.region(bytes, hdr_sec.offset, hdr_sec.size);
+    const frame = try executable_layout.region(bytes, frame_sec.offset, frame_sec.size);
+    if (frame_sec.size > std.math.maxInt(u64) - frame_sec.addr) return error.InvalidExecutable;
+    if (hdr.len < 4 or hdr[0] != 1) return null;
+
+    const ptr_size = ehValueSize(hdr[1]) orelse return null;
+    if (hdr[2] != 0x03 or hdr[3] != 0x3b) return null;
+    const count_offset = 4 + ptr_size;
+    const table_offset = count_offset + 4;
+    if (table_offset > hdr.len) return null;
+
+    const fde_count = std.mem.readInt(u32, hdr[count_offset..][0..4], .little);
+    if (fde_count == 0) return null;
+    const table_bytes = std.math.mul(usize, fde_count, 8) catch return null;
+    if (table_offset + table_bytes > hdr.len) return null;
+    const table = hdr[table_offset..][0..table_bytes];
+
+    var low: usize = 0;
+    var high: usize = fde_count;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        const func_rel = std.mem.readInt(i32, table[mid * 8 ..][0..4], .little);
+        const func_addr = addSignedOffset(hdr_sec.addr, func_rel) orelse return null;
+        if (func_addr <= address) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    if (low == 0) return null;
+
+    const fde_rel = std.mem.readInt(i32, table[(low - 1) * 8 + 4 ..][0..4], .little);
+    const fde_addr = addSignedOffset(hdr_sec.addr, fde_rel) orelse return null;
+    if (fde_addr < frame_sec.addr or fde_addr - frame_sec.addr >= frame.len) return null;
+    const fde_offset: usize = @intCast(fde_addr - frame_sec.addr);
+    if (fde_offset + 8 > frame.len) return null;
+
+    const fde_len = std.mem.readInt(u32, frame[fde_offset..][0..4], .little);
+    if (fde_len < 4 or fde_len == 0xffffffff) return null;
+    const fde_end = std.math.add(usize, fde_offset + 4, fde_len) catch return null;
+    if (fde_end > frame.len) return null;
+
+    const cie_back = std.mem.readInt(u32, frame[fde_offset + 4 ..][0..4], .little);
+    if (cie_back == 0 or cie_back > fde_offset + 4) return null;
+    const cie_offset = (fde_offset + 4) - cie_back;
+    const fde_enc = readCieFdeEncoding(frame, cie_offset) orelse return null;
+
+    var cursor: usize = fde_offset + 8;
+    const begin = readEhValue(frame[0..fde_end], &cursor, fde_enc, fde_addr + 8) orelse return null;
+    const range = readEhValue(frame[0..fde_end], &cursor, fde_enc & 0x0f, 0) orelse return null;
+    if (range == 0) return null;
+    const end = std.math.add(u64, begin, range) catch return null;
+    if (address >= begin and address < end) return .{ .begin = begin, .end = end };
+    return null;
 }
 
 /// Redirects a decoded RIP-relative LEA without changing its size or destination register.
@@ -624,4 +818,81 @@ test "elf: functionBoundsAt uses FUNC symbols and skips overflowing extents" {
     const bounds = (try functionBoundsAt(&bytes, 0x1018)).?;
     try std.testing.expectEqual(@as(u64, 0x1000), bounds.begin);
     try std.testing.expectEqual(@as(u64, 0x1030), bounds.end);
+}
+
+test "elf: functionBoundsAt resolves stripped function bounds from .eh_frame_hdr" {
+    var bytes: [1024]u8 = @splat(0);
+    const table_offset = @sizeOf(Header);
+    const shstrtab_offset: u64 = 512;
+    const hdr_offset: u64 = 640;
+    const frame_offset: u64 = 768;
+
+    var header = std.mem.zeroes(Header);
+    header.ident.magic = std.elf.MAGIC.*;
+    header.ident.class = .@"64";
+    header.ident.data = .@"2LSB";
+    header.ident.version = spec.IDENT_VERSION;
+    header.type = .DYN;
+    header.machine = .X86_64;
+    header.shoff = table_offset;
+    header.shentsize = @sizeOf(SectionHeader);
+    header.shnum = 4;
+    header.shstrndx = 1;
+    executable_layout.writeFixture(Header, &bytes, 0, header);
+
+    const shstrtab = "\x00.shstrtab\x00.eh_frame_hdr\x00.eh_frame\x00";
+    @memcpy(bytes[shstrtab_offset..][0..shstrtab.len], shstrtab);
+
+    var sh_names = std.mem.zeroes(SectionHeader);
+    sh_names.name = 1;
+    sh_names.type = .STRTAB;
+    sh_names.offset = shstrtab_offset;
+    sh_names.size = shstrtab.len;
+    executable_layout.writeFixture(SectionHeader, &bytes, table_offset + @sizeOf(SectionHeader), sh_names);
+
+    // .eh_frame at 0x3000: CIE (20 bytes total) + FDE (16 bytes total) for [0x1000, 0x2500).
+    // CIE: len=16, id=0, ver=1, aug="zR\0", code_align=1, data_align=-8(0x78), ret_reg=16, aug_len=1, fde_enc=0x1b.
+    const cie = [_]u8{
+        16,   0,    0,   0,
+        0,    0,    0,   0,
+        1,    'z',  'R', 0,
+        1,    0x78, 16,  1,
+        0x1b, 0,    0,   0,
+    };
+    @memcpy(bytes[frame_offset..][0..cie.len], &cie);
+    // FDE at frame_offset + 20 (vaddr 0x3014): len=16, cie_back=24, init_loc = 0x1000 - 0x301c = -0x201c, range=0x1500.
+    std.mem.writeInt(u32, bytes[frame_offset + 20 ..][0..4], 16, .little);
+    std.mem.writeInt(u32, bytes[frame_offset + 24 ..][0..4], 24, .little);
+    std.mem.writeInt(i32, bytes[frame_offset + 28 ..][0..4], @as(i32, 0x1000) - @as(i32, 0x301c), .little);
+    std.mem.writeInt(u32, bytes[frame_offset + 32 ..][0..4], 0x1500, .little);
+
+    var sh_frame = std.mem.zeroes(SectionHeader);
+    sh_frame.name = 25;
+    sh_frame.type = .PROGBITS;
+    sh_frame.flags.shf.ALLOC = true;
+    sh_frame.addr = 0x3000;
+    sh_frame.offset = frame_offset;
+    sh_frame.size = 40;
+    executable_layout.writeFixture(SectionHeader, &bytes, table_offset + 2 * @sizeOf(SectionHeader), sh_frame);
+
+    // .eh_frame_hdr at 0x2000: ver=1, eh_ptr_enc=0x1b, count_enc=0x03, table_enc=0x3b, count=1.
+    bytes[hdr_offset..][0..4].* = .{ 1, 0x1b, 0x03, 0x3b };
+    std.mem.writeInt(i32, bytes[hdr_offset + 4 ..][0..4], 0x3000 - 0x2004, .little);
+    std.mem.writeInt(u32, bytes[hdr_offset + 8 ..][0..4], 1, .little);
+    std.mem.writeInt(i32, bytes[hdr_offset + 12 ..][0..4], 0x1000 - 0x2000, .little);
+    std.mem.writeInt(i32, bytes[hdr_offset + 16 ..][0..4], 0x3014 - 0x2000, .little);
+
+    var sh_hdr = std.mem.zeroes(SectionHeader);
+    sh_hdr.name = 11;
+    sh_hdr.type = .PROGBITS;
+    sh_hdr.flags.shf.ALLOC = true;
+    sh_hdr.addr = 0x2000;
+    sh_hdr.offset = hdr_offset;
+    sh_hdr.size = 20;
+    executable_layout.writeFixture(SectionHeader, &bytes, table_offset + 3 * @sizeOf(SectionHeader), sh_hdr);
+
+    // Querying an address in the middle of the >4096-byte function returns its full [0x1000, 0x2500) bounds.
+    const bounds = (try functionBoundsAt(&bytes, 0x2100)).?;
+    try std.testing.expectEqual(@as(u64, 0x1000), bounds.begin);
+    try std.testing.expectEqual(@as(u64, 0x2500), bounds.end);
 }
