@@ -43,7 +43,7 @@ const Candidates = struct {
         if (address) |addr| {
             if (self.lua.hasProtectedAddressInSpan(addr, text.len) and
                 !self.lua.hasGameCodeReference(self.refs, addr)) return;
-            if (isTechnicalTableTarget(self.refs, addr)) return;
+            if (isTechnicalTableTarget(self.refs, addr, text.len)) return;
         }
         try self.items.append(self.allocator, .{ .offset = offset, .text = try self.allocator.dupe(u8, text) });
     }
@@ -62,13 +62,11 @@ const Candidates = struct {
     }
 };
 
-/// Returns whether sorted `refs` contain a technical `snake_case` pointer-table reference to `address`.
-fn isTechnicalTableTarget(refs: []const padding_patch.Reference, address: u64) bool {
-    var index = std.sort.lowerBound(padding_patch.Reference, refs, address, compareRefTarget);
-    while (index < refs.len and refs[index].target == address) : (index += 1) {
-        if (refs[index].technical_table) return true;
-    }
-    return false;
+/// Returns whether sorted `refs` contain a technical `snake_case` pointer-table reference within `[address, address + length)`.
+fn isTechnicalTableTarget(refs: []const padding_patch.Reference, address: u64, length: usize) bool {
+    var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareRefTarget);
+    const matching = padding_patch.referencesFor(refs, &cursor, address, length);
+    return padding_patch.hasTechnicalTableReference(matching);
 }
 
 /// Orders references by target address for binary search.
