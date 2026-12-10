@@ -52,7 +52,8 @@ pub const Iterator = struct {
 fn isCandidate(basename: []const u8, path: []const u8, includes_objects: bool) bool {
     const extension = std.fs.path.extension(basename);
     if (std.ascii.eqlIgnoreCase(extension, ".lua")) {
-        return !std.ascii.eqlIgnoreCase(basename, "language.lua");
+        return !std.ascii.eqlIgnoreCase(basename, "language.lua") and
+            !std.ascii.eqlIgnoreCase(basename, "generators.lua");
     }
     return includes_objects and std.ascii.eqlIgnoreCase(extension, ".txt") and isVanillaObjectPath(path);
 }
@@ -71,4 +72,11 @@ test "external_file_paths: maps sidecars to source names" {
     try std.testing.expectEqualStrings("item.txt", FileKind.identity.target("item.txt.bak.patch-id").?);
     try std.testing.expect(FileKind.identity.target("item.txt.bak") == null);
     try std.testing.expect(FileKind.identity.target(".bak.patch-id") == null);
+}
+
+test "external_file_paths: skips language.lua and generators.lua" {
+    try std.testing.expect(!isCandidate("language.lua", "language.lua", true));
+    try std.testing.expect(!isCandidate("generators.lua", "generators.lua", true));
+    try std.testing.expect(!isCandidate("Generators.Lua", "Generators.Lua", true));
+    try std.testing.expect(isCandidate("globals.lua", "globals.lua", true));
 }
