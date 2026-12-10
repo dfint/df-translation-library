@@ -784,14 +784,16 @@ test "pe_heap_copy: finds rsp-backed heap string passed to widget with destructo
     try std.testing.expectEqual(@as(usize, 1), found.len);
     try std.testing.expectEqualStrings(original, found[0].original);
     try std.testing.expect(canWriteInline(found[0], 48));
-    try writeInline(&bytes, found[0], 0x2000, 48);
-    try std.testing.expectEqual(@as(u32, 64), std.mem.readInt(u32, bytes[found[0].allocation..][0..4], .little));
-    try std.testing.expectEqual(@as(u32, 48), std.mem.readInt(u32, bytes[found[0].size..][0..4], .little));
-    try std.testing.expectEqual(@as(u32, 63), std.mem.readInt(u32, bytes[found[0].capacity..][0..4], .little));
 
-    // A mismatched rbp/rsp frame offset must reject the mixed-base candidate.
+    // A mismatched rbp/rsp frame offset must reject the mixed-base candidate on pristine bytes.
     bytes[unwind_pos + 3] = (15 << 4) | Gpr.rbp.slot();
     const rejected = try find(std.testing.allocator, &branches_index, &bytes, strings, null);
     defer std.testing.allocator.free(rejected);
     try std.testing.expectEqual(@as(usize, 0), rejected.len);
+    bytes[unwind_pos + 3] = (14 << 4) | Gpr.rbp.slot();
+
+    try writeInline(&bytes, found[0], 0x2000, 48);
+    try std.testing.expectEqual(@as(u32, 64), std.mem.readInt(u32, bytes[found[0].allocation..][0..4], .little));
+    try std.testing.expectEqual(@as(u32, 48), std.mem.readInt(u32, bytes[found[0].size..][0..4], .little));
+    try std.testing.expectEqual(@as(u32, 63), std.mem.readInt(u32, bytes[found[0].capacity..][0..4], .little));
 }
