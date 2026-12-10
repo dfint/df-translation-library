@@ -52,12 +52,12 @@ const Entry = struct {
     /// Resolves the final action after all planning passes have updated this literal.
     pub fn decision(self: Entry, size: usize) LiteralDecision {
         if (self.ambiguous) return .ambiguous;
-        if (self.pointer_table) return .pointer_table;
         if (self.relocated) return .relocated;
         if (self.protected_interior) return .protected_interior;
         if (self.length_operand != null or self.shorten_at_nul) return .resized;
-        if (self.translation.len > size) return .too_long;
-        return .in_place;
+        if (self.translation.len <= size) return .in_place;
+        if (self.pointer_table) return .pointer_table;
+        return .too_long;
     }
 };
 
@@ -1018,6 +1018,8 @@ fn markTableEntries(section: executable_layout.Section, refs: []const padding_pa
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
         const matching = padding_patch.referencesFor(refs, &cursor, address, item.key_ptr.len);
         entry.pointer_table = padding_patch.hasPointerTableReference(matching);
+        entry.protected_interior = entry.pointer_table and
+            padding_patch.hasInteriorReference(matching, address, item.key_ptr.len);
     }
 }
 

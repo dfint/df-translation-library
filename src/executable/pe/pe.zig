@@ -1553,6 +1553,19 @@ pub const StubRange = struct {
     }
 };
 
+/// Resolves `rbp - rsp` at `address` from the AMD64 unwind info when `rbp` is the frame register.
+pub fn framePointerOffset(bytes: []const u8, address: u64) !?i64 {
+    const image = try readImage(bytes);
+    const table = try exceptionTable(bytes, image);
+    const record = runtimeFunction(table, address) orelse return null;
+    const unwind = try unwindHeader(bytes, image, record);
+    const start = std.mem.readInt(u32, record[0..4], .little);
+    const prologue_end = @as(u64, start) + unwind[1];
+    if ((unwind[0] & 0x07) != 1 or (unwind[0] & 0x20) != 0 or address < prologue_end) return null;
+    if ((unwind[3] & 0x0f) != Gpr.rbp.slot()) return null;
+    return @as(i64, unwind[3] >> 4) * 16;
+}
+
 /// Checks that the original frame is established at every entry to a stack-neutral stub.
 pub fn supportsStubFrame(bytes: []const u8, origin: u64, second_entry: ?u64) !bool {
     const image = try readImage(bytes);
