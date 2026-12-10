@@ -386,14 +386,42 @@ fn isValidLuaRegSeed(
     is_elf: bool,
     seed_name: []const u8,
 ) bool {
-    if (!isLuaRegPair(executable, ptr_src, data, section_address, slot, is_elf)) return false;
+    if (!isLuaRegPair(
+        executable,
+        ptr_src,
+        data,
+        section_address,
+        slot,
+        is_elf,
+    )) return false;
     const entry_size = 2 * @sizeOf(u64);
     const has_prev = slot >= entry_size and
-        isLuaRegPair(executable, ptr_src, data, section_address, slot - entry_size, is_elf);
-    const has_next = isLuaRegPair(executable, ptr_src, data, section_address, slot + entry_size, is_elf);
+        isLuaRegPair(
+            executable,
+            ptr_src,
+            data,
+            section_address,
+            slot - entry_size,
+            is_elf,
+        );
+    const has_next = isLuaRegPair(
+        executable,
+        ptr_src,
+        data,
+        section_address,
+        slot + entry_size,
+        is_elf,
+    );
     if (std.mem.eql(u8, seed_name, "_VERSION")) {
         var end = slot + entry_size;
-        while (isLuaRegPair(executable, ptr_src, data, section_address, end, is_elf)) : (end += entry_size) {}
+        while (isLuaRegPair(
+            executable,
+            ptr_src,
+            data,
+            section_address,
+            end,
+            is_elf,
+        )) : (end += entry_size) {}
         return (has_prev or has_next) and isNullRegPair(executable, ptr_src, end);
     }
     if (has_prev or has_next) return true;
@@ -416,12 +444,26 @@ fn protectLuaRegTable(
     var start = seed_slot;
     while (start >= entry_size) {
         const prev = start - entry_size;
-        if (!isLuaRegPair(executable, ptr_src, data, section_address, prev, is_elf)) break;
+        if (!isLuaRegPair(
+            executable,
+            ptr_src,
+            data,
+            section_address,
+            prev,
+            is_elf,
+        )) break;
         start = prev;
     }
 
     var slot = start;
-    while (isLuaRegPair(executable, ptr_src, data, section_address, slot, is_elf)) : (slot += entry_size) {
+    while (isLuaRegPair(
+        executable,
+        ptr_src,
+        data,
+        section_address,
+        slot,
+        is_elf,
+    )) : (slot += entry_size) {
         const name_addr = ptr_src.readAt(slot).?;
         const fn_addr = ptr_src.readAt(slot + @sizeOf(u64)).?;
         try result.addresses.put(allocator, name_addr, {});
@@ -502,7 +544,15 @@ pub fn findProtected(
                     }
                 }
             } else if (matchesAny(first, &lua_reg_anchors)) {
-                if (isValidLuaRegSeed(executable, ptr_src, data, section.address, dp.slot_address, true, first)) {
+                if (isValidLuaRegSeed(
+                    executable,
+                    ptr_src,
+                    data,
+                    section.address,
+                    dp.slot_address,
+                    true,
+                    first,
+                )) {
                     try protectLuaRegTable(
                         allocator,
                         executable,
@@ -552,7 +602,15 @@ pub fn findProtected(
                     }
                 }
             } else if (matchesAny(first, &lua_reg_anchors)) {
-                if (isValidLuaRegSeed(executable, ptr_src, data, section.address, ref.file_offset, false, first)) {
+                if (isValidLuaRegSeed(
+                    executable,
+                    ptr_src,
+                    data,
+                    section.address,
+                    ref.file_offset,
+                    false,
+                    first,
+                )) {
                     try protectLuaRegTable(
                         allocator,
                         executable,
@@ -627,7 +685,13 @@ pub fn findProtected(
     return result;
 }
 
-fn buildPeLuaFixture(bytes: []u8, rdata_offset: u32, rdata_size: u32, text_offset: u32, text_size: u32) !void {
+fn buildPeLuaFixture(
+    bytes: []u8,
+    rdata_offset: u32,
+    rdata_size: u32,
+    text_offset: u32,
+    text_size: u32,
+) !void {
     const coff = std.coff;
     const OptionalHeader = coff.OptionalHeader.@"PE32+";
 
