@@ -372,6 +372,21 @@ fn addSignedOffset(base: u64, delta: i32) ?u64 {
     return std.math.sub(u64, base, mag) catch null;
 }
 
+/// Reads an unsigned LEB128 integer and advances `cursor`.
+fn readUleb128(data: []const u8, cursor: *usize) ?u64 {
+    var result: u64 = 0;
+    var shift: u6 = 0;
+    while (cursor.* < data.len) {
+        const byte = data[cursor.*];
+        cursor.* += 1;
+        result |= @as(u64, byte & 0x7f) << shift;
+        if ((byte & 0x80) == 0) return result;
+        if (shift >= 57) return null;
+        shift += 7;
+    }
+    return null;
+}
+
 /// Skips an unsigned or signed LEB128 integer and advances `cursor`.
 fn skipLeb128(data: []const u8, cursor: *usize) bool {
     while (cursor.* < data.len) {
@@ -448,23 +463,26 @@ fn readCieFdeEncoding(eh_frame: []const u8, cie_offset: usize) ?u8 {
     } else if (!skipLeb128(eh_frame[0..cie_end], &cursor)) return null;
 
     if (aug.len == 0 or aug[0] != 'z') return 0x00;
-    if (!skipLeb128(eh_frame[0..cie_end], &cursor)) return null; // augmentation data length
+    const aug_len = readUleb128(eh_frame[0..cie_end], &cursor) orelse return null;
+    const aug_size = std.math.cast(usize, aug_len) orelse return null;
+    const aug_end = std.math.add(usize, cursor, aug_size) catch return null;
+    if (aug_end > cie_end) return null;
     for (aug[1..]) |ch| {
         switch (ch) {
             'L' => {
-                if (cursor >= cie_end) return null;
+                if (cursor >= aug_end) return null;
                 cursor += 1;
             },
             'P' => {
-                if (cursor >= cie_end) return null;
+                if (cursor >= aug_end) return null;
                 const pers_enc = eh_frame[cursor];
                 cursor += 1;
                 const pers_size = ehValueSize(pers_enc) orelse return null;
-                if (cursor + pers_size > cie_end) return null;
+                if (cursor + pers_size > aug_end) return null;
                 cursor += pers_size;
             },
             'R' => {
-                if (cursor >= cie_end) return null;
+                if (cursor >= aug_end) return null;
                 return eh_frame[cursor];
             },
             else => return null,
@@ -895,4 +913,8 @@ test "elf: functionBoundsAt resolves stripped function bounds from .eh_frame_hdr
     const bounds = (try functionBoundsAt(&bytes, 0x2100)).?;
     try std.testing.expectEqual(@as(u64, 0x1000), bounds.begin);
     try std.testing.expectEqual(@as(u64, 0x2500), bounds.end);
+
+    // A zR CIE declaring 0 augmentation bytes must be rejected rather than reading into CFI bytes.
+    bytes[frame_offset + 15] = 0;
+    try std.testing.expect((try ehFrameFunctionBounds(&bytes, try readImage(&bytes), 0x2100)) == null);
 }
