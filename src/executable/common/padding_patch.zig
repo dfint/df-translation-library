@@ -1065,12 +1065,54 @@ test "padding_patch: marks FMOD biome parameter pointer tables as technical" {
     const section_address: u64 = 0x2000;
     const data = "Fortress\x00Mountains\x00Lake\x00Ocean\x00Forest\x00Glacier\x00";
     var refs = [_]Reference{
-        .{ .kind = .dir64, .source = 0x3000, .file_offset = 100, .target = section_address, .instruction_length = null, .code_remaining = 0 },
-        .{ .kind = .dir64, .source = 0x3008, .file_offset = 108, .target = section_address + 9, .instruction_length = null, .code_remaining = 0 },
-        .{ .kind = .dir64, .source = 0x3010, .file_offset = 116, .target = section_address + 19, .instruction_length = null, .code_remaining = 0 },
-        .{ .kind = .dir64, .source = 0x3018, .file_offset = 124, .target = section_address + 24, .instruction_length = null, .code_remaining = 0 },
-        .{ .kind = .dir64, .source = 0x3020, .file_offset = 132, .target = section_address + 30, .instruction_length = null, .code_remaining = 0 },
-        .{ .kind = .dir64, .source = 0x3028, .file_offset = 140, .target = section_address + 37, .instruction_length = null, .code_remaining = 0 },
+        .{
+            .kind = .dir64,
+            .source = 0x3000,
+            .file_offset = 100,
+            .target = section_address,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = 0x3008,
+            .file_offset = 108,
+            .target = section_address + 9,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = 0x3010,
+            .file_offset = 116,
+            .target = section_address + 19,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = 0x3018,
+            .file_offset = 124,
+            .target = section_address + 24,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = 0x3020,
+            .file_offset = 132,
+            .target = section_address + 30,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = 0x3028,
+            .file_offset = 140,
+            .target = section_address + 37,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
     };
     markPointerTables(&refs, data, section_address);
     try std.testing.expectEqual(true, hasTechnicalTableReference(&refs));

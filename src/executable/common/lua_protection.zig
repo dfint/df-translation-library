@@ -565,7 +565,15 @@ fn tryProtectStringTable(
     };
     const extra: []const []const u8 = if (kind == .keywords) &lua_extra_tokens else &.{};
 
-    const bounds = findStringTableBounds(ptr_src, data, section_address, slot, predicate, anchors, extra);
+    const bounds = findStringTableBounds(
+        ptr_src,
+        data,
+        section_address,
+        slot,
+        predicate,
+        anchors,
+        extra,
+    );
     try checked_runs.append(allocator, .{ .kind = kind, .begin = bounds.scan_start, .end = bounds.scan_end });
     if (bounds.count) |count| {
         if (kind == .keywords) result.has_lua = true;
@@ -1231,17 +1239,94 @@ test "lua_protection: protects co_funcs, pk_funcs with NULL entries, and luaT_ty
         .literal_alignment = 1,
     };
     const refs = [_]padding_patch.Reference{
-        .{ .kind = .dir64, .source = kw_table, .file_offset = kw_table, .target = elseif_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
-        .{ .kind = .dir64, .source = kw_table + 8, .file_offset = kw_table + 8, .target = goto_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
-        .{ .kind = .dir64, .source = kw_table + 16, .file_offset = kw_table + 16, .target = nil_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
-        .{ .kind = .dir64, .source = co_table, .file_offset = co_table, .target = yield_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
-        .{ .kind = .dir64, .source = co_table + 16, .file_offset = co_table + 16, .target = isyieldable_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
-        .{ .kind = .dir64, .source = pk_table, .file_offset = pk_table, .target = searchpath_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
-        .{ .kind = .dir64, .source = pk_table + 16, .file_offset = pk_table + 16, .target = path_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
-        .{ .kind = .dir64, .source = type_table, .file_offset = type_table, .target = no_value_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
-        .{ .kind = .dir64, .source = type_table + 8, .file_offset = type_table + 8, .target = userdata_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
-        .{ .kind = .dir64, .source = type_table + 16, .file_offset = type_table + 16, .target = thread_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
-        .{ .kind = .dir64, .source = type_table + 24, .file_offset = type_table + 24, .target = upvalue_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
+        .{
+            .kind = .dir64,
+            .source = kw_table,
+            .file_offset = kw_table,
+            .target = elseif_addr - 0x140000000,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = kw_table + 8,
+            .file_offset = kw_table + 8,
+            .target = goto_addr - 0x140000000,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = kw_table + 16,
+            .file_offset = kw_table + 16,
+            .target = nil_addr - 0x140000000,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = co_table,
+            .file_offset = co_table,
+            .target = yield_addr - 0x140000000,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = co_table + 16,
+            .file_offset = co_table + 16,
+            .target = isyieldable_addr - 0x140000000,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = pk_table,
+            .file_offset = pk_table,
+            .target = searchpath_addr - 0x140000000,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = pk_table + 16,
+            .file_offset = pk_table + 16,
+            .target = path_addr - 0x140000000,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = type_table,
+            .file_offset = type_table,
+            .target = no_value_addr - 0x140000000,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = type_table + 8,
+            .file_offset = type_table + 8,
+            .target = userdata_addr - 0x140000000,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = type_table + 16,
+            .file_offset = type_table + 16,
+            .target = thread_addr - 0x140000000,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = type_table + 24,
+            .file_offset = type_table + 24,
+            .target = upvalue_addr - 0x140000000,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
     };
 
     var protected = try findProtected(std.testing.allocator, &bytes, section, &refs);
@@ -1311,8 +1396,22 @@ test "lua_protection: preserves luaX_tokens when luaT_typenames_ is adjacent in 
     };
 
     const upvalue_first_refs = [_]padding_patch.Reference{
-        .{ .kind = .dir64, .source = table_start + 24, .file_offset = table_start + 24, .target = upvalue_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
-        .{ .kind = .dir64, .source = table_start + 32, .file_offset = table_start + 32, .target = elseif_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
+        .{
+            .kind = .dir64,
+            .source = table_start + 24,
+            .file_offset = table_start + 24,
+            .target = upvalue_addr - 0x140000000,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = table_start + 32,
+            .file_offset = table_start + 32,
+            .target = elseif_addr - 0x140000000,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
     };
     var upvalue_first = try findProtected(std.testing.allocator, &bytes, section, &upvalue_first_refs);
     defer upvalue_first.deinit(std.testing.allocator);
@@ -1321,8 +1420,22 @@ test "lua_protection: preserves luaX_tokens when luaT_typenames_ is adjacent in 
     try std.testing.expectEqual(true, upvalue_first.isProtectedAddress(upvalue_addr - 0x140000000));
 
     const elseif_first_refs = [_]padding_patch.Reference{
-        .{ .kind = .dir64, .source = table_start + 32, .file_offset = table_start + 32, .target = elseif_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
-        .{ .kind = .dir64, .source = table_start + 24, .file_offset = table_start + 24, .target = upvalue_addr - 0x140000000, .instruction_length = null, .code_remaining = 0 },
+        .{
+            .kind = .dir64,
+            .source = table_start + 32,
+            .file_offset = table_start + 32,
+            .target = elseif_addr - 0x140000000,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
+        .{
+            .kind = .dir64,
+            .source = table_start + 24,
+            .file_offset = table_start + 24,
+            .target = upvalue_addr - 0x140000000,
+            .instruction_length = null,
+            .code_remaining = 0,
+        },
     };
     var elseif_first = try findProtected(std.testing.allocator, &bytes, section, &elseif_first_refs);
     defer elseif_first.deinit(std.testing.allocator);
