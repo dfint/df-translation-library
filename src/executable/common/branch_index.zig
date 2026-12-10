@@ -55,7 +55,7 @@ pub fn scanForwardFunctionBounds(
     var max_target = entry_address;
     while (cursor < limit) {
         const insn_addr = section_address + cursor;
-        if (insn_addr >= max_target and cursor + 1 < limit and code[cursor] == 0 and code[cursor + 1] == 0) break;
+        if (insn_addr > max_target and cursor + 1 < limit and code[cursor] == 0 and code[cursor + 1] == 0) break;
         const insn = decoder.decode(code[cursor..limit], insn_addr) catch break;
         cursor += insn.length;
         if (insn.flow == .conditional) {
@@ -64,7 +64,7 @@ pub fn scanForwardFunctionBounds(
                     max_target = @max(max_target, target);
                 }
             }
-        } else if (insn.flow == .jump and insn_addr < max_target) {
+        } else if (insn.flow == .jump and insn_addr <= max_target) {
             if (insn.branch_target) |target| {
                 if (target > insn_addr and target < section_address + limit) {
                     max_target = @max(max_target, target);
@@ -84,6 +84,18 @@ test "branch_index: scanForwardFunctionBounds decodes reachable zeros and intra-
     const bounds = scanForwardFunctionBounds(code, 0x1000, 0x1000);
     try std.testing.expectEqual(@as(u64, 0x1000), bounds.begin);
     try std.testing.expectEqual(@as(u64, 0x100a), bounds.end);
+
+    // 0x1000: je +2 (to 0x1004), 0x1002: ret, 0x1003: nop, 0x1004: add [rax],al (00 00), 0x1006: ret
+    const target_zero_code = "\x74\x02\xc3\x90\x00\x00\xc3";
+    const target_zero_bounds = scanForwardFunctionBounds(target_zero_code, 0x1000, 0x1000);
+    try std.testing.expectEqual(@as(u64, 0x1000), target_zero_bounds.begin);
+    try std.testing.expectEqual(@as(u64, 0x1007), target_zero_bounds.end);
+
+    // 0x1000: je +2 (to 0x1004), 0x1002: ret, 0x1003: nop, 0x1004: jmp +2 (to 0x1008), 0x1006: nop, 0x1007: ret, 0x1008: ret
+    const jump_at_target = "\x74\x02\xc3\x90\xeb\x02\x90\xc3\xc3";
+    const jump_bounds = scanForwardFunctionBounds(jump_at_target, 0x1000, 0x1000);
+    try std.testing.expectEqual(@as(u64, 0x1000), jump_bounds.begin);
+    try std.testing.expectEqual(@as(u64, 0x1009), jump_bounds.end);
 }
 
 pub const BranchIndex = struct {
