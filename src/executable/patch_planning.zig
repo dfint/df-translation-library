@@ -45,6 +45,7 @@ const Entry = struct {
     ambiguous: bool = false,
     occurrences: usize = 1,
     pointer_table: bool = false,
+    technical_table: bool = false,
     protected_interior: bool = false,
     protected_lua: bool = false,
     protected_lua_keyword: bool = false,
@@ -58,6 +59,7 @@ const Entry = struct {
         if (self.ambiguous) return .ambiguous;
         if (self.relocated) return .relocated;
         if (self.protected_lua) return .protected_lua;
+        if (self.technical_table) return .pointer_table;
         if (self.protected_interior) return .protected_interior;
         if (self.length_operand != null or self.shorten_at_nul) return .resized;
         if (self.translation.len <= size) return .in_place;
@@ -1004,7 +1006,8 @@ fn planBranchMutations(
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const original = item.key_ptr.*;
-        if (entry.relocated or entry.ambiguous or entry.protected_lua or entry.length_operand != null) continue;
+        if (entry.relocated or entry.ambiguous or entry.protected_lua or entry.technical_table or
+            entry.length_operand != null) continue;
         const mirror = entry.translation.len <= original.len;
         if (mirror and (entry.decision(original.len) != .in_place or entry.translation.len == 0 or
             std.mem.indexOfScalar(u8, entry.translation, 0) != null)) continue;
@@ -1080,6 +1083,7 @@ fn markTableEntries(section: executable_layout.Section, refs: []const padding_pa
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
         const matching = padding_patch.referencesFor(refs, &cursor, address, item.key_ptr.len);
         entry.pointer_table = padding_patch.hasPointerTableReference(matching);
+        entry.technical_table = padding_patch.hasTechnicalTableReference(matching);
         entry.protected_interior = entry.pointer_table and
             padding_patch.hasInteriorReference(matching, address, item.key_ptr.len);
     }

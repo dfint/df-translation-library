@@ -44,6 +44,9 @@ const Candidates = struct {
             const addr = address orelse return;
             if (!self.lua.hasGameCodeReference(self.refs, addr)) return;
         }
+        if (address) |addr| {
+            if (isTechnicalTableTarget(self.refs, addr)) return;
+        }
         try self.items.append(self.allocator, .{ .offset = offset, .text = try self.allocator.dupe(u8, text) });
     }
 
@@ -60,6 +63,20 @@ const Candidates = struct {
         }
     }
 };
+
+/// Returns whether sorted `refs` contain a technical `snake_case` pointer-table reference to `address`.
+fn isTechnicalTableTarget(refs: []const padding_patch.Reference, address: u64) bool {
+    var index = std.sort.lowerBound(padding_patch.Reference, refs, address, compareRefTarget);
+    while (index < refs.len and refs[index].target == address) : (index += 1) {
+        if (refs[index].technical_table) return true;
+    }
+    return false;
+}
+
+/// Orders references by target address for binary search.
+fn compareRefTarget(address: u64, ref: padding_patch.Reference) std.math.Order {
+    return std.math.order(address, ref.target);
+}
 
 /// Applies the printable ASCII and letter checks used by the reference extractor.
 fn looksLikeText(text: []const u8) bool {
