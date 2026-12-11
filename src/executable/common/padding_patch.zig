@@ -240,6 +240,14 @@ pub fn hasTechnicalTableReference(refs: []const Reference) bool {
     return false;
 }
 
+/// Returns whether any reference in a literal's range lies outside a technical pointer table.
+pub fn hasNonTechnicalReference(refs: []const Reference) bool {
+    for (refs) |ref| {
+        if (!ref.technical_table) return true;
+    }
+    return false;
+}
+
 /// Checks sorted references for a target strictly inside the literal, excluding its terminator.
 pub fn hasInteriorReference(refs: []const Reference, address: u64, length: usize) bool {
     const index = std.sort.upperBound(Reference, refs, address, targetOrder);

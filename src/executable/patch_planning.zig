@@ -46,6 +46,7 @@ const Entry = struct {
     occurrences: usize = 1,
     pointer_table: bool = false,
     technical_table: bool = false,
+    technical_table_external_ref: bool = false,
     protected_interior: bool = false,
     protected_lua: bool = false,
     protected_lua_keyword: bool = false,
@@ -65,6 +66,17 @@ const Entry = struct {
         if (self.translation.len <= size) return .in_place;
         if (self.pointer_table) return .pointer_table;
         return .too_long;
+    }
+
+    /// Returns whether this entry should be written to the untranslated CSV report.
+    pub fn shouldReportUntranslated(self: Entry, size: usize) bool {
+        switch (self.decision(size)) {
+            .relocated, .resized, .in_place => return false,
+            .ambiguous, .pointer_table, .protected_interior, .protected_lua, .too_long => {},
+        }
+        if (self.protected_lua and !self.protected_lua_keyword) return false;
+        if (self.technical_table and !self.technical_table_external_ref) return false;
+        return true;
     }
 };
 
@@ -1098,6 +1110,8 @@ fn markTableEntries(section: executable_layout.Section, refs: []const padding_pa
         const matching = padding_patch.referencesFor(refs, &cursor, address, item.key_ptr.len);
         entry.pointer_table = padding_patch.hasPointerTableReference(matching);
         entry.technical_table = padding_patch.hasTechnicalTableReference(matching);
+        entry.technical_table_external_ref = entry.technical_table and
+            padding_patch.hasNonTechnicalReference(matching);
         entry.protected_interior = entry.pointer_table and
             padding_patch.hasInteriorReference(matching, address, item.key_ptr.len);
     }
@@ -1553,4 +1567,62 @@ test "patch_planning: an unreachable ELF stack mirror keeps its in-place transla
     try std.testing.expectEqual(@as(usize, 0), plan.mutation_copies.items.len);
     try std.testing.expectEqual(@as(usize, 0), plan.stub_count);
     try std.testing.expectEqual(LiteralDecision.in_place, entries.get("Hello").?.decision(5));
+}
+
+test "patch_planning: shouldReportUntranslated excludes protected Lua and technical tables" {
+    const protected_lua: Entry = .{ .translation = "x", .offset = 0, .protected_lua = true };
+    try std.testing.expectEqual(false, protected_lua.shouldReportUntranslated(5));
+
+    const ambiguous_lua: Entry = .{ .translation = "x", .offset = 0, .ambiguous = true, .protected_lua = true };
+    try std.testing.expectEqual(false, ambiguous_lua.shouldReportUntranslated(5));
+
+    const technical_table: Entry = .{ .translation = "x", .offset = 0, .pointer_table = true, .technical_table = true };
+    try std.testing.expectEqual(false, technical_table.shouldReportUntranslated(5));
+
+    const ambiguous_technical: Entry = .{
+        .translation = "x",
+        .offset = 0,
+        .ambiguous = true,
+        .pointer_table = true,
+        .technical_table = true,
+    };
+    try std.testing.expectEqual(false, ambiguous_technical.shouldReportUntranslated(5));
+
+    const lua_with_game_ref: Entry = .{
+        .translation = "x",
+        .offset = 0,
+        .protected_lua = true,
+        .protected_lua_keyword = true,
+    };
+    try std.testing.expectEqual(true, lua_with_game_ref.shouldReportUntranslated(5));
+
+    const relocated_lua_with_game_ref: Entry = .{
+        .translation = "x",
+        .offset = 0,
+        .protected_lua = true,
+        .protected_lua_keyword = true,
+        .relocated = true,
+    };
+    try std.testing.expectEqual(false, relocated_lua_with_game_ref.shouldReportUntranslated(5));
+
+    const technical_with_external_ref: Entry = .{
+        .translation = "x",
+        .offset = 0,
+        .pointer_table = true,
+        .technical_table = true,
+        .technical_table_external_ref = true,
+    };
+    try std.testing.expectEqual(true, technical_with_external_ref.shouldReportUntranslated(5));
+
+    const long_pointer_table: Entry = .{ .translation = "longer", .offset = 0, .pointer_table = true };
+    try std.testing.expectEqual(true, long_pointer_table.shouldReportUntranslated(3));
+
+    const fit_pointer_table: Entry = .{ .translation = "ok", .offset = 0, .pointer_table = true };
+    try std.testing.expectEqual(false, fit_pointer_table.shouldReportUntranslated(3));
+
+    const too_long: Entry = .{ .translation = "longer", .offset = 0 };
+    try std.testing.expectEqual(true, too_long.shouldReportUntranslated(3));
+
+    const ambiguous: Entry = .{ .translation = "ok", .offset = 0, .ambiguous = true };
+    try std.testing.expectEqual(true, ambiguous.shouldReportUntranslated(3));
 }
