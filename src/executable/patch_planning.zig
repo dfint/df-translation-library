@@ -450,7 +450,13 @@ fn planLiteralEdits(
     if (relocation_plan == null and entries.count() == 0) return 0;
     markLuaProtectedEntries(section, lua_protected, refs, entries);
     if (is_elf) markInteriorReferences(section, refs, entries) else markTableEntries(section, refs, entries);
-    markAmbiguousExternalRefs(executable[section.offset..][0..section.size], section, lua_protected, refs, entries);
+    markAmbiguousExternalRefs(
+        executable[section.offset..][0..section.size],
+        section,
+        lua_protected,
+        refs,
+        entries,
+    );
     if (!needs_resize) return 0;
     if (is_elf or (relocation_plan != null and section.size != 0)) try branches.adopt(allocator, &direct_branches);
     if (relocation_plan) |plan| {
