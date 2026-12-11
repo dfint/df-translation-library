@@ -147,7 +147,14 @@ pub fn createTranslationBackup(self: Self) !void {
     if (has_backup) {
         const backup_digest = try fileDigest(self.io, self.backup_dir, self.backup_filename_buffer.items);
         if (saved) |identity| {
-            if (matches(identity, original) and std.mem.eql(u8, &identity.original, &backup_digest)) return;
+            if (matches(identity, original)) {
+                if (std.mem.eql(u8, &identity.original, &backup_digest)) return;
+                if (std.mem.eql(u8, &original, &identity.original)) {
+                    try self.copySourceToBackup(true);
+                    return;
+                }
+                return error.ExecutableBackupMismatch;
+            }
         } else if (std.mem.eql(u8, &original, &backup_digest)) {
             return;
         }
@@ -224,15 +231,56 @@ pub fn restoreReplacing(self: Self) !void {
         error.FileNotFound => null,
         else => return err,
     };
-    if (saved) |identity| {
+    const expected: ?Digest = if (saved) |identity| blk: {
         const backup_digest = try fileDigestOpen(self.io, file);
         if (!std.mem.eql(u8, &identity.original, &backup_digest)) return error.ExecutableBackupMismatch;
         if (existing != null) {
             const current = try fileDigest(self.io, self.backup_dir, self.source_filename);
             if (!matches(identity, current)) return error.ExecutableBackupMismatch;
+            break :blk current;
         }
+        break :blk null;
+    } else null;
+    if (saved == null and existing != null) {
+        try self.copyWithPermissions(file, self.source_filename, true);
+        return;
     }
-    try self.copyWithPermissions(file, self.source_filename, true);
+    const stat = try file.stat(self.io);
+    var output = try self.backup_dir.createFileAtomic(self.io, self.source_filename, .{
+        .permissions = stat.permissions,
+    });
+    defer output.deinit(self.io);
+    try writeFileFromOpen(self.io, file, &output, stat.permissions);
+    if (expected) |current| {
+        try publishFile(
+            self.io,
+            self.backup_dir,
+            self.source_filename,
+            recovery,
+            current,
+            &output,
+        );
+    } else {
+        try output.link(self.io);
+    }
+}
+
+/// Copies contents and permissions from an open file into an atomic output before linking or replacing.
+fn writeFileFromOpen(
+    io: std.Io,
+    file: std.Io.File,
+    output: *std.Io.File.Atomic,
+    permissions: std.Io.File.Permissions,
+) !void {
+    var reader = file.reader(io, &.{});
+    var buffer: [4096]u8 = undefined;
+    var writer = output.file.writer(io, &buffer);
+    _ = writer.interface.sendFileAll(&reader, .unlimited) catch |err| switch (err) {
+        error.ReadFailed => return reader.err.?,
+        error.WriteFailed => return writer.err.?,
+    };
+    try writer.interface.flush();
+    try output.file.setPermissions(io, permissions);
 }
 
 /// Copies contents and permissions from the same open file before publishing the destination.
@@ -243,15 +291,7 @@ fn copyWithPermissions(self: Self, file: std.Io.File, path: []const u8, replace:
         .replace = replace,
     });
     defer output.deinit(self.io);
-    var reader = file.reader(self.io, &.{});
-    var buffer: [4096]u8 = undefined;
-    var writer = output.file.writer(self.io, &buffer);
-    _ = writer.interface.sendFileAll(&reader, .unlimited) catch |err| switch (err) {
-        error.ReadFailed => return reader.err.?,
-        error.WriteFailed => return writer.err.?,
-    };
-    try writer.interface.flush();
-    try output.file.setPermissions(self.io, stat.permissions);
+    try writeFileFromOpen(self.io, file, &output, stat.permissions);
     if (replace) try output.replace(self.io) else try output.link(self.io);
 }
 
@@ -944,4 +984,29 @@ test "BackupManager: createTranslationBackup replaces backup and identity when t
     const identity_v2 = try manager.identify(saved_backup);
     try std.testing.expectEqual(digest("v2"), identity_v2.original);
     try std.testing.expectEqual(digest("v2"), identity_v2.previous);
+}
+
+test "BackupManager: createTranslationBackup rejects damaged backup when target is translated and repairs original" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var manager = try Self.initKeepingExtension(io, std.testing.allocator, temp.dir, "game");
+    defer manager.deinit();
+
+    try temp.dir.writeFile(io, .{ .sub_path = "game", .data = "original" });
+    try manager.createTranslationBackup();
+    const identity = try manager.identify("original");
+    var output = try temp.dir.createFileAtomic(io, "game", .{});
+    defer output.deinit(io);
+    try output.file.writeStreamingAll(io, "translated");
+    try manager.publish(identity, "translated", &output);
+
+    try temp.dir.writeFile(io, .{ .sub_path = "game.bak", .data = "damaged" });
+    try std.testing.expectError(error.ExecutableBackupMismatch, manager.createTranslationBackup());
+
+    try temp.dir.writeFile(io, .{ .sub_path = "game", .data = "original" });
+    try manager.createTranslationBackup();
+    const repaired = try manager.readBackup();
+    defer std.testing.allocator.free(repaired);
+    try std.testing.expectEqualStrings("original", repaired);
 }
