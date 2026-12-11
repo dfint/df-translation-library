@@ -138,11 +138,15 @@ fn patchImage(
     if (coverage_writer != null or untranslated_writer != null) {
         var iterator = prepared.entries.iterator();
         while (iterator.next()) |item| {
-            switch (item.value_ptr.decision(item.key_ptr.len)) {
+            const entry = item.value_ptr.*;
+            switch (entry.decision(item.key_ptr.len)) {
                 .relocated, .resized, .in_place => try plan.recordKey(item.key_ptr.*),
-                else => if (untranslated_writer) |writer| {
-                    try writer.writeRow(&.{ item.key_ptr.*, item.value_ptr.translation });
-                },
+                .ambiguous, .pointer_table, .protected_interior, .protected_lua, .too_long => {},
+            }
+            if (untranslated_writer) |writer| {
+                if (entry.shouldReportUntranslated(item.key_ptr.len)) {
+                    try writer.writeRow(&.{ item.key_ptr.*, entry.translation });
+                }
             }
         }
     }
@@ -357,4 +361,46 @@ test "patch_executable: reports a skipped literal even when its SETcc use is rel
     defer if (result.expanded_image) |image| allocator.free(image);
     try std.testing.expectEqual(1, result.stats.relocated);
     try writer.expectComplete();
+}
+
+test "patch_executable: omits technical pointer tables from untranslated report unless externally referenced" {
+    const pe_fixture = @import("pe/pe_fixture.zig");
+    const MockRowWriter = @import("../testing/testing_utils.zig").MockRowWriter;
+    const allocator = std.testing.allocator;
+
+    var bytes: [768]u8 = undefined;
+    try pe_fixture.buildPointerTable(&bytes);
+    @memcpy(bytes[512..][0..21], "a_b\x00two\x00three\x00\x00\x00Four\x00");
+    @memset(bytes[640..661], 0x90);
+    var pure_writer = MockRowWriter{ .expected = &.{&.{ "Four", "Fourty" }} };
+    const pure_result = try patchWithReports(
+        allocator,
+        &bytes,
+        "a_b,a_b_long\ntwo,two_long\nthree,three_long\nFour,Fourty",
+        null,
+        null,
+        @as(?*MockRowWriter, &pure_writer),
+    );
+    defer if (pure_result.expanded_image) |image| allocator.free(image);
+    try std.testing.expectEqual(3, pure_result.stats.pointer_table);
+    try std.testing.expectEqual(1, pure_result.stats.too_long);
+    try pure_writer.expectComplete();
+
+    var ref_bytes: [768]u8 = undefined;
+    try pe_fixture.buildPointerTable(&ref_bytes);
+    @memcpy(ref_bytes[512..][0..21], "a_b\x00two\x00three\x00\x00\x00Four\x00");
+    @memset(ref_bytes[647..661], 0x90);
+    var ref_writer = MockRowWriter{ .expected = &.{&.{ "a_b", "a_b_long" }} };
+    const ref_result = try patchWithReports(
+        allocator,
+        &ref_bytes,
+        "a_b,a_b_long\ntwo,two_long\nthree,three_long\nFour,Cinq",
+        null,
+        null,
+        @as(?*MockRowWriter, &ref_writer),
+    );
+    defer if (ref_result.expanded_image) |image| allocator.free(image);
+    try std.testing.expectEqual(3, ref_result.stats.pointer_table);
+    try std.testing.expectEqual(1, ref_result.stats.patched);
+    try ref_writer.expectComplete();
 }
