@@ -150,12 +150,15 @@ flowchart TD
 - **Interrupted first backup**: If `.bak.patch-id` was created before a crash prevented writing `.bak`, the next
   `createTranslationBackup` validates `<target>` against `identity.original` and completes creating `.bak`.
 - **Interrupted publication**: Because `.bak.patch-id` is updated with both `previous` and `next` before `<target>` is
-  replaced, an interrupted replacement can be safely retried: `verifyCurrent` accepts `original`, `previous`, and `next`.
+  replaced, an interrupted replacement can be retried once any leftover `.patch-recovery` directory is resolved:
+  `verifyCurrent` accepts `original`, `previous`, and `next`.
 - **Pending recovery directory (`.patch-recovery`)**: If `<target>.patch-recovery` remains on disk after an interrupted
   publication or failed rollback, subsequent patching, translation, and `clean` calls fail with
-  `ExecutableRecoveryPending` to prevent overwriting an unresolved state. In `translate_external_files`,
-  `processRecoveryDirectory` also detects `<target>.patch-recovery` when `<target>` itself is missing (as long as the
-  backup's detected file type has a selected dictionary).
+  `ExecutableRecoveryPending` to prevent overwriting an unresolved state. To recover, inspect `<target>` and
+  `<target>.patch-recovery/executable`, move the recovery file back to `<target>` if `<target>` is missing (or move it
+  aside after identifying which build should remain installed), and remove the empty `<target>.patch-recovery` directory
+  before retrying. In `translate_external_files`, `processRecoveryDirectory` also detects `<target>.patch-recovery` when
+  `<target>` itself is missing (as long as the backup's detected file type has a selected dictionary).
 - **Missing target file**: Both `restoreReplacing` and `clean` recreate a missing `<target>` from `<target>.bak` with
   its original permissions.
 - **Game update or manual edit**: If `<target>` was replaced by a game update or edited manually after patching, its

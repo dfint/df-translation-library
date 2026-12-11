@@ -66,9 +66,11 @@ without re-processing strings that were already patched or unsafe to translate.
 - **CSV dialect**: Written by [`CsvRowWriter`](../src/dictionary/CsvRowWriter.zig) using the Python `csv` `unix`
   dialect — every field is enclosed in double quotes (`"..."`), embedded `"` characters are doubled (`""`), fields are
   separated by `,`, rows are terminated with `LF` (`\n`), and raw field bytes are preserved verbatim.
-- **Deduplication**: Each skipped `original` key appears at most once, even if multiple occurrences or copies exist in
-  the executable. Dictionary keys absent from the executable are omitted. An empty file means no eligible matched
-  literals were skipped.
+- **Deduplication**: `PreparedPlan` tracks one `Entry` per matched `original` key in `entries`
+  (`std.StringHashMap(Entry)`), so each skipped `original` key appears at most once. Multiple occurrences of the same
+  literal in the string section are marked `.ambiguous`, skipped as a group, and emitted once; keys whose final
+  decision is `.in_place`, `.resized`, or `.relocated` are omitted even if some references could not be redirected.
+  Dictionary keys absent from the executable are omitted. An empty file means no eligible matched literals were skipped.
 
 ### Filtering of technical and protected strings
 
