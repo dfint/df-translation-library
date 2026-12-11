@@ -65,15 +65,20 @@ same file inode.
 flowchart TD
     A[Acquire exclusive .bak.lock] --> K1[Ensure no .patch-recovery dir]
     K1 --> B{Backup .bak exists?}
-    B -- Yes --> M1{target matches PatchIdentity and .bak matches original?}
-    M1 -- Yes --> C[Read original bytes from .bak]
-    M1 -- No --> R1[Atomically replace .bak.patch-id and .bak from target]
+    B -- Yes --> M1{target matches PatchIdentity?}
+    M1 -- Yes --> M2{.bak matches identity.original?}
+    M2 -- Yes --> C[Read original bytes from .bak]
+    M2 -- No --> M3{target equals identity.original?}
+    M3 -- Yes --> M4[Repair .bak from target]
+    M4 --> C
+    M3 -- No --> Z[Fail with ExecutableBackupMismatch]
+    M1 -- No --> R1[Stage target snapshot, replace .bak.patch-id and .bak]
     R1 --> C
-    B -- No --> D[Compute SHA-256 of target]
+    B -- No --> D[Stage target snapshot and compute SHA-256]
     D --> E{Valid .bak.patch-id exists?}
     E -- Yes --> F{original digest matches?}
-    F -- No --> Z[Fail with ExecutableBackupMismatch]
-    F -- Yes --> H[Atomically copy target to .bak]
+    F -- No --> Z
+    F -- Yes --> H[Link staged .bak]
     E -- No --> G[Atomically write .bak.patch-id]
     G --> H
     H --> C
@@ -95,14 +100,20 @@ flowchart TD
    `<target>.patch-recovery` does not exist (`ExecutableRecoveryPending`).
 2. **Backup creation and refresh (`createTranslationBackup`)**:
    - Checks `ensureNoRecovery` first (`ExecutableRecoveryPending`).
-   - If `<target>.bak` already exists as a regular file, checks whether `<target>` matches `PatchIdentity` (or
-     `<target>.bak` when `.bak.patch-id` is absent) and whether `<target>.bak` matches `identity.original`. If both
-     hold, the existing `.bak` is reused. If `<target>` changed (for example, after a game update), `.bak.patch-id` and
-     `.bak` are atomically replaced from the current `<target>`.
-   - Otherwise (no `.bak`), `fileDigest` computes the SHA-256 of `<target>`. If `<target>.bak.patch-id` already exists
-     (from an interrupted first backup), `identity.original` must match `<target>` (`ExecutableBackupMismatch`
+   - If `<target>.bak` already exists as a regular file:
+     - Checks whether `<target>` matches `PatchIdentity` (or `<target>.bak` when `.bak.patch-id` is absent).
+     - If it matches and `<target>.bak` matches `identity.original`, the existing `.bak` is reused.
+     - If it matches `PatchIdentity` but `<target>.bak` is damaged or out of sync: if `<target>` equals
+       `identity.original`, `.bak` is repaired from a verified snapshot of `<target>`; if `<target>` is a recorded
+       translated version (`previous` or `next`), it fails with `ExecutableBackupMismatch` rather than adopting
+       translated contents as the original.
+     - If `<target>` does not match `PatchIdentity` (for example, after a game update), `<target>` is staged into an
+       atomic snapshot, its SHA-256 is computed from the staged bytes, `.bak.patch-id` is replaced with that snapshot
+       digest, and the staged `.bak` is published.
+   - Otherwise (no `.bak`), `<target>` is staged into an atomic snapshot and hashed. If `<target>.bak.patch-id` already
+     exists (from an interrupted first backup), `identity.original` must match the snapshot (`ExecutableBackupMismatch`
      otherwise). If no `.bak.patch-id` exists, one is atomically created with `original = previous = next = digest`, and
-     `<target>` is atomically copied to `<target>.bak` (`replace = false`), preserving file permissions.
+     the staged `.bak` is linked (`replace = false`), preserving file permissions.
 3. **Identity verification (`identify` / `verifyCurrent`)**:
    - Reads the current `<target>` SHA-256 as `previous`.
    - If `<target>.bak.patch-id` is absent, `previous` must equal `original` (derived from the backup bytes).

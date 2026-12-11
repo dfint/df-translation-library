@@ -94,14 +94,48 @@ pub fn backup(self: Self) !void {
     try self.copySourceToBackup(false);
 }
 
-/// Atomically creates or replaces the backup from the open source.
-fn copySourceToBackup(self: Self, replace: bool) !void {
+const StagedBackup = struct {
+    atomic: std.Io.File.Atomic,
+    digest: Digest,
+};
+
+/// Stages the current source file into an atomic backup and computes its SHA-256 from the copied bytes.
+fn stageSourceBackup(self: Self, replace: bool) !StagedBackup {
     const stat = try self.backup_dir.statFile(self.io, self.source_filename, .{ .follow_symlinks = false });
     if (stat.kind != .file) return error.InvalidBackupFile;
-    const file = try self.backup_dir.openFile(self.io, self.source_filename, .{ .follow_symlinks = false });
+    const file = try self.backup_dir.openFile(self.io, self.source_filename, .{
+        .follow_symlinks = false,
+        .allow_directory = false,
+    });
     defer file.close(self.io);
-    if ((try file.stat(self.io)).kind != .file) return error.InvalidBackupFile;
-    try self.copyWithPermissions(file, self.backup_filename_buffer.items, replace);
+    const opened = try file.stat(self.io);
+    if (opened.kind != .file) return error.InvalidBackupFile;
+    var atomic = try self.backup_dir.createFileAtomic(self.io, self.backup_filename_buffer.items, .{
+        .permissions = opened.permissions,
+        .replace = replace,
+    });
+    errdefer atomic.deinit(self.io);
+    var hash = Sha256.init(.{});
+    var buffer: [64 * 1024]u8 = undefined;
+    var offset: u64 = 0;
+    while (true) {
+        const count = try file.readPositionalAll(self.io, &buffer, offset);
+        if (count > 0) {
+            hash.update(buffer[0..count]);
+            try atomic.file.writeStreamingAll(self.io, buffer[0..count]);
+            offset += count;
+        }
+        if (count < buffer.len) break;
+    }
+    try atomic.file.setPermissions(self.io, opened.permissions);
+    return .{ .atomic = atomic, .digest = hash.finalResult() };
+}
+
+/// Atomically creates or replaces the backup from the open source.
+fn copySourceToBackup(self: Self, replace: bool) !void {
+    var staged = try self.stageSourceBackup(replace);
+    defer staged.atomic.deinit(self.io);
+    if (replace) try staged.atomic.replace(self.io) else try staged.atomic.link(self.io);
 }
 
 /// Atomically writes a PatchIdentity record to the sidecar file.
@@ -130,13 +164,12 @@ pub fn isBackupCurrent(self: Self) !bool {
     return std.mem.eql(u8, &saved.original, &backup_digest);
 }
 
-/// Reuses a matching backup or creates/replaces the backup and identity from the current target.
+/// Reuses a matching backup or creates/replaces the backup and identity from a staged source snapshot.
 pub fn createTranslationBackup(self: Self) !void {
     const recovery = try self.sidecar(".patch-recovery");
     defer self.allocator.free(recovery);
     try self.ensureNoRecovery(recovery);
     const has_backup = try self.hasBackup();
-    const original = try fileDigest(self.io, self.backup_dir, self.source_filename);
     const path = try self.sidecar(".bak.patch-id");
     defer self.allocator.free(path);
     // An interrupted first backup can leave just the identity. Validate it before retrying.
@@ -145,31 +178,37 @@ pub fn createTranslationBackup(self: Self) !void {
         else => return err,
     };
     if (has_backup) {
+        const current = try fileDigest(self.io, self.backup_dir, self.source_filename);
         const backup_digest = try fileDigest(self.io, self.backup_dir, self.backup_filename_buffer.items);
         if (saved) |identity| {
-            if (matches(identity, original)) {
+            if (matches(identity, current)) {
                 if (std.mem.eql(u8, &identity.original, &backup_digest)) return;
-                if (std.mem.eql(u8, &original, &identity.original)) {
-                    try self.copySourceToBackup(true);
+                if (std.mem.eql(u8, &current, &identity.original)) {
+                    var staged = try self.stageSourceBackup(true);
+                    defer staged.atomic.deinit(self.io);
+                    if (!std.mem.eql(u8, &staged.digest, &identity.original)) return error.ExecutableBackupMismatch;
+                    try staged.atomic.replace(self.io);
                     return;
                 }
                 return error.ExecutableBackupMismatch;
             }
-        } else if (std.mem.eql(u8, &original, &backup_digest)) {
+        } else if (std.mem.eql(u8, &current, &backup_digest)) {
             return;
         }
-        const fresh: PatchIdentity = .{ .original = original, .previous = original, .next = original };
-        try self.writeIdentity(path, fresh, true);
-        try self.copySourceToBackup(true);
-        return;
     }
-    if (saved) |identity| {
-        if (!std.mem.eql(u8, &original, &identity.original)) return error.ExecutableBackupMismatch;
+    var staged = try self.stageSourceBackup(has_backup);
+    defer staged.atomic.deinit(self.io);
+    if (!has_backup and saved != null) {
+        if (!std.mem.eql(u8, &staged.digest, &saved.?.original)) return error.ExecutableBackupMismatch;
     } else {
-        const identity: PatchIdentity = .{ .original = original, .previous = original, .next = original };
-        try self.writeIdentity(path, identity, false);
+        const fresh: PatchIdentity = .{
+            .original = staged.digest,
+            .previous = staged.digest,
+            .next = staged.digest,
+        };
+        try self.writeIdentity(path, fresh, has_backup);
     }
-    try self.copySourceToBackup(false);
+    if (has_backup) try staged.atomic.replace(self.io) else try staged.atomic.link(self.io);
 }
 
 /// Reads a regular backup file into a buffer owned by the caller.
