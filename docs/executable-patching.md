@@ -52,3 +52,45 @@ cd cli && zig build run -Ddev=true -- analyze_executable \
 In developer builds, `patch_executable --coverage` reports dictionary-key coverage, while `--timings` reports
 the time spent in analysis and planning. The detailed report fields and interpretation are documented in the
 CLI guide.
+
+## Untranslated CSV report
+
+`patch_executable --untranslated <path>` (and `untranslated_path` in the `patch_executable_file` C ABI) writes a
+CSV file of matched dictionary strings that the executable patcher could not apply. This output is intended for
+downstream or external translation tools (such as runtime hooks) so they can handle remaining translatable strings
+without re-processing strings that were already patched or unsafe to translate.
+
+### Format and deduplication
+
+- **Columns**: Headerless two-column CSV (`original,translation`), matching the dictionary input format.
+- **CSV dialect**: Written by [`CsvRowWriter`](../src/dictionary/CsvRowWriter.zig) using the Python `csv` `unix`
+  dialect — every field is enclosed in double quotes (`"..."`), embedded `"` characters are doubled (`""`), fields are
+  separated by `,`, rows are terminated with `LF` (`\n`), and raw field bytes are preserved verbatim.
+- **Deduplication**: `PreparedPlan` tracks one `Entry` per matched `original` key in `entries`
+  (`std.StringHashMap(Entry)`), so each skipped `original` key appears at most once. Multiple occurrences of the same
+  literal in the string section are marked `.ambiguous`, skipped as a group, and emitted once; keys whose final
+  decision is `.in_place`, `.resized`, or `.relocated` are omitted even if some references could not be redirected.
+  Dictionary keys absent from the executable are omitted. An empty file means no eligible matched literals were skipped.
+
+### Filtering of technical and protected strings
+
+`Entry.shouldReportUntranslated` in [`patch_planning.zig`](../src/executable/patch_planning.zig) excludes strings that
+were already patched as well as technical or protected strings that must not be passed to downstream translation
+tools:
+
+- **Excluded (already patched)**: Entries whose final decision is `.in_place`, `.resized`, or `.relocated`.
+- **Excluded (Lua-protected strings)**: Entries marked `protected_lua` (such as Lua runtime, keyword, or internal API
+  strings) are omitted unless `protected_lua_keyword` is also set (indicating a direct game-code reference).
+- **Excluded (technical pointer tables)**: Entries marked `technical_table` (targets of technical pointer tables) are
+  omitted unless `technical_table_external_ref` is also set (indicating an external reference outside the technical
+  table).
+- **Included**: Remaining skipped translatable entries with decisions `.too_long`, `.ambiguous`, `.pointer_table`
+  (non-technical or externally referenced), `.protected_interior`, or externally referenced `.protected_lua`.
+
+### Path checks and atomicity
+
+Before creating a backup or writing output, `checkUntranslatedPath` in
+[`patch_executable_command.zig`](../src/executable/patch_executable_command.zig) requires the report path to be
+unoccupied (`PathAlreadyExists` otherwise) and distinct from `--output`, `--coverage`, and in-place sidecar paths
+(`.bak`, `.bak.lock`, `.bak.patch-id`, `.patch-recovery`) (`ConflictingReportPath` otherwise). The report is written
+to an atomic temporary file and linked only after patching succeeds.

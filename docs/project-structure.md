@@ -6,7 +6,8 @@ This repository contains a Zig library for Dwarf Fortress translation data and a
 
 `src/` contains the library implementation, organized by responsibility:
 
-- `common/` holds shared infrastructure such as backup management and utilities.
+- `common/` holds shared infrastructure such as backup management and utilities. See the
+  [backups and recovery documentation](backup-and-restore.md).
 - `dictionary/` handles translation dictionaries and their CSV representation.
 - `external_files/` parses and translates RAW, TEXT_SET, and Lua files, including single-file and batch operations.
 - `executable/` analyzes and patches game executables with shared code and format-specific implementations
