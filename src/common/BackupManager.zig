@@ -115,20 +115,8 @@ fn stageSourceBackup(self: Self, replace: bool) !StagedBackup {
         .replace = replace,
     });
     errdefer atomic.deinit(self.io);
-    var hash = Sha256.init(.{});
-    var buffer: [64 * 1024]u8 = undefined;
-    var offset: u64 = 0;
-    while (true) {
-        const count = try file.readPositionalAll(self.io, &buffer, offset);
-        if (count > 0) {
-            hash.update(buffer[0..count]);
-            try atomic.file.writeStreamingAll(self.io, buffer[0..count]);
-            offset += count;
-        }
-        if (count < buffer.len) break;
-    }
-    try atomic.file.setPermissions(self.io, opened.permissions);
-    return .{ .atomic = atomic, .digest = hash.finalResult() };
+    const staged_digest = try copyAndHashToAtomic(self.io, file, &atomic, opened.permissions);
+    return .{ .atomic = atomic, .digest = staged_digest };
 }
 
 /// Atomically creates or replaces the backup from the open source.
@@ -271,8 +259,6 @@ pub fn restoreReplacing(self: Self) !void {
         else => return err,
     };
     const expected: ?Digest = if (saved) |identity| blk: {
-        const backup_digest = try fileDigestOpen(self.io, file);
-        if (!std.mem.eql(u8, &identity.original, &backup_digest)) return error.ExecutableBackupMismatch;
         if (existing != null) {
             const current = try fileDigest(self.io, self.backup_dir, self.source_filename);
             if (!matches(identity, current)) return error.ExecutableBackupMismatch;
@@ -281,7 +267,7 @@ pub fn restoreReplacing(self: Self) !void {
         break :blk null;
     } else null;
     if (saved == null and existing != null) {
-        try self.copyWithPermissions(file, self.source_filename, true);
+        _ = try self.copyWithPermissions(file, self.source_filename, true);
         return;
     }
     const stat = try file.stat(self.io);
@@ -289,7 +275,10 @@ pub fn restoreReplacing(self: Self) !void {
         .permissions = stat.permissions,
     });
     defer output.deinit(self.io);
-    try writeFileFromOpen(self.io, file, &output, stat.permissions);
+    const staged_digest = try copyAndHashToAtomic(self.io, file, &output, stat.permissions);
+    if (saved) |identity| {
+        if (!std.mem.eql(u8, &identity.original, &staged_digest)) return error.ExecutableBackupMismatch;
+    }
     if (expected) |current| {
         try publishFile(
             self.io,
@@ -304,22 +293,27 @@ pub fn restoreReplacing(self: Self) !void {
     }
 }
 
-/// Copies contents and permissions from an open file into an atomic output before linking or replacing.
-fn writeFileFromOpen(
+/// Copies contents and permissions from an open file into an atomic output and returns the copied SHA-256.
+fn copyAndHashToAtomic(
     io: std.Io,
     file: std.Io.File,
     output: *std.Io.File.Atomic,
     permissions: std.Io.File.Permissions,
-) !void {
-    var reader = file.reader(io, &.{});
-    var buffer: [4096]u8 = undefined;
-    var writer = output.file.writer(io, &buffer);
-    _ = writer.interface.sendFileAll(&reader, .unlimited) catch |err| switch (err) {
-        error.ReadFailed => return reader.err.?,
-        error.WriteFailed => return writer.err.?,
-    };
-    try writer.interface.flush();
+) !Digest {
+    var hash = Sha256.init(.{});
+    var buffer: [64 * 1024]u8 = undefined;
+    var offset: u64 = 0;
+    while (true) {
+        const count = try file.readPositionalAll(io, &buffer, offset);
+        if (count > 0) {
+            hash.update(buffer[0..count]);
+            try output.file.writeStreamingAll(io, buffer[0..count]);
+            offset += count;
+        }
+        if (count < buffer.len) break;
+    }
     try output.file.setPermissions(io, permissions);
+    return hash.finalResult();
 }
 
 /// Copies contents and permissions from the same open file before publishing the destination.
@@ -330,7 +324,7 @@ fn copyWithPermissions(self: Self, file: std.Io.File, path: []const u8, replace:
         .replace = replace,
     });
     defer output.deinit(self.io);
-    try writeFileFromOpen(self.io, file, &output, stat.permissions);
+    _ = try copyAndHashToAtomic(self.io, file, &output, stat.permissions);
     if (replace) try output.replace(self.io) else try output.link(self.io);
 }
 
@@ -1048,4 +1042,37 @@ test "BackupManager: createTranslationBackup rejects damaged backup when target 
     const repaired = try manager.readBackup();
     defer std.testing.allocator.free(repaired);
     try std.testing.expectEqualStrings("original", repaired);
+}
+
+test "BackupManager: isBackupCurrent checks missing, identityless, recorded, and damaged backups" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var manager = try Self.initKeepingExtension(io, std.testing.allocator, temp.dir, "game");
+    defer manager.deinit();
+
+    try temp.dir.writeFile(io, .{ .sub_path = "game", .data = "original" });
+    try std.testing.expectEqual(false, try manager.isBackupCurrent());
+
+    try temp.dir.writeFile(io, .{ .sub_path = "game.bak", .data = "original" });
+    try std.testing.expectEqual(true, try manager.isBackupCurrent());
+    try temp.dir.writeFile(io, .{ .sub_path = "game", .data = "updated" });
+    try std.testing.expectEqual(false, try manager.isBackupCurrent());
+
+    const identity: PatchIdentity = .{
+        .original = digest("original"),
+        .previous = digest("previous"),
+        .next = digest("next"),
+    };
+    try temp.dir.writeFile(io, .{ .sub_path = "game.bak.patch-id", .data = std.mem.asBytes(&identity) });
+    for ([_][]const u8{ "original", "previous", "next" }) |version| {
+        try temp.dir.writeFile(io, .{ .sub_path = "game", .data = version });
+        try std.testing.expectEqual(true, try manager.isBackupCurrent());
+    }
+    try temp.dir.writeFile(io, .{ .sub_path = "game", .data = "updated" });
+    try std.testing.expectEqual(false, try manager.isBackupCurrent());
+
+    try temp.dir.writeFile(io, .{ .sub_path = "game", .data = "original" });
+    try temp.dir.writeFile(io, .{ .sub_path = "game.bak", .data = "damaged" });
+    try std.testing.expectEqual(false, try manager.isBackupCurrent());
 }
