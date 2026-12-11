@@ -187,19 +187,37 @@ fn translateRegularFile(
     const translated = try translateSource(allocator, file_type, current, dictionaries) orelse return null;
     defer allocator.free(translated);
     if (std.mem.eql(u8, current, translated)) {
-        if (try backup.hasBackup()) try backup.createTranslationBackup();
+        if (try backup.hasBackup()) {
+            try backup.createTranslationBackup();
+            const refreshed = try backup.readBackup();
+            defer allocator.free(refreshed);
+            if (!std.mem.eql(u8, current, refreshed)) {
+                return try publishUpdatedSource(allocator, target, refreshed, dictionaries, backup);
+            }
+        }
         return file_type;
     }
 
     try backup.createTranslationBackup();
     const original = try backup.readBackup();
     defer allocator.free(original);
-    const identity = try backup.identify(original);
     if (std.mem.eql(u8, current, original)) {
+        const identity = try backup.identify(original);
         try backup.publishTranslation(identity, translated);
         return file_type;
     }
 
+    return try publishUpdatedSource(allocator, target, original, dictionaries, backup);
+}
+
+/// Re-detects the file type and translates/publishes `original` when the source changed before backup creation.
+fn publishUpdatedSource(
+    allocator: std.mem.Allocator,
+    target: []const u8,
+    original: []const u8,
+    dictionaries: Dictionaries,
+    backup: *BackupManager,
+) !?FileType {
     const updated_type = switch (getFileType(target, original)) {
         .known => |updated| updated,
         .unsupported => return null,
@@ -207,6 +225,7 @@ fn translateRegularFile(
     };
     const updated_translated = try translateSource(allocator, updated_type, original, dictionaries) orelse return null;
     defer allocator.free(updated_translated);
+    const identity = try backup.identify(original);
     try backup.publishTranslation(identity, updated_translated);
     return updated_type;
 }
