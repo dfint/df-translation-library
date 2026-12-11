@@ -180,10 +180,46 @@ test "root: C ABI methods validate required paths and allow null dictionaries" {
     try std.testing.expectEqual(@as(c_int, 2), restore_executable(null));
     try std.testing.expectEqual(@as(c_int, 2), clean(null));
     try std.testing.expectEqual(@as(c_int, 2), restore_external_files(null));
-    try std.testing.expectEqual(@as(c_int, 2), translate_external_files(null, null, null, null, false));
-    try std.testing.expectEqual(@as(c_int, 1), translate_external_files("game", null, null, null, false));
-    try std.testing.expectEqual(@as(c_int, 1), translate_external_files("game", null, null, null, true));
-    try std.testing.expectEqual(@as(c_int, 1), translate_external_files("game", "dictionary.csv", null, null, false));
+    try std.testing.expectEqual(
+        @as(c_int, 2),
+        translate_external_files(
+            null,
+            null,
+            null,
+            null,
+            false,
+        ),
+    );
+    try std.testing.expectEqual(
+        @as(c_int, 1),
+        translate_external_files(
+            "game",
+            null,
+            null,
+            null,
+            false,
+        ),
+    );
+    try std.testing.expectEqual(
+        @as(c_int, 1),
+        translate_external_files(
+            "game",
+            null,
+            null,
+            null,
+            true,
+        ),
+    );
+    try std.testing.expectEqual(
+        @as(c_int, 1),
+        translate_external_files(
+            "game",
+            "dictionary.csv",
+            null,
+            null,
+            false,
+        ),
+    );
 }
 
 test "root: runCAbi forwards arguments and maps operation results" {

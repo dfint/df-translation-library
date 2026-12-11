@@ -570,3 +570,41 @@ test "translate_external_files: skips backup for unchanged RAW, TEXT_SET, and Lu
     try std.testing.expectError(error.FileNotFound, objects.statFile(io, "phrases.txt.bak", .{}));
     try std.testing.expectError(error.FileNotFound, init.statFile(io, "common.lua.bak", .{}));
 }
+
+test "translate_external_files: refreshes stale backup when updated source needs no translation" {
+    const clean_game = @import("clean_game.zig");
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{ .iterate = true });
+    defer temp.cleanup();
+    try temp.dir.createDirPath(io, "data/vanilla/vanilla_test/objects");
+    const objects = try temp.dir.openDir(io, "data/vanilla/vanilla_test/objects", .{});
+    defer objects.close(io);
+
+    try objects.writeFile(io, .{
+        .sub_path = "creature.txt",
+        .data = "[OBJECT:CREATURE]\n[CREATURE:DWARF]\n[NAME:dwarf]\n",
+    });
+    try temp.dir.writeFile(io, .{ .sub_path = "raw.csv", .data = "[NAME:dwarf],,[NAME:дварф]\n" });
+
+    const game_path = try temp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(game_path);
+    const raw_path = try std.fs.path.join(allocator, &.{ game_path, "raw.csv" });
+    defer allocator.free(raw_path);
+
+    try translateExternalFiles(io, allocator, game_path, .{ .raw = raw_path }, null);
+
+    const updated = "[OBJECT:CREATURE]\n[CREATURE:DWARF]\n[NAME:unmatched]\n";
+    try objects.writeFile(io, .{ .sub_path = "creature.txt", .data = updated });
+
+    try translateExternalFiles(io, allocator, game_path, .{ .raw = raw_path }, null);
+
+    const refreshed_backup = try objects.readFileAlloc(io, "creature.txt.bak", allocator, .unlimited);
+    defer allocator.free(refreshed_backup);
+    try std.testing.expectEqualStrings(updated, refreshed_backup);
+
+    try clean_game.cleanGame(io, allocator, game_path);
+    const after_clean = try objects.readFileAlloc(io, "creature.txt", allocator, .unlimited);
+    defer allocator.free(after_clean);
+    try std.testing.expectEqualStrings(updated, after_clean);
+}

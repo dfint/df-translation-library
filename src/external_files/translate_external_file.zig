@@ -186,14 +186,29 @@ fn translateRegularFile(
 
     const translated = try translateSource(allocator, file_type, current, dictionaries) orelse return null;
     defer allocator.free(translated);
-    if (std.mem.eql(u8, current, translated)) return file_type;
+    if (std.mem.eql(u8, current, translated)) {
+        if (try backup.hasBackup()) try backup.createTranslationBackup();
+        return file_type;
+    }
 
     try backup.createTranslationBackup();
     const original = try backup.readBackup();
     defer allocator.free(original);
     const identity = try backup.identify(original);
-    try backup.publishTranslation(identity, translated);
-    return file_type;
+    if (std.mem.eql(u8, current, original)) {
+        try backup.publishTranslation(identity, translated);
+        return file_type;
+    }
+
+    const updated_type = switch (getFileType(target, original)) {
+        .known => |updated| updated,
+        .unsupported => return null,
+        .needs_contents => unreachable,
+    };
+    const updated_translated = try translateSource(allocator, updated_type, original, dictionaries) orelse return null;
+    defer allocator.free(updated_translated);
+    try backup.publishTranslation(identity, updated_translated);
+    return updated_type;
 }
 
 /// Translates source bytes according to `file_type` and selected options.
