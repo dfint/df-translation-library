@@ -124,6 +124,9 @@ flowchart TD
 - If `<target>` exists, verifies it is a regular file (`InvalidRestoreTarget` otherwise).
 - Atomically copies the contents and permissions of `<target>.bak` to `<target>` (`replace = true`). If `<target>` is
   missing, it is recreated.
+- **Does not check `.bak.patch-id` or hashes**: Unlike `patch_executable`, `translate_external_files`, and `clean`,
+  `restoreReplacing` unconditionally overwrites `<target>` with `<target>.bak`, even if `<target>` was updated or
+  manually edited.
 - **Keeps** `<target>.bak`, `<target>.bak.patch-id`, and `<target>.bak.lock` so subsequent operations still have the
   original backup.
 - `restore_external_files` walks `data/vanilla` (for `.lua` and `vanilla_*/objects/*.txt`) and `data/init` (for `.lua`),
@@ -166,7 +169,8 @@ flowchart TD
 - **Game update or manual edit**: If `<target>` was replaced by a game update or edited manually after patching, its
   SHA-256 no longer matches `PatchIdentity`, so `identify`, `publishPrepared`, and `clean` fail with
   `ExecutableBackupMismatch` (or `ExecutableChangedDuringPatch`) without overwriting the modified file or deleting the
-  backup.
+  backup. By contrast, `restore_executable` and `restore_external_files` do not check `.bak.patch-id` and will
+  unconditionally overwrite `<target>` with `<target>.bak`.
 - **Interrupted cleanup**: If a previous `clean` restored `<target>` and deleted `<target>.bak` before failing to delete
   `<target>.bak.patch-id`, the next `clean` sees that `.bak` is missing, verifies `<target>` already matches
   `identity.original`, and removes the leftover `<target>.bak.patch-id`.
