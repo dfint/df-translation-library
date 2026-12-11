@@ -450,6 +450,7 @@ fn planLiteralEdits(
     if (relocation_plan == null and entries.count() == 0) return 0;
     markLuaProtectedEntries(section, lua_protected, refs, entries);
     if (is_elf) markInteriorReferences(section, refs, entries) else markTableEntries(section, refs, entries);
+    markAmbiguousExternalRefs(executable[section.offset..][0..section.size], section, lua_protected, refs, entries);
     if (!needs_resize) return 0;
     if (is_elf or (relocation_plan != null and section.size != 0)) try branches.adopt(allocator, &direct_branches);
     if (relocation_plan) |plan| {
@@ -1117,6 +1118,46 @@ fn markTableEntries(section: executable_layout.Section, refs: []const padding_pa
     }
 }
 
+/// Checks duplicate occurrences of ambiguous protected entries for external references.
+fn markAmbiguousExternalRefs(
+    data: []const u8,
+    section: executable_layout.Section,
+    lua_protected: *const lua_protection.Protected,
+    refs: []const padding_patch.Reference,
+    entries: *Entries,
+) void {
+    var has_candidate = false;
+    var check_iter = entries.valueIterator();
+    while (check_iter.next()) |entry| {
+        if (!entry.ambiguous) continue;
+        if ((entry.technical_table and !entry.technical_table_external_ref) or
+            (entry.protected_lua and !entry.protected_lua_keyword))
+        {
+            has_candidate = true;
+            break;
+        }
+    }
+    if (!has_candidate) return;
+    var literals: LiteralIterator = .{ .data = data, .alignment = section.literal_alignment };
+    while (literals.next()) |literal| {
+        const entry = entries.getPtr(literal.text) orelse continue;
+        if (!entry.ambiguous) continue;
+        const address = section.address + literal.offset;
+        if (entry.technical_table and !entry.technical_table_external_ref) {
+            var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+            const matching = padding_patch.referencesFor(refs, &cursor, address, literal.text.len);
+            if (padding_patch.hasNonTechnicalReference(matching)) {
+                entry.technical_table_external_ref = true;
+            }
+        }
+        if (entry.protected_lua and !entry.protected_lua_keyword) {
+            if (lua_protected.hasGameCodeReference(refs, address)) {
+                entry.protected_lua_keyword = true;
+            }
+        }
+    }
+}
+
 /// Plans all explicit length changes and verifies the remaining C-string consumers.
 fn planShortening(
     allocator: std.mem.Allocator,
@@ -1625,4 +1666,69 @@ test "patch_planning: shouldReportUntranslated excludes protected Lua and techni
 
     const ambiguous: Entry = .{ .translation = "ok", .offset = 0, .ambiguous = true };
     try std.testing.expectEqual(true, ambiguous.shouldReportUntranslated(3));
+}
+
+test "patch_planning: markAmbiguousExternalRefs checks duplicate occurrences" {
+    const data = "a_b\x00a_b\x00only_tech\x00only_tech\x00";
+    const section: executable_layout.Section = .{ .offset = 0, .size = data.len, .address = 0x2000 };
+    var entries = Entries.init(std.testing.allocator);
+    defer entries.deinit();
+    try entries.put("a_b", .{
+        .translation = "A_B",
+        .offset = 0,
+        .ambiguous = true,
+        .pointer_table = true,
+        .technical_table = true,
+    });
+    try entries.put("only_tech", .{
+        .translation = "TECH",
+        .offset = 8,
+        .ambiguous = true,
+        .pointer_table = true,
+        .technical_table = true,
+    });
+    const refs = [_]padding_patch.Reference{
+        .{
+            .kind = .dir64,
+            .source = 0x3000,
+            .file_offset = 0,
+            .target = 0x2000,
+            .instruction_length = null,
+            .code_remaining = 0,
+            .pointer_table = true,
+            .technical_table = true,
+        },
+        .{
+            .kind = .rip_relative,
+            .source = 0x1000,
+            .file_offset = 0,
+            .target = 0x2004,
+            .instruction_length = 7,
+            .code_remaining = 7,
+        },
+        .{
+            .kind = .dir64,
+            .source = 0x3008,
+            .file_offset = 8,
+            .target = 0x2008,
+            .instruction_length = null,
+            .code_remaining = 0,
+            .pointer_table = true,
+            .technical_table = true,
+        },
+        .{
+            .kind = .dir64,
+            .source = 0x3010,
+            .file_offset = 16,
+            .target = 0x2012,
+            .instruction_length = null,
+            .code_remaining = 0,
+            .pointer_table = true,
+            .technical_table = true,
+        },
+    };
+    const lua_protected: lua_protection.Protected = .{};
+    markAmbiguousExternalRefs(data, section, &lua_protected, &refs, &entries);
+    try std.testing.expectEqual(true, entries.get("a_b").?.shouldReportUntranslated(3));
+    try std.testing.expectEqual(false, entries.get("only_tech").?.shouldReportUntranslated(9));
 }
