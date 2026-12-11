@@ -7,7 +7,7 @@
 - [Project documentation](docs/index.md)
 - Reference implementations:
     - [df-translation-toolkit](https://github.com/dfint/df-translation-toolkit)
-    - [dfint64_patch](https://github.com/dfint/dfint64_patch)
+    - [dfint64_patch](https://github.com/dfint/dfint64_patch) (never finished, discontinued, archived)
     - [dfrus](https://github.com/dfint/dfrus) (broken, discontinued, archived)
 
 ## Shared library C ABI
