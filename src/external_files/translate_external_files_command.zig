@@ -6,6 +6,7 @@ pub const Options = struct {
     raw_dictionary: ?[]const u8 = null,
     text_set_dictionary: ?[]const u8 = null,
     lua_dictionary: ?[]const u8 = null,
+    strip_language_diacritics: bool = false,
 };
 
 /// Translates external game files and optionally reports totals, including partial failures.
@@ -15,7 +16,10 @@ pub fn translateExternalFiles(
     opts: Options,
     print_summary: bool,
 ) !void {
-    if (opts.raw_dictionary == null and opts.text_set_dictionary == null and opts.lua_dictionary == null)
+    if (opts.raw_dictionary == null and
+        opts.text_set_dictionary == null and
+        opts.lua_dictionary == null and
+        !opts.strip_language_diacritics)
         return error.MissingDictionaries;
 
     var stats: batch.TranslationStats = .{};
@@ -27,14 +31,15 @@ pub fn translateExternalFiles(
             .raw = opts.raw_dictionary,
             .text_set = opts.text_set_dictionary,
             .lua = opts.lua_dictionary,
+            .strip_language_diacritics = opts.strip_language_diacritics,
         },
         &stats,
     );
     if (print_summary) {
         var stdout = std.Io.File.stdout().writer(io, &.{});
         const summary = stdout.interface.print(
-            "Processed files: total {d}, failed {d}, succeeded by type: RAW {d}, TEXT_SET {d}, Lua {d}\n",
-            .{ stats.total(), stats.failed, stats.raw, stats.text_set, stats.lua },
+            "Processed files: total {d}, failed {d}, succeeded by type: RAW {d}, TEXT_SET {d}, Lua {d}, Language {d}\n",
+            .{ stats.total(), stats.failed, stats.raw, stats.text_set, stats.lua, stats.language },
         );
         try result;
         try summary;
