@@ -77,7 +77,7 @@ fn getFileNameStem(file_name: []const u8) []const u8 {
 }
 
 /// Checks for an existing regular backup without following symlinks.
-fn hasBackup(self: Self) !bool {
+pub fn hasBackup(self: Self) !bool {
     const stat = self.backup_dir.statFile(self.io, self.backup_filename_buffer.items, .{
         .follow_symlinks = false,
     }) catch |err| switch (err) {

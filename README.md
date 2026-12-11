@@ -34,14 +34,17 @@ int translate_external_files(
     const char *game_path,
     const char *raw_dictionary,
     const char *text_set_dictionary,
-    const char *lua_dictionary
+    const char *lua_dictionary,
+    bool strip_language_diacritics
 );
 ```
 
 For `patch_executable_file`, a null dictionary path selects
 `dfint_dictionary.csv`; the output and untranslated-report paths are optional.
-For `translate_external_files`, null dictionary paths skip that file type, but
-at least one of the RAW, TEXT_SET, or Lua dictionaries must be provided.
+For `translate_external_files`, null dictionary paths skip that file type, and
+`strip_language_diacritics` enables stripping CP437 diacritics from `LANGUAGE`
+files. At least one of the RAW, TEXT_SET, or Lua dictionaries or
+`strip_language_diacritics` must be enabled.
 RAW and Lua CSVs use source, context, and translation columns. TEXT_SET CSVs
 use source and translation columns.
 The analysis command and diagnostic options are developer-only and are not

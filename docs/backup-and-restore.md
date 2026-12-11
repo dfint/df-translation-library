@@ -198,4 +198,4 @@ flowchart TD
   `identity.original`, and removes the leftover `<target>.bak.patch-id`.
 - **External file scope exclusions**: `translate_external_files`, `restore_external_files`, and `clean` only manage
   `.lua` files under `data/vanilla` and `data/init` (excluding `language.lua` and `generators.lua`, case-insensitive)
-  and `.txt` files under `data/vanilla/vanilla_*/objects/` (excluding `[OBJECT:LANGUAGE]` files during translation).
+  and `.txt` files under `data/vanilla/vanilla_*/objects/` (for translation, `[OBJECT:LANGUAGE]` files are included when `strip_language_diacritics` is enabled; `restore_external_files` and `clean` process eligible backups regardless of this flag).

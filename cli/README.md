@@ -5,16 +5,17 @@ for developer diagnostics. Either build accepts the usual `-Doptimize` option.
 
 ## translate_external_files
 
-Translate a game installation in place using a separate CSV dictionary for each file type. Pass the game root as `--game` and at least one dictionary option. Omitted dictionary options skip that file type. The command searches `data/vanilla/vanilla_*/objects` for RAW and TEXT_SET files and searches `data/vanilla` and `data/init` for Lua scripts. It skips LANGUAGE objects and `language.lua`.
+Translate a game installation in place using a separate CSV dictionary for each file type and optional `LANGUAGE` diacritic stripping. Pass the game root as `--game` and at least one dictionary option or `--strip_language_diacritics`. Omitted dictionary options skip that file type. The command searches `data/vanilla/vanilla_*/objects` for RAW, TEXT_SET, and LANGUAGE files and searches `data/vanilla` and `data/init` for Lua scripts. It skips `language.lua`.
 The CSV columns are `original`, `context`, and `translation`, with no header row. Leave the context empty for a context-free entry.
 
-Each eligible file gets a backup beside it before translation, such as `creature.txt.bak`. Subsequent runs translate from the existing backups using the current dictionaries. Per-file errors are reported with the path, and the command continues through the remaining files before exiting with an error. The summary shows the total including failed files, the number of failures, and the number of successfully processed files of each type.
+Each eligible file that requires changes gets a backup beside it before translation, such as `creature.txt.bak`. Files with no changes and no existing backup are left untouched without creating a backup. Subsequent runs translate from the existing backups using the current dictionaries. Per-file errors are reported with the path, and the command continues through the remaining files before exiting with an error. The summary shows the total including failed files, the number of failures, and the number of successfully processed files of each type (RAW, TEXT_SET, Lua, and Language).
 
 ```shell
 zig build run -- translate_external_files --game path/to/game \
   --raw_dictionary path/to/raw.csv \
   --text_set_dictionary path/to/text_set.csv \
-  --lua_dictionary path/to/lua.csv
+  --lua_dictionary path/to/lua.csv \
+  --strip_language_diacritics
 ```
 
 The batch translator uses the same SHA-256 identity records and per-file locks as executable patching.
