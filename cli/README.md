@@ -18,7 +18,8 @@ zig build run -- translate_external_files --game path/to/game \
 ```
 
 The batch translator uses the same SHA-256 identity records and per-file locks as executable patching.
-It reports a conflict if the installed file has changed since translation and continues with the other files.
+If an installed file has changed since translation (for example, after a game update), it replaces the backup with the
+updated file and translates the new contents.
 
 ## restore_external_files
 
@@ -47,8 +48,9 @@ See [Linux kernel compatibility](../docs/executable-patching-elf.md#linux-kernel
 for running patched Linux executables.
 
 Without `--output`, the command creates a backup next to the source before replacing it. For example, `Dwarf Fortress.exe` gets a backup named `Dwarf Fortress.exe.bak`. Subsequent runs read the original bytes from the existing backup and apply the current dictionary from scratch.
-An adjacent `.bak.patch-id` records the original and patched file identities. If a game update leaves an old
-backup behind, move both the old `.bak` and its `.bak.patch-id` aside before patching the new build.
+An adjacent `.bak.patch-id` records the original and patched file identities. If a game update replaces the
+executable, `patch_executable` detects the change, replaces `.bak` and `.bak.patch-id` from the new executable, and
+patches it, while `restore_executable` and `clean` fail with `ExecutableBackupMismatch` to preserve the updated build.
 
 In-place patching and `restore_executable` share an adjacent `.bak.lock` file. Keep it in place while either
 command may be running. To publish a patch, the CLI moves the current executable into an adjacent

@@ -63,13 +63,22 @@ same file inode.
 
 ```mermaid
 flowchart TD
-    A[Acquire exclusive .bak.lock] --> B{Backup .bak exists?}
-    B -- Yes --> C[Read original bytes from .bak]
-    B -- No --> D[Compute SHA-256 of target]
+    A[Acquire exclusive .bak.lock] --> K1[Ensure no .patch-recovery dir]
+    K1 --> B{Backup .bak exists?}
+    B -- Yes --> M1{target matches PatchIdentity?}
+    M1 -- Yes --> M2{.bak matches identity.original?}
+    M2 -- Yes --> C[Read original bytes from .bak]
+    M2 -- No --> M3{target equals identity.original?}
+    M3 -- Yes --> M4[Repair .bak from target]
+    M4 --> C
+    M3 -- No --> Z[Fail with ExecutableBackupMismatch]
+    M1 -- No --> R1[Stage target snapshot, replace .bak.patch-id and .bak]
+    R1 --> C
+    B -- No --> D[Stage target snapshot and compute SHA-256]
     D --> E{Valid .bak.patch-id exists?}
     E -- Yes --> F{original digest matches?}
-    F -- No --> Z[Fail with ExecutableBackupMismatch]
-    F -- Yes --> H[Atomically copy target to .bak]
+    F -- No --> Z
+    F -- Yes --> H[Link staged .bak]
     E -- No --> G[Atomically write .bak.patch-id]
     G --> H
     H --> C
@@ -89,12 +98,22 @@ flowchart TD
 
 1. **Locking and recovery check**: The operation acquires `<target>.bak.lock` and checks via `ensureNoRecovery` that
    `<target>.patch-recovery` does not exist (`ExecutableRecoveryPending`).
-2. **First backup (`createTranslationBackup`)**:
-   - If `<target>.bak` already exists as a regular file, it is reused without modification.
-   - Otherwise, `fileDigest` computes the SHA-256 of `<target>`. If `<target>.bak.patch-id` already exists (from an
-     interrupted first backup), `identity.original` must match `<target>` (`ExecutableBackupMismatch` otherwise). If no
-     `.bak.patch-id` exists, one is atomically created with `original = previous = next = digest`.
-   - `<target>` is then atomically copied to `<target>.bak` (`replace = false`), preserving file permissions.
+2. **Backup creation and refresh (`createTranslationBackup`)**:
+   - Checks `ensureNoRecovery` first (`ExecutableRecoveryPending`).
+   - If `<target>.bak` already exists as a regular file:
+     - Checks whether `<target>` matches `PatchIdentity` (or `<target>.bak` when `.bak.patch-id` is absent).
+     - If it matches and `<target>.bak` matches `identity.original`, the existing `.bak` is reused.
+     - If it matches `PatchIdentity` but `<target>.bak` is damaged or out of sync: if `<target>` equals
+       `identity.original`, `.bak` is repaired from a verified snapshot of `<target>`; if `<target>` is a recorded
+       translated version (`previous` or `next`), it fails with `ExecutableBackupMismatch` rather than adopting
+       translated contents as the original.
+     - If `<target>` does not match `PatchIdentity` (for example, after a game update), `<target>` is staged into an
+       atomic snapshot, its SHA-256 is computed from the staged bytes, `.bak.patch-id` is replaced with that snapshot
+       digest, and the staged `.bak` is published.
+   - Otherwise (no `.bak`), `<target>` is staged into an atomic snapshot and hashed. If `<target>.bak.patch-id` already
+     exists (from an interrupted first backup), `identity.original` must match the snapshot (`ExecutableBackupMismatch`
+     otherwise). If no `.bak.patch-id` exists, one is atomically created with `original = previous = next = digest`, and
+     the staged `.bak` is linked (`replace = false`), preserving file permissions.
 3. **Identity verification (`identify` / `verifyCurrent`)**:
    - Reads the current `<target>` SHA-256 as `previous`.
    - If `<target>.bak.patch-id` is absent, `previous` must equal `original` (derived from the backup bytes).
@@ -120,13 +139,14 @@ flowchart TD
 ### Restoration (`restore_executable`, `restore_external_files`)
 
 - Uses `BackupManager.restoreAdjacent`, which acquires `<target>.bak.lock` and calls `restoreReplacing`.
+- Fails with `ExecutableRecoveryPending` if `<target>.patch-recovery` exists.
 - Opens `<target>.bak` with `follow_symlinks = false` and `allow_directory = false`, verifying it is a regular file.
 - If `<target>` exists, verifies it is a regular file (`InvalidRestoreTarget` otherwise).
+- When `<target>.bak.patch-id` exists, verifies that `<target>.bak` matches `identity.original` and (if `<target>`
+  exists) that `<target>` matches `original`, `previous`, or `next` in `PatchIdentity` (`ExecutableBackupMismatch`
+  otherwise, protecting game updates and manual edits).
 - Atomically copies the contents and permissions of `<target>.bak` to `<target>` (`replace = true`). If `<target>` is
   missing, it is recreated.
-- **Does not check `.bak.patch-id` or hashes**: Unlike `patch_executable`, `translate_external_files`, and `clean`,
-  `restoreReplacing` unconditionally overwrites `<target>` with `<target>.bak`, even if `<target>` was updated or
-  manually edited.
 - **Keeps** `<target>.bak`, `<target>.bak.patch-id`, and `<target>.bak.lock` so subsequent operations still have the
   original backup.
 - `restore_external_files` walks `data/vanilla` (for `.lua` and `vanilla_*/objects/*.txt`) and `data/init` (for `.lua`),
@@ -150,10 +170,12 @@ flowchart TD
 ## Special and edge cases
 
 - **Game update or manual edit**: If `<target>` was replaced by a game update or edited manually after patching, its
-  SHA-256 no longer matches `PatchIdentity`, so `identify`, `publishPrepared`, and `clean` fail with
-  `ExecutableBackupMismatch` (or `ExecutableChangedDuringPatch`) without overwriting the modified file or deleting the
-  backup. By contrast, `restore_executable` and `restore_external_files` do not check `.bak.patch-id` and will
-  unconditionally overwrite `<target>` with `<target>.bak`.
+  SHA-256 no longer matches `PatchIdentity`:
+  - `patch_executable` and `translate_external_files` treat the modified `<target>` as the new source file, atomically
+    replace `<target>.bak` and `<target>.bak.patch-id` from it, and patch/translate the new contents. (For external files,
+    file type detection also uses the updated `<target>` rather than the stale backup.)
+  - `restore_executable`, `restore_external_files`, and `clean` fail with `ExecutableBackupMismatch` without
+    overwriting the updated `<target>` or deleting the backup.
 - **Symlinks and non-regular files**: Source files, `.bak` files, `.bak.patch-id` files, and restore targets are
   inspected with `follow_symlinks = false` and must be regular files; symlinks or directories are rejected with
   `InvalidBackupFile`, `InvalidRestoreTarget`, or `InvalidExecutableFile`.
