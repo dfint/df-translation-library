@@ -149,6 +149,11 @@ flowchart TD
 
 ## Special and edge cases
 
+- **Game update or manual edit**: If `<target>` was replaced by a game update or edited manually after patching, its
+  SHA-256 no longer matches `PatchIdentity`, so `identify`, `publishPrepared`, and `clean` fail with
+  `ExecutableBackupMismatch` (or `ExecutableChangedDuringPatch`) without overwriting the modified file or deleting the
+  backup. By contrast, `restore_executable` and `restore_external_files` do not check `.bak.patch-id` and will
+  unconditionally overwrite `<target>` with `<target>.bak`.
 - **Symlinks and non-regular files**: Source files, `.bak` files, `.bak.patch-id` files, and restore targets are
   inspected with `follow_symlinks = false` and must be regular files; symlinks or directories are rejected with
   `InvalidBackupFile`, `InvalidRestoreTarget`, or `InvalidExecutableFile`.
@@ -166,11 +171,6 @@ flowchart TD
   `<target>` itself is missing (as long as the backup's detected file type has a selected dictionary).
 - **Missing target file**: Both `restoreReplacing` and `clean` recreate a missing `<target>` from `<target>.bak` with
   its original permissions.
-- **Game update or manual edit**: If `<target>` was replaced by a game update or edited manually after patching, its
-  SHA-256 no longer matches `PatchIdentity`, so `identify`, `publishPrepared`, and `clean` fail with
-  `ExecutableBackupMismatch` (or `ExecutableChangedDuringPatch`) without overwriting the modified file or deleting the
-  backup. By contrast, `restore_executable` and `restore_external_files` do not check `.bak.patch-id` and will
-  unconditionally overwrite `<target>` with `<target>.bak`.
 - **Interrupted cleanup**: If a previous `clean` restored `<target>` and deleted `<target>.bak` before failing to delete
   `<target>.bak.patch-id`, the next `clean` sees that `.bak` is missing, verifies `<target>` already matches
   `identity.original`, and removes the leftover `<target>.bak.patch-id`.
