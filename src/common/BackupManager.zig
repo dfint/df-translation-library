@@ -342,40 +342,18 @@ pub fn clean(self: Self) !void {
         error.FileNotFound => return,
         else => return err,
     };
-    const current = fileDigest(self.io, dir, self.source_filename) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
-    if (current) |value| {
-        if (!matches(identity, value)) return error.ExecutableBackupMismatch;
-    }
-    const original = self.readBackup() catch |err| switch (err) {
+    self.restoreReplacing() catch |err| switch (err) {
         error.FileNotFound => {
             // A previous cleanup may have removed the backup after restoring the file.
+            const current = fileDigest(self.io, dir, self.source_filename) catch |digest_err| switch (digest_err) {
+                error.FileNotFound => null,
+                else => return digest_err,
+            };
             if (current == null or !std.mem.eql(u8, &identity.original, &current.?)) return err;
             return dir.deleteFile(self.io, path);
         },
         else => return err,
     };
-    defer self.allocator.free(original);
-    if (!std.mem.eql(u8, &identity.original, &digest(original))) return error.ExecutableBackupMismatch;
-    const stat = try dir.statFile(self.io, self.backup_filename_buffer.items, .{ .follow_symlinks = false });
-    var output = try dir.createFileAtomic(self.io, self.source_filename, .{
-        .permissions = stat.permissions,
-    });
-    defer output.deinit(self.io);
-    try output.file.writeStreamingAll(self.io, original);
-    try output.file.setPermissions(self.io, stat.permissions);
-    if (current) |expected| {
-        try publishFile(
-            self.io,
-            dir,
-            self.source_filename,
-            recovery,
-            expected,
-            &output,
-        );
-    } else try output.link(self.io);
     try dir.deleteFile(self.io, self.backup_filename_buffer.items);
     try dir.deleteFile(self.io, path);
 }
