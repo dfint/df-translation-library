@@ -67,13 +67,15 @@ flowchart TD
     B -- Yes --> C[Read original bytes from .bak]
     B -- No --> D[Compute SHA-256 of target]
     D --> E{Valid .bak.patch-id exists?}
-    E -- Yes --> F[Verify original digest matches]
+    E -- Yes --> F{original digest matches?}
+    F -- No --> Z[Fail with ExecutableBackupMismatch]
+    F -- Yes --> H[Atomically copy target to .bak]
     E -- No --> G[Atomically write .bak.patch-id]
-    F --> H[Atomically copy target to .bak]
     G --> H
     H --> C
-    C --> I[Identify current target and verify PatchIdentity]
-    I --> J[Apply translation or executable patches]
+    C --> I{target matches PatchIdentity?}
+    I -- No --> Z
+    I -- Yes --> J[Apply translation or executable patches]
     J --> K[Ensure no .patch-recovery dir]
     K --> L[Verify target still matches previous]
     L --> M[Atomically replace .bak.patch-id with next]
