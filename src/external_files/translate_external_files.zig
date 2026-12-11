@@ -258,7 +258,7 @@ test "translate_external_files: skips object candidates without object dictionar
     try std.testing.expectEqual(@as(usize, 0), stats.total());
 }
 
-test "translate_external_files: managed files keep their original type for conflict checks" {
+test "translate_external_files: updated source file replaces backup and translates new contents" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var temp = std.testing.tmpDir(.{ .iterate = true });
@@ -266,9 +266,10 @@ test "translate_external_files: managed files keep their original type for confl
     try temp.dir.createDirPath(io, "vanilla_test/objects");
     const objects = try temp.dir.openDir(io, "vanilla_test/objects", .{ .iterate = true });
     defer objects.close(io);
-    const original = "[OBJECT:CREATURE]\n[CREATURE:DWARF]\n[NAME:singular]\n";
+    const original = "[OBJECT:CREATURE]\n[CREATURE:DWARF]\n[NAME:dwarf]\n";
     try objects.writeFile(io, .{ .sub_path = "creature.txt", .data = original });
-    var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "", .contextual);
+    const csv = "[NAME:dwarf],,[NAME:дварф]\n[NAME:elven],,[NAME:эльфийский]\n";
+    var dictionary = try load_csv_dictionary.loadFromBytes(allocator, csv, .contextual);
     defer dictionary.deinit();
     const dictionaries: Dictionaries = .{ .raw = &dictionary, .text_set = null, .lua = null };
 
@@ -281,10 +282,8 @@ test "translate_external_files: managed files keep their original type for confl
         .{ .translate = .{ .dictionaries = dictionaries, .stats = null } },
     );
     try std.testing.expect(initial_failure == null);
-    try objects.writeFile(io, .{
-        .sub_path = "creature.txt",
-        .data = "[OBJECT:TEXT_SET]\n[TEXT_SET:EXAMPLE]\nChanged type\n",
-    });
+    const updated = "[OBJECT:CREATURE]\n[CREATURE:ELF]\n[NAME:elven]\n";
+    try objects.writeFile(io, .{ .sub_path = "creature.txt", .data = updated });
 
     var stats: TranslationStats = .{};
     const failure = try processTree(
@@ -295,9 +294,17 @@ test "translate_external_files: managed files keep their original type for confl
         true,
         .{ .translate = .{ .dictionaries = dictionaries, .stats = &stats } },
     );
-    try std.testing.expect(failure != null);
-    try std.testing.expectEqual(@as(anyerror, error.ExecutableBackupMismatch), failure.?);
-    try std.testing.expectEqual(@as(usize, 1), stats.failed);
+    try std.testing.expect(failure == null);
+    try std.testing.expectEqual(@as(usize, 0), stats.failed);
+    try std.testing.expectEqual(@as(usize, 1), stats.raw);
+
+    const saved_backup = try objects.readFileAlloc(io, "creature.txt.bak", allocator, .unlimited);
+    defer allocator.free(saved_backup);
+    try std.testing.expectEqualStrings(updated, saved_backup);
+
+    const translated = try objects.readFileAlloc(io, "creature.txt", allocator, .unlimited);
+    defer allocator.free(translated);
+    try std.testing.expect(std.mem.indexOf(u8, translated, "эльфийский") != null);
 }
 
 test "translate_external_files: requires at least one dictionary" {

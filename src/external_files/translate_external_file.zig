@@ -142,10 +142,9 @@ fn translateRegularFile(
 ) !?FileType {
     const recovery = try std.mem.concat(allocator, u8, &.{ target, ".patch-recovery" });
     defer allocator.free(recovery);
-    var original: ?[]u8 = backup.readBackup() catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
+
+    const backup_current = try backup.isBackupCurrent();
+    var original: ?[]u8 = if (backup_current) try backup.readBackup() else null;
     defer if (original) |contents| allocator.free(contents);
     const selected_type = try detectSelectedFileType(io, allocator, entry, target, path_type, original);
     if (selected_type) |file_type| {

@@ -91,22 +91,51 @@ fn hasBackup(self: Self) !bool {
 /// Creates a backup without replacing an existing regular backup file.
 pub fn backup(self: Self) !void {
     if (try self.hasBackup()) return;
-    try self.copySourceToBackup();
+    try self.copySourceToBackup(false);
 }
 
-/// Atomically creates the first backup from the open source.
-fn copySourceToBackup(self: Self) !void {
+/// Atomically creates or replaces the backup from the open source.
+fn copySourceToBackup(self: Self, replace: bool) !void {
     const stat = try self.backup_dir.statFile(self.io, self.source_filename, .{ .follow_symlinks = false });
     if (stat.kind != .file) return error.InvalidBackupFile;
     const file = try self.backup_dir.openFile(self.io, self.source_filename, .{ .follow_symlinks = false });
     defer file.close(self.io);
     if ((try file.stat(self.io)).kind != .file) return error.InvalidBackupFile;
-    try self.copyWithPermissions(file, self.backup_filename_buffer.items, false);
+    try self.copyWithPermissions(file, self.backup_filename_buffer.items, replace);
 }
 
-/// Reuses an existing backup or registers a first backup under the target lock before creating it.
+/// Atomically writes a PatchIdentity record to the sidecar file.
+fn writeIdentity(self: Self, path: []const u8, identity: PatchIdentity, replace: bool) !void {
+    var state = try self.backup_dir.createFileAtomic(self.io, path, .{ .replace = replace });
+    defer state.deinit(self.io);
+    try state.file.writeStreamingAll(self.io, std.mem.asBytes(&identity));
+    if (replace) try state.replace(self.io) else try state.link(self.io);
+}
+
+/// Returns whether the existing backup and identity still match the current target file.
+pub fn isBackupCurrent(self: Self) !bool {
+    if (!try self.hasBackup()) return false;
+    const current = try fileDigest(self.io, self.backup_dir, self.source_filename);
+    const path = try self.sidecar(".bak.patch-id");
+    defer self.allocator.free(path);
+    const saved = readIdentity(self.io, self.backup_dir, path) catch |err| switch (err) {
+        error.FileNotFound => {
+            const backup_digest = try fileDigest(self.io, self.backup_dir, self.backup_filename_buffer.items);
+            return std.mem.eql(u8, &current, &backup_digest);
+        },
+        else => return err,
+    };
+    if (!matches(saved, current)) return false;
+    const backup_digest = try fileDigest(self.io, self.backup_dir, self.backup_filename_buffer.items);
+    return std.mem.eql(u8, &saved.original, &backup_digest);
+}
+
+/// Reuses a matching backup or creates/replaces the backup and identity from the current target.
 pub fn createTranslationBackup(self: Self) !void {
-    if (try self.hasBackup()) return;
+    const recovery = try self.sidecar(".patch-recovery");
+    defer self.allocator.free(recovery);
+    try self.ensureNoRecovery(recovery);
+    const has_backup = try self.hasBackup();
     const original = try fileDigest(self.io, self.backup_dir, self.source_filename);
     const path = try self.sidecar(".bak.patch-id");
     defer self.allocator.free(path);
@@ -115,16 +144,25 @@ pub fn createTranslationBackup(self: Self) !void {
         error.FileNotFound => null,
         else => return err,
     };
+    if (has_backup) {
+        const backup_digest = try fileDigest(self.io, self.backup_dir, self.backup_filename_buffer.items);
+        if (saved) |identity| {
+            if (matches(identity, original) and std.mem.eql(u8, &identity.original, &backup_digest)) return;
+        } else if (std.mem.eql(u8, &original, &backup_digest)) {
+            return;
+        }
+        const fresh: PatchIdentity = .{ .original = original, .previous = original, .next = original };
+        try self.writeIdentity(path, fresh, true);
+        try self.copySourceToBackup(true);
+        return;
+    }
     if (saved) |identity| {
         if (!std.mem.eql(u8, &original, &identity.original)) return error.ExecutableBackupMismatch;
     } else {
         const identity: PatchIdentity = .{ .original = original, .previous = original, .next = original };
-        var state = try self.backup_dir.createFileAtomic(self.io, path, .{});
-        defer state.deinit(self.io);
-        try state.file.writeStreamingAll(self.io, std.mem.asBytes(&identity));
-        try state.link(self.io);
+        try self.writeIdentity(path, identity, false);
     }
-    try self.copySourceToBackup();
+    try self.copySourceToBackup(false);
 }
 
 /// Reads a regular backup file into a buffer owned by the caller.
@@ -164,7 +202,11 @@ pub fn restoreAdjacent(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir
 }
 
 /// Atomically restores the original contents and permissions from an opened regular backup.
+/// When a PatchIdentity sidecar exists, refuses to overwrite a target that changed outside translation.
 pub fn restoreReplacing(self: Self) !void {
+    const recovery = try self.sidecar(".patch-recovery");
+    defer self.allocator.free(recovery);
+    try self.ensureNoRecovery(recovery);
     const file = try self.openRegularBackup();
     defer file.close(self.io);
     const existing = self.backup_dir.statFile(self.io, self.source_filename, .{
@@ -175,6 +217,20 @@ pub fn restoreReplacing(self: Self) !void {
     };
     if (existing) |target| {
         if (target.kind != .file) return error.InvalidRestoreTarget;
+    }
+    const path = try self.sidecar(".bak.patch-id");
+    defer self.allocator.free(path);
+    const saved = readIdentity(self.io, self.backup_dir, path) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (saved) |identity| {
+        const backup_digest = try fileDigestOpen(self.io, file);
+        if (!std.mem.eql(u8, &identity.original, &backup_digest)) return error.ExecutableBackupMismatch;
+        if (existing != null) {
+            const current = try fileDigest(self.io, self.backup_dir, self.source_filename);
+            if (!matches(identity, current)) return error.ExecutableBackupMismatch;
+        }
     }
     try self.copyWithPermissions(file, self.source_filename, true);
 }
@@ -469,13 +525,8 @@ fn lockFile(
     return directory.createFile(io, lock_path, .{ .truncate = false, .lock = .exclusive });
 }
 
-/// Streams the current executable into a digest without allocating a second executable buffer.
-fn fileDigest(io: std.Io, directory: std.Io.Dir, source_path: []const u8) !Digest {
-    const stat = try directory.statFile(io, source_path, .{ .follow_symlinks = false });
-    if (stat.kind != .file) return error.InvalidExecutableFile;
-    const file = try directory.openFile(io, source_path, .{ .follow_symlinks = false, .allow_directory = false });
-    defer file.close(io);
-    if ((try file.stat(io)).kind != .file) return error.InvalidExecutableFile;
+/// Streams an already opened regular file into a SHA-256 digest without allocating a second buffer.
+fn fileDigestOpen(io: std.Io, file: std.Io.File) !Digest {
     var hash = Sha256.init(.{});
     var buffer: [64 * 1024]u8 = undefined;
     var offset: u64 = 0;
@@ -485,6 +536,16 @@ fn fileDigest(io: std.Io, directory: std.Io.Dir, source_path: []const u8) !Diges
         if (count < buffer.len) return hash.finalResult();
         offset += count;
     }
+}
+
+/// Streams the current executable into a digest without allocating a second executable buffer.
+fn fileDigest(io: std.Io, directory: std.Io.Dir, source_path: []const u8) !Digest {
+    const stat = try directory.statFile(io, source_path, .{ .follow_symlinks = false });
+    if (stat.kind != .file) return error.InvalidExecutableFile;
+    const file = try directory.openFile(io, source_path, .{ .follow_symlinks = false, .allow_directory = false });
+    defer file.close(io);
+    if ((try file.stat(io)).kind != .file) return error.InvalidExecutableFile;
+    return fileDigestOpen(io, file);
 }
 
 /// Rejects a source that disappeared or changed after the patch's initial verification.
@@ -847,14 +908,40 @@ test "BackupManager: cleanup preserves a conflict and finishes interrupted metad
     try output.file.writeStreamingAll(io, "translated");
     try manager.publish(identity, "translated", &output);
     try temp.dir.writeFile(io, .{ .sub_path = "game", .data = "update" });
+    try std.testing.expectError(error.ExecutableBackupMismatch, manager.restoreReplacing());
     try std.testing.expectError(error.ExecutableBackupMismatch, manager.clean());
     try verifyUnchanged(io, temp.dir, "game", digest("update"));
     try verifyUnchanged(io, temp.dir, "game.bak", digest("original"));
 
-    try manager.restoreReplacing();
+    try temp.dir.writeFile(io, .{ .sub_path = "game", .data = "original" });
     try temp.dir.deleteFile(io, "game.bak");
     try manager.clean();
     try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, "game.bak.patch-id", .{}));
     try manager.clean();
     try verifyUnchanged(io, temp.dir, "game", digest("original"));
+}
+
+test "BackupManager: createTranslationBackup replaces backup and identity when target changed" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var manager = try Self.initKeepingExtension(io, std.testing.allocator, temp.dir, "game");
+    defer manager.deinit();
+
+    try temp.dir.writeFile(io, .{ .sub_path = "game", .data = "v1" });
+    try manager.createTranslationBackup();
+    const identity_v1 = try manager.identify("v1");
+    var output = try temp.dir.createFileAtomic(io, "game", .{});
+    defer output.deinit(io);
+    try output.file.writeStreamingAll(io, "v1-patched");
+    try manager.publish(identity_v1, "v1-patched", &output);
+
+    try temp.dir.writeFile(io, .{ .sub_path = "game", .data = "v2" });
+    try manager.createTranslationBackup();
+    const saved_backup = try manager.readBackup();
+    defer std.testing.allocator.free(saved_backup);
+    try std.testing.expectEqualStrings("v2", saved_backup);
+    const identity_v2 = try manager.identify(saved_backup);
+    try std.testing.expectEqual(digest("v2"), identity_v2.original);
+    try std.testing.expectEqual(digest("v2"), identity_v2.previous);
 }
