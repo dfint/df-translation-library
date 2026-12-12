@@ -38,17 +38,24 @@ pub fn logError(
     detail: ?[]const u8,
 ) void {
     var path_copy: [max_log_path_bytes]u8 = undefined;
-    const log_path = copyConfiguredPath(io, &path_copy) orelse return;
+    const log_path = copyConfiguredPath(&path_copy) orelse return;
 
-    appendError(io, log_path, operation, reason, detail) catch |err| {
+    appendError(
+        io,
+        log_path,
+        operation,
+        reason,
+        detail,
+    ) catch |err| {
         std.debug.print("Unable to write error log: {s}\n", .{@errorName(err)});
     };
 }
 
 /// Copies the configured log path into `buffer` under lock, returning null when unset.
-fn copyConfiguredPath(io: std.Io, buffer: *[max_log_path_bytes]u8) ?[]const u8 {
-    log_path_mutex.lockUncancelable(io);
-    defer log_path_mutex.unlock(io);
+fn copyConfiguredPath(buffer: *[max_log_path_bytes]u8) ?[]const u8 {
+    const lock_io = std.Io.Threaded.global_single_threaded.io();
+    log_path_mutex.lockUncancelable(lock_io);
+    defer log_path_mutex.unlock(lock_io);
 
     if (log_path_len == 0) return null;
     @memcpy(buffer[0..log_path_len], log_path_buffer[0..log_path_len]);
