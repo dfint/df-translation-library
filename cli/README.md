@@ -3,6 +3,8 @@
 Run commands from the cli directory. Build the standard CLI with `zig build`. Use `zig build -Ddev=true`
 for developer diagnostics. Either build accepts the usual `-Doptimize` option.
 
+Pass `--log_file path/to/error.log` before the command verb to append operation failures with ISO 8601 UTC timestamps to a log file. Without `--log_file`, no log file is written.
+
 ## translate_external_files
 
 Translate a game installation in place using a separate CSV dictionary for each file type and optional `LANGUAGE` diacritic stripping. Pass the game root as `--game` and at least one dictionary option or `--strip_language_diacritics`. Omitted dictionary options skip that file type. The command searches `data/vanilla/vanilla_*/objects` for RAW, TEXT_SET, and LANGUAGE files and searches `data/vanilla` and `data/init` for Lua scripts. It skips `language.lua`.
