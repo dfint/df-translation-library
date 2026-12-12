@@ -1,5 +1,6 @@
 const std = @import("std");
 const BackupManager = @import("../common/BackupManager.zig");
+const error_log = @import("../common/error_log.zig");
 const external = @import("external_file_paths.zig");
 const Dictionary = @import("../dictionary/Dictionary.zig");
 const load_csv_dictionary = @import("../dictionary/load_csv_dictionary.zig");
@@ -131,7 +132,11 @@ fn processTree(
             if (operation == .translate) {
                 if (operation.translate.stats) |counts| counts.failed += 1;
             }
-            std.debug.print("{s}/{s}: {s}\n", .{ label, entry.path, @errorName(err) });
+            const op_name = switch (operation) {
+                .translate => "translate_external_files",
+                .restore => "restore_external_files",
+            };
+            error_log.logPathError(io, op_name, label, entry.path, err);
             if (first_error == null) first_error = err;
         };
     }

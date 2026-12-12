@@ -1,5 +1,6 @@
 const std = @import("std");
 const BackupManager = @import("../common/BackupManager.zig");
+const error_log = @import("../common/error_log.zig");
 const external = @import("external_file_paths.zig");
 
 /// Cleans managed files in the game root and both external translation trees.
@@ -11,7 +12,7 @@ pub fn cleanGame(io: std.Io, allocator: std.mem.Allocator, game_path: []const u8
     while (try entries.next(io)) |entry| {
         const target = external.FileKind.identity.target(entry.name) orelse continue;
         cleanTarget(io, allocator, game, target) catch |err| {
-            std.debug.print("{s}/{s}: {s}\n", .{ game_path, target, @errorName(err) });
+            error_log.logPathError(io, "clean", game_path, target, err);
             first_error = first_error orelse err;
         };
     }
@@ -20,7 +21,7 @@ pub fn cleanGame(io: std.Io, allocator: std.mem.Allocator, game_path: []const u8
         const dir = game.openDir(io, tree, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => {
-                std.debug.print("{s}: {s}\n", .{ tree, @errorName(err) });
+                error_log.logPathError(io, "clean", tree, null, err);
                 first_error = first_error orelse err;
                 continue;
             },
@@ -33,7 +34,7 @@ pub fn cleanGame(io: std.Io, allocator: std.mem.Allocator, game_path: []const u8
             tree,
             index == 0,
         ) catch |err| {
-            std.debug.print("{s}: {s}\n", .{ tree, @errorName(err) });
+            error_log.logPathError(io, "clean", tree, null, err);
             first_error = first_error orelse err;
             continue;
         };
@@ -62,7 +63,7 @@ fn cleanTree(
     var first_error: ?anyerror = null;
     while (try files.next(io)) |file| {
         cleanTarget(io, allocator, file.entry.dir, file.target) catch |err| {
-            std.debug.print("{s}/{s}: {s}\n", .{ label, file.entry.path, @errorName(err) });
+            error_log.logPathError(io, "clean", label, file.entry.path, err);
             first_error = first_error orelse err;
         };
     }

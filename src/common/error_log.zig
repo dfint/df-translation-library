@@ -51,6 +51,26 @@ pub fn logError(
     };
 }
 
+/// Prints a path-scoped error to stderr and appends it to the configured log file.
+pub fn logPathError(
+    io: std.Io,
+    operation: []const u8,
+    prefix: []const u8,
+    path: ?[]const u8,
+    err: anyerror,
+) void {
+    const reason = @errorName(err);
+    var detail_buf: [512]u8 = undefined;
+    const detail = if (path) |subpath| blk: {
+        std.debug.print("{s}/{s}: {s}\n", .{ prefix, subpath, reason });
+        break :blk std.fmt.bufPrint(&detail_buf, "{s}/{s}", .{ prefix, subpath }) catch subpath;
+    } else blk: {
+        std.debug.print("{s}: {s}\n", .{ prefix, reason });
+        break :blk prefix;
+    };
+    logError(io, operation, reason, detail);
+}
+
 /// Copies the configured log path into `buffer` under lock, returning null when unset.
 fn copyConfiguredPath(buffer: *[max_log_path_bytes]u8) ?[]const u8 {
     const lock_io = std.Io.Threaded.global_single_threaded.io();
@@ -169,12 +189,19 @@ test "error_log: skips logging when log path is unset and appends when configure
 
     logError(io, "clean", "AccessDenied", null);
     logError(io, "clean", "FileNotFound", "game");
+    logPathError(io, "translate_external_files", "data/vanilla", "creature.txt", error.FileNotFound);
+    logPathError(io, "clean", "data/init", null, error.AccessDenied);
 
     const contents = try temp.dir.readFileAlloc(io, "custom.log", allocator, .unlimited);
     defer allocator.free(contents);
     var lines = std.mem.splitScalar(u8, contents, '\n');
     try expectLogEntry(lines.next() orelse return error.MissingLogEntry, "clean: AccessDenied");
     try expectLogEntry(lines.next() orelse return error.MissingLogEntry, "clean: FileNotFound: game");
+    try expectLogEntry(
+        lines.next() orelse return error.MissingLogEntry,
+        "translate_external_files: FileNotFound: data/vanilla/creature.txt",
+    );
+    try expectLogEntry(lines.next() orelse return error.MissingLogEntry, "clean: AccessDenied: data/init");
     try std.testing.expectEqualStrings("", lines.next() orelse return error.MissingLogEntry);
     try std.testing.expect(lines.next() == null);
 
