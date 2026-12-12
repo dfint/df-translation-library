@@ -16,6 +16,9 @@ pub const TranslationStats = batch.TranslationStats;
 pub const TranslationOptions = batch_command.Options;
 pub const patchExecutable = patch_command.patchExecutable;
 pub const translateGameFiles = batch_command.translateExternalFiles;
+pub const setLogPath = error_log.setLogPath;
+pub const clearLogPath = error_log.clearLogPath;
+pub const logError = error_log.logError;
 
 /// Returns 0 on success, 1 on operation failure, or 2 for a missing required argument.
 fn runCAbi(comptime name: []const u8, comptime operation: anytype, args: anytype) c_int {
@@ -25,7 +28,7 @@ fn runCAbi(comptime name: []const u8, comptime operation: anytype, args: anytype
     defer io.deinit();
 
     @call(.auto, operation, .{ io.io(), allocator.allocator() } ++ args) catch |err| {
-        error_log.logError(io.io(), allocator.allocator(), name, @errorName(err), null);
+        error_log.logError(io.io(), name, @errorName(err), null);
         std.debug.print("{s}: {s}\n", .{ name, @errorName(err) });
         return 1;
     };
@@ -34,19 +37,27 @@ fn runCAbi(comptime name: []const u8, comptime operation: anytype, args: anytype
 
 /// Logs a missing required C ABI argument and returns its documented status code.
 fn missingCAbiArgument(operation: []const u8, argument: []const u8) c_int {
-    var allocator: std.heap.DebugAllocator(.{}) = .init;
-    defer _ = allocator.deinit();
     var io: std.Io.Threaded = .init_single_threaded;
     defer io.deinit();
 
     error_log.logError(
         io.io(),
-        allocator.allocator(),
         operation,
         "MissingRequiredArgument",
         argument,
     );
     return 2;
+}
+
+/// Sets the log file path for C ABI error logging, or disables logging when null.
+/// Returns 0 on success or 1 on failure.
+pub export fn set_log_file(log_path: ?[*:0]const u8) c_int {
+    const path = if (log_path) |value| std.mem.span(value) else null;
+    error_log.setLogPath(path) catch |err| {
+        std.debug.print("set_log_file: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    return 0;
 }
 
 fn patchExecutableAbi(
@@ -176,6 +187,8 @@ fn cAbiFailureStub(io: std.Io, allocator: std.mem.Allocator) !void {
 }
 
 test "root: C ABI methods validate required paths and allow null dictionaries" {
+    try std.testing.expectEqual(@as(c_int, 0), set_log_file(null));
+    try std.testing.expectEqual(@as(c_int, 1), set_log_file(""));
     try std.testing.expectEqual(@as(c_int, 2), patch_executable_file(null, null, null, null));
     try std.testing.expectEqual(@as(c_int, 2), restore_executable(null));
     try std.testing.expectEqual(@as(c_int, 2), clean(null));

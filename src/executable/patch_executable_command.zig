@@ -2,6 +2,7 @@ const std = @import("std");
 
 const BackupManager = @import("../common/BackupManager.zig");
 const CsvRowWriter = @import("../dictionary/CsvRowWriter.zig");
+const error_log = @import("../common/error_log.zig");
 const patch_executable = @import("patch_executable.zig");
 
 /// Patches an executable in place with a backup, or writes a separate copy.
@@ -82,6 +83,14 @@ pub fn patchExecutable(
     inline for (reports) |entry| {
         if (entry.file.*) |*atomic| {
             atomic.link(io) catch |err| {
+                var detail_buf: [512]u8 = undefined;
+                const detail = std.fmt.bufPrint(
+                    &detail_buf,
+                    "Executable written, report publish failed: {s}",
+                    .{entry.path.?},
+                ) catch entry.path.?;
+                error_log.logError(io, "patch_executable", @errorName(err), detail);
+
                 var stderr = std.Io.File.stderr().writer(io, &.{});
                 try stderr.interface.print("Executable written to {s}, but report {s} could not be published: {s}\n", .{
                     output_path orelse source_path, entry.path.?, @errorName(err),

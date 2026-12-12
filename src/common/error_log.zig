@@ -1,196 +1,105 @@
-const builtin = @import("builtin");
 const std = @import("std");
 
-const log_file_name = "df-translation-library.log";
-const DlInfo = extern struct {
-    file_name: ?[*:0]const u8,
-    file_base: ?*anyopaque,
-    symbol_name: ?[*:0]const u8,
-    symbol_address: ?*anyopaque,
-};
+const max_log_path_bytes = std.fs.max_path_bytes;
 
-extern "dl" fn dladdr(address: *const anyopaque, info: *DlInfo) c_int;
-extern "kernel32" fn GetModuleHandleExW(
-    flags: std.os.windows.DWORD,
-    module_name: std.os.windows.LPCWSTR,
-    module: *std.os.windows.HMODULE,
-) callconv(.winapi) std.os.windows.BOOL;
-extern "kernel32" fn GetModuleFileNameW(
-    module: std.os.windows.HMODULE,
-    file_name: std.os.windows.LPWSTR,
-    size: std.os.windows.DWORD,
-) callconv(.winapi) std.os.windows.DWORD;
+var log_path_mutex: std.Io.Mutex = .init;
+var log_path_buffer: [max_log_path_bytes]u8 = undefined;
+var log_path_len: usize = 0;
 
-const ModulePathError = std.mem.Allocator.Error || error{
-    ModulePathUnavailable,
-    ModulePathTooLong,
-} || std.Io.Dir.ReadFileAllocError;
+/// Configures the destination log file path, or disables file logging when `path` is null.
+pub fn setLogPath(path: ?[]const u8) !void {
+    const value = path orelse {
+        clearLogPath();
+        return;
+    };
+    if (value.len == 0) return error.InvalidLogPath;
+    if (value.len > log_path_buffer.len) return error.NameTooLong;
 
-/// Appends a C ABI error to the log beside the loaded DLL or SO.
+    log_path_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    defer log_path_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+
+    @memcpy(log_path_buffer[0..value.len], value);
+    log_path_len = value.len;
+}
+
+/// Clears the configured log file path and disables file logging.
+pub fn clearLogPath() void {
+    log_path_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    defer log_path_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+
+    log_path_len = 0;
+}
+
+/// Appends an error entry to the configured log file; does nothing if no log path is set.
 pub fn logError(
     io: std.Io,
-    allocator: std.mem.Allocator,
     operation: []const u8,
     reason: []const u8,
     detail: ?[]const u8,
 ) void {
-    if (builtin.os.tag != .windows and builtin.os.tag != .linux) return;
+    var path_copy: [max_log_path_bytes]u8 = undefined;
+    const log_path = copyConfiguredPath(&path_copy) orelse return;
 
-    const module_path = getModulePath(io, allocator) catch |err| {
-        std.debug.print("Unable to locate library for error log: {s}\n", .{@errorName(err)});
-        return;
-    };
-    defer allocator.free(module_path);
-
-    appendError(io, allocator, module_path, operation, reason, detail) catch |err| {
-        std.debug.print("Unable to write library error log: {s}\n", .{@errorName(err)});
-    };
-}
-
-/// Resolves the path of the module containing this code.
-fn getModulePath(io: std.Io, allocator: std.mem.Allocator) ModulePathError![]u8 {
-    const module_address = @intFromPtr(&logError);
-    return switch (builtin.os.tag) {
-        .windows => getWindowsModulePath(allocator, module_address),
-        .linux => getLinuxModulePath(io, allocator, module_address),
-        else => error.ModulePathUnavailable,
+    appendError(
+        io,
+        log_path,
+        operation,
+        reason,
+        detail,
+    ) catch |err| {
+        std.debug.print("Unable to write error log: {s}\n", .{@errorName(err)});
     };
 }
 
-/// Resolves a Linux shared object's path from an address in its code.
-fn getLinuxModulePath(io: std.Io, allocator: std.mem.Allocator, address: usize) ModulePathError![]u8 {
-    // SAFETY: dladdr initializes the output structure before reporting success.
-    var info: DlInfo = undefined;
-    if (dladdr(@ptrFromInt(address), &info) == 0) return error.ModulePathUnavailable;
-    const file_name = info.file_name orelse return error.ModulePathUnavailable;
-    const module_path = std.mem.span(file_name);
-    if (std.fs.path.isAbsolute(module_path) or !isSharedLibrary(module_path)) {
-        return allocator.dupe(u8, module_path);
-    }
-
-    var maps_file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/maps", .{});
-    defer maps_file.close(io);
-    var read_buffer: [4096]u8 = undefined;
-    var maps_reader = maps_file.readerStreaming(io, &read_buffer);
-    const maps = maps_reader.interface.allocRemaining(allocator, .unlimited) catch |err| switch (err) {
-        error.ReadFailed => return maps_reader.err.?,
-        error.OutOfMemory => return error.OutOfMemory,
-        error.StreamTooLong => return error.StreamTooLong,
+/// Prints a path-scoped error to stderr and appends it to the configured log file.
+pub fn logPathError(
+    io: std.Io,
+    operation: []const u8,
+    prefix: []const u8,
+    path: ?[]const u8,
+    err: anyerror,
+) void {
+    const reason = @errorName(err);
+    var detail_buf: [512]u8 = undefined;
+    const detail = if (path) |subpath| blk: {
+        std.debug.print("{s}/{s}: {s}\n", .{ prefix, subpath, reason });
+        break :blk std.fmt.bufPrint(&detail_buf, "{s}/{s}", .{ prefix, subpath }) catch subpath;
+    } else blk: {
+        std.debug.print("{s}: {s}\n", .{ prefix, reason });
+        break :blk prefix;
     };
-    defer allocator.free(maps);
-    return findMappedFilePath(allocator, maps, address);
+    logError(io, operation, reason, detail);
 }
 
-/// Finds and decodes the absolute mapped pathname for an address in `/proc/self/maps`.
-fn findMappedFilePath(
-    allocator: std.mem.Allocator,
-    maps: []const u8,
-    address: usize,
-) ModulePathError![]u8 {
-    var lines = std.mem.splitScalar(u8, maps, '\n');
-    while (lines.next()) |line| {
-        var fields = std.mem.tokenizeScalar(u8, line, ' ');
-        const range = fields.next() orelse continue;
-        const separator = std.mem.indexOfScalar(u8, range, '-') orelse continue;
-        const start = std.fmt.parseInt(usize, range[0..separator], 16) catch continue;
-        const end = std.fmt.parseInt(usize, range[separator + 1 ..], 16) catch continue;
-        if (address < start or address >= end) continue;
+/// Copies the configured log path into `buffer` under lock, returning null when unset.
+fn copyConfiguredPath(buffer: *[max_log_path_bytes]u8) ?[]const u8 {
+    const lock_io = std.Io.Threaded.global_single_threaded.io();
+    log_path_mutex.lockUncancelable(lock_io);
+    defer log_path_mutex.unlock(lock_io);
 
-        const path = procMapsPath(line) orelse return error.ModulePathUnavailable;
-        if (!std.fs.path.isAbsolute(path)) return error.ModulePathUnavailable;
-        return decodeProcMapsPath(allocator, path);
-    }
-    return error.ModulePathUnavailable;
+    if (log_path_len == 0) return null;
+    @memcpy(buffer[0..log_path_len], log_path_buffer[0..log_path_len]);
+    return buffer[0..log_path_len];
 }
 
-/// Returns the pathname after the five fixed fields in a `/proc/self/maps` row.
-fn procMapsPath(line: []const u8) ?[]const u8 {
-    var index: usize = 0;
-    var field_count: usize = 0;
-    while (index < line.len) {
-        while (index < line.len and line[index] == ' ') : (index += 1) {}
-        if (index == line.len) return null;
-        field_count += 1;
-        while (index < line.len and line[index] != ' ') : (index += 1) {}
-        if (field_count == 5) {
-            while (index < line.len and line[index] == ' ') : (index += 1) {}
-            if (index == line.len) return null;
-
-            const path = line[index..];
-            const deleted_suffix = " (deleted)";
-            return if (std.mem.endsWith(u8, path, deleted_suffix))
-                path[0 .. path.len - deleted_suffix.len]
-            else
-                path;
-        }
-    }
-    return null;
-}
-
-/// Decodes the newline escape emitted by `/proc/self/maps`.
-fn decodeProcMapsPath(allocator: std.mem.Allocator, escaped_path: []const u8) std.mem.Allocator.Error![]u8 {
-    var decoded: std.ArrayList(u8) = .empty;
-    errdefer decoded.deinit(allocator);
-
-    var index: usize = 0;
-    while (index < escaped_path.len) {
-        if (std.mem.startsWith(u8, escaped_path[index..], "\\012")) {
-            try decoded.append(allocator, '\n');
-            index += 4;
-            continue;
-        }
-
-        try decoded.append(allocator, escaped_path[index]);
-        index += 1;
-    }
-    return decoded.toOwnedSlice(allocator);
-}
-
-/// Resolves a Windows DLL path from an address in its code.
-fn getWindowsModulePath(allocator: std.mem.Allocator, address: usize) ModulePathError![]u8 {
-    const windows = std.os.windows;
-
-    const from_address: windows.DWORD = 0x0000_0004;
-    const unchanged_refcount: windows.DWORD = 0x0000_0002;
-    const module_name: windows.LPCWSTR = @ptrFromInt(address);
-    // SAFETY: GetModuleHandleExW writes the handle before returning non-FALSE.
-    var module: windows.HMODULE = undefined;
-    if (GetModuleHandleExW(from_address | unchanged_refcount, module_name, &module) == .FALSE) {
-        return error.ModulePathUnavailable;
-    }
-
-    var file_name: [32768]u16 = undefined;
-    const length = GetModuleFileNameW(module, @ptrCast(&file_name), @intCast(file_name.len));
-    if (length == 0) return error.ModulePathUnavailable;
-    if (length >= file_name.len) return error.ModulePathTooLong;
-    return std.unicode.wtf16LeToWtf8Alloc(allocator, file_name[0..length]);
-}
-
-/// Appends an error if `module_path` names a DLL or SO, leaving executables untouched.
+/// Appends a formatted error entry to `log_path`.
 fn appendError(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    module_path: []const u8,
+    log_path: []const u8,
     operation: []const u8,
     reason: []const u8,
     detail: ?[]const u8,
 ) !void {
-    if (!isSharedLibrary(module_path)) return;
-
-    const absolute_module_path = if (std.fs.path.isAbsolute(module_path))
-        try allocator.dupe(u8, module_path)
+    var file = if (std.fs.path.isAbsolute(log_path))
+        try std.Io.Dir.createFileAbsolute(io, log_path, .{
+            .truncate = false,
+            .lock = .exclusive,
+        })
     else
-        try std.Io.Dir.cwd().realPathFileAlloc(io, module_path, allocator);
-    defer allocator.free(absolute_module_path);
-
-    const module_dir = std.fs.path.dirname(absolute_module_path) orelse return error.InvalidModulePath;
-    const log_path = try std.fs.path.join(allocator, &.{ module_dir, log_file_name });
-    defer allocator.free(log_path);
-
-    var file = try std.Io.Dir.createFileAbsolute(io, log_path, .{
-        .truncate = false,
-        .lock = .exclusive,
-    });
+        try std.Io.Dir.cwd().createFile(io, log_path, .{
+            .truncate = false,
+            .lock = .exclusive,
+        });
     defer file.close(io);
 
     const stat = try file.stat(io);
@@ -239,32 +148,6 @@ fn writePaddedDecimal(output: []u8, value: anytype) void {
     }
 }
 
-/// Identifies library file names while excluding CLI and test executables.
-fn isSharedLibrary(module_path: []const u8) bool {
-    const basename = std.fs.path.basename(module_path);
-    const extension = std.fs.path.extension(basename);
-    return std.ascii.eqlIgnoreCase(extension, ".dll") or
-        std.ascii.eqlIgnoreCase(extension, ".so") or
-        isVersionedSharedObject(basename);
-}
-
-/// Recognizes the numeric version suffix used by versioned shared objects.
-fn isVersionedSharedObject(basename: []const u8) bool {
-    const marker = std.mem.lastIndexOf(u8, basename, ".so.") orelse return false;
-    const version = basename[marker + ".so.".len ..];
-    if (version.len == 0 or
-        !std.ascii.isDigit(version[0]) or
-        !std.ascii.isDigit(version[version.len - 1]))
-    {
-        return false;
-    }
-
-    for (version) |character| {
-        if (!std.ascii.isDigit(character) and character != '.') return false;
-    }
-    return true;
-}
-
 /// Verifies a numeric Unix timestamp prefix and the rest of a log entry.
 fn expectLogEntry(line: []const u8, expected_message: []const u8) !void {
     const separator = std.mem.indexOf(u8, line, " | ") orelse return error.InvalidLogEntry;
@@ -287,68 +170,40 @@ test "error_log: formats Unix timestamps as ISO 8601 UTC" {
     try std.testing.expectEqualStrings("2021-06-05T20:28:26Z", &formatIsoUtcTimestamp(1622924906));
 }
 
-test "error_log: resolves mapped Linux paths independently of current directory" {
-    const maps =
-        \\1000-2000 r--p 00000000 08:02 100 /usr/lib/unrelated.so
-        \\7f1000-7f2000 r-xp 00001000 08:02 200 /opt/plugin dir/libtranslation.so
-    ;
-    const path = try findMappedFilePath(std.testing.allocator, maps, 0x7f1001);
-    defer std.testing.allocator.free(path);
-    try std.testing.expectEqualStrings("/opt/plugin dir/libtranslation.so", path);
-
-    const literal_escape = try decodeProcMapsPath(
-        std.testing.allocator,
-        "/opt/plugin\\040dir/libtranslation.so",
-    );
-    defer std.testing.allocator.free(literal_escape);
-    try std.testing.expectEqualStrings("/opt/plugin\\040dir/libtranslation.so", literal_escape);
-
-    const escaped_newline = try decodeProcMapsPath(
-        std.testing.allocator,
-        "/opt/plugin\\012dir/libtranslation.so",
-    );
-    defer std.testing.allocator.free(escaped_newline);
-    try std.testing.expectEqualStrings("/opt/plugin\ndir/libtranslation.so", escaped_newline);
-}
-
-test "error_log: appends errors beside DLLs and shared objects only" {
+test "error_log: skips logging when log path is unset and appends when configured" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
 
+    try setLogPath(null);
+    logError(io, "clean", "AccessDenied", null);
+
     const directory = try temp.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(directory);
+    const log_path = try std.fs.path.join(allocator, &.{ directory, "custom.log" });
+    defer allocator.free(log_path);
 
-    const so_path = try std.fs.path.join(allocator, &.{ directory, "libtranslation.so" });
-    defer allocator.free(so_path);
-    try appendError(io, allocator, so_path, "clean", "AccessDenied", null);
-    try appendError(io, allocator, so_path, "clean", "FileNotFound", "game");
+    try setLogPath(log_path);
+    defer clearLogPath();
 
-    const contents = try temp.dir.readFileAlloc(io, log_file_name, allocator, .unlimited);
+    logError(io, "clean", "AccessDenied", null);
+    logError(io, "clean", "FileNotFound", "game");
+    logPathError(io, "translate_external_files", "data/vanilla", "creature.txt", error.FileNotFound);
+    logPathError(io, "clean", "data/init", null, error.AccessDenied);
+
+    const contents = try temp.dir.readFileAlloc(io, "custom.log", allocator, .unlimited);
     defer allocator.free(contents);
     var lines = std.mem.splitScalar(u8, contents, '\n');
     try expectLogEntry(lines.next() orelse return error.MissingLogEntry, "clean: AccessDenied");
     try expectLogEntry(lines.next() orelse return error.MissingLogEntry, "clean: FileNotFound: game");
+    try expectLogEntry(
+        lines.next() orelse return error.MissingLogEntry,
+        "translate_external_files: FileNotFound: data/vanilla/creature.txt",
+    );
+    try expectLogEntry(lines.next() orelse return error.MissingLogEntry, "clean: AccessDenied: data/init");
     try std.testing.expectEqualStrings("", lines.next() orelse return error.MissingLogEntry);
     try std.testing.expect(lines.next() == null);
 
-    const dll_path = try std.fs.path.join(allocator, &.{ directory, "translation.dll" });
-    defer allocator.free(dll_path);
-    try appendError(io, allocator, dll_path, "clean", "Other", null);
-    const updated_contents = try temp.dir.readFileAlloc(io, log_file_name, allocator, .unlimited);
-    defer allocator.free(updated_contents);
-    lines = std.mem.splitScalar(u8, updated_contents, '\n');
-    try expectLogEntry(lines.next() orelse return error.MissingLogEntry, "clean: AccessDenied");
-    try expectLogEntry(lines.next() orelse return error.MissingLogEntry, "clean: FileNotFound: game");
-    try expectLogEntry(lines.next() orelse return error.MissingLogEntry, "clean: Other");
-    try std.testing.expectEqualStrings("", lines.next() orelse return error.MissingLogEntry);
-    try std.testing.expect(lines.next() == null);
-
-    const executable_path = try std.fs.path.join(allocator, &.{ directory, "translation.exe" });
-    defer allocator.free(executable_path);
-    try appendError(io, allocator, executable_path, "clean", "Other", null);
-    try std.testing.expect(!isSharedLibrary(executable_path));
-    try std.testing.expect(isSharedLibrary("/usr/lib/libtranslation.so.1.2"));
-    try std.testing.expect(!isSharedLibrary("/usr/lib/libtranslation.so.debug"));
+    try std.testing.expectError(error.InvalidLogPath, setLogPath(""));
 }

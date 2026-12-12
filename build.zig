@@ -9,9 +9,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    if (target.result.os.tag == .linux) {
-        lib_mod.linkSystemLibrary("dl", .{});
-    }
 
     const zydis = b.dependency("zydis", .{});
     const zycore = b.dependency("zycore", .{});
