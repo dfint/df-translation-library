@@ -77,7 +77,23 @@ most of them for four structural reasons:
   blocked if any other reference is unverified.
 
 Closing these gaps requires decoding the slow and fast paths structurally to recover the object, length,
-and destination registers rather than adding more fixed byte templates.
+and destination registers rather than adding more fixed byte templates. A probe of the 1,119 `too_long`
+`_M_mutate` sites showed 710 have a `ja rel32` fast-path guard jumping to the slow call with at least 5 bytes
+of fast-copy room before `rejoin`.
+
+### Other `too_long` and `protected_interior` literal blockers
+
+In the same DF 53.17 Linux analysis (`hardcoded.csv`), 2,072 literals were skipped as `too_long` and 728 as
+`protected_interior`:
+
+- **`too_long` trace endpoints**: 2,422 traces end at `call` (1,119 `_M_mutate`, 279 `memcpy@plt`, 134
+  `_M_replace`, 113 `curses_text_boxst::add_paragraph`, 112 `std::string::append(const char*)`) and 935 end
+  at `outside_code`. Even when individual `append(const char*)` calls are verified, literals with
+  `reference_count > 1` remain blocked if any sibling reference (such as `_M_mutate` or `memcpy`) is not
+  relocatable.
+- **`protected_interior`**: GCC string tail-merging in `.rodata` creates interior references to shorter
+  suffixes. These literals have 1,705 `redirected` references alongside 1,824 `no_verified_relocation`
+  references, preventing both in-place patching and full relocation.
 
 ## Analysis
 
