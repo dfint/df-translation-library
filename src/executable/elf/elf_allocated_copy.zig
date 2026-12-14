@@ -96,6 +96,8 @@ pub const Candidate = struct {
     sso_dword_store: ?u64 = null,
     inline_object: ?i32 = null,
     inline_frame: bool = false,
+    inline_dialogue: bool = false,
+    inline_length_size: usize = 0,
     dialogue_heap: ?DialogueHeap = null,
     blocked: bool = false,
 };
@@ -104,7 +106,13 @@ pub const Candidate = struct {
 pub fn stubSize(candidate: Candidate, length: usize) usize {
     if (candidate.dialogue_heap != null)
         return DIALOGUE_STUB_HEAD + DIALOGUE_FIELDS_SIZE + copyStubSize(length) + DIALOGUE_STUB_TAIL;
-    if (candidate.inline_object != null) return inlineFallback(candidate.inline_frame) + candidate.span + JUMP_SIZE;
+    if (candidate.inline_object != null) {
+        const length_size = if (candidate.inline_length_size != 0)
+            candidate.inline_length_size
+        else
+            inlineLengthPrefix(candidate.inline_frame).len + 2 * FIELD_SIZE;
+        return inlineFallback(candidate.inline_frame, length_size) + candidate.span + JUMP_SIZE;
+    }
     const copy_store = candidate.late_length_store orelse candidate.capacity_store;
     const capacity_size = if (copy_store) |store|
         store.size
@@ -987,7 +995,12 @@ fn notificationObjectArgument(
         const tail = code[cursor..];
         const instruction = decoder.decode(tail, address + cursor) catch return false;
         const effects = instruction.effects;
+        const stores_object_pointer = if (stackOperand(tail, x86.MOV_REG_TO_RM_OPCODE, Gpr.rax.encoding())) |store|
+            store.displacement == slot
+        else
+            false;
         if (effects.registers_read & Gpr.rax.mask() != 0 and
+            !stores_object_pointer and
             (!effects.writes_memory or effects.memory_base != Gpr.rax.slot() or
                 effects.source_register == Gpr.rax.slot()))
             return false;
@@ -1433,34 +1446,70 @@ fn inlineVectorStorePrefix(frame: bool) []const u8 {
 }
 
 /// Returns the fallback offset after both checks, the copy and the translated length store.
-fn inlineFallback(frame: bool) usize {
+fn inlineFallback(frame: bool, length_size: usize) usize {
     return 2 * inlineAddressPrefix(frame).len + inlineComparePrefix(frame).len + 3 * FIELD_SIZE +
         x86.CMP_RSI_R11.len + 4 + INLINE_VECTOR_LOAD_SIZE + inlineVectorStorePrefix(frame).len +
-        FIELD_SIZE + inlineLengthPrefix(frame).len + 2 * FIELD_SIZE + JUMP_SIZE;
+        FIELD_SIZE + length_size + JUMP_SIZE;
 }
 
-const InlineSso = struct { object: i32, length: usize };
+const InlineSso = struct {
+    object: i32,
+    length: usize,
+    length_size: usize,
+    length_operand_offset: usize,
+    span: usize,
+    call_offset: usize,
+};
 const RecoveredSso = struct { block: u64, original: []const u8 };
 
 /// Locates adjacent stack stores of a short string's length and terminator.
-fn inlineSsoFields(code: []const u8, frame: bool) ?InlineSso {
-    const span = inlineSpan(frame);
-    const length_prefix = inlineLengthPrefix(frame);
-    const length_size = length_prefix.len + 2 * FIELD_SIZE;
-    const nul_prefix = inlineNulPrefix(frame);
-    if (code.len < span + CALL_SIZE or
-        !std.mem.startsWith(u8, code, length_prefix) or
-        !std.mem.startsWith(u8, code[length_size..], nul_prefix) or
-        code[span - 1] != 0 or code[span] != x86.CALL_REL32_OPCODE) return null;
-    const field = std.mem.readInt(i32, code[length_prefix.len..][0..FIELD_SIZE], .little);
-    const length = std.mem.readInt(u32, code[length_size - FIELD_SIZE ..][0..FIELD_SIZE], .little);
+fn inlineSsoFields(code: []const u8, address: u64, frame: bool, dialogue: bool) ?InlineSso {
+    const base: Gpr = if (frame) .rbp else .rsp;
+    const length_inst = decoder.decode(code, address) catch return null;
+    const le = length_inst.effects;
+    const imm = length_inst.immediates[0] orelse return null;
+    if (length_inst.flow != .next or !le.writes_memory or !le.immediate_source or
+        le.memory_base != base.slot() or le.memory_width != 8 or imm.bit_size != 32) return null;
+    const field = std.math.cast(i32, le.displacement) orelse return null;
     if (field < std.math.minInt(i32) + 8 or (if (frame) field >= 0 else field < 8) or
-        length == 0 or length >= PAYLOAD_SIZE) return null;
+        imm.value == 0 or imm.value >= PAYLOAD_SIZE) return null;
+    const length: usize = @intCast(imm.value);
     const object = field - 8;
-    const nul_offset = length_size + nul_prefix.len;
-    const terminator = std.mem.readInt(i32, code[nul_offset..][0..FIELD_SIZE], .little);
-    if (@as(i64, object) + PAYLOAD_SIZE + length != terminator) return null;
-    return .{ .object = object, .length = length };
+
+    if (code.len <= length_inst.length) return null;
+    const nul_inst = decoder.decode(code[length_inst.length..], address + length_inst.length) catch return null;
+    const ne = nul_inst.effects;
+    const nul_imm = nul_inst.immediates[0] orelse return null;
+    if (nul_inst.flow != .next or !ne.writes_memory or !ne.immediate_source or
+        ne.memory_base != base.slot() or ne.memory_width != 1 or nul_imm.value != 0 or
+        ne.displacement != @as(i64, object) + PAYLOAD_SIZE + @as(i64, @intCast(length))) return null;
+
+    const span = length_inst.length + nul_inst.length;
+    if (span < JUMP_SIZE) return null;
+    const arg_mask = if (dialogue) Gpr.rcx.mask() else Gpr.rsi.mask();
+    const forbidden = base.mask() | Gpr.rsp.mask() | arg_mask;
+    var cursor = span;
+    for (0..4) |_| {
+        if (cursor + CALL_SIZE > code.len) return null;
+        if (code[cursor] == x86.CALL_REL32_OPCODE) {
+            return .{
+                .object = object,
+                .length = length,
+                .length_size = length_inst.length,
+                .length_operand_offset = imm.byte_offset,
+                .span = span,
+                .call_offset = cursor,
+            };
+        }
+        const extra = decoder.decode(code[cursor..], address + cursor) catch return null;
+        if (extra.flow != .next or extra.effects.registers_written & forbidden != 0) return null;
+        if (extra.effects.writes_memory and extra.effects.memory_base == base.slot() and
+            extra.effects.displacement < @as(i64, object) + 32 and
+            extra.effects.displacement + extra.effects.memory_width > object) return null;
+        cursor += extra.length;
+        if (cursor - span > 24) return null;
+    }
+    return null;
 }
 
 /// Confirms the write sequence preserves its buffer base and reaches the length store directly.
@@ -1508,6 +1557,35 @@ fn instructionStarts(allocator: std.mem.Allocator, code: []const u8, address: u6
     return starts;
 }
 
+/// Checks whether a straight-line setup stores `source_slot` into the object's data pointer.
+fn storesInlinePointer(
+    code: []const u8,
+    address: u64,
+    base: Gpr,
+    object: i32,
+    source_slot: u8,
+    last_store: u64,
+) bool {
+    var cursor: usize = 0;
+    var stored = false;
+    while (cursor < code.len) {
+        const inst = decoder.decode(code[cursor..], address + cursor) catch return false;
+        const effects = inst.effects;
+        if (effects.writes_memory and effects.memory_base == base.slot() and
+            effects.displacement == object and effects.memory_width == 8 and
+            effects.source_register == source_slot and address + cursor < last_store)
+        {
+            stored = true;
+        } else if (stored and address + cursor <= last_store and
+            effects.registers_written & registers.registerBit(source_slot) != 0)
+        {
+            stored = false;
+        }
+        cursor += inst.length;
+    }
+    return stored;
+}
+
 /// Recovers a dictionary key assembled immediately before the verified short string fields.
 fn recoverSplitSso(
     code: []const u8,
@@ -1521,32 +1599,43 @@ fn recoverSplitSso(
     allocator: std.mem.Allocator,
 ) !?RecoveredSso {
     const base: Gpr = if (frame) .rbp else .rsp;
+    var earliest: ?usize = null;
     var start = field;
     while (start > field -| STACK_SSO_LOOKBACK) {
         start -= 1;
         if (!starts.isSet(start)) continue;
         const setup = code[start..field];
         const block = address - (field - start);
-        if (setup[0] != x86.MOV_EDX_IMM32_OPCODE and
-            !std.mem.startsWith(u8, setup, x86.MOV_RAX_IMM64_PREFIX) and
-            !(frame and std.mem.startsWith(u8, setup, x86.MOV_R13D_IMM32_PREFIX)) and
-            !startsInlineSsoStore(setup, block, base, fields.object)) continue;
-        if (!straightLineToSsoLength(setup, block, base)) continue;
-        recovered.clearRetainingCapacity();
-        try assembled.scanCode(
-            allocator,
-            code[start .. field + inlineSpan(frame)],
-            block,
-            "",
-            0,
-            dictionary,
-            recovered,
-        );
-        for (recovered.items) |match| {
-            if (match.terminated and match.text.len == fields.length and
-                match.base_register_slot == base.slot() and match.displacement == @as(i64, fields.object) + 16 and
-                match.translation_bytes < PAYLOAD_SIZE) return .{ .block = block, .original = match.text };
-        }
+        if (!straightLineToSsoLength(setup, block, base)) break;
+        earliest = start;
+    }
+    const block_start = earliest orelse return null;
+    const block = address - (field - block_start);
+    recovered.clearRetainingCapacity();
+    try assembled.scanCode(
+        allocator,
+        code[block_start .. field + fields.span],
+        block,
+        "",
+        0,
+        dictionary,
+        recovered,
+    );
+    for (recovered.items) |match| {
+        if (match.text.len != fields.length or match.translation_bytes >= PAYLOAD_SIZE) continue;
+        if (match.terminated and match.base_register_slot == base.slot() and
+            match.displacement == @as(i64, fields.object) + 16)
+            return .{ .block = block, .original = match.text };
+        if (match.displacement == 0 and match.base_register_slot != 0 and
+            storesInlinePointer(
+                code[block_start..field],
+                block,
+                base,
+                fields.object,
+                match.base_register_slot,
+                match.last_store,
+            ))
+            return .{ .block = block, .original = match.text };
     }
     return null;
 }
@@ -1557,31 +1646,31 @@ fn collectSplitSso(
     text: executable_layout.Section,
     starts: std.DynamicBitSetUnmanaged,
     dictionary: *const Dictionary,
-    render_slot: ?u64,
+    frame: bool,
+    render_slots: []const ?u64,
+    dialogue: bool,
     recovered: *std.ArrayList(assembled.Match),
     candidates: *std.ArrayList(Candidate),
     allocator: std.mem.Allocator,
 ) !void {
     const code = executable[text.offset..][0..text.size];
-    const frame = render_slot == null;
-    const span = inlineSpan(frame);
     const existing = candidates.items.len;
     var cursor: usize = 0;
-    while (std.mem.indexOfPos(u8, code, cursor, inlineLengthPrefix(frame))) |field| {
+    while (std.mem.indexOfPos(u8, code, cursor, "\x48\xc7")) |field| {
         cursor = field + 1;
         if (!starts.isSet(field)) continue;
-        const fields = inlineSsoFields(code[field..], frame) orelse continue;
+        const fields = inlineSsoFields(code[field..], text.address + field, frame, dialogue) orelse continue;
         const address = text.address + field;
-        const call = decoder.decode(code[field + span ..], address + span) catch continue;
+        const call = decoder.decode(code[field + fields.call_offset ..], address + fields.call_offset) catch continue;
         const target = call.branch_target orelse continue;
-        if (render_slot) |slot| {
-            if (!try elf.isImportThunk(executable, target, slot)) continue;
-        } else {
+        if (dialogue) {
             const body = (try elf.codeAt(executable, target)) orelse continue;
             if (!isDialogueConsumer(body)) continue;
+        } else {
+            if (!try isConsumer(executable, target, render_slots)) continue;
         }
         for (candidates.items[0..existing]) |candidate| {
-            if (candidate.sso_immediate and candidate.address + candidate.span == address + span) break;
+            if (candidate.sso_immediate and candidate.address + candidate.span == address + fields.span) break;
         } else {
             const match = (try recoverSplitSso(
                 code,
@@ -1597,12 +1686,14 @@ fn collectSplitSso(
             try candidates.append(allocator, .{
                 .block = match.block,
                 .address = address,
-                .span = span,
+                .span = fields.span,
                 .load_file_offset = text.offset + field,
-                .length_file_offset = text.offset + field + inlineLengthPrefix(frame).len + FIELD_SIZE,
+                .length_file_offset = text.offset + field + fields.length_operand_offset,
                 .original = match.original,
                 .inline_object = fields.object,
                 .inline_frame = frame,
+                .inline_dialogue = dialogue,
+                .inline_length_size = fields.length_size,
             });
         }
     }
@@ -1967,12 +2058,21 @@ pub fn find(
             if (!growable or site.object_displacement != shape.object_displacement or
                 site.skip_target < address + cleanup) continue;
         }
+        const early_nul = hasExplicitTerminator(
+            body[allocation_end..shape.end],
+            address + allocation_end,
+            original_length,
+        );
         const verified_early_nul = paragraph and (guarded_paragraph or
             (legacy and growable and shape.object_displacement == 0 and
                 setsObjectArgument(body[allocation_end..shape.end], address + allocation_end, true))) and
-            hasExplicitTerminator(body[allocation_end..shape.end], address + allocation_end, original_length);
+            early_nul;
+        const late_length_ok = shape.late_length_store != null and
+            shape.paragraph_tail == null and
+            !preserved_constants and
+            early_nul;
         if ((shape.late_length_store != null or shape.paragraph_tail != null or preserved_constants) and
-            !verified_early_nul) continue;
+            !verified_early_nul and !late_length_ok) continue;
         recovered.clearRetainingCapacity();
         var with_constants: [MAX_BODY_SIZE]u8 = undefined;
         const scan_start: usize = if (preserved_constants) 0 else allocation_end;
@@ -1992,11 +2092,12 @@ pub fn find(
             strings.address,
             dictionary,
             &recovered,
-            if (verified_early_nul) Gpr.rax.slot() else null,
+            if (verified_early_nul or late_length_ok) Gpr.rax.slot() else null,
         );
         for (recovered.items) |match| {
             if (match.base_register_slot != Gpr.rax.slot() or match.displacement != 0 or
-                match.text.len != original_length or (!match.terminated and !verified_early_nul)) continue;
+                match.text.len != original_length or
+                (!match.terminated and !verified_early_nul and !late_length_ok)) continue;
             try candidates.append(allocator, .{
                 .block = address,
                 .address = address,
@@ -2094,23 +2195,49 @@ pub fn find(
 
     var starts = try instructionStarts(allocator, code, code_section.address);
     defer starts.deinit(allocator);
-    if (slots[1]) |render_slot| try collectSplitSso(
-        executable,
-        code_section,
-        starts,
-        dictionary,
-        render_slot,
-        &recovered,
-        &candidates,
-        allocator,
-    );
+    const split_render_slots = [_]?u64{
+        slots[1],
+        slots[2],
+        try elf.findImportSlot(
+            executable,
+            "_ZN9graphicst9top_addstERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE13justificationi",
+        ),
+    };
+    if (split_render_slots[0] != null or split_render_slots[1] != null or split_render_slots[2] != null) {
+        try collectSplitSso(
+            executable,
+            code_section,
+            starts,
+            dictionary,
+            false,
+            &split_render_slots,
+            false,
+            &recovered,
+            &candidates,
+            allocator,
+        );
+        try collectSplitSso(
+            executable,
+            code_section,
+            starts,
+            dictionary,
+            true,
+            &split_render_slots,
+            false,
+            &recovered,
+            &candidates,
+            allocator,
+        );
+    }
 
     try collectSplitSso(
         executable,
         code_section,
         starts,
         dictionary,
-        null,
+        true,
+        &.{},
+        true,
         &recovered,
         &candidates,
         allocator,
@@ -2435,9 +2562,12 @@ fn writeSplitSso(
     if (length >= PAYLOAD_SIZE or object > std.math.maxInt(i32) - PAYLOAD_SIZE)
         return error.InvalidStringReference;
     const frame = candidate.inline_frame;
-    const span = inlineSpan(frame);
-    const length_size = inlineLengthPrefix(frame).len + 2 * FIELD_SIZE;
-    const fallback = inlineFallback(frame);
+    const span = candidate.span;
+    const length_size = if (candidate.inline_length_size != 0)
+        candidate.inline_length_size
+    else
+        inlineLengthPrefix(frame).len + 2 * FIELD_SIZE;
+    const fallback = inlineFallback(frame, length_size);
     const original = executable[candidate.load_file_offset..][0..span];
     const code = executable[stub.offset..][0..stubSize(candidate, length)];
     const buffer = object + PAYLOAD_SIZE;
@@ -2449,7 +2579,7 @@ fn writeSplitSso(
     code[cursor + 1] = @intCast(fallback - cursor - 2);
     cursor += 2;
     // lea r11, [base + object]; cmp argument, r11; jne fallback
-    const compare_argument = if (frame) x86.CMP_RCX_R11 else x86.CMP_RSI_R11;
+    const compare_argument = if (candidate.inline_dialogue) x86.CMP_RCX_R11 else x86.CMP_RSI_R11;
     cursor += writeDisplacement(code[cursor..], inlineAddressPrefix(frame), object);
     @memcpy(code[cursor..][0..compare_argument.len], compare_argument);
     cursor += compare_argument.len;
@@ -2575,7 +2705,7 @@ test "elf_allocated_copy: guards the split inline copy and retains the original 
     const nul = x86.MOV_BYTE_RSP_DISP32_IMM8_PREFIX ++ "\xbb\x00\x00\x00\x00";
     const call = x86.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
     const original = length ++ nul ++ call;
-    const fields = inlineSsoFields(original, false).?;
+    const fields = inlineSsoFields(original, 0x1000, false, false).?;
     try std.testing.expectEqual(@as(i32, 0xa0), fields.object);
     try std.testing.expectEqual(@as(usize, 11), fields.length);
 
@@ -2602,11 +2732,11 @@ test "elf_allocated_copy: guards the split inline copy and retains the original 
     const code = bytes[stub.offset..][0..stub.size];
     const branch_offset = inlineAddressPrefix(false).len + inlineComparePrefix(false).len + 2 * FIELD_SIZE;
     const branch = try decoder.decode(code[branch_offset..], stub.address + branch_offset);
-    try std.testing.expectEqual(@as(?u64, stub.address + inlineFallback(false)), branch.branch_target);
+    try std.testing.expectEqual(@as(?u64, stub.address + inlineFallback(false, inlineLengthPrefix(false).len + 2 * FIELD_SIZE)), branch.branch_target);
     try std.testing.expectEqualSlices(
         u8,
         original[0..inlineSpan(false)],
-        code[inlineFallback(false)..][0..inlineSpan(false)],
+        code[inlineFallback(false, inlineLengthPrefix(false).len + 2 * FIELD_SIZE)..][0..inlineSpan(false)],
     );
     try std.testing.expectEqualSlices(u8, call, bytes[inlineSpan(false)..][0..CALL_SIZE]);
 }
@@ -3159,7 +3289,7 @@ test "elf_allocated_copy: recovers split inline text beginning with a dword stor
         starts,
         field,
         0x1000 + field,
-        .{ .object = 0xa0, .length = 5 },
+        .{ .object = 0xa0, .length = 5, .length_size = 12, .length_operand_offset = 8, .span = inlineSpan(false), .call_offset = inlineSpan(false) },
         false,
         &dictionary,
         &recovered,
@@ -3277,4 +3407,71 @@ test "elf_allocated_copy: does not index stores embedded in an immediate" {
     try std.testing.expect(startsInlineSsoStore(code[2..], 2, .rsp, 0x30));
     try std.testing.expect(!starts.isSet(2));
     try std.testing.expect(starts.isSet(10));
+}
+
+test "elf_allocated_copy: recovers frame-relative split inline text with disp8 fields" {
+    const allocator = std.testing.allocator;
+    const csv = @import("../../dictionary/load_csv_dictionary.zig");
+    var dictionary = try csv.loadFromBytes(allocator, "Bone Doctor,Kostoprav", .context_free);
+    defer dictionary.deinit();
+
+    const code =
+        "\x48\x89\x5d\xa0" ++ // mov [rbp-0x60], rbx
+        "\x48\xb8" ++ "Bone Doc" ++ // movabs rax, "Bone Doc"
+        "\x48\x89\x03" ++ // mov [rbx], rax
+        "\x66\xc7\x43\x08to" ++ // mov word [rbx+0x8], 'ot'
+        "\xc6\x43\x0ar" ++ // mov byte [rbx+0xa], 'r'
+        "\x48\xc7\x45\xa8\x0b\x00\x00\x00" ++ // mov qword [rbp-0x58], 11
+        "\xc6\x45\xbb\x00" ++ // mov byte [rbp-0x45], 0
+        "\xe8\x00\x00\x00\x00"; // call rel32
+
+    const field = code.len - 17;
+    const fields = inlineSsoFields(code[field..], 0x1000 + field, true, false).?;
+    try std.testing.expectEqual(@as(i32, -0x60), fields.object);
+    try std.testing.expectEqual(@as(usize, 11), fields.length);
+    try std.testing.expectEqual(@as(usize, 8), fields.length_size);
+    try std.testing.expectEqual(@as(usize, 12), fields.span);
+
+    var starts = try instructionStarts(allocator, code, 0x1000);
+    defer starts.deinit(allocator);
+    var recovered: std.ArrayList(assembled.Match) = .empty;
+    defer recovered.deinit(allocator);
+    const match = (try recoverSplitSso(
+        code,
+        starts,
+        field,
+        0x1000 + field,
+        fields,
+        true,
+        &dictionary,
+        &recovered,
+        allocator,
+    )) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("Bone Doctor", match.original);
+
+    const candidate: Candidate = .{
+        .block = match.block,
+        .address = 0x1000 + field,
+        .span = fields.span,
+        .load_file_offset = field,
+        .length_file_offset = field + fields.length_operand_offset,
+        .original = match.original,
+        .inline_object = fields.object,
+        .inline_frame = true,
+        .inline_dialogue = false,
+        .inline_length_size = fields.length_size,
+    };
+    var bytes: [256]u8 = @splat(0);
+    @memcpy(bytes[0..code.len], code);
+    const stub: executable_layout.Section = .{ .offset = 64, .address = 0x2000, .size = stubSize(candidate, 9) };
+    try writeSplitSso(&bytes, candidate, 0x3000, 9, stub, fields.object);
+    try std.testing.expectEqual(x86.JMP_REL32_OPCODE, bytes[field]);
+    try std.testing.expect(std.mem.indexOf(u8, bytes[stub.offset..][0..stub.size], x86.CMP_RSI_R11) != null);
+}
+
+test "elf_allocated_copy: notificationObjectArgument allows storing allocated pointer in object" {
+    const store_ptr = "\x48\x89\x44\x24\x70"; // mov [rsp+0x70], rax
+    const receiver = "\x48\x8d\x74\x24\x70"; // lea rsi, [rsp+0x70]
+    try std.testing.expect(notificationObjectArgument(store_ptr ++ receiver, 0x1000, 0x70, @splat(null)));
+    try std.testing.expect(!notificationObjectArgument(store_ptr ++ receiver, 0x1000, 0x78, @splat(null)));
 }
