@@ -1921,7 +1921,8 @@ pub fn find(
         if ((shape.paragraph_tail != null or long_paragraph) and !guarded_paragraph) continue;
         if (notification_call and !guarded_paragraph) {
             const target = (try elf.codeAt(executable, shape.consumer)) orelse continue;
-            if (!isNotificationConsumer(target) or !notificationObjectArgument(
+            const known_consumer = try isConsumer(executable, shape.consumer, slots[1..]);
+            if (!(known_consumer or isNotificationConsumer(target)) or !notificationObjectArgument(
                 body[allocation_end..shape.end],
                 address + allocation_end,
                 shape.object_displacement,
