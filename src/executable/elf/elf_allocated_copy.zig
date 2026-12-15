@@ -99,6 +99,7 @@ pub const Candidate = struct {
     inline_dialogue: bool = false,
     inline_length_size: usize = 0,
     dialogue_heap: ?DialogueHeap = null,
+    preserve_rcx: bool = false,
     blocked: bool = false,
 };
 
@@ -126,7 +127,8 @@ pub fn stubSize(candidate: Candidate, length: usize) usize {
         PARAGRAPH_OBJECT_GUARD_SIZE + JUMP_SIZE + if (candidate.paragraph_tail) |tail| tail.size else capacity_size
     else
         0;
-    return copyStubSize(length) + capacity_size + allocation_size + guard_size;
+    const copy_len = if (candidate.preserve_rcx) @max(length, PAYLOAD_SIZE - 1) else length;
+    return copyStubSize(copy_len) + capacity_size + allocation_size + guard_size;
 }
 
 const ScalarChunk = struct {
@@ -1391,6 +1393,8 @@ pub fn writeImmediateSso(executable: []u8, candidate: Candidate, translation: []
 }
 
 const STACK_SSO_LOOKBACK = 96;
+const MAX_SPLIT_SSO_TAIL_INSTRUCTIONS = 4;
+const MAX_SPLIT_SSO_TAIL_BYTES = 24;
 const INLINE_VECTOR_LOAD_SIZE = x86.MOVDQU_XMM0_RIP_PREFIX.len + FIELD_SIZE;
 
 const DIALOGUE_PROLOGUE =
@@ -1462,6 +1466,24 @@ const InlineSso = struct {
 };
 const RecoveredSso = struct { block: u64, original: []const u8 };
 
+/// Allows only non-flag-reading data movement, LEA, zeroing XOR, or NOP between NUL and CALL.
+fn isSafeSplitSsoTailInstruction(inst: decoder.Instruction, bytes: []const u8) bool {
+    var i: usize = 0;
+    if (i < bytes.len and bytes[i] == 0x66) i += 1;
+    if (i < bytes.len and bytes[i] >= 0x40 and bytes[i] <= 0x4f) i += 1;
+    if (i >= bytes.len) return false;
+    const op = bytes[i];
+    return switch (op) {
+        0x63, 0x88, 0x89, 0x8a, 0x8b, 0x8d, 0x90, 0xb0...0xbf, 0xc6, 0xc7 => true,
+        0x31, 0x33 => inst.effects.zero_source,
+        0x0f => i + 1 < bytes.len and switch (bytes[i + 1]) {
+            0x1f, 0xb6, 0xb7, 0xbe, 0xbf => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
 /// Locates adjacent stack stores of a short string's length and terminator.
 fn inlineSsoFields(code: []const u8, address: u64, frame: bool, dialogue: bool) ?InlineSso {
     const base: Gpr = if (frame) .rbp else .rsp;
@@ -1489,7 +1511,7 @@ fn inlineSsoFields(code: []const u8, address: u64, frame: bool, dialogue: bool) 
     const arg_mask = if (dialogue) Gpr.rcx.mask() else Gpr.rsi.mask();
     const forbidden = base.mask() | Gpr.rsp.mask() | arg_mask;
     var cursor = span;
-    for (0..5) |_| {
+    for (0..MAX_SPLIT_SSO_TAIL_INSTRUCTIONS + 1) |_| {
         if (cursor + CALL_SIZE > code.len) return null;
         if (code[cursor] == x86.CALL_REL32_OPCODE) {
             return .{
@@ -1503,6 +1525,7 @@ fn inlineSsoFields(code: []const u8, address: u64, frame: bool, dialogue: bool) 
         }
         const extra = decoder.decode(code[cursor..], address + cursor) catch return null;
         if (extra.flow != .next or
+            !isSafeSplitSsoTailInstruction(extra, code[cursor..][0..extra.length]) or
             extra.effects.registers_written & forbidden != 0 or
             extra.effects.registers_accessed & Gpr.r11.mask() != 0 or
             extra.vector.accessed & Xmm.xmm0.mask() != 0) return null;
@@ -1515,7 +1538,7 @@ fn inlineSsoFields(code: []const u8, address: u64, frame: bool, dialogue: bool) 
             }
         }
         cursor += extra.length;
-        if (cursor - span > 24) return null;
+        if (cursor - span > MAX_SPLIT_SSO_TAIL_BYTES) return null;
     }
     return null;
 }
@@ -2126,6 +2149,7 @@ pub fn find(
                 else
                     null,
                 .growable = growable,
+                .preserve_rcx = late_length_ok,
                 .deferred_allocation = deferred,
             });
         }
@@ -2535,7 +2559,8 @@ pub fn writeStub(
         }
     }
     // The following known consumer takes no vector arguments, so XMM0 is dead here.
-    const copy_end = copy_start + copyStubSize(length);
+    const copy_length: u32 = if (candidate.preserve_rcx) @max(length, PAYLOAD_SIZE - 1) else length;
+    const copy_end = copy_start + copyStubSize(copy_length);
     if (candidate.guarded_paragraph) |object| {
         try writeParagraphObjectGuard(code[tail_size..], copy_address + tail_size, object, copy_address + copy_end);
         const fallback_size = if (candidate.paragraph_tail == null) capacity_size else 0;
@@ -2547,7 +2572,7 @@ pub fn writeStub(
         code[copy_start..copy_end],
         copy_address + copy_start,
         target,
-        length,
+        copy_length,
         address + hook.size,
     );
     try writeJump(hook_bytes[0..JUMP_SIZE], address, copy_address);
@@ -3520,9 +3545,39 @@ test "elf_allocated_copy: inlineSsoFields rejects scratch register and alias wri
     const alias_write = "\xc6\x46\x10X"; // mov byte [rsi+16], 'X'
     try std.testing.expect(inlineSsoFields(length ++ nul ++ alias_write ++ call, 0x1000, true, false) == null);
 
+    const cmovne_rdi_r12 = "\x49\x0f\x45\xfc"; // cmovne rdi, r12
+    try std.testing.expect(inlineSsoFields(length ++ nul ++ cmovne_rdi_r12 ++ call, 0x1000, true, false) == null);
+
     const four_nops = "\x90\x90\x90\x90";
     try std.testing.expect(inlineSsoFields(length ++ nul ++ four_nops ++ call, 0x1000, true, false) != null);
     try std.testing.expect(inlineSsoFields(length ++ nul ++ four_nops ++ "\x90" ++ call, 0x1000, true, false) == null);
+}
+
+test "elf_allocated_copy: preserve_rcx uses vector copy for short late-length translations" {
+    const alloc = "\xbf\x15\x00\x00\x00"; // mov edi, 21
+    const cap = x86.MOV_QWORD_RSP_PLUS_16_IMM32_PREFIX ++ "\x14\x00\x00\x00";
+    const len = x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX ++ "\x14\x00\x00\x00";
+    const call = "\xe8\x00\x00\x00\x00";
+    const cap_off = alloc.len;
+    const len_off = cap_off + cap.len;
+    const candidate: Candidate = .{
+        .block = 0x1000,
+        .address = 0x1000,
+        .span = len_off + len.len,
+        .load_file_offset = alloc.len,
+        .length_file_offset = len_off + x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX.len,
+        .original = "01234567890123456789",
+        .capacity_store = .{ .offset = cap_off, .size = cap.len },
+        .late_length_store = .{ .offset = len_off, .size = len.len },
+        .preserve_rcx = true,
+    };
+    var bytes: [256]u8 = @splat(0);
+    @memcpy(bytes[0 .. alloc.len + cap.len + len.len + call.len], alloc ++ cap ++ len ++ call);
+    const stub: executable_layout.Section = .{ .offset = 64, .address = 0x2000, .size = stubSize(candidate, 3) };
+    try writeStub(&bytes, candidate, 0x3000, 3, stub);
+    const stub_code = bytes[stub.offset..][0..stub.size];
+    try std.testing.expect(std.mem.indexOf(u8, stub_code, x86.MOVDQU_XMM0_RIP_PREFIX) != null);
+    try std.testing.expect(std.mem.indexOf(u8, stub_code, x86.MOV_ECX_RIP_PREFIX) == null);
 }
 
 test "elf_allocated_copy: storesInlinePointer rejects post-store pointer overwrite or rebinding" {
