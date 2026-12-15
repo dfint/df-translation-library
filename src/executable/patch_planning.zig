@@ -701,6 +701,19 @@ fn planLiteralEdit(
             old_length,
             entry.translation,
         );
+        if (!entry.relocated and plan.pe_layout != null) {
+            // Some references are unverified: redirect the verified ones and keep the source bytes for the rest.
+            cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+            const full = padding_patch.referencesFor(refs, &cursor, address, 1);
+            entry.relocated = try plan.recordLongIndependentReferences(
+                executable,
+                full,
+                index,
+                address,
+                old_length,
+                entry.translation,
+            );
+        }
     }
 }
 

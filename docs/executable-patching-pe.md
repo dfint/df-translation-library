@@ -15,8 +15,10 @@ checks the relevant pointer registers and wrapper behavior. For explicit-length 
 length operand and its connection to the consumer before changing both the address and length.
 
 The implementation recognizes several forms of conditional pointer and length selection, including shared
-length loads, paired choices, `cmov`, and `setne` patterns. When a reference cannot be safely redirected, it
-continues to use the original bytes.
+length loads, paired choices, `cmov`, and `setne` patterns. For longer translations, if only some references to
+a literal can be safely redirected, the patcher relocates those verified references to `.dftr` and keeps the
+original bytes in `.rdata` for the remaining references (which stay untranslated). In that partial mode,
+length operands that precede the `LEA` are left unchanged so shared pre-loaded lengths are not altered.
 
 Translations are stored in `.dftr`; out-of-line code is stored in `.dfcp`. Before adding sections, the patcher
 checks section-table capacity, alignment, certificate constraints, and relative-branch range while preserving
