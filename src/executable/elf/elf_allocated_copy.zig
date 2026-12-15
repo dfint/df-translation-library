@@ -1489,7 +1489,7 @@ fn inlineSsoFields(code: []const u8, address: u64, frame: bool, dialogue: bool) 
     const arg_mask = if (dialogue) Gpr.rcx.mask() else Gpr.rsi.mask();
     const forbidden = base.mask() | Gpr.rsp.mask() | arg_mask;
     var cursor = span;
-    for (0..4) |_| {
+    for (0..5) |_| {
         if (cursor + CALL_SIZE > code.len) return null;
         if (code[cursor] == x86.CALL_REL32_OPCODE) {
             return .{
@@ -2745,11 +2745,12 @@ test "elf_allocated_copy: guards the split inline copy and retains the original 
     const code = bytes[stub.offset..][0..stub.size];
     const branch_offset = inlineAddressPrefix(false).len + inlineComparePrefix(false).len + 2 * FIELD_SIZE;
     const branch = try decoder.decode(code[branch_offset..], stub.address + branch_offset);
-    try std.testing.expectEqual(@as(?u64, stub.address + inlineFallback(false, inlineLengthPrefix(false).len + 2 * FIELD_SIZE)), branch.branch_target);
+    const fallback = inlineFallback(false, inlineLengthPrefix(false).len + 2 * FIELD_SIZE);
+    try std.testing.expectEqual(@as(?u64, stub.address + fallback), branch.branch_target);
     try std.testing.expectEqualSlices(
         u8,
         original[0..inlineSpan(false)],
-        code[inlineFallback(false, inlineLengthPrefix(false).len + 2 * FIELD_SIZE)..][0..inlineSpan(false)],
+        code[fallback..][0..inlineSpan(false)],
     );
     try std.testing.expectEqualSlices(u8, call, bytes[inlineSpan(false)..][0..CALL_SIZE]);
 }
@@ -3302,7 +3303,14 @@ test "elf_allocated_copy: recovers split inline text beginning with a dword stor
         starts,
         field,
         0x1000 + field,
-        .{ .object = 0xa0, .length = 5, .length_size = 12, .length_operand_offset = 8, .span = inlineSpan(false), .call_offset = inlineSpan(false) },
+        .{
+            .object = 0xa0,
+            .length = 5,
+            .length_size = 12,
+            .length_operand_offset = 8,
+            .span = inlineSpan(false),
+            .call_offset = inlineSpan(false),
+        },
         false,
         &dictionary,
         &recovered,
@@ -3477,7 +3485,14 @@ test "elf_allocated_copy: recovers frame-relative split inline text with disp8 f
     var bytes: [256]u8 = @splat(0);
     @memcpy(bytes[0..code.len], code);
     const stub: executable_layout.Section = .{ .offset = 64, .address = 0x2000, .size = stubSize(candidate, 9) };
-    try writeSplitSso(&bytes, candidate, 0x3000, 9, stub, fields.object);
+    try writeSplitSso(
+        &bytes,
+        candidate,
+        0x3000,
+        9,
+        stub,
+        fields.object,
+    );
     try std.testing.expectEqual(x86.JMP_REL32_OPCODE, bytes[field]);
     try std.testing.expect(std.mem.indexOf(u8, bytes[stub.offset..][0..stub.size], x86.CMP_RSI_R11) != null);
 }
@@ -3504,16 +3519,41 @@ test "elf_allocated_copy: inlineSsoFields rejects scratch register and alias wri
 
     const alias_write = "\xc6\x46\x10X"; // mov byte [rsi+16], 'X'
     try std.testing.expect(inlineSsoFields(length ++ nul ++ alias_write ++ call, 0x1000, true, false) == null);
+
+    const four_nops = "\x90\x90\x90\x90";
+    try std.testing.expect(inlineSsoFields(length ++ nul ++ four_nops ++ call, 0x1000, true, false) != null);
+    try std.testing.expect(inlineSsoFields(length ++ nul ++ four_nops ++ "\x90" ++ call, 0x1000, true, false) == null);
 }
 
 test "elf_allocated_copy: storesInlinePointer rejects post-store pointer overwrite or rebinding" {
     const ptr = "\x48\x89\x5d\xa0"; // mov [rbp-0x60], rbx
     const nop = "\x90";
-    try std.testing.expect(storesInlinePointer(ptr ++ nop, 0x1000, .rbp, -0x60, Gpr.rbx.slot(), 0x1004));
+    try std.testing.expect(storesInlinePointer(
+        ptr ++ nop,
+        0x1000,
+        .rbp,
+        -0x60,
+        Gpr.rbx.slot(),
+        0x1004,
+    ));
 
     const overwrite_ptr = "\x48\x89\x7d\xa0"; // mov [rbp-0x60], rdi
-    try std.testing.expect(!storesInlinePointer(ptr ++ nop ++ overwrite_ptr, 0x1000, .rbp, -0x60, Gpr.rbx.slot(), 0x1004));
+    try std.testing.expect(!storesInlinePointer(
+        ptr ++ nop ++ overwrite_ptr,
+        0x1000,
+        .rbp,
+        -0x60,
+        Gpr.rbx.slot(),
+        0x1004,
+    ));
 
     const rebind_rbx = "\x48\x8d\x5d\xb0"; // lea rbx, [rbp-0x50]
-    try std.testing.expect(!storesInlinePointer(ptr ++ nop ++ rebind_rbx, 0x1000, .rbp, -0x60, Gpr.rbx.slot(), 0x1004));
+    try std.testing.expect(!storesInlinePointer(
+        ptr ++ nop ++ rebind_rbx,
+        0x1000,
+        .rbp,
+        -0x60,
+        Gpr.rbx.slot(),
+        0x1004,
+    ));
 }
