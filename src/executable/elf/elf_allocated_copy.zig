@@ -1659,6 +1659,7 @@ fn recoverSplitSso(
     );
     for (recovered.items) |match| {
         if (match.text.len != fields.length or match.translation_bytes >= PAYLOAD_SIZE) continue;
+        if (!noMemoryWritesAfter(code[block_start..field], block, base, fields.object, match.last_store)) continue;
         if (match.terminated and match.base_register_slot == base.slot() and
             match.displacement == @as(i64, fields.object) + 16)
             return .{ .block = block, .original = match.text };
@@ -1674,6 +1675,29 @@ fn recoverSplitSso(
             return .{ .block = block, .original = match.text };
     }
     return null;
+}
+
+/// Rejects unproved or overlapping memory writes after `last_store` before the length store.
+fn noMemoryWritesAfter(
+    code: []const u8,
+    address: u64,
+    base: Gpr,
+    object: i32,
+    last_store: u64,
+) bool {
+    var cursor: usize = 0;
+    while (cursor < code.len) {
+        const inst = decoder.decode(code[cursor..], address + cursor) catch return false;
+        const inst_addr = address + cursor;
+        cursor += inst.length;
+        if (inst_addr <= last_store) continue;
+        const effects = inst.effects;
+        if (!effects.writes_memory) continue;
+        if (effects.memory_base != base.slot()) return false;
+        if (effects.displacement < @as(i64, object) + 32 and
+            effects.displacement + effects.memory_width > object) return false;
+    }
+    return true;
 }
 
 /// Finds split short string constructions passed to a verified renderer or dialogue consumer.
@@ -1706,7 +1730,7 @@ fn collectSplitSso(
             if (!try isConsumer(executable, target, render_slots)) continue;
         }
         for (candidates.items[0..existing]) |candidate| {
-            if (candidate.sso_immediate and candidate.address + candidate.span == address + fields.span) break;
+            if (candidate.sso_immediate and candidate.address + candidate.span == address + fields.call_offset) break;
         } else {
             const match = (try recoverSplitSso(
                 code,
@@ -3520,6 +3544,33 @@ test "elf_allocated_copy: recovers frame-relative split inline text with disp8 f
     );
     try std.testing.expectEqual(x86.JMP_REL32_OPCODE, bytes[field]);
     try std.testing.expect(std.mem.indexOf(u8, bytes[stub.offset..][0..stub.size], x86.CMP_RSI_R11) != null);
+
+    // An indexed write after the text stores must invalidate the historical match.
+    const invalidated =
+        "\x48\x89\x5d\xa0" ++ // mov [rbp-0x60], rbx
+        "\x48\xb8" ++ "Bone Doc" ++ // movabs rax, "Bone Doc"
+        "\x48\x89\x03" ++ // mov [rbx], rax
+        "\x66\xc7\x43\x08to" ++ // mov word [rbx+0x8], 'ot'
+        "\xc6\x43\x0ar" ++ // mov byte [rbx+0xa], 'r'
+        "\x31\xc0" ++ // xor eax, eax
+        "\xc6\x04\x03X" ++ // mov byte [rbx+rax], 'X'
+        "\x48\xc7\x45\xa8\x0b\x00\x00\x00" ++ // mov qword [rbp-0x58], 11
+        "\xc6\x45\xbb\x00" ++ // mov byte [rbp-0x45], 0
+        "\xe8\x00\x00\x00\x00"; // call rel32
+    const inv_field = invalidated.len - 17;
+    var inv_starts = try instructionStarts(allocator, invalidated, 0x1000);
+    defer inv_starts.deinit(allocator);
+    try std.testing.expect(try recoverSplitSso(
+        invalidated,
+        inv_starts,
+        inv_field,
+        0x1000 + inv_field,
+        fields,
+        true,
+        &dictionary,
+        &recovered,
+        allocator,
+    ) == null);
 }
 
 test "elf_allocated_copy: notificationObjectArgument allows storing allocated pointer in object" {
