@@ -1502,10 +1502,18 @@ fn inlineSsoFields(code: []const u8, address: u64, frame: bool, dialogue: bool) 
             };
         }
         const extra = decoder.decode(code[cursor..], address + cursor) catch return null;
-        if (extra.flow != .next or extra.effects.registers_written & forbidden != 0) return null;
-        if (extra.effects.writes_memory and extra.effects.memory_base == base.slot() and
-            extra.effects.displacement < @as(i64, object) + 32 and
-            extra.effects.displacement + extra.effects.memory_width > object) return null;
+        if (extra.flow != .next or
+            extra.effects.registers_written & forbidden != 0 or
+            extra.effects.registers_accessed & Gpr.r11.mask() != 0 or
+            extra.vector.accessed & Xmm.xmm0.mask() != 0) return null;
+        if (extra.effects.writes_memory) {
+            if (extra.effects.memory_base == base.slot()) {
+                if (extra.effects.displacement < @as(i64, object) + 32 and
+                    extra.effects.displacement + extra.effects.memory_width > object) return null;
+            } else if (extra.rip_relative_address == null) {
+                return null;
+            }
+        }
         cursor += extra.length;
         if (cursor - span > 24) return null;
     }
@@ -1571,14 +1579,19 @@ fn storesInlinePointer(
     while (cursor < code.len) {
         const inst = decoder.decode(code[cursor..], address + cursor) catch return false;
         const effects = inst.effects;
+        const inst_addr = address + cursor;
         if (effects.writes_memory and effects.memory_base == base.slot() and
-            effects.displacement == object and effects.memory_width == 8 and
-            effects.source_register == source_slot and address + cursor < last_store)
+            effects.displacement < @as(i64, object) + 8 and
+            effects.displacement + effects.memory_width > object)
         {
-            stored = true;
-        } else if (stored and address + cursor <= last_store and
-            effects.registers_written & registers.registerBit(source_slot) != 0)
-        {
+            if (effects.displacement == object and effects.memory_width == 8 and
+                effects.source_register == source_slot and inst_addr < last_store)
+            {
+                stored = true;
+            } else {
+                stored = false;
+            }
+        } else if (stored and effects.registers_written & registers.registerBit(source_slot) != 0) {
             stored = false;
         }
         cursor += inst.length;
@@ -3474,4 +3487,33 @@ test "elf_allocated_copy: notificationObjectArgument allows storing allocated po
     const receiver = "\x48\x8d\x74\x24\x70"; // lea rsi, [rsp+0x70]
     try std.testing.expect(notificationObjectArgument(store_ptr ++ receiver, 0x1000, 0x70, @splat(null)));
     try std.testing.expect(!notificationObjectArgument(store_ptr ++ receiver, 0x1000, 0x78, @splat(null)));
+}
+
+test "elf_allocated_copy: inlineSsoFields rejects scratch register and alias writes before call" {
+    const length = "\x48\xc7\x45\xa8\x0b\x00\x00\x00"; // mov qword [rbp-0x58], 11
+    const nul = "\xc6\x45\xbb\x00"; // mov byte [rbp-0x45], 0
+    const call = "\xe8\x00\x00\x00\x00"; // call rel32
+    const safe_rip = "\xc7\x05\x00\x00\x00\x00\x01\x00\x00\x00"; // mov dword [rip+0], 1
+    try std.testing.expect(inlineSsoFields(length ++ nul ++ safe_rip ++ call, 0x1000, true, false) != null);
+
+    const read_r11 = "\x41\x89\x03"; // mov dword [r11], eax
+    try std.testing.expect(inlineSsoFields(length ++ nul ++ read_r11 ++ call, 0x1000, true, false) == null);
+
+    const read_xmm0 = "\x66\x0f\xd6\x05\x00\x00\x00\x00"; // movq qword [rip+0], xmm0
+    try std.testing.expect(inlineSsoFields(length ++ nul ++ read_xmm0 ++ call, 0x1000, true, false) == null);
+
+    const alias_write = "\xc6\x46\x10X"; // mov byte [rsi+16], 'X'
+    try std.testing.expect(inlineSsoFields(length ++ nul ++ alias_write ++ call, 0x1000, true, false) == null);
+}
+
+test "elf_allocated_copy: storesInlinePointer rejects post-store pointer overwrite or rebinding" {
+    const ptr = "\x48\x89\x5d\xa0"; // mov [rbp-0x60], rbx
+    const nop = "\x90";
+    try std.testing.expect(storesInlinePointer(ptr ++ nop, 0x1000, .rbp, -0x60, Gpr.rbx.slot(), 0x1004));
+
+    const overwrite_ptr = "\x48\x89\x7d\xa0"; // mov [rbp-0x60], rdi
+    try std.testing.expect(!storesInlinePointer(ptr ++ nop ++ overwrite_ptr, 0x1000, .rbp, -0x60, Gpr.rbx.slot(), 0x1004));
+
+    const rebind_rbx = "\x48\x8d\x5d\xb0"; // lea rbx, [rbp-0x50]
+    try std.testing.expect(!storesInlinePointer(ptr ++ nop ++ rebind_rbx, 0x1000, .rbp, -0x60, Gpr.rbx.slot(), 0x1004));
 }
