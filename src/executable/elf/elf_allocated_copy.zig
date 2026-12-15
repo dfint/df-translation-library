@@ -1659,11 +1659,30 @@ fn recoverSplitSso(
     );
     for (recovered.items) |match| {
         if (match.text.len != fields.length or match.translation_bytes >= PAYLOAD_SIZE) continue;
-        if (!noMemoryWritesAfter(code[block_start..field], block, base, fields.object, match.last_store)) continue;
         if (match.terminated and match.base_register_slot == base.slot() and
             match.displacement == @as(i64, fields.object) + 16)
+        {
+            if (!hasSafeMemoryWrites(
+                code[block_start..field],
+                block,
+                base,
+                fields.object,
+                base.slot(),
+                match.first_store,
+                match.last_store,
+            )) continue;
             return .{ .block = block, .original = match.text };
+        }
         if (match.displacement == 0 and match.base_register_slot != 0 and
+            hasSafeMemoryWrites(
+                code[block_start..field],
+                block,
+                base,
+                fields.object,
+                match.base_register_slot,
+                match.first_store,
+                match.last_store,
+            ) and
             storesInlinePointer(
                 code[block_start..field],
                 block,
@@ -1677,12 +1696,14 @@ fn recoverSplitSso(
     return null;
 }
 
-/// Rejects unproved or overlapping memory writes after `last_store` before the length store.
-fn noMemoryWritesAfter(
+/// Rejects unproved alias writes and post-store text overwrites before the length store.
+fn hasSafeMemoryWrites(
     code: []const u8,
     address: u64,
     base: Gpr,
     object: i32,
+    text_base_slot: u8,
+    first_store: u64,
     last_store: u64,
 ) bool {
     var cursor: usize = 0;
@@ -1690,12 +1711,18 @@ fn noMemoryWritesAfter(
         const inst = decoder.decode(code[cursor..], address + cursor) catch return false;
         const inst_addr = address + cursor;
         cursor += inst.length;
-        if (inst_addr <= last_store) continue;
+        if (inst_addr < first_store) continue;
         const effects = inst.effects;
         if (!effects.writes_memory) continue;
-        if (effects.memory_base != base.slot()) return false;
-        if (effects.displacement < @as(i64, object) + 32 and
-            effects.displacement + effects.memory_width > object) return false;
+        if (effects.memory_base == base.slot()) {
+            const overlaps_text = effects.displacement < @as(i64, object) + 32 and
+                effects.displacement + effects.memory_width > @as(i64, object) + 16;
+            if (overlaps_text and (text_base_slot != base.slot() or inst_addr > last_store)) return false;
+        } else if (effects.memory_base == text_base_slot) {
+            if (inst_addr > last_store) return false;
+        } else {
+            return false;
+        }
     }
     return true;
 }
@@ -3571,6 +3598,58 @@ test "elf_allocated_copy: recovers frame-relative split inline text with disp8 f
         &recovered,
         allocator,
     ) == null);
+
+    // An alias write between text stores must also be rejected.
+    const aliased =
+        "\x48\x89\x5d\xa0" ++ // mov [rbp-0x60], rbx
+        "\x48\xb8" ++ "Bone Doc" ++ // movabs rax, "Bone Doc"
+        "\x48\x89\x03" ++ // mov [rbx], rax
+        "\xc6\x46\x08X" ++ // mov byte [rsi+0x8], 'X'
+        "\x66\xc7\x43\x08to" ++ // mov word [rbx+0x8], 'ot'
+        "\xc6\x43\x0ar" ++ // mov byte [rbx+0xa], 'r'
+        "\x48\xc7\x45\xa8\x0b\x00\x00\x00" ++ // mov qword [rbp-0x58], 11
+        "\xc6\x45\xbb\x00" ++ // mov byte [rbp-0x45], 0
+        "\xe8\x00\x00\x00\x00"; // call rel32
+    const alias_field = aliased.len - 17;
+    var alias_starts = try instructionStarts(allocator, aliased, 0x1000);
+    defer alias_starts.deinit(allocator);
+    try std.testing.expect(try recoverSplitSso(
+        aliased,
+        alias_starts,
+        alias_field,
+        0x1000 + alias_field,
+        fields,
+        true,
+        &dictionary,
+        &recovered,
+        allocator,
+    ) == null);
+
+    // Field-only bookkeeping after directly recovered inline text remains accepted.
+    const direct_bookkeeping =
+        "\x48\xb8" ++ "Bone Doc" ++ // movabs rax, "Bone Doc"
+        "\x48\x89\x45\xb0" ++ // mov [rbp-0x50], rax
+        "\x66\xc7\x45\xb8to" ++ // mov word [rbp-0x48], 'ot'
+        "\xc6\x45\xbar" ++ // mov byte [rbp-0x46], 'r'
+        "\x48\x89\x5d\xa0" ++ // mov [rbp-0x60], rbx
+        "\x48\xc7\x45\xa8\x0b\x00\x00\x00" ++ // mov qword [rbp-0x58], 11
+        "\xc6\x45\xbb\x00" ++ // mov byte [rbp-0x45], 0
+        "\xe8\x00\x00\x00\x00"; // call rel32
+    const direct_field = direct_bookkeeping.len - 17;
+    var direct_starts = try instructionStarts(allocator, direct_bookkeeping, 0x1000);
+    defer direct_starts.deinit(allocator);
+    const direct_match = (try recoverSplitSso(
+        direct_bookkeeping,
+        direct_starts,
+        direct_field,
+        0x1000 + direct_field,
+        fields,
+        true,
+        &dictionary,
+        &recovered,
+        allocator,
+    )) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("Bone Doctor", direct_match.original);
 }
 
 test "elf_allocated_copy: notificationObjectArgument allows storing allocated pointer in object" {
