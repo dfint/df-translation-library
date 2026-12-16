@@ -889,14 +889,51 @@ pub const CStringPath = enum {
     control_flow,
 };
 
+/// Matches `cmovCC rdx, rax` or `cmovCC rdx, rcx`.
+fn isCmovRdxFromAlt(code: []const u8, modrm: u8) bool {
+    return code.len >= 4 and
+        std.mem.startsWith(u8, code, x86_constants.REX_W_0F_PREFIX) and
+        (code[2] & 0xf0) == 0x40 and
+        code[3] == modrm;
+}
+
+/// Follows a conditional RDX transfer from RAX or RCX to the join point.
+fn cmovAltOffset(code: []const u8, source: u64, alt_mask: u16, modrm: u8) ?usize {
+    var offset: usize = x86_constants.RIP_LEA_SIZE;
+    for (0..4) |_| {
+        if (offset >= code.len) return null;
+        if (isCmovRdxFromAlt(code[offset..], modrm)) return offset + 4;
+        const step = decoder.decode(code[offset..], source + offset) catch return null;
+        if (step.flow != .next or step.effects.registers_accessed & alt_mask != 0) return null;
+        offset += step.length;
+    }
+    return null;
+}
+
 /// Checks that the reference reaches a known Win64 C-string consumer with its pointer register untouched.
 pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CStringPath {
-    const lea_size = 7;
+    const lea_size = x86_constants.RIP_LEA_SIZE;
     if (code.len < lea_size) return .unsupported_pointer;
     const from_r8 = std.mem.startsWith(u8, code, x86_constants.LEA_R8_RIP_PREFIX);
-    if (!from_r8 and !std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX)) return .unsupported_pointer;
+    const from_rdx = std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX);
+    var offset: usize = 0;
+    var seen_cmov = false;
+    if (from_r8) {
+        offset = lea_size;
+    } else if (from_rdx) {
+        offset = cStringChoiceJoin(code, source) orelse lea_size;
+    } else if (std.mem.startsWith(u8, code, x86_constants.LEA_RAX_RIP_PREFIX)) {
+        offset = cmovAltOffset(code, source, Gpr.rax.mask(), x86_constants.CMOV_RDX_RAX_MODRM) orelse
+            return .unsupported_pointer;
+        seen_cmov = true;
+    } else if (std.mem.startsWith(u8, code, x86_constants.LEA_RCX_RIP_PREFIX)) {
+        offset = cmovAltOffset(code, source, Gpr.rcx.mask(), x86_constants.CMOV_RDX_RCX_MODRM) orelse
+            return .unsupported_pointer;
+        seen_cmov = true;
+    } else {
+        return .unsupported_pointer;
+    }
     const pointer_register = if (from_r8) R8_MASK else RDX_MASK;
-    var offset: usize = if (from_r8) lea_size else cStringChoiceJoin(code, source) orelse lea_size;
     for (0..12) |_| {
         if (offset >= code.len) return .control_flow;
         const step = decoder.decode(code[offset..], source + offset) catch return .control_flow;
@@ -923,7 +960,17 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
             continue;
         }
         if (step.flow != .next) return .control_flow;
-        if (step.effects.registers_accessed & pointer_register != 0) return if (from_r8) .r8_access else .rdx_access;
+        if (step.effects.registers_accessed & pointer_register != 0) {
+            if (!from_r8 and !seen_cmov and step.length == 4 and
+                (isCmovRdxFromAlt(code[offset..], x86_constants.CMOV_RDX_RAX_MODRM) or
+                    isCmovRdxFromAlt(code[offset..], x86_constants.CMOV_RDX_RCX_MODRM)))
+            {
+                seen_cmov = true;
+                offset += step.length;
+                continue;
+            }
+            return if (from_r8) .r8_access else .rdx_access;
+        }
         offset += step.length;
     }
     return .control_flow;
@@ -2034,4 +2081,63 @@ test "pe: resolves runtimeFunctionBounds and leafFunctionBoundsAt" {
     const bounds = (try runtimeFunctionBounds(&bytes, 0x1020)).?;
     try std.testing.expectEqual(@as(u64, 0x1000), bounds.begin);
     try std.testing.expectEqual(@as(u64, 0x1080), bounds.end);
+}
+
+test "pe: relocates shared C-string LEA when other traces pass through it" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../patch_executable.zig");
+    const allocator = std.testing.allocator;
+    const consumer = C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00" ++ STRING_ASSIGN_PREFIX;
+    var bytes: [768]u8 = undefined;
+    try pe_fixture.buildJoinedStringCalls(&bytes, consumer);
+    // Replace callers (640..670) with a two-way C-string choice where the first trace walks over the second LEA.
+    const call_disp = @as(i32, 673) - @as(i32, 640 + 21);
+    var disp_bytes: [4]u8 = undefined;
+    std.mem.writeInt(i32, &disp_bytes, call_disp, .little);
+    const callers =
+        "H\x8d\x15\x05\x10\x00\x00" ++ // lea rdx, [rip+0x1005] -> "Other"
+        "\x74\x07" ++ // je +7
+        "H\x8d\x15\xf0\x0f\x00\x00" ++ // lea rdx, [rip+0xff0] -> "Hello"
+        "\xe8" ++ disp_bytes ++ // call consumer
+        "\x90\x90\x90\x90\x90\x90\x90\x90\x90"; // nop padding to 30 bytes
+    @memcpy(bytes[640..][0..callers.len], callers);
+
+    const result = try patch_executable.patchWithRelocation(
+        allocator,
+        &bytes,
+        "Hello,A longer greeting\nOther,A longer other",
+    );
+    defer if (result.expanded_image) |image| allocator.free(image);
+    try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
+}
+
+test "pe: relocates C-string pointers selected by CMOVcc from RAX and RCX" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../patch_executable.zig");
+    const allocator = std.testing.allocator;
+    const consumer = C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00" ++ STRING_ASSIGN_PREFIX;
+    for ([_]bool{ false, true }) |use_rcx| {
+        var bytes: [768]u8 = undefined;
+        try pe_fixture.buildJoinedStringCalls(&bytes, consumer);
+        const call_disp = @as(i32, 673) - @as(i32, 640 + 23);
+        var disp_bytes: [4]u8 = undefined;
+        std.mem.writeInt(i32, &disp_bytes, call_disp, .little);
+        const lea_alt = if (use_rcx) "H\x8d\x0d" else "H\x8d\x05";
+        const cmov_rdx = if (use_rcx) "\x48\x0f\x44\xd1" else "\x48\x0f\x44\xd0";
+        const callers =
+            lea_alt ++ "\x05\x10\x00\x00" ++ // lea rax/rcx, [rip+0x1005] -> "Other"
+            "H\x8d\x15\xf2\x0f\x00\x00" ++ // lea rdx, [rip+0xff2] -> "Hello"
+            cmov_rdx ++ // cmove rdx, rax/rcx
+            "\xe8" ++ disp_bytes ++ // call consumer
+            "\x90\x90\x90\x90\x90\x90\x90"; // nop padding to 30 bytes
+        @memcpy(bytes[640..][0..callers.len], callers);
+
+        const result = try patch_executable.patchWithRelocation(
+            allocator,
+            &bytes,
+            "Hello,A longer greeting\nOther,A longer other",
+        );
+        defer if (result.expanded_image) |image| allocator.free(image);
+        try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
+    }
 }

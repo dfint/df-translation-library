@@ -1315,7 +1315,7 @@ test "elf_relocation_patch: only a confirmed C-string reference redirects a suff
     try std.testing.expectEqual(@as(usize, 1), plan.replacements.items[2].edits.len);
     try std.testing.expectEqual(@as(?usize, null), plan.replacements.items[2].edits[0].lengths.argument);
 
-    plan.elf_branches = &.{.{ .source = 0x2000, .target = confirmed.source + 1 }};
+    plan.branches = &.{.{ .source = 0x2000, .target = confirmed.source + 1 }};
     try std.testing.expect(!try plan.recordLongIndependentReferences(
         &bytes,
         &refs,
