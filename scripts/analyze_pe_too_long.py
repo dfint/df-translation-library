@@ -67,8 +67,10 @@ def classify_reference(data, sections, ref):
     if cursor >= len(insn):
         return "unknown"
     opcode = insn[cursor]
-    if opcode == 0x0F:
-        return "simd_or_movzx"
+    if opcode == 0x0F and cursor + 1 < len(insn):
+        if insn[cursor + 1] in (0x10, 0x28, 0x6F, 0xB6, 0xB7):
+            return "simd_or_movzx"
+        return f"op_0f_{insn[cursor + 1]:02x}"
     if opcode == 0x8D and cursor + 1 < len(insn):
         reg = ((insn[cursor + 1] >> 3) & 7) + (8 if rex & 4 else 0)
         if reg == 2:
@@ -77,7 +79,9 @@ def classify_reference(data, sections, ref):
             return "lea_r8"
         names = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"] + [f"r{i}" for i in range(8, 16)]
         return f"lea_{names[reg]}"
-    return "mov_load"
+    if opcode in (0x8A, 0x8B):
+        return "mov_load"
+    return f"op_{opcode:02x}"
 
 
 def direct_call_target(data, sections, call_rva):
@@ -118,9 +122,11 @@ def summarize(data, literals, references, traces, summary, top_calls):
                     else:
                         ends.add(trace["end"])
             group = "lea_rdx_r8 -> " + ("+".join(sorted(ends)) if len(ends) <= 2 else "mixed")
+        elif classes == {"dir64"}:
+            group = "dir64_relocation"
         else:
             other_regs = sorted(c for c in classes if c not in ("lea_rdx", "lea_r8"))
-            group = "other_lea -> " + (other_regs[0] if len(other_regs) == 1 else "mixed")
+            group = "other_ref -> " + (other_regs[0] if len(other_regs) == 1 else "mixed")
         groups[group] += 1
         if len(examples[group]) < 3:
             examples[group].append(lit["text"])

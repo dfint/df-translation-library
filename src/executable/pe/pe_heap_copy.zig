@@ -301,10 +301,15 @@ fn verifiesInlineTidy(code: []const u8, address: u64, pointer_base: u8, slot: i6
     cursor += skip.length;
 
     var saw_ptr_load = false;
+    var saw_size_update = false;
     for (0..8) |_| {
         if (cursor >= code.len or address + cursor >= done) return false;
         const step = decoder.decode(code[cursor..], address + cursor) catch return false;
-        if (step.flow == .call) return saw_ptr_load;
+        if (step.flow == .call) return saw_ptr_load and saw_size_update;
+        if (step.effects.registers_written & Gpr.rdx.mask() != 0) {
+            if (step.effects.registers_read & Gpr.rdx.mask() == 0) return false;
+            saw_size_update = true;
+        }
         if (step.flow == .next and !saw_ptr_load and step.effects.destination_register == Gpr.rcx.slot()) {
             if (step.effects.source_memory) |ptr_mem| {
                 if (ptr_mem.base == pointer_base and
@@ -355,7 +360,8 @@ fn reachesWidgetWithCleanup(
     const this_load = decoder.decode(tail[cursor..], address + cursor) catch return false;
     if (this_load.flow != .next or
         this_load.effects.writes_memory or
-        this_load.effects.destination_register != Gpr.rcx.slot()) return false;
+        this_load.effects.destination_register != Gpr.rcx.slot() or
+        this_load.effects.registers_read & Gpr.maskOf(&.{ .rcx, .r10, .r11 }) != 0) return false;
     cursor += this_load.length;
     if (cursor >= tail.len) return false;
 
@@ -1044,8 +1050,9 @@ test "pe_heap_copy: matches packed header, inline tidy destructor, and byte ECX 
     bytes[pos..][0..4].* = "\x48\x8b\x4d\xc0".*;
     pos += 4;
 
-    // 17. lea rdx, [rcx + 1]
-    bytes[pos..][0..4].* = "\x48\x8d\x51\x01".*;
+    // 17. lea rdx, [rdx + 1]
+    const size_update_offset = pos;
+    bytes[pos..][0..4].* = "\x48\x8d\x52\x01".*;
     pos += 4;
 
     // 18. call free_rva
@@ -1082,4 +1089,14 @@ test "pe_heap_copy: matches packed header, inline tidy destructor, and byte ECX 
     try std.testing.expect(found[0].packed_fields);
     try std.testing.expectEqual(@as(?i32, -0x30), found[0].render_slot);
     try std.testing.expectEqual(@as(u32, 31), found[0].original_capacity);
+    try std.testing.expect(found[0].can_grow);
+
+    // Fixed-size / unrelated RDX write before the deallocator call must reject cleanup.
+    bytes[size_update_offset..][0..4].* = "\x89\xca\x90\x90".*;
+    const rejected = try find(allocator, &branches_index, &bytes, strings, null);
+    defer {
+        for (rejected) |item| allocator.free(item.original);
+        allocator.free(rejected);
+    }
+    try std.testing.expectEqual(@as(usize, 0), rejected.len);
 }
