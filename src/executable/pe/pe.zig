@@ -918,6 +918,7 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
     const from_rdx = std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX);
     var offset: usize = 0;
     var seen_cmov = false;
+    var alt_register: u16 = 0;
     if (from_r8) {
         offset = lea_size;
     } else if (from_rdx) {
@@ -926,10 +927,12 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
         offset = cmovAltOffset(code, source, Gpr.rax.mask(), x86_constants.CMOV_RDX_RAX_MODRM) orelse
             return .unsupported_pointer;
         seen_cmov = true;
+        alt_register = Gpr.rax.mask();
     } else if (std.mem.startsWith(u8, code, x86_constants.LEA_RCX_RIP_PREFIX)) {
         offset = cmovAltOffset(code, source, Gpr.rcx.mask(), x86_constants.CMOV_RDX_RCX_MODRM) orelse
             return .unsupported_pointer;
         seen_cmov = true;
+        alt_register = Gpr.rcx.mask();
     } else {
         return .unsupported_pointer;
     }
@@ -960,6 +963,11 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
             continue;
         }
         if (step.flow != .next) return .control_flow;
+        if (step.effects.registers_accessed & alt_register != 0) {
+            if (step.effects.registers_read & alt_register != 0 or
+                step.effects.registers_fully_written & alt_register == 0) return .unsupported_pointer;
+            alt_register = 0;
+        }
         if (step.effects.registers_accessed & pointer_register != 0) {
             if (!from_r8 and !seen_cmov and step.length == 4 and
                 (isCmovRdxFromAlt(code[offset..], x86_constants.CMOV_RDX_RAX_MODRM) or
