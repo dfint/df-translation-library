@@ -585,7 +585,7 @@ pub const Plan = struct {
         if (candidate.blocked or translation.len > std.math.maxInt(u32) or
             std.mem.indexOfScalar(u8, translation, 0) != null or
             (needs_stub and (!layout.has_code_header or
-                !try self.canRecordPeStub(candidate.ref.source - candidate.prefix_size, null))) or
+                !try self.canRecordPeStub(candidate.ref.source - candidate.prefix_size, null, true))) or
             (!needs_stub and encoder.ripLeaDisplacement(candidate.ref.source +
                 3, layout.address + self.payload.items.len) == null)) return false;
         const code_size = if (needs_stub)
@@ -681,8 +681,8 @@ pub const Plan = struct {
         const layout = self.pe_layout orelse return false;
         if (!layout.has_code_header) return false;
         if (!switch (selection) {
-            .branch => |candidate| try self.canRecordPeStub(candidate.first.source, candidate.second.source),
-            .cmov => |candidate| try self.canRecordPeStub(candidate.first.source, null),
+            .branch => |candidate| try self.canRecordPeStub(candidate.first.source, candidate.second.source, true),
+            .cmov => |candidate| try self.canRecordPeStub(candidate.first.source, null, true),
         }) return false;
         const first_offset = self.payload.items.len;
         const second_offset = first_offset + first.len + 1;
@@ -807,7 +807,7 @@ pub const Plan = struct {
         if (candidate.blocked or translation.len == 0 or translation.len >= 4096 or
             std.mem.indexOfScalar(u8, translation, 0) != null) return;
         const in_place = pe_heap.canWriteInline(candidate, translation.len);
-        if (!in_place and (!layout.has_code_header or !try self.canRecordPeStub(candidate.address, null) or
+        if (!in_place and (!layout.has_code_header or !try self.canRecordPeStub(candidate.address, null, false) or
             (candidate.render_slot != null and translation.len > candidate.original_capacity))) return;
 
         const offset = self.payload.items.len;
@@ -868,9 +868,9 @@ pub const Plan = struct {
     }
 
     /// Verifies the frame inherited by a proposed PE out-of-line block.
-    pub fn canRecordPeStub(self: Plan, origin: u64, second_entry: ?u64) !bool {
+    pub fn canRecordPeStub(self: Plan, origin: u64, second_entry: ?u64, allow_handlers: bool) !bool {
         const bytes = self.pe_source orelse return true;
-        return pe.supportsStubFrame(bytes, origin, second_entry);
+        return pe.supportsStubFrameWithOptions(bytes, origin, second_entry, allow_handlers);
     }
 
     /// Records the read-only bytes for an inline subtitle copy.
@@ -917,12 +917,14 @@ pub const Plan = struct {
             },
             .offset = stub.stub_offset,
             .size = stub.selection.stubSize(),
+            .allow_handlers = true,
         });
         for (self.switch_arms.items) |arm| {
             if (arm.stub_offset) |offset| try stubs.append(self.allocator, .{
                 .origin = arm.candidate.ref.source - arm.candidate.prefix_size,
                 .offset = offset,
                 .size = arm.candidate.sharedStubSize(),
+                .allow_handlers = true,
             });
         }
         std.mem.sort(pe.StubRange, stubs.items, {}, pe.StubRange.lessThan);

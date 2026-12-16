@@ -193,7 +193,7 @@ fn planEdits(
         if (lua_protected.isLuaCode(edit.address)) continue;
         if (!try plan.recordPeAppendPayload(&edit)) continue;
         if (edit.needsStub()) {
-            if (!try plan.canRecordPeStub(edit.address, null)) continue;
+            if (!try plan.canRecordPeStub(edit.address, null, false)) continue;
             try plan.recordPeAppendStub(edit);
         }
         append_edits[accepted] = edit;
