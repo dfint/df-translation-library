@@ -59,6 +59,7 @@ pub const Candidate = struct {
     original: []const u8,
     render_slot: ?i32 = null,
     packed_fields: bool = false,
+    can_grow: bool = true,
     inline_render: ?InlineRender = null,
     inline_copy: bool = false,
     blocked: bool = false,
@@ -345,7 +346,8 @@ fn reachesWidgetWithCleanup(
                 break;
             }
         }
-        if (step.effects.registers_written & Gpr.rdx.mask() != 0) return false;
+        if (step.effects.registers_written & Gpr.maskOf(&.{ .rdx, .rbp, .rsp }) != 0 or
+            step.effects.registers_read & Gpr.maskOf(&.{ .rcx, .r10, .r11 }) != 0) return false;
         cursor += step.length;
     }
     if (!found_arg or cursor >= tail.len) return false;
@@ -492,13 +494,17 @@ fn match(
         keys.entries.getEntry(.{ .original_string = text[0..count] }) orelse return null
     else
         null;
+    const can_grow = if (render_consumer)
+        try inline_copy.verifiesHeapCleanup(executable, code[cursor..], address + cursor, object.slot)
+    else
+        widget_cleanup;
     const inline_render: ?InlineRender = if (render_consumer and
         cursor - object.fields >= 2 * WRITE_LENGTH_SIZE + STUB_SIZE - JMP_REL32_SIZE)
         .{
             .address = address + object.fields,
             .file_offset = file_offset + object.fields,
             .span = cursor - object.fields,
-            .can_grow = try inline_copy.verifiesHeapCleanup(executable, code[cursor..], address + cursor, object.slot),
+            .can_grow = can_grow,
         }
     else
         null;
@@ -518,6 +524,7 @@ fn match(
         else
             null,
         .packed_fields = packed_fields,
+        .can_grow = can_grow,
         .original = if (entry) |item| item.key_ptr.original_string else try allocator.dupe(u8, text[0..count]),
         .inline_render = inline_render,
         .inline_copy = widget_cleanup and cursor - object.copy >= min_inline_copy,
@@ -630,7 +637,8 @@ pub fn write(
     length: u32,
     stub: layout.Section,
 ) !void {
-    if (candidate.render_slot != null and !candidate.packed_fields and length > candidate.original_capacity)
+    if (candidate.render_slot != null and (!candidate.packed_fields or !candidate.can_grow) and
+        length > candidate.original_capacity)
         return error.InvalidStringReference;
     const capacity = @max(length | 15, candidate.original_capacity);
     const displacement = encoder.ripLeaDisplacement(stub.address, target) orelse return error.InvalidStringReference;
