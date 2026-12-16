@@ -133,7 +133,7 @@ const Parse = struct {
                 switch (op) {
                     .imm4 => @memcpy(self.string[0..4], (try self.take(x86.MOV_DWORD_AT_RSI_IMM32_PREFIX, 4))[2..]),
                     .imm8 => {
-                        @memcpy(self.string[0..8], (try self.take(x86.MOV_RAX_IMM64_PREFIX, 8))[2..]);
+                        @memcpy(self.string[0..8], (try self.take(encoder.movImm64Prefix(.rax), 8))[2..]);
                         _ = try self.take("\x48\x89\x06", 0);
                     },
                     .simd => {
@@ -338,7 +338,7 @@ const MenuTable = struct {
 fn menuTable(code: []const u8, base: u64, data: []const u8, data_address: u64) ?MenuTable {
     const bound_size = MENU_CASE_BOUND.len + 1;
     const skip_size = x86.JA_REL32_PREFIX.len + @sizeOf(i32);
-    const lea_size = x86.LEA_RDI_RIP_PREFIX.len + @sizeOf(i32);
+    const lea_size = encoder.leaRipPrefix(.rdi).len + @sizeOf(i32);
     var cursor: usize = BUFFER_ORIGIN_SIZE;
     while (std.mem.indexOfPos(u8, code, cursor, MENU_CASE_BOUND)) |guard| {
         cursor = guard + MENU_CASE_BOUND.len;
@@ -347,7 +347,7 @@ fn menuTable(code: []const u8, base: u64, data: []const u8, data_address: u64) ?
         const jump = lea + lea_size + MENU_CASE_JUMP.len - 3;
         if (jump + 3 > code.len or
             !std.mem.startsWith(u8, code[guard + bound_size ..], x86.JA_REL32_PREFIX) or
-            !std.mem.startsWith(u8, code[load..], MENU_CASE_LOAD ++ x86.LEA_RDI_RIP_PREFIX) or
+            !std.mem.startsWith(u8, code[load..], MENU_CASE_LOAD ++ encoder.leaRipPrefix(.rdi)) or
             !std.mem.startsWith(u8, code[lea + lea_size ..], MENU_CASE_JUMP)) continue;
         const count = @as(usize, code[guard + MENU_CASE_BOUND.len]) + 1;
         if (count > MAX_TEXT) continue;
@@ -543,7 +543,7 @@ pub fn find(
 }
 
 const JUMP_SIZE = 5;
-const RIP_LOAD_SIZE = x86.LEA_RSI_RIP_PREFIX.len + @sizeOf(i32);
+const RIP_LOAD_SIZE = encoder.leaRipPrefix(.rsi).len + @sizeOf(i32);
 
 /// Returns the padded payload width supported by the verified menu buffer.
 pub fn payloadWidth(candidate: Candidate, size: usize) ?usize {
@@ -622,7 +622,7 @@ fn writeMenuCall(
     stub: executable_layout.Section,
 ) !void {
     const code = executable[stub.offset..][0..stub.size];
-    try writeLoad(code, x86.LEA_RSI_RIP_PREFIX, stub.address, target);
+    try writeLoad(code, encoder.leaRipPrefix(.rsi), stub.address, target);
     try writeJump(code[RIP_LOAD_SIZE..], stub.address + RIP_LOAD_SIZE, candidate.constructor);
     const bytes = executable[candidate.file_offset..];
     try encoder.writeNearCall(bytes[call_offset..][0..JUMP_SIZE], candidate.address + call_offset, stub.address);
@@ -637,7 +637,7 @@ fn writeCopy(
     target: u64,
     width: usize,
 ) !void {
-    const load = if (width == 8) "\x48\x8b\x15" else x86.MOVUPS_XMM0_RIP_PREFIX;
+    const load = if (width == 8) "\x48\x8b\x15" else encoder.movXmmRipPrefix(.xmm0, false);
     try writeLoad(code, load, source, target);
     const store = switch (candidate.destination) {
         .rsi => if (width == 8) "\x48\x89\x16" else "\x0f\x11\x06",
@@ -792,7 +792,7 @@ test "elf_inline_copy: follows bounded menu cases and rejects a frame address es
         MENU_CASE_BOUND ++ "\x01" ++ // cmp dword ptr [rdx+r13], 1
         x86.JA_REL32_PREFIX ++ "\x00\x00\x00\x00" ++ // ja default
         MENU_CASE_LOAD ++
-        x86.LEA_RDI_RIP_PREFIX ++ "\x00\x00\x00\x00" ++ // lea rdi, [rip+table]
+        encoder.leaRipPrefix(.rdi) ++ "\x00\x00\x00\x00" ++ // lea rdi, [rip+table]
         MENU_CASE_JUMP;
     const frame_escape = "\x48\x8d\x8d\xe0\xfd\xff\xff"; // lea rcx, [rbp-0x220]
     const first_case = origin.len + dispatch.len;

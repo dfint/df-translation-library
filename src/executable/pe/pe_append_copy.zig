@@ -74,11 +74,11 @@ const JUMP_SIZE = x86_constants.NEAR_JUMP_SIZE;
 
 const Load = struct { prefix: []const u8, width: usize };
 const loads = [_]Load{
-    .{ .prefix = x86_constants.MOVUPS_XMM0_RIP_PREFIX, .width = 16 },
+    .{ .prefix = encoder.movXmmRipPrefix(.xmm0, false), .width = 16 },
     .{ .prefix = x86_constants.MOVSD_XMM0_RIP_PREFIX, .width = 8 },
     .{ .prefix = x86_constants.MOV_EAX_RIP_PREFIX, .width = 4 },
-    .{ .prefix = x86_constants.MOVZX_EAX_WORD_RIP_PREFIX, .width = 2 },
-    .{ .prefix = x86_constants.MOVZX_EAX_BYTE_RIP_PREFIX, .width = 1 },
+    .{ .prefix = encoder.movzxRipPrefix(.rax, 2), .width = 2 },
+    .{ .prefix = encoder.movzxRipPrefix(.rax, 1), .width = 1 },
 };
 
 const Fragment = struct {
@@ -139,7 +139,7 @@ pub const Edit = struct {
     /// Resolves the optional inline vector load against the PE payload address.
     pub fn bindPayload(self: *Edit, target: u64) bool {
         const displacement = encoder.ripLeaDisplacement(self.address, target) orelse return false;
-        const prefix_len = x86_constants.MOVUPS_XMM0_RIP_PREFIX.len;
+        const prefix_len = encoder.movXmmRipPrefix(.xmm0, false).len;
         std.mem.writeInt(i32, self.code[prefix_len..][0..4], displacement, .little);
         return true;
     }
@@ -415,7 +415,7 @@ fn matchSecond(
     if (!std.mem.startsWith(u8, code[cursor..], SECOND_INDEX)) return false;
     cursor += SECOND_INDEX.len;
     const lea = decoder.decode(code[cursor..], address + cursor) catch return false;
-    if (!std.mem.startsWith(u8, code[cursor..], x86_constants.LEA_RDX_RIP_PREFIX) or
+    if (!std.mem.startsWith(u8, code[cursor..], encoder.leaRipPrefix(.rdx)) or
         lea.rip_relative_address != 0) return false;
     cursor += lea.length;
     const tail = code[cursor..];
@@ -651,7 +651,7 @@ fn encodeArm(family: Family, arm: Fragment, value: []const u8, capacity: usize, 
     if (value.len >= capacity) return null;
     var edit = encode(family.file_offset, family.address, arm, value) orelse return null;
     if (!edit.needsStub()) return edit;
-    const vector = x86_constants.MOVUPS_XMM0_RIP_PREFIX;
+    const vector = encoder.movXmmRipPrefix(.xmm0, false);
     const store = x86_constants.MOVUPS_STORE_PREFIX;
     const copy_size = vector.len + @sizeOf(i32) + store.len + 1;
     const width = @max(16, value.len + 1);
@@ -889,7 +889,7 @@ test "pe_append_copy: validates every RVA in the second selection table" {
         x86_constants.NOP_7_BYTES ++
         NUL_SCAN_RBX;
     const head = REDUCE_RANDOM ++ SECOND_BOUNDS ++ "\x0f\x83" ++ "\x00\x00\x00\x00" ++ SECOND_INDEX;
-    const dispatch = head ++ x86_constants.LEA_RDX_RIP_PREFIX ++ "\x00\x00\x00\x00" ++
+    const dispatch = head ++ encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00" ++
         SECOND_TABLE_LOAD ++ "\x00\x00\x00\x00" ++ SECOND_TABLE_JUMP;
     const table_operand = head.len + x86_constants.RIP_LEA_SIZE + SECOND_TABLE_LOAD.len;
     const arm_size = scan.len + 10 + x86_constants.NEAR_JUMP_SIZE;
@@ -916,7 +916,7 @@ test "pe_append_copy: validates every RVA in the second selection table" {
         const offset = dispatch.len + i * arm_size;
         @memcpy(code[offset..][0..scan.len], scan);
         const load = offset + scan.len;
-        @memcpy(code[load..][0..3], x86_constants.MOVUPS_XMM0_RIP_PREFIX);
+        @memcpy(code[load..][0..3], encoder.movXmmRipPrefix(.xmm0, false));
         const disp = encoder.ripLeaDisplacement(address + load, data_address).?;
         std.mem.writeInt(i32, code[load + 3 ..][0..4], disp, .little);
         @memcpy(code[load + 7 ..][0..3], "\x0f\x11\x03"); // movups [rbx], xmm0

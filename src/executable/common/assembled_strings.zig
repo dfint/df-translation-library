@@ -3,6 +3,7 @@
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
 const x86 = @import("../x86/x86_constants.zig");
+const encoder = @import("../x86/x86_encoder.zig");
 const Dictionary = @import("../../dictionary/Dictionary.zig");
 
 const REGISTER_COUNT = 16;
@@ -225,9 +226,9 @@ const Scan = struct {
         const address = target orelse return null;
         const width: usize = if (std.mem.startsWith(u8, code, x86.MOV_EAX_RIP_PREFIX))
             4
-        else if (std.mem.startsWith(u8, code, x86.MOVZX_EAX_WORD_RIP_PREFIX))
+        else if (std.mem.startsWith(u8, code, encoder.movzxRipPrefix(.rax, 2)))
             2
-        else if (std.mem.startsWith(u8, code, x86.MOVZX_EAX_BYTE_RIP_PREFIX))
+        else if (std.mem.startsWith(u8, code, encoder.movzxRipPrefix(.rax, 1)))
             1
         else
             return null;

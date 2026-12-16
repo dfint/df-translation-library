@@ -39,7 +39,7 @@ pub const Candidate = struct {
 pub fn alternate(executable: []const u8, first: padding.Reference) ?struct { source: u64, target: u64 } {
     if (first.kind != .rip_relative or first.instruction_length != RIP_LEA_SIZE) return null;
     const code = executable[first.file_offset..][0..first.code_remaining];
-    if (!std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX) or
+    if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx)) or
         code.len < DIRECT_SECOND_LEA_OFFSET) return null;
     const direct = std.mem.eql(u8, code[RIP_LEA_SIZE..DIRECT_SECOND_LEA_OFFSET], JUMP_OVER_SECOND_LEA);
     const alternate_offset: usize = if (direct) DIRECT_SECOND_LEA_OFFSET else CONDITIONAL_SECOND_LEA_OFFSET;
@@ -47,7 +47,7 @@ pub fn alternate(executable: []const u8, first: padding.Reference) ?struct { sou
     if (code.len < length_offset + pe.R8D_LOAD_SIZE or !std.mem.startsWith(
         u8,
         code[alternate_offset..],
-        x86_constants.LEA_RDX_RIP_PREFIX,
+        encoder.leaRipPrefix(.rdx),
     ) or
         !std.mem.startsWith(u8, code[length_offset..], pe.R8D_LOAD_PREFIX)) return null;
     if (!direct) {

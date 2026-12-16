@@ -21,7 +21,7 @@ const COPY_TAIL =
     "\x45\x8a\x5c\x0a\xff" ++ // mov r11b, BYTE PTR [r10+rcx-1]
     "\x44\x88\x5c\x08\xff" ++ // mov BYTE PTR [rax+rcx-1], r11b
     "\xe2\xf4" ++ // loop rel8 -12
-    x86.MOV_RCX_RAX; // mov rcx, rax
+    encoder.movRmToReg(.rcx, .rax); // mov rcx, rax
 const JMP_REL32_SIZE = x86.NEAR_JUMP_SIZE;
 const STUB_SIZE = x86.RIP_LEA_SIZE + x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32) +
     COPY_TAIL.len + JMP_REL32_SIZE;
@@ -34,17 +34,17 @@ const LoadShape = struct {
 };
 
 const loads = [_]LoadShape{
-    .{ .opcode_prefix = x86.MOVUPS_XMM0_RIP_PREFIX, .byte_width = 16, .vector_register = .xmm0 },
-    .{ .opcode_prefix = x86.MOVUPS_XMM1_RIP_PREFIX, .byte_width = 16, .vector_register = .xmm1 },
+    .{ .opcode_prefix = encoder.movXmmRipPrefix(.xmm0, false), .byte_width = 16, .vector_register = .xmm0 },
+    .{ .opcode_prefix = encoder.movXmmRipPrefix(.xmm1, false), .byte_width = 16, .vector_register = .xmm1 },
     .{ .opcode_prefix = x86.MOV_ECX_RIP_PREFIX, .byte_width = 4, .scalar_register = .rcx },
-    .{ .opcode_prefix = x86.MOVZX_ECX_WORD_RIP_PREFIX, .byte_width = 2, .scalar_register = .rcx },
-    .{ .opcode_prefix = x86.MOVAPS_XMM0_RIP_PREFIX, .byte_width = 16, .vector_register = .xmm0 },
-    .{ .opcode_prefix = x86.MOVAPS_XMM1_RIP_PREFIX, .byte_width = 16, .vector_register = .xmm1 },
+    .{ .opcode_prefix = encoder.movzxRipPrefix(.rcx, 2), .byte_width = 2, .scalar_register = .rcx },
+    .{ .opcode_prefix = encoder.movXmmRipPrefix(.xmm0, true), .byte_width = 16, .vector_register = .xmm0 },
+    .{ .opcode_prefix = encoder.movXmmRipPrefix(.xmm1, true), .byte_width = 16, .vector_register = .xmm1 },
     .{ .opcode_prefix = x86.MOVSD_XMM0_RIP_PREFIX, .byte_width = 8, .vector_register = .xmm0 },
     .{ .opcode_prefix = x86.MOV_EAX_RIP_PREFIX, .byte_width = 4 },
-    .{ .opcode_prefix = x86.MOVZX_EAX_WORD_RIP_PREFIX, .byte_width = 2 },
-    .{ .opcode_prefix = x86.MOVZX_EAX_BYTE_RIP_PREFIX, .byte_width = 1 },
-    .{ .opcode_prefix = x86.MOVZX_ECX_BYTE_RIP_PREFIX, .byte_width = 1, .scalar_register = .rcx },
+    .{ .opcode_prefix = encoder.movzxRipPrefix(.rax, 2), .byte_width = 2 },
+    .{ .opcode_prefix = encoder.movzxRipPrefix(.rax, 1), .byte_width = 1 },
+    .{ .opcode_prefix = encoder.movzxRipPrefix(.rcx, 1), .byte_width = 1, .scalar_register = .rcx },
 };
 
 pub const Candidate = struct {
@@ -96,15 +96,15 @@ fn readObject(
     const call_offset = x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32);
     const saved = call_offset + CALL_SIZE;
     if (code.len <= saved or !std.mem.startsWith(u8, code, x86.MOV_ECX_IMM32_PREFIX)) return null;
-    const consumer: Consumer = if (std.mem.startsWith(u8, code[saved..], x86.MOV_RDX_RAX))
+    const consumer: Consumer = if (std.mem.startsWith(u8, code[saved..], encoder.movRmToReg(.rdx, .rax)))
         .render_packed
-    else if (std.mem.startsWith(u8, code[saved..], x86.MOV_RCX_RAX))
+    else if (std.mem.startsWith(u8, code[saved..], encoder.movRmToReg(.rcx, .rax)))
         .append_string
     else
         .render_immediate;
     const pointer_offset = saved + switch (consumer) {
-        .render_packed => x86.MOV_RDX_RAX.len,
-        .append_string => x86.MOV_RCX_RAX.len,
+        .render_packed => encoder.movRmToReg(.rdx, .rax).len,
+        .append_string => encoder.movRmToReg(.rcx, .rax).len,
         .render_immediate => 0,
     };
     if (pointer_offset >= code.len) return null;
@@ -257,7 +257,7 @@ fn readRenderObject(
 fn reachesAppend(executable: []const u8, code: []const u8, address: u64, slot: i64) !bool {
     const object = pe.R8D_LOAD_SIZE + x86.RIP_LEA_SIZE;
     if (code.len <= object or !std.mem.startsWith(u8, code, pe.R8D_LOAD_PREFIX) or
-        !std.mem.startsWith(u8, code[pe.R8D_LOAD_SIZE..], x86.LEA_RDX_RIP_PREFIX)) return false;
+        !std.mem.startsWith(u8, code[pe.R8D_LOAD_SIZE..], encoder.leaRipPrefix(.rdx))) return false;
     const lea = decoder.decode(code[object..], address + object) catch return false;
     if (!std.mem.startsWith(u8, code[object..], x86.LEA_QWORD_PREFIX) or
         lea.effects.registers_written != Gpr.rcx.mask() or lea.effects.registers_read != Gpr.rbp.mask()) return false;

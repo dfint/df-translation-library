@@ -2,6 +2,7 @@
 
 const elf_constants = @import("elf_constants.zig");
 const x86 = @import("../x86/x86_constants.zig");
+const encoder = @import("../x86/x86_encoder.zig");
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
 const registers = @import("../x86/x86_registers.zig");
@@ -14,7 +15,7 @@ const intersections = @import("../common/trace_intersections.zig");
 const MUTATION_ARGUMENT_SETUP_PREFIX =
     x86.XOR_EDX_EDX ++ // xor edx, edx
     x86.XOR_ESI_ESI ++ // xor esi, esi
-    x86.LEA_RCX_RIP_PREFIX; // lea rcx, [rip + disp32] (operand follows)
+    encoder.leaRipPrefix(.rcx); // lea rcx, [rip + disp32] (operand follows)
 
 const StackMutation = struct { argument: usize, finalization: padding.RelocationLengths.Finalization };
 const MUTATION_PREFIX_SIZE = 18;
@@ -80,7 +81,7 @@ fn stackMutation(bytes: []const u8, ref: padding.Reference, old_length: usize, n
     if (code.ptr != bytes[start..].ptr or code.len < MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE) return null;
 
     if (!std.mem.startsWith(u8, code, x86.LEA_RDI_RSP_DISP32_PREFIX) or
-        !std.mem.eql(u8, code[8..10], x86.MOV_R8D_IMM32_PREFIX) or
+        !std.mem.eql(u8, code[8..10], encoder.movImm32Prefix(.r8)) or
         !std.mem.eql(u8, code[14..21], MUTATION_ARGUMENT_SETUP_PREFIX)) return null;
     if (std.mem.readInt(u32, code[10..14], .little) != old_length) return null;
     const call = decoder.decode(code[25..], ref.source + 7) catch return null;
@@ -121,7 +122,7 @@ pub fn heapMutationLengths(
     branches: []const branch_index.DirectBranch,
 ) !?padding.RelocationLengths {
     if (old_length > 127 or new_length > 127) return null;
-    const before_size = HEAP_OBJECT_SETUP.len + x86.MOV_R8D_IMM32_PREFIX.len + 4 +
+    const before_size = HEAP_OBJECT_SETUP.len + encoder.movImm32Prefix(.r8).len + 4 +
         x86.XOR_EDX_EDX.len + STORE_HEAP_OBJECT_POINTER.len;
     if (ref.file_offset < before_size or ref.source < before_size) return null;
     const early_pointer = std.mem.startsWith(u8, executable[ref.file_offset - before_size ..], HEAP_OBJECT_SETUP);
@@ -133,8 +134,8 @@ pub fn heapMutationLengths(
     if (code.len < prefix_size or code.ptr != executable[offset..].ptr) return null;
     const prefix = code[0..prefix_size];
     const length_load = if (early_pointer) HEAP_OBJECT_SETUP.len else x86.XOR_ESI_ESI.len;
-    if (!std.mem.startsWith(u8, prefix[length_load..], x86.MOV_R8D_IMM32_PREFIX)) return null;
-    const argument = length_load + x86.MOV_R8D_IMM32_PREFIX.len;
+    if (!std.mem.startsWith(u8, prefix[length_load..], encoder.movImm32Prefix(.r8))) return null;
+    const argument = length_load + encoder.movImm32Prefix(.r8).len;
     if (std.mem.readInt(u32, prefix[argument..][0..4], .little) != old_length) return null;
     const tail = prefix[argument + 4 ..];
     const expected_tail = if (early_pointer)
@@ -146,14 +147,14 @@ pub fn heapMutationLengths(
 
     const setup = if (early_pointer) x86.XOR_ESI_ESI else STORE_HEAP_OBJECT_POINTER;
     const setup_start = prefix_size + x86.RIP_LEA_SIZE;
-    const call_offset = setup_start + setup.len + x86.MOV_RDI_RBP.len + INIT_EMPTY_HEAP_OBJECT.len +
+    const call_offset = setup_start + setup.len + encoder.movRegToRm(.rdi, .rbp).len + INIT_EMPTY_HEAP_OBJECT.len +
         x86.MOV_RSP_DISP8_RBP_PREFIX.len + 1;
     const final = call_offset + 5;
     const length = final + LOAD_HEAP_OBJECT_POINTER.len + x86.MOV_QWORD_RBP_PLUS_8_IMM32_PREFIX.len;
     const nul = length + 4 + x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX.len;
     const end = nul + 2;
-    const initialization = x86.MOV_RDI_RBP ++ INIT_EMPTY_HEAP_OBJECT ++ x86.MOV_RSP_DISP8_RBP_PREFIX;
-    if (code.len < end or !std.mem.startsWith(u8, code[prefix_size..], x86.LEA_RCX_RIP_PREFIX) or
+    const initialization = encoder.movRegToRm(.rdi, .rbp) ++ INIT_EMPTY_HEAP_OBJECT ++ x86.MOV_RSP_DISP8_RBP_PREFIX;
+    if (code.len < end or !std.mem.startsWith(u8, code[prefix_size..], encoder.leaRipPrefix(.rcx)) or
         !std.mem.startsWith(u8, code[setup_start..], setup) or
         !std.mem.startsWith(u8, code[setup_start + setup.len ..], initialization) or
         !std.mem.startsWith(u8, code[final..], LOAD_HEAP_OBJECT_POINTER ++ x86.MOV_QWORD_RBP_PLUS_8_IMM32_PREFIX) or
@@ -268,7 +269,7 @@ fn countedLengthOperand(
     branches: []const branch_index.DirectBranch,
 ) !?padding.Edit {
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
-    if (!std.mem.startsWith(u8, code, x86.LEA_RSI_RIP_PREFIX)) return null;
+    if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rsi))) return null;
 
     var start = ref.source;
     var length: ?padding.Edit = null;
@@ -604,7 +605,7 @@ const health_allocate_setup =
     "\x48\x89\x44\x24\x08" ++ // mov QWORD PTR [rsp+0x8], rax
     "\x31\xc0"; // xor eax, eax
 const health_strlen_setup =
-    x86.MOV_RDI_R13 ++ // mov rdi, r13
+    encoder.movRegToRm(.rdi, .r13) ++ // mov rdi, r13
     "\x4c\x8d\x70\x10" ++ // lea r14, [rax+0x10]
     "\x48\xc7\x40\x08\x00\x00\x00\x00" ++ // mov QWORD PTR [rax+0x8], 0x0
     "\x48\x89\xc3" ++ // mov rbx, rax
@@ -798,7 +799,7 @@ pub fn usesSettingsAssignment(
 ) !bool {
     if (imports.strlen == null or imports.memcpy == null) return false;
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
-    if (!std.mem.startsWith(u8, code, x86.LEA_RSI_RIP_PREFIX)) return false;
+    if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rsi))) return false;
 
     var offset: usize = x86.RIP_LEA_SIZE;
     for (0..40) |_| {
@@ -859,7 +860,7 @@ const orders_copy_setup =
     "\x49\x83\xfc\x01" ++ // cmp r12, 0x1
     "\x74"; // je rel8
 const orders_copy_arguments =
-    x86.MOV_RDI_RBP ++ // mov rdi, rbp
+    encoder.movRegToRm(.rdi, .rbp) ++ // mov rdi, rbp
     "\x4c\x89\xe2" ++ // mov rdx, r12
     "\x4c\x89\xee"; // mov rsi, r13
 const orders_finish =
@@ -1010,7 +1011,7 @@ pub fn usesWideCStringAssign(
     branches: []const branch_index.DirectBranch,
 ) !bool {
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
-    if (!std.mem.startsWith(u8, code, x86.LEA_RSI_RIP_PREFIX)) return false;
+    if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rsi))) return false;
     var offset: usize = x86.RIP_LEA_SIZE;
     // Some callers initialize a group of widget fields before assigning the title.
     for (0..40) |_| {
@@ -1037,8 +1038,8 @@ pub fn usesNullTerminator(executable: []const u8, ref: padding.Reference) !bool 
 pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Reference, imports: CStringImports) !bool {
     if (ref.kind != .rip_relative or ref.instruction_length != 7 or ref.code_remaining < 7) return false;
     const code = executable[ref.file_offset..][0..ref.code_remaining];
-    const from_rdx = std.mem.startsWith(u8, code, x86.LEA_RDX_RIP_PREFIX);
-    if (!from_rdx and !std.mem.startsWith(u8, code, x86.LEA_RSI_RIP_PREFIX)) return false;
+    const from_rdx = std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx));
+    if (!from_rdx and !std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rsi))) return false;
     const literal_register: u16 = if (from_rdx) Gpr.rdx.mask() else Gpr.rsi.mask();
     var offset: usize = 7;
     for (0..12) |_| {
@@ -1201,8 +1202,8 @@ test "elf_relocation_patch: assignment, append and concat must call the strlen i
         if (pattern.from_rdx) {
             try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot }));
             @memcpy(
-                bytes[ref.file_offset..][0..x86.LEA_RDX_RIP_PREFIX.len],
-                x86.LEA_RDX_RIP_PREFIX,
+                bytes[ref.file_offset..][0..encoder.leaRipPrefix(.rdx).len],
+                encoder.leaRipPrefix(.rdx),
             );
         }
         try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot }));
@@ -1456,7 +1457,7 @@ test "elf_relocation_patch: counted stream output requires both arguments to rea
     const elf_fixture = @import("elf_fixture.zig");
     const original_length = 5;
     const length_load = "\xba\x05\x00\x00\x00";
-    const stream_setup = x86.MOV_RDI_RAX;
+    const stream_setup = encoder.movRegToRm(.rdi, .rax);
     const thunk = x86.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00";
     var bytes: [768]u8 = undefined;
 
@@ -1821,10 +1822,10 @@ test "elf_relocation_patch: heap object mutation requires a straight-line finali
     const fixture = @import("elf_fixture.zig");
     var bytes: [768]u8 = undefined;
     try fixture.buildReferenceImage(&bytes, 0);
-    const prefix = HEAP_OBJECT_SETUP ++ x86.MOV_R8D_IMM32_PREFIX ++ "\x05\x00\x00\x00" ++
+    const prefix = HEAP_OBJECT_SETUP ++ encoder.movImm32Prefix(.r8) ++ "\x05\x00\x00\x00" ++
         x86.XOR_EDX_EDX ++ STORE_HEAP_OBJECT_POINTER;
-    const middle = x86.LEA_RCX_RIP_PREFIX ++ "\xe6\xef\xff\xff" ++ x86.XOR_ESI_ESI ++
-        x86.MOV_RDI_RBP ++ INIT_EMPTY_HEAP_OBJECT ++ x86.MOV_RSP_DISP8_RBP_PREFIX ++ "\x40\xe8\x10\x00\x00\x00";
+    const middle = encoder.leaRipPrefix(.rcx) ++ "\xe6\xef\xff\xff" ++ x86.XOR_ESI_ESI ++
+        encoder.movRegToRm(.rdi, .rbp) ++ INIT_EMPTY_HEAP_OBJECT ++ x86.MOV_RSP_DISP8_RBP_PREFIX ++ "\x40\xe8\x10\x00\x00\x00";
     const tail = LOAD_HEAP_OBJECT_POINTER ++ x86.MOV_QWORD_RBP_PLUS_8_IMM32_PREFIX ++ "\x05\x00\x00\x00" ++
         x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX ++ "\x05\x00";
     const code = prefix ++ middle ++ tail ++ padding.ELF_CONSUMER;

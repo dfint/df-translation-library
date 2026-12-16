@@ -72,7 +72,7 @@ pub fn stringSection(bytes: []const u8) executable_layout.FormatError!executable
     return found orelse error.MissingStringSection;
 }
 
-pub const R8D_LOAD_PREFIX = x86_constants.MOV_R8D_IMM32_PREFIX;
+pub const R8D_LOAD_PREFIX = encoder.movImm32Prefix(.r8);
 pub const R8D_LOAD_SIZE = 6;
 pub const LENGTH_SETUP_WINDOW = 32;
 pub const LENGTH_REGISTERS: u16 = Gpr.maskOf(&.{ .rdx, .r8 });
@@ -177,7 +177,7 @@ pub fn findCrossReferencesAndBranches(
     }
     for (search.references.items) |*ref| {
         if (ref.instruction_length != x86_constants.RIP_LEA_SIZE or
-            !std.mem.startsWith(u8, bytes[ref.source_file_offset..], x86_constants.LEA_RDX_RIP_PREFIX)) continue;
+            !std.mem.startsWith(u8, bytes[ref.source_file_offset..], encoder.leaRipPrefix(.rdx))) continue;
         search.guardLengthSetup(ref);
     }
     try scanRelocations(&search, image, bytes);
@@ -582,7 +582,7 @@ const R8_C_STRING_APPEND_WRAPPER_PREFIX =
     "\x49\xff\xc0" ++ // inc r8
     "\x42\x38\x3c\x00" ++ // cmp BYTE PTR [rax+r8*1], dil
     "\x75\xf7" ++ // jne rel8 -0x9
-    x86_constants.MOV_RDX_RAX ++ // mov rdx, rax
+    encoder.movRmToReg(.rdx, .rax) ++ // mov rdx, rax
     "\x49\x8b\xc9" ++ // mov rcx, r9
     x86_constants.CALL_REL32_PREFIX; // call rel32
 
@@ -675,7 +675,7 @@ const LENGTH_CONSTRUCTOR_HEAP_COPY_SETUP =
     "\x48\x89\x06" ++ // mov QWORD PTR [rsi], rax
     "\x49\x8b\xd6" ++ // mov rdx, r14
     "\x48\x89\x7e\x10" ++ // mov QWORD PTR [rsi+0x10], rdi
-    x86_constants.MOV_RCX_RAX ++ // mov rcx, rax
+    encoder.movRmToReg(.rcx, .rax) ++ // mov rcx, rax
     "\x48\x89\x6e\x18" ++ // mov QWORD PTR [rsi+0x18], rbp
     "\x48\x8b\xd8"; // mov rbx, rax
 const LENGTH_CONSTRUCTOR_RETURN =
@@ -914,8 +914,8 @@ fn cmovAltOffset(code: []const u8, source: u64, alt_mask: u16, modrm: u8) ?usize
 pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CStringPath {
     const lea_size = x86_constants.RIP_LEA_SIZE;
     if (code.len < lea_size) return .unsupported_pointer;
-    const from_r8 = std.mem.startsWith(u8, code, x86_constants.LEA_R8_RIP_PREFIX);
-    const from_rdx = std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX);
+    const from_r8 = std.mem.startsWith(u8, code, encoder.leaRipPrefix(.r8));
+    const from_rdx = std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx));
     var offset: usize = 0;
     var seen_cmov = false;
     var alt_register: u16 = 0;
@@ -923,12 +923,12 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
         offset = lea_size;
     } else if (from_rdx) {
         offset = cStringChoiceJoin(code, source) orelse lea_size;
-    } else if (std.mem.startsWith(u8, code, x86_constants.LEA_RAX_RIP_PREFIX)) {
+    } else if (std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rax))) {
         offset = cmovAltOffset(code, source, Gpr.rax.mask(), x86_constants.CMOV_RDX_RAX_MODRM) orelse
             return .unsupported_pointer;
         seen_cmov = true;
         alt_register = Gpr.rax.mask();
-    } else if (std.mem.startsWith(u8, code, x86_constants.LEA_RCX_RIP_PREFIX)) {
+    } else if (std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rcx))) {
         offset = cmovAltOffset(code, source, Gpr.rcx.mask(), x86_constants.CMOV_RDX_RCX_MODRM) orelse
             return .unsupported_pointer;
         seen_cmov = true;
@@ -993,12 +993,12 @@ fn cStringChoiceJoin(code: []const u8, source: u64) ?usize {
     const alternative = branch_start + branch.length;
     const join = alternative + x86_constants.RIP_LEA_SIZE;
     if (join >= code.len or branch.branch_target != source + join or
-        !std.mem.startsWith(u8, code[alternative..], x86_constants.LEA_RDX_RIP_PREFIX)) return null;
+        !std.mem.startsWith(u8, code[alternative..], encoder.leaRipPrefix(.rdx))) return null;
     return join;
 }
 
 test "pe: a conditional choice skips exactly one alternative RDX load" {
-    const lea = x86_constants.LEA_RDX_RIP_PREFIX ++ "\x00\x00\x00\x00";
+    const lea = encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00";
     const conditional_skip = "\x7e\x07";
     const code = lea ++ conditional_skip ++ lea ++ x86_constants.NOP_1_BYTE;
     try std.testing.expectEqual(@as(?usize, 16), cStringChoiceJoin(code, 0x1000));
@@ -1833,13 +1833,13 @@ test "pe: R8 C-string wrapper must receive the pointer and call append" {
     const lea_offset = 652;
     const lea_rva = 0x100c;
     const code = bytes[lea_offset .. wrapper + body.len];
-    @memcpy(code[0..x86_constants.LEA_R8_RIP_PREFIX.len], x86_constants.LEA_R8_RIP_PREFIX);
+    @memcpy(code[0..encoder.leaRipPrefix(.r8).len], encoder.leaRipPrefix(.r8));
     try std.testing.expectEqual(CStringPath.r8_access, try classifyCStringPath(&bytes, lea_rva, code));
     @memset(code[x86_constants.RIP_LEA_SIZE..][0..R8D_LOAD_SIZE], x86_constants.NOP_OPCODE);
     try std.testing.expectEqual(CStringPath.recognized, try classifyCStringPath(&bytes, lea_rva, code));
-    @memcpy(code[0..x86_constants.LEA_RDX_RIP_PREFIX.len], x86_constants.LEA_RDX_RIP_PREFIX);
+    @memcpy(code[0..encoder.leaRipPrefix(.rdx).len], encoder.leaRipPrefix(.rdx));
     try std.testing.expectEqual(CStringPath.unsupported_consumer, try classifyCStringPath(&bytes, lea_rva, code));
-    @memcpy(code[0..x86_constants.LEA_R8_RIP_PREFIX.len], x86_constants.LEA_R8_RIP_PREFIX);
+    @memcpy(code[0..encoder.leaRipPrefix(.r8).len], encoder.leaRipPrefix(.r8));
     bytes[wrapper + R8_C_STRING_APPEND_WRAPPER_PREFIX.len + 4] = x86_constants.NOP_OPCODE;
     try std.testing.expectEqual(CStringPath.unsupported_consumer, try classifyCStringPath(&bytes, lea_rva, code));
 }
@@ -1984,7 +1984,7 @@ test "pe: relocates the UI label passed through a saved R8 argument" {
         slot - address - thunk_offset - thunk.len,
     ), .little);
     const lea_offset = 652;
-    @memcpy(bytes[lea_offset..][0..x86_constants.LEA_R8_RIP_PREFIX.len], x86_constants.LEA_R8_RIP_PREFIX);
+    @memcpy(bytes[lea_offset..][0..encoder.leaRipPrefix(.r8).len], encoder.leaRipPrefix(.r8));
     @memset(bytes[lea_offset + x86_constants.RIP_LEA_SIZE ..][0..R8D_LOAD_SIZE], x86_constants.NOP_OPCODE);
 
     const translation = "A longer interface label";

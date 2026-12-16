@@ -5,7 +5,108 @@ const decoder = @import("x86_decoder.zig");
 const x86 = @import("x86_constants.zig");
 const executable_layout = @import("../common/executable_layout.zig");
 
-const Gpr = @import("x86_registers.zig").Gpr;
+const registers = @import("x86_registers.zig");
+const Gpr = registers.Gpr;
+const Xmm = registers.Xmm;
+
+/// Encodes an x86-64 REX prefix byte.
+pub fn rexByte(comptime w: bool, comptime r: bool, comptime x: bool, comptime b: bool) u8 {
+    return 0x40 |
+        (@as(u8, @intFromBool(w)) << 3) |
+        (@as(u8, @intFromBool(r)) << 2) |
+        (@as(u8, @intFromBool(x)) << 1) |
+        @intFromBool(b);
+}
+
+/// Encodes an x86-64 ModR/M byte.
+pub fn modRmByte(comptime mod: u2, comptime reg: u3, comptime rm: u3) u8 {
+    return (@as(u8, mod) << 6) | (@as(u8, reg) << 3) | @as(u8, rm);
+}
+
+/// Encodes a 64-bit `lea reg, [rip + disp32]` prefix.
+pub fn leaRipPrefix(comptime reg: Gpr) *const [3]u8 {
+    return comptime &.{
+        rexByte(true, reg.encoding() >= 8, false, false),
+        x86.LEA_OPCODE,
+        modRmByte(0, @truncate(reg.encoding()), 5),
+    };
+}
+
+/// Encodes a `mov r32, imm32` prefix.
+pub fn movImm32Prefix(comptime reg: Gpr) *const [if (reg.encoding() >= 8) 2 else 1]u8 {
+    return comptime blk: {
+        const opcode: u8 = 0xb8 + (reg.encoding() & 7);
+        if (reg.encoding() >= 8) break :blk &.{ rexByte(false, false, false, true), opcode };
+        break :blk &.{opcode};
+    };
+}
+
+/// Encodes a `mov r64, imm64` prefix.
+pub fn movImm64Prefix(comptime reg: Gpr) *const [2]u8 {
+    return comptime &.{
+        rexByte(true, false, false, reg.encoding() >= 8),
+        0xb8 + (reg.encoding() & 7),
+    };
+}
+
+/// Encodes a 64-bit register-to-register `mov dst, src` using opcode `0x89` (r/m64 <- r64).
+pub fn movRegToRm(comptime dst: Gpr, comptime src: Gpr) *const [3]u8 {
+    return comptime &.{
+        rexByte(true, src.encoding() >= 8, false, dst.encoding() >= 8),
+        x86.MOV_REG_TO_RM_OPCODE,
+        modRmByte(3, @truncate(src.encoding()), @truncate(dst.encoding())),
+    };
+}
+
+/// Encodes a 64-bit register-to-register `mov dst, src` using opcode `0x8b` (r64 <- r/m64).
+pub fn movRmToReg(comptime dst: Gpr, comptime src: Gpr) *const [3]u8 {
+    return comptime &.{
+        rexByte(true, dst.encoding() >= 8, false, src.encoding() >= 8),
+        x86.MOV_RM_TO_REG_OPCODE,
+        modRmByte(3, @truncate(dst.encoding()), @truncate(src.encoding())),
+    };
+}
+
+/// Encodes a 64-bit register-to-register `add dst, src` using opcode `0x01` (r/m64 += r64).
+pub fn addReg(comptime dst: Gpr, comptime src: Gpr) *const [3]u8 {
+    return comptime &.{
+        rexByte(true, src.encoding() >= 8, false, dst.encoding() >= 8),
+        0x01,
+        modRmByte(3, @truncate(src.encoding()), @truncate(dst.encoding())),
+    };
+}
+
+/// Encodes a 64-bit register-to-register `cmp lhs, rhs` using opcode `0x39` (r/m64 vs r64).
+pub fn cmpReg(comptime lhs: Gpr, comptime rhs: Gpr) *const [3]u8 {
+    return comptime &.{
+        rexByte(true, rhs.encoding() >= 8, false, lhs.encoding() >= 8),
+        x86.CMP_REG_TO_RM_OPCODE,
+        modRmByte(3, @truncate(rhs.encoding()), @truncate(lhs.encoding())),
+    };
+}
+
+/// Encodes a zero-extending RIP-relative load (`movzx dst, byte/word ptr [rip + disp32]`).
+pub fn movzxRipPrefix(comptime dst: Gpr, comptime byte_width: u8) *const [3]u8 {
+    const opcode: u8 = switch (byte_width) {
+        1 => 0xb6,
+        2 => 0xb7,
+        else => @compileError("movzxRipPrefix supports only 1- or 2-byte loads"),
+    };
+    return comptime &.{
+        x86.TWO_BYTE_OPCODE_ESCAPE,
+        opcode,
+        modRmByte(0, @truncate(dst.encoding()), 5),
+    };
+}
+
+/// Encodes an XMM RIP-relative load (`movups`/`movaps xmm, [rip + disp32]`).
+pub fn movXmmRipPrefix(comptime dst: Xmm, comptime aligned: bool) *const [3]u8 {
+    return comptime &.{
+        x86.TWO_BYTE_OPCODE_ESCAPE,
+        if (aligned) 0x28 else 0x10,
+        modRmByte(0, @truncate(dst.slot() - 1), 5),
+    };
+}
 
 /// Encodes ModRM and the optional no-index SIB for a base register with a signed displacement.
 fn baseOperand(comptime base: Gpr, comptime reg_field: u3, comptime Displacement: type) []const u8 {
@@ -340,4 +441,22 @@ test "x86_encoder: writes conditional near jumps and rejects unreachable targets
     const saved = code;
     try std.testing.expectError(error.InvalidStringReference, writeNearConditionalJump(.above, &code, source, 0));
     try std.testing.expectEqual(saved, code);
+}
+
+test "x86_encoder: comptime instruction builders match encodings" {
+    try std.testing.expectEqualStrings("\x48\x8d\x05", leaRipPrefix(.rax));
+    try std.testing.expectEqualStrings("\x4c\x8d\x0d", leaRipPrefix(.r9));
+    try std.testing.expectEqualStrings("\xb9", movImm32Prefix(.rcx));
+    try std.testing.expectEqualStrings("\x41\xbe", movImm32Prefix(.r14));
+    try std.testing.expectEqualStrings("\x48\xbf", movImm64Prefix(.rdi));
+    try std.testing.expectEqualStrings("\x48\x8b\xc8", movRmToReg(.rcx, .rax));
+    try std.testing.expectEqualStrings("\x4d\x8b\xc7", movRmToReg(.r8, .r15));
+    try std.testing.expectEqualStrings("\x48\x89\xc7", movRegToRm(.rdi, .rax));
+    try std.testing.expectEqualStrings("\x4c\x89\x65", x86.MOV_RBP_DISP8_R12_PREFIX);
+    try std.testing.expectEqualStrings("\x4c\x01\xea", addReg(.rdx, .r13));
+    try std.testing.expectEqualStrings("\x4c\x39\xde", cmpReg(.rsi, .r11));
+    try std.testing.expectEqualStrings("\x0f\xb6\x0d", movzxRipPrefix(.rcx, 1));
+    try std.testing.expectEqualStrings("\x0f\xb7\x05", movzxRipPrefix(.rax, 2));
+    try std.testing.expectEqualStrings("\x0f\x10\x05", movXmmRipPrefix(.xmm0, false));
+    try std.testing.expectEqualStrings("\x0f\x28\x0d", movXmmRipPrefix(.xmm1, true));
 }

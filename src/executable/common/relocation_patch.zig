@@ -506,7 +506,7 @@ pub const Plan = struct {
             return if (new_length <= limit and std.mem.startsWith(
                 u8,
                 code,
-                x86_constants.LEA_RSI_RIP_PREFIX,
+                encoder.leaRipPrefix(.rsi),
             )) .{} else null;
         if (self.elf_relocation_imports.counted_ostream_insert) |slot| {
             if (try elf_consumer.ostreamLengthOperand(
