@@ -19,8 +19,8 @@ const intersections = @import("../common/trace_intersections.zig");
 const MUTATE_ARGUMENT_SETUP =
     x86.XOR_EDX_EDX ++ // xor edx, edx
     "\x48\x89\xde" ++ // mov rsi, rbx
-    x86.MOV_RDI_RBP; // mov rdi, rbp
-const SLOW_SIZE = x86.MOV_R8D_IMM32_PREFIX.len + 4 + MUTATE_ARGUMENT_SETUP.len;
+    encoder.movRegToRm(.rdi, .rbp); // mov rdi, rbp
+const SLOW_SIZE = encoder.movImm32Prefix(.r8).len + 4 + MUTATE_ARGUMENT_SETUP.len;
 const CALL_SIZE = 5;
 const JUMP_SIZE = 5;
 const BYTE_STORE_SIZE = encoder.movByteImmediateSize(.rax, i8);
@@ -48,7 +48,7 @@ const DEAD_GPRS_AT_RETURN = Gpr.maskOf(&.{ .rcx, .rsi, .rdi, .r8, .r9, .r10, .r1
 
 const RBX_SLOW_SETUP =
     x86.XOR_EDX_EDX ++ // xor edx, edx
-    x86.MOV_RDI_RBX ++ // mov rdi, rbx
+    encoder.movRegToRm(.rdi, .rbx) ++ // mov rdi, rbx
     "\x48\x89\x74\x24\x08"; // mov QWORD PTR [rsp+0x8], rsi
 const RBX_RESTORE_POSITION = "\x48\x8b\x74\x24\x08";
 const RBX_CHECK_HEAD =
@@ -77,8 +77,8 @@ const RBP_CACHED_LIMIT =
 
 const RSI_INDEXED_SLOW_SETUP =
     x86.XOR_EDX_EDX ++ // xor edx, edx
-    x86.MOV_RSI_RBP ++ // mov rsi, rbp
-    x86.MOV_RDI_RBX; // mov rdi, rbx
+    encoder.movRegToRm(.rsi, .rbp) ++ // mov rsi, rbp
+    encoder.movRegToRm(.rdi, .rbx); // mov rdi, rbx
 const RSI_INDEXED_HEAD =
     "\x48\x8b\x06" ++ // mov rax, [rsi]
     "\x48\x8d\x56\x10" ++ // lea rdx, [rsi+0x10]
@@ -150,7 +150,7 @@ const FRAME_SLOW_ARGUMENTS =
     x86.XOR_EDX_EDX ++ // xor edx, edx
     "\x48\x89\xde"; // mov rsi, rbx
 const FRAME_SLOW_LENGTH_LOAD = x86.LEA_R13_RBP_DISP8_PREFIX.len + 1;
-const FRAME_SLOW_PREFIX = FRAME_SLOW_LENGTH_LOAD + x86.MOV_R8D_IMM32_PREFIX.len + 4 +
+const FRAME_SLOW_PREFIX = FRAME_SLOW_LENGTH_LOAD + encoder.movImm32Prefix(.r8).len + 4 +
     FRAME_SLOW_ARGUMENTS.len;
 
 const FRAME_MAX_LENGTH =
@@ -181,11 +181,11 @@ const FrameEdits = struct {
 const STACK_MIRROR_SLOW_LENGTH = x86.LEA_R12_RSP_DISP32_PREFIX.len + @sizeOf(i32);
 const STACK_MIRROR_SLOW_ARGS =
     x86.XOR_EDX_EDX ++ // xor edx, edx
-    x86.MOV_RSI_R13 ++ // mov rsi, r13
-    x86.LEA_RCX_RIP_PREFIX; // lea rcx, [rip+disp32]
-const STACK_MIRROR_SLOW_COUNT = STACK_MIRROR_SLOW_LENGTH + x86.MOV_R8D_IMM32_PREFIX.len;
+    encoder.movRegToRm(.rsi, .r13) ++ // mov rsi, r13
+    encoder.leaRipPrefix(.rcx); // lea rcx, [rip+disp32]
+const STACK_MIRROR_SLOW_COUNT = STACK_MIRROR_SLOW_LENGTH + encoder.movImm32Prefix(.r8).len;
 const STACK_MIRROR_SLOW_ARGUMENTS = STACK_MIRROR_SLOW_COUNT + @sizeOf(u32);
-const STACK_MIRROR_SLOW_PREFIX = STACK_MIRROR_SLOW_ARGUMENTS + STACK_MIRROR_SLOW_ARGS.len - x86.LEA_RCX_RIP_PREFIX.len;
+const STACK_MIRROR_SLOW_PREFIX = STACK_MIRROR_SLOW_ARGUMENTS + STACK_MIRROR_SLOW_ARGS.len - encoder.leaRipPrefix(.rcx).len;
 
 const STACK_MIRROR_POINTER_SIZE = x86.MOV_RAX_RSP_DISP32_PREFIX.len + @sizeOf(i32);
 const STACK_MIRROR_VECTOR_LOAD_SIZE = x86.MOVDQA_XMM0_RIP_PREFIX.len + @sizeOf(i32);
@@ -315,7 +315,7 @@ pub const Candidate = struct {
 
     /// Computes the destination in RAX for fast paths that carry it in other operands.
     fn stubSetup(self: Candidate) []const u8 {
-        if (self.frame != null) return x86.MOV_RAX_RDX;
+        if (self.frame != null) return encoder.movRegToRm(.rax, .rdx);
         return if (self.shape == .rsi_indexed) x86.LEA_RAX_RAX_RBP else "";
     }
 };
@@ -345,7 +345,7 @@ fn stackMirrorHook(code: []const u8, address: u64, width: usize, destination: re
     var destination_ready = false;
     var trailing_load: ?usize = null;
     var last: usize = 0;
-    const add = if (destination == .rax) x86.ADD_RAX_R13 else x86.ADD_RDX_R13;
+    const add = if (destination == .rax) encoder.addReg(.rax, .r13) else encoder.addReg(.rdx, .r13);
     while (cursor < code.len) {
         const instruction = decoder.decode(code[cursor..], address + cursor) catch return null;
         const effects = instruction.effects;
@@ -415,14 +415,14 @@ pub fn findStackMirror(
         ref.file_offset < STACK_MIRROR_SLOW_PREFIX) return null;
     const slow = ref.source - STACK_MIRROR_SLOW_PREFIX;
     const body = (try elf.codeAt(executable, slow)) orelse return null;
-    const call = STACK_MIRROR_SLOW_PREFIX + x86.RIP_LEA_SIZE + x86.MOV_RDI_R12.len;
+    const call = STACK_MIRROR_SLOW_PREFIX + x86.RIP_LEA_SIZE + encoder.movRegToRm(.rdi, .r12).len;
     const exit = call + CALL_SIZE;
     if (body.len < exit + JUMP_SIZE or body.ptr != executable[ref.file_offset - STACK_MIRROR_SLOW_PREFIX ..].ptr or
         !std.mem.startsWith(u8, body, x86.LEA_R12_RSP_DISP32_PREFIX) or
-        !std.mem.startsWith(u8, body[STACK_MIRROR_SLOW_LENGTH..], x86.MOV_R8D_IMM32_PREFIX) or
+        !std.mem.startsWith(u8, body[STACK_MIRROR_SLOW_LENGTH..], encoder.movImm32Prefix(.r8)) or
         std.mem.readInt(u32, body[STACK_MIRROR_SLOW_COUNT..][0..4], .little) != width or
         !std.mem.startsWith(u8, body[STACK_MIRROR_SLOW_ARGUMENTS..], STACK_MIRROR_SLOW_ARGS) or
-        !std.mem.startsWith(u8, body[call - x86.MOV_RDI_R12.len ..], x86.MOV_RDI_R12)) return null;
+        !std.mem.startsWith(u8, body[call - encoder.movRegToRm(.rdi, .r12).len ..], encoder.movRegToRm(.rdi, .r12))) return null;
     const slot = std.mem.readInt(i32, body[x86.LEA_R12_RSP_DISP32_PREFIX.len..][0..4], .little);
     if (slot < 0) return null;
     const invoke = decoder.decode(body[call..], slow + call) catch return null;
@@ -535,7 +535,7 @@ pub fn find(
         index,
     )) |candidate| return candidate;
 
-    const rbx_slow_size = x86.MOV_R8D_IMM32_PREFIX.len + 4 + RBX_SLOW_SETUP.len;
+    const rbx_slow_size = encoder.movImm32Prefix(.r8).len + 4 + RBX_SLOW_SETUP.len;
     const rbx = ref.file_offset >= rbx_slow_size and ref.source >= rbx_slow_size and
         std.mem.startsWith(u8, executable[ref.file_offset - RBX_SLOW_SETUP.len ..], RBX_SLOW_SETUP);
     const slow_size = if (rbx) rbx_slow_size else SLOW_SIZE;
@@ -545,18 +545,18 @@ pub fn find(
         RSI_INDEXED_SLOW_SETUP,
     );
     const arguments = if (rbx)
-        RBX_SLOW_SETUP ++ x86.LEA_RCX_RIP_PREFIX
+        RBX_SLOW_SETUP ++ encoder.leaRipPrefix(.rcx)
     else if (indexed)
-        RSI_INDEXED_SLOW_SETUP ++ x86.LEA_RCX_RIP_PREFIX
+        RSI_INDEXED_SLOW_SETUP ++ encoder.leaRipPrefix(.rcx)
     else
-        MUTATE_ARGUMENT_SETUP ++ x86.LEA_RCX_RIP_PREFIX;
+        MUTATE_ARGUMENT_SETUP ++ encoder.leaRipPrefix(.rcx);
     const slow = ref.source - slow_size;
     const code = (try elf.codeAt(executable, slow)) orelse return null;
     if (code.ptr != executable[ref.file_offset - slow_size ..].ptr or code.len < slow_size +
         x86.RIP_LEA_SIZE + CALL_SIZE + 2 or
-        !std.mem.startsWith(u8, code, x86.MOV_R8D_IMM32_PREFIX) or
-        std.mem.readInt(u32, code[x86.MOV_R8D_IMM32_PREFIX.len..][0..4], .little) != original.len or
-        !std.mem.startsWith(u8, code[x86.MOV_R8D_IMM32_PREFIX.len + 4 ..], arguments)) return null;
+        !std.mem.startsWith(u8, code, encoder.movImm32Prefix(.r8)) or
+        std.mem.readInt(u32, code[encoder.movImm32Prefix(.r8).len..][0..4], .little) != original.len or
+        !std.mem.startsWith(u8, code[encoder.movImm32Prefix(.r8).len + 4 ..], arguments)) return null;
     const call_offset = slow_size + x86.RIP_LEA_SIZE;
     const call = decoder.decode(code[call_offset..], slow + call_offset) catch return null;
     if (call.flow != .call or call.length != CALL_SIZE) return null;
@@ -739,7 +739,7 @@ fn preservesReceiverAlias(executable: []const u8, start: u64, end: u64, establis
         if (offset == limit) return aliased and instruction.flow == .conditional;
         if (instruction.flow != .next and instruction.flow != .conditional) return false;
         if (instruction.effects.registers_written & registers_mask != 0) {
-            if (aliased or !std.mem.eql(u8, code[offset..][0..instruction.length], x86.MOV_RBX_RSI))
+            if (aliased or !std.mem.eql(u8, code[offset..][0..instruction.length], encoder.movRegToRm(.rbx, .rsi)))
                 return false;
             aliased = true;
         }
@@ -786,16 +786,16 @@ fn findFrameMutation(
     const slow = ref.source - FRAME_SLOW_PREFIX;
     const offset = ref.file_offset - FRAME_SLOW_PREFIX;
     const code = executable[offset..];
-    const call_offset = FRAME_SLOW_PREFIX + x86.RIP_LEA_SIZE + x86.MOV_RDI_R13.len;
+    const call_offset = FRAME_SLOW_PREFIX + x86.RIP_LEA_SIZE + encoder.movRegToRm(.rdi, .r13).len;
     const exit_offset = call_offset + CALL_SIZE;
     if (code.len < exit_offset + JUMP_SIZE or !std.mem.startsWith(u8, code, x86.LEA_R13_RBP_DISP8_PREFIX) or
-        !std.mem.startsWith(u8, code[FRAME_SLOW_LENGTH_LOAD..], x86.MOV_R8D_IMM32_PREFIX)) return null;
+        !std.mem.startsWith(u8, code[FRAME_SLOW_LENGTH_LOAD..], encoder.movImm32Prefix(.r8))) return null;
     const slot = code[x86.LEA_R13_RBP_DISP8_PREFIX.len];
     if (slot < 0x80 or slot > 0xef) return null;
-    const argument = FRAME_SLOW_LENGTH_LOAD + x86.MOV_R8D_IMM32_PREFIX.len;
+    const argument = FRAME_SLOW_LENGTH_LOAD + encoder.movImm32Prefix(.r8).len;
     if (std.mem.readInt(u32, code[argument..][0..4], .little) != original.len or
-        !std.mem.startsWith(u8, code[argument + 4 ..], FRAME_SLOW_ARGUMENTS ++ x86.LEA_RCX_RIP_PREFIX) or
-        !std.mem.startsWith(u8, code[FRAME_SLOW_PREFIX + x86.RIP_LEA_SIZE ..], x86.MOV_RDI_R13)) return null;
+        !std.mem.startsWith(u8, code[argument + 4 ..], FRAME_SLOW_ARGUMENTS ++ encoder.leaRipPrefix(.rcx)) or
+        !std.mem.startsWith(u8, code[FRAME_SLOW_PREFIX + x86.RIP_LEA_SIZE ..], encoder.movRegToRm(.rdi, .r13))) return null;
     const call = decoder.decode(code[call_offset..], slow + call_offset) catch return null;
     if (call.flow != .call or call.length != CALL_SIZE) return null;
     const consumer = (try elf.codeAt(executable, call.branch_target orelse return null)) orelse return null;
@@ -826,8 +826,8 @@ fn findFrameMutation(
         const jump = decoder.decode(guard[FRAME_BRANCH_OFFSET..], branch) catch continue;
         if (jump.branch_target != slow) continue;
         const after_branch = FRAME_BRANCH_OFFSET + jump.length;
-        if (!std.mem.startsWith(u8, guard[after_branch..], x86.ADD_RDX_RBX)) continue;
-        const fast = after_branch + x86.ADD_RDX_RBX.len;
+        if (!std.mem.startsWith(u8, guard[after_branch..], encoder.addReg(.rdx, .rbx))) continue;
+        const fast = after_branch + encoder.addReg(.rdx, .rbx).len;
         const copy = guard[fast..];
         if (copy.len < JUMP_SIZE or !validFastCopy(copy, address + fast, original.len, .rdx) or
             !try fastCopyWritesAreDead(
@@ -901,7 +901,7 @@ fn matchGuard(
         .rsi_indexed => RSI_INDEXED_CAPACITY,
         else => CHECK_CAPACITY,
     };
-    const destination = if (shape == .rbx) x86.ADD_RAX_RSI else x86.ADD_RAX_RBX;
+    const destination = if (shape == .rbx) encoder.addReg(.rax, .rsi) else encoder.addReg(.rax, .rbx);
     const sso_check = head.len + 1;
     const compare_offset = sso_check + sso_compare.len + 4 + 4;
     const branch_offset = compare_offset + 3;
@@ -937,10 +937,10 @@ fn matchGuard(
 
 /// Allows the compiler to load a literal fragment before computing the destination.
 fn fastDestinationOffset(code: []const u8, destination: []const u8) ?usize {
-    const offset: usize = if (std.mem.startsWith(u8, code, x86.MOV_RCX_IMM64_PREFIX))
-        x86.MOV_RCX_IMM64_PREFIX.len + @sizeOf(u64)
-    else if (std.mem.startsWith(u8, code, x86.MOV_RDI_IMM64_PREFIX))
-        x86.MOV_RDI_IMM64_PREFIX.len + @sizeOf(u64)
+    const offset: usize = if (std.mem.startsWith(u8, code, encoder.movImm64Prefix(.rcx)))
+        encoder.movImm64Prefix(.rcx).len + @sizeOf(u64)
+    else if (std.mem.startsWith(u8, code, encoder.movImm64Prefix(.rdi)))
+        encoder.movImm64Prefix(.rdi).len + @sizeOf(u64)
     else if (std.mem.startsWith(u8, code, x86.MOVDQA_XMM0_RIP_PREFIX))
         x86.MOVDQA_XMM0_RIP_PREFIX.len + @sizeOf(i32)
     else
@@ -951,15 +951,15 @@ fn fastDestinationOffset(code: []const u8, destination: []const u8) ?usize {
 }
 
 test "elf_branch_mutation: accepts a fragment load before the destination add" {
-    const tail = x86.ADD_RAX_RBX ++ "\x48\x89\x08\x90\x90";
-    try std.testing.expectEqual(@as(?usize, 0), fastDestinationOffset(tail, x86.ADD_RAX_RBX));
+    const tail = encoder.addReg(.rax, .rbx) ++ "\x48\x89\x08\x90\x90";
+    try std.testing.expectEqual(@as(?usize, 0), fastDestinationOffset(tail, encoder.addReg(.rax, .rbx)));
     try std.testing.expectEqual(
         @as(?usize, 10),
-        fastDestinationOffset(x86.MOV_RCX_IMM64_PREFIX ++ "fragment" ++ tail, x86.ADD_RAX_RBX),
+        fastDestinationOffset(encoder.movImm64Prefix(.rcx) ++ "fragment" ++ tail, encoder.addReg(.rax, .rbx)),
     );
     try std.testing.expectEqual(@as(?usize, 8), fastDestinationOffset(x86.MOVDQA_XMM0_RIP_PREFIX ++
-        "\x00\x00\x00\x00" ++ tail, x86.ADD_RAX_RBX));
-    try std.testing.expect(fastDestinationOffset(x86.MOV_RCX_IMM64_PREFIX ++ "fragment", x86.ADD_RAX_RBX) == null);
+        "\x00\x00\x00\x00" ++ tail, encoder.addReg(.rax, .rbx)));
+    try std.testing.expect(fastDestinationOffset(encoder.movImm64Prefix(.rcx) ++ "fragment", encoder.addReg(.rax, .rbx)) == null);
 }
 
 const FAST_COPY_PADDING = [_][]const u8{
@@ -1203,7 +1203,7 @@ pub fn write(
         executable[offset + candidate.shape.head().len] = @intCast(length);
         if (candidate.shape != .rsi_indexed)
             executable[rejoin_offset + candidate.shape.finalize().len] = @intCast(length);
-        break :blk candidate.ref.file_offset - SLOW_SIZE + x86.MOV_R8D_IMM32_PREFIX.len;
+        break :blk candidate.ref.file_offset - SLOW_SIZE + encoder.movImm32Prefix(.r8).len;
     };
     std.mem.writeInt(u32, executable[operand..][0..4], length, .little);
     const ref = candidate.ref;
@@ -1305,7 +1305,7 @@ test "elf_branch_mutation: verifies the receiver alias through the indexed appen
     const code = bytes[544..][0..0x22];
     @memset(code, x86.NOP_OPCODE);
     const prologue = x86.ENDBR64 ++
-        x86.MOV_RBX_RSI ++ // mov rbx, rsi
+        encoder.movRegToRm(.rbx, .rsi) ++ // mov rbx, rsi
         "\x75\x07"; // jne 0x1010
     @memcpy(code[0..prologue.len], prologue);
     @memcpy(code[0x0e..0x10], "\xeb\xf0"); // jmp 0x1000
@@ -1406,12 +1406,12 @@ test "elf_branch_mutation: indexed append finalizes in the stub and skips the or
 test "elf_branch_mutation: mirrors a bounded fast copy after its final vector load and store" {
     const last_load = x86.MOVDQA_XMM0_RIP_PREFIX ++ "\x00\x00\x00\x00"; // movdqa xmm0, [rip]
     const store = "\x0f\x11\x40\x10"; // movups [rax+16], xmm0
-    const fast = x86.ADD_RAX_R13 ++ last_load ++ store;
+    const fast = encoder.addReg(.rax, .r13) ++ last_load ++ store;
     const hook = stackMirrorHook(fast, 0x1000, 32, .rax).?;
-    try std.testing.expectEqual(x86.ADD_RAX_R13.len, hook.offset);
-    try std.testing.expectEqual(@as(?u64, 0x1000 + x86.ADD_RAX_R13.len + last_load.len), hook.load_target);
+    try std.testing.expectEqual(encoder.addReg(.rax, .r13).len, hook.offset);
+    try std.testing.expectEqual(@as(?u64, 0x1000 + encoder.addReg(.rax, .r13).len + last_load.len), hook.load_target);
     const scalar = "\xc6\x40\x20x"; // mov byte ptr [rax+32], 'x'
-    const interleaved = x86.ADD_RAX_R13 ++ last_load ++ scalar ++ store;
+    const interleaved = encoder.addReg(.rax, .r13) ++ last_load ++ scalar ++ store;
     try std.testing.expectEqual(hook.offset, stackMirrorHook(interleaved, 0x1000, 33, .rax).?.offset);
     try std.testing.expect(stackMirrorHook(fast, 0x1000, 31, .rax) == null);
     try std.testing.expect(stackMirrorHook(last_load ++ store, 0x1000, 32, .rax) == null);
@@ -1421,7 +1421,7 @@ test "elf_branch_mutation: mirrors a bounded fast copy after its final vector lo
 test "elf_branch_mutation: mirrors scalar stack appends without relocating RIP operands" {
     const fast =
         "\x48\xb8abcdefgh" ++ // movabs rax, 0x6867666564636261
-        x86.ADD_RDX_R13 ++ // add rdx, r13
+        encoder.addReg(.rdx, .r13) ++ // add rdx, r13
         "\x48\x89\x02" ++ // mov [rdx], rax
         "\xc6\x42\x08i"; // mov byte [rdx+8], 'i'
     const hook = stackMirrorHook(fast, 0x1000, 9, .rdx).?;

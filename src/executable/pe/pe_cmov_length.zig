@@ -244,16 +244,16 @@ fn recognizePreCmov(executable: []const u8, ref: padding.Reference, original_len
     const lea_alt = block[CMOV_SIZE..];
     // Require the pointer LEA to overwrite the same register used for the alternate length so it is not left altered.
     const expected_lea_prefix = if (alt_len_modrm == x86.CMOV_R8D_EAX_MODRM)
-        x86.LEA_RAX_RIP_PREFIX
+        encoder.leaRipPrefix(.rax)
     else
-        x86.LEA_RCX_RIP_PREFIX;
+        encoder.leaRipPrefix(.rcx);
     if (!std.mem.startsWith(u8, lea_alt, expected_lea_prefix)) return null;
     const ptr_modrm: u8 = if (alt_len_modrm == x86.CMOV_R8D_EAX_MODRM)
         x86.CMOV_RDX_RAX_MODRM
     else
         x86.CMOV_RDX_RCX_MODRM;
     const rdx_cmov = block[PRE_CMOV_PREFIX + x86.RIP_LEA_SIZE ..];
-    if (!std.mem.startsWith(u8, block[PRE_CMOV_PREFIX..], x86.LEA_RDX_RIP_PREFIX) or
+    if (!std.mem.startsWith(u8, block[PRE_CMOV_PREFIX..], encoder.leaRipPrefix(.rdx)) or
         !std.mem.startsWith(u8, rdx_cmov, x86.REX_W_0F_PREFIX) or
         rdx_cmov[x86.REX_W_0F_PREFIX.len] != condition or
         rdx_cmov[CMOV_SIZE - 1] != ptr_modrm) return null;
@@ -286,13 +286,13 @@ pub fn recognize(executable: []const u8, ref: padding.Reference, original_length
         return recognizePreCmov(executable, ref, original_length);
     }
     const code = executable[ref.file_offset..][0..ref.code_remaining];
-    if (!std.mem.startsWith(u8, code, x86.LEA_RDX_RIP_PREFIX) or
+    if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx)) or
         !(std.mem.startsWith(u8, code[TEST_OFFSET..], x86.TEST_EAX_EAX) or
             std.mem.startsWith(u8, code[TEST_OFFSET..], x86.TEST_AL_AL)) or
         !std.mem.startsWith(u8, code[ALTERNATE_LENGTH..], x86.MOV_ECX_IMM32_PREFIX) or
         !std.mem.startsWith(u8, code[SELECT_LENGTH..], x86.REX_R_0F_PREFIX) or
         code[SELECT_LENGTH + CMOV_SIZE - 1] != x86.CMOV_R8D_ECX_MODRM or
-        !std.mem.startsWith(u8, code[ALTERNATE_POINTER..], x86.LEA_RCX_RIP_PREFIX) or
+        !std.mem.startsWith(u8, code[ALTERNATE_POINTER..], encoder.leaRipPrefix(.rcx)) or
         !std.mem.startsWith(u8, code[SELECT_POINTER..], x86.REX_W_0F_PREFIX) or
         code[SELECT_POINTER + CMOV_SIZE - 1] != x86.CMOV_RDX_RCX_MODRM)
     {
@@ -318,10 +318,10 @@ pub fn recognize(executable: []const u8, ref: padding.Reference, original_length
 pub fn recognizeSetcc(executable: []const u8, ref: padding.Reference) !?Candidate {
     if (ref.code_remaining < SETCC_SPAN or ref.instruction_length != x86.RIP_LEA_SIZE) return null;
     const code = executable[ref.file_offset..][0..ref.code_remaining];
-    if (!std.mem.startsWith(u8, code, x86.LEA_RDX_RIP_PREFIX) or
+    if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx)) or
         !std.mem.startsWith(u8, code[x86.RIP_LEA_SIZE..], x86.MOV_EAX_RSP_DISP8_PREFIX) or
         !std.mem.startsWith(u8, code[SETCC_VALUE..], x86.TEST_AL_AL) or
-        !std.mem.startsWith(u8, code[SETCC_ALT_POINTER..], x86.LEA_RCX_RIP_PREFIX) or
+        !std.mem.startsWith(u8, code[SETCC_ALT_POINTER..], encoder.leaRipPrefix(.rcx)) or
         !std.mem.startsWith(u8, code[SETCC_POINTER..], x86.CMOVE_RDX_RCX) or
         !std.mem.startsWith(u8, code[SETCC_ARITHMETIC..], ORIGINAL_SETCC_LENGTH_PREFIX)) return null;
     const alternate_length: u32 = code[SETCC_SPAN - 1];
@@ -395,7 +395,7 @@ fn writeSetccStub(
     for ([_]usize{ 0, SETCC_ALT_POINTER }, targets) |offset, target| {
         const displacement = encoder.ripLeaDisplacement(stub.address + offset, target) orelse
             return error.InvalidStringReference;
-        std.mem.writeInt(i32, block[offset + x86.LEA_RDX_RIP_PREFIX.len ..][0..4], displacement, .little);
+        std.mem.writeInt(i32, block[offset + encoder.leaRipPrefix(.rdx).len ..][0..4], displacement, .little);
     }
 
     // RCX is overwritten before the call. Keep the translated length there while replaying the flag-producing code.
@@ -456,7 +456,7 @@ pub fn writeStub(
     for ([_]usize{ 0, ALTERNATE_POINTER }, targets) |offset, target| {
         const displacement = encoder.ripLeaDisplacement(stub.address + pe.R8D_LOAD_SIZE +
             offset, target) orelse return error.InvalidStringReference;
-        std.mem.writeInt(i32, body[offset + x86.LEA_RDX_RIP_PREFIX.len ..][0..4], displacement, .little);
+        std.mem.writeInt(i32, body[offset + encoder.leaRipPrefix(.rdx).len ..][0..4], displacement, .little);
     }
     try encoder.writeNearJump(block[STUB_SIZE - NEAR_JUMP_SIZE ..][0..NEAR_JUMP_SIZE], stub.address +
         STUB_SIZE - NEAR_JUMP_SIZE, candidate.first.source + SELECTION_SIZE);

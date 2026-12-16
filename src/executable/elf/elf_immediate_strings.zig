@@ -1,6 +1,7 @@
 //! Recognizes a GCC stack-string construction with an inline buffer.
 
 const x86_constants = @import("../x86/x86_constants.zig");
+const encoder = @import("../x86/x86_encoder.zig");
 const std = @import("std");
 
 pub const Fragment = struct {
@@ -28,7 +29,7 @@ const before_head =
     "\x48\x8d\x84\x24\xa0\x00\x00\x00" ++ // lea rax, [rsp+0xa0]
     "\x48\x89\x44\x24\x08" ++ // mov [rsp+0x8], rax
     "\x48\x89\x84\x24\x90\x00\x00\x00" ++ // mov [rsp+0x90], rax
-    x86_constants.MOV_RAX_IMM64_PREFIX; // movabs rax, imm64 (string bytes follow)
+    encoder.movImm64Prefix(.rax); // movabs rax, imm64 (string bytes follow)
 
 const before_tail =
     "\x48\x89\x84\x24\xa0\x00\x00\x00" ++ // mov [rsp+0xa0], rax

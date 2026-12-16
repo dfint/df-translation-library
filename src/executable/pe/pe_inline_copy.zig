@@ -117,9 +117,9 @@ fn match(code: []const u8, address: u64, file_offset: usize) ?Candidate {
         @memcpy(candidate.original[0..4], code[cursor + store.end ..][0..4]);
         cursor += store.end + 4;
     } else if (candidate.original_len == 8) {
-        if (code.len - cursor < 10 or !std.mem.startsWith(u8, code[cursor..], x86_constants.MOV_RAX_IMM64_PREFIX))
+        if (code.len - cursor < 10 or !std.mem.startsWith(u8, code[cursor..], encoder.movImm64Prefix(.rax)))
             return null;
-        @memcpy(candidate.original[0..8], code[cursor + x86_constants.MOV_RAX_IMM64_PREFIX.len ..][0..8]);
+        @memcpy(candidate.original[0..8], code[cursor + encoder.movImm64Prefix(.rax).len ..][0..8]);
         cursor += 10;
         const store = memory(code[cursor..], "\x48\x89", 0) orelse return null;
         if (store.displacement != storage.displacement) return null;
@@ -209,7 +209,7 @@ pub fn verifyConsumer(executable: []const u8, tail: []const u8, address: u64, sl
     const object = memory(tail[cursor..], x86_constants.LEA_QWORD_PREFIX, 2) orelse return false;
     if (object.displacement != slot) return false;
     cursor += object.end;
-    if (tail.len - cursor < 12 or !std.mem.startsWith(u8, tail[cursor..], x86_constants.LEA_RCX_RIP_PREFIX))
+    if (tail.len - cursor < 12 or !std.mem.startsWith(u8, tail[cursor..], encoder.leaRipPrefix(.rcx)))
         return false;
     cursor += 7;
     const call = decoder.decode(tail[cursor..], address + cursor) catch return false;
@@ -345,7 +345,7 @@ const SAVE_RENDER_R8 = "\x4c\x89\x04\x24"; // mov [rsp], r8
 const RESTORE_RENDER_R8 = "\x4c\x8b\x04\x24"; // mov r8, [rsp]
 const HEAP_OBJECT_LEA_SIZE = encoder.leaBase(.rcx, .rbp, @as(i32, 0)).len;
 const HEAP_SETUP_SIZE = SAVE_RENDER_R8.len + HEAP_OBJECT_LEA_SIZE + 7 +
-    x86_constants.MOV_R8D_IMM32_PREFIX.len + 4 + 5 + RESTORE_RENDER_R8.len;
+    encoder.movImm32Prefix(.r8).len + 4 + 5 + RESTORE_RENDER_R8.len;
 
 /// Constructs an owned heap string inside the original function and preserves the renderer's incoming R8 argument.
 fn writeHeap(executable: []u8, candidate: Candidate, target: u64, length: u32) !void {
@@ -354,7 +354,7 @@ fn writeHeap(executable: []u8, candidate: Candidate, target: u64, length: u32) !
     const object = SAVE_RENDER_R8.len;
     const payload = object + HEAP_OBJECT_LEA_SIZE;
     const size = payload + 7;
-    const operand = size + x86_constants.MOV_R8D_IMM32_PREFIX.len;
+    const operand = size + encoder.movImm32Prefix(.r8).len;
     const call = operand + 4;
     const displacement = encoder.ripLeaDisplacement(candidate.address + payload, target) orelse
         return error.StringReferenceOutOfRange;
@@ -369,7 +369,7 @@ fn writeHeap(executable: []u8, candidate: Candidate, target: u64, length: u32) !
     @memcpy(code[object..][0..object_lea.len], &object_lea);
     const payload_lea = encoder.ripLea(.rdx, displacement);
     @memcpy(code[payload..][0..payload_lea.len], &payload_lea);
-    @memcpy(code[size..][0..x86_constants.MOV_R8D_IMM32_PREFIX.len], x86_constants.MOV_R8D_IMM32_PREFIX);
+    @memcpy(code[size..][0..encoder.movImm32Prefix(.r8).len], encoder.movImm32Prefix(.r8));
     std.mem.writeInt(u32, code[operand..][0..4], length, .little);
     @memcpy(code[call..][0..call_bytes.len], &call_bytes);
     @memcpy(code[call + call_bytes.len ..][0..RESTORE_RENDER_R8.len], RESTORE_RENDER_R8);
@@ -382,7 +382,7 @@ pub fn write(executable: []u8, candidate: Candidate, target: u64, length: u32) !
         return error.StringReferenceOutOfRange;
     const code = executable[candidate.file_offset..][0..candidate.span];
     @memset(code, x86_constants.NOP_OPCODE);
-    @memcpy(code[0..3], x86_constants.MOVUPS_XMM0_RIP_PREFIX);
+    @memcpy(code[0..3], encoder.movXmmRipPrefix(.xmm0, false));
     std.mem.writeInt(i32, code[3..7], displacement, .little);
     var cursor: usize = 7;
     @memcpy(code[cursor..][0..candidate.store_len], candidate.store[0..candidate.store_len]);

@@ -1,6 +1,7 @@
 //! In-place resizing for recognized x86-64 string consumers.
 
 const x86_constants = @import("../x86/x86_constants.zig");
+const encoder = @import("../x86/x86_encoder.zig");
 const branch_index = @import("branch_index.zig");
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
@@ -316,8 +317,8 @@ pub fn lengthOperand(
 const replace_arguments =
     x86_constants.XOR_EDX_EDX ++ // xor edx, edx
     x86_constants.XOR_ESI_ESI ++ // xor esi, esi
-    x86_constants.MOV_RDI_RBP ++ // mov rdi, rbp
-    x86_constants.LEA_RCX_RIP_PREFIX; // lea rcx, [rip + disp32] (operand follows)
+    encoder.movRegToRm(.rdi, .rbp) ++ // mov rdi, rbp
+    encoder.leaRipPrefix(.rcx); // lea rcx, [rip + disp32] (operand follows)
 const replace_prefix =
     x86_constants.ENDBR64 ++ // endbr64
     "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f" ++ // movabs rax, 0x7fffffffffffffff
@@ -347,7 +348,7 @@ pub fn elfReplaceLengthOperand(
     const address = ref.source - prefix_size;
     const code = (try elf.codeAt(executable, address)) orelse return null;
     if (code.len < prefix_size + 12 or code.ptr != executable[start..].ptr or
-        !std.mem.startsWith(u8, code, x86_constants.MOV_R8D_IMM32_PREFIX) or
+        !std.mem.startsWith(u8, code, encoder.movImm32Prefix(.r8)) or
         !std.mem.eql(u8, code[6..16], replace_arguments)) return null;
     const mov = decoder.decode(code, address) catch return null;
     const immediate = mov.immediates[0] orelse return null;
@@ -374,7 +375,7 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
     const lea_size = x86_constants.RIP_LEA_SIZE;
     if (ref.code_remaining < lea_size) return null;
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
-    if (!std.mem.startsWith(u8, code, x86_constants.LEA_RDX_RIP_PREFIX)) return null;
+    if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx))) return null;
 
     var operand = beforePeLength(bytes, ref, old_length);
     var cursor: usize = lea_size;
@@ -481,8 +482,8 @@ fn peRaxLengthTransfer(
             mapped,
         ) orelse return null;
     }
-    if (!std.mem.startsWith(u8, code[transfer..], x86_constants.MOV_R8_RAX)) return null;
-    return transfer + x86_constants.MOV_R8_RAX.len;
+    if (!std.mem.startsWith(u8, code[transfer..], encoder.movRmToReg(.r8, .rax))) return null;
+    return transfer + encoder.movRmToReg(.r8, .rax).len;
 }
 
 const ForwardedLength = struct { operand: Edit, register: u16, size: usize };
@@ -555,7 +556,7 @@ pub const ELF_CONSUMER =
     "\x48\x83\xec\x28" ++ // sub rsp, 0x28
     "\x48\x8b\x47\x08" ++ // mov rax, QWORD PTR [rdi+0x8]
     "\x48\x89\x74\x24\x18" ++ // mov QWORD PTR [rsp+0x18], rsi
-    x86_constants.MOV_RDI_RAX ++ // mov rdi, rax
+    encoder.movRegToRm(.rdi, .rax) ++ // mov rdi, rax
     "\x48\x01\xc5"; // add rbp, rax
 // Win64 string assignment compares r8 with capacity and stores it as the new size.
 const PE_CONSUMER = pe.STRING_ASSIGN_PREFIX;
@@ -570,7 +571,7 @@ fn targetOrder(target: u64, ref: Reference) std.math.Order {
 
 /// Validates the decoded mov r8d, imm32 before returning the operand position.
 fn checkLength(code: []const u8, offset: usize, address: u64, old_length: usize) ?usize {
-    if (!std.mem.startsWith(u8, code, x86_constants.MOV_R8D_IMM32_PREFIX)) return null;
+    if (!std.mem.startsWith(u8, code, encoder.movImm32Prefix(.r8))) return null;
     const instruction = decoder.decode(code, address) catch return null;
     const immediate = instruction.immediates[0] orelse return null;
     if (instruction.length != 6 or immediate.bit_size != 32 or immediate.value != old_length) return null;
@@ -861,7 +862,7 @@ test "padding_patch: ELF replace can redirect a non-growing suffix without redir
     const allocator = std.testing.allocator;
     var bytes: [768]u8 = undefined;
     try elf_fixture.buildCStringCandidate(&bytes, "", false, false);
-    const setup = x86_constants.MOV_R8D_IMM32_PREFIX ++ "\x03\x00\x00\x00" ++ replace_arguments ++
+    const setup = encoder.movImm32Prefix(.r8) ++ "\x03\x00\x00\x00" ++ replace_arguments ++
         "\xee\x0f\x00\x00\xe8\x00\x00\x00\x00";
     @memcpy(bytes[544..][0..setup.len], setup);
     @memcpy(bytes[544 + setup.len ..][0..replace_prefix.len], replace_prefix);
