@@ -1621,6 +1621,7 @@ pub const StubRange = struct {
     second_entry: ?u64 = null,
     offset: usize,
     size: usize,
+    allow_handlers: bool = false,
 
     /// Sorts runtime entries in increasing order of stub RVA.
     pub fn lessThan(_: void, left: StubRange, right: StubRange) bool {
@@ -1643,6 +1644,16 @@ pub fn framePointerOffset(bytes: []const u8, address: u64) !?i64 {
 
 /// Checks that the original frame is established at every entry to a stack-neutral stub.
 pub fn supportsStubFrame(bytes: []const u8, origin: u64, second_entry: ?u64) !bool {
+    return supportsStubFrameWithOptions(bytes, origin, second_entry, false);
+}
+
+/// Checks that the original frame is established, optionally allowing EH/unwind handlers for non-calling stubs.
+pub fn supportsStubFrameWithOptions(
+    bytes: []const u8,
+    origin: u64,
+    second_entry: ?u64,
+    allow_handlers: bool,
+) !bool {
     const image = try readImage(bytes);
     const table = try exceptionTable(bytes, image);
     const record = runtimeFunction(table, origin);
@@ -1654,8 +1665,9 @@ pub fn supportsStubFrame(bytes: []const u8, origin: u64, second_entry: ?u64) !bo
     const start = std.mem.readInt(u32, original[0..4], .little);
     const prologue_end = @as(u64, start) + unwind[1];
     // A chained frame does not remap handler scopes to the stub RIP.
-    // Reject handlers and pre-existing chains whose primary record could carry a handler.
-    return unwind[0] == 1 and origin >= prologue_end and
+    // Reject pre-existing chains always, and reject handlers when the stub can raise exceptions.
+    const flags_ok = if (allow_handlers) (unwind[0] & 0x27) == 1 else unwind[0] == 1;
+    return flags_ok and origin >= prologue_end and
         (second_entry orelse origin) >= prologue_end;
 }
 
@@ -1696,7 +1708,12 @@ pub fn addTranslationSectionsWithUnwind(
     var entries: std.ArrayList(RuntimeStub) = .empty;
     defer entries.deinit(allocator);
     for (stubs) |stub| {
-        if (!try supportsStubFrame(bytes, stub.origin, stub.second_entry)) return error.UnsupportedStubFrame;
+        if (!try supportsStubFrameWithOptions(
+            bytes,
+            stub.origin,
+            stub.second_entry,
+            stub.allow_handlers,
+        )) return error.UnsupportedStubFrame;
         const record = runtimeFunction(table, stub.origin) orelse continue;
         const unwind = try unwindHeader(bytes, image, record);
         const chain_rva = std.math.cast(u32, @as(u64, layout.address) + data.items.len) orelse
@@ -2016,10 +2033,14 @@ test "pe: assigns out-of-line code the runtime function's unwind record" {
     try std.testing.expect(!try supportsStubFrame(&original, 0x1000, null));
     try std.testing.expect(try supportsStubFrame(&original, 0x1008, null));
     const unwind_flags = &original[table_offset + RUNTIME_FUNCTION_SIZE];
-    const flags = [_]u8{ 0x09, 0x11, 0x21 };
+    const flags = [_]u8{ 0x09, 0x11, 0x19, 0x21 };
     for (flags) |flag| {
         unwind_flags.* = flag;
         try std.testing.expect(!try supportsStubFrame(&original, 0x1008, null));
+        try std.testing.expectEqual(
+            flag != 0x21,
+            try supportsStubFrameWithOptions(&original, 0x1008, null, true),
+        );
     }
     unwind_flags.* = 1;
     const layout = (try translationLayout(&original)).?;

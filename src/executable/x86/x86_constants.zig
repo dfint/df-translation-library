@@ -60,6 +60,7 @@ pub const MOV_ECX_RIP_PREFIX = "\x8b\x0d";
 pub const MOV_QWORD_RBP_DISP32_IMM32_PREFIX = "\x48\xc7\x85";
 pub const REX_R_0F_PREFIX = "\x44\x0f";
 pub const REX_W_0F_PREFIX = "\x48\x0f";
+pub const CMOV_R8D_EAX_MODRM: u8 = 0xc0;
 pub const CMOV_R8D_ECX_MODRM: u8 = 0xc1;
 pub const CMOV_RDX_RAX_MODRM: u8 = 0xd0;
 pub const CMOV_RDX_RCX_MODRM: u8 = 0xd1;
