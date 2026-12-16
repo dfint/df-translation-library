@@ -53,5 +53,15 @@ work=$(mktemp -d)
 ```
 
 `analyze_executable` reports recognized references and structural blockers, including pointer-table protection,
-interior targets, and length-analysis results. The `analyze_pe_patch_candidates.py` and
-`analyze_assembled_strings.py` scripts can be used to inspect further candidates.
+interior targets, and length-analysis results. The `analyze_pe_patch_candidates.py`, `analyze_pe_too_long.py`,
+and `analyze_assembled_strings.py` scripts can be used to inspect further candidates and group `too_long` skips.
+
+## Tested versions
+
+Measured against the Russian `dfint_dictionary.csv` (25,427 keys):
+
+| Build | Covered keys | Coverage | `too_long` literals |
+| --- | --- | --- | --- |
+| DF 53.15 win64 | 24,531 | 96.48% | 959 |
+| DF 53.16 win64 | 24,535 | 96.49% | 956 |
+| DF 53.17 win64 | 24,524 | 96.45% | 959 |

@@ -811,8 +811,9 @@ pub const Plan = struct {
         if (candidate.blocked or translation.len == 0 or translation.len >= 4096 or
             std.mem.indexOfScalar(u8, translation, 0) != null) return;
         const in_place = pe_heap.canWriteInline(candidate, translation.len);
-        if (!in_place and (!layout.has_code_header or !try self.canRecordPeStub(candidate.address, null, false) or
-            (candidate.render_slot != null and translation.len > candidate.original_capacity))) return;
+        if (!in_place and (!layout.has_code_header or !try self.canRecordPeStub(candidate.address, null, true) or
+            (candidate.render_slot != null and !candidate.packed_fields and
+                translation.len > candidate.original_capacity))) return;
 
         const offset = self.payload.items.len;
         const code_size = if (in_place)
@@ -904,6 +905,7 @@ pub const Plan = struct {
             .origin = copy.candidate.address,
             .offset = offset,
             .size = pe_heap.stubSize(copy.candidate),
+            .allow_handlers = true,
         });
         for (self.pe_append_stubs.items) |stub| try stubs.append(self.allocator, .{
             .origin = stub.edit.address,
