@@ -492,7 +492,7 @@ fn planLiteralEdits(
 
     const imports = try findCStringImports(executable);
     if (relocation_plan) |plan| {
-        plan.branches = branches.branches.?;
+        plan.branches = branches.branches orelse &.{};
         plan.elf_relocation_imports = .{
             .strlen = imports.strlen,
             .allocate = imports.allocate,
