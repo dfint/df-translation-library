@@ -44,6 +44,7 @@ const loads = [_]LoadShape{
     .{ .opcode_prefix = x86.MOV_EAX_RIP_PREFIX, .byte_width = 4 },
     .{ .opcode_prefix = x86.MOVZX_EAX_WORD_RIP_PREFIX, .byte_width = 2 },
     .{ .opcode_prefix = x86.MOVZX_EAX_BYTE_RIP_PREFIX, .byte_width = 1 },
+    .{ .opcode_prefix = x86.MOVZX_ECX_BYTE_RIP_PREFIX, .byte_width = 1, .scalar_register = .rcx },
 };
 
 pub const Candidate = struct {
@@ -57,6 +58,8 @@ pub const Candidate = struct {
     original_capacity: u32,
     original: []const u8,
     render_slot: ?i32 = null,
+    packed_fields: bool = false,
+    can_grow: bool = true,
     inline_render: ?InlineRender = null,
     inline_copy: bool = false,
     blocked: bool = false,
@@ -138,6 +141,25 @@ fn readObject(
         );
     }
     const fields = cursor;
+    if (std.mem.startsWith(u8, code[cursor..], x86.MOVDQA_XMM0_RIP_PREFIX)) {
+        return readRenderObject(
+            executable,
+            code[cursor..],
+            address + cursor,
+            strings,
+            .{
+                .pointer_base = pointer_base,
+                .slot = slot,
+                .length = 0,
+                .capacity = allocation - 1,
+                .size_operand = 0,
+                .capacity_operand = 0,
+                .copy = cursor,
+                .fields = cursor,
+                .consumer = consumer,
+            },
+        );
+    }
     var length: u32 = 0;
     var size_operand: usize = 0;
     var capacity_operand: usize = 0;
@@ -223,7 +245,7 @@ fn readRenderObject(
     const tail = code[load.length..];
     if (!std.mem.startsWith(u8, tail, x86.MOVDQU_STORE_PREFIX)) return null;
     const store = decoder.decode(tail, address + load.length) catch return null;
-    if (store.effects.memory_base != Gpr.rbp.slot() or store.effects.memory_width != 16 or
+    if (store.effects.memory_base != fields.pointer_base or store.effects.memory_width != 16 or
         store.effects.displacement != fields.slot + 16 or store.vector.store_register != Xmm.xmm0.slot()) return null;
     var result = fields;
     result.copy += load.length + store.length;
@@ -252,6 +274,59 @@ fn reachesAppend(executable: []const u8, code: []const u8, address: u64, slot: i
         return false)) orelse return false);
 }
 
+/// Verifies an inlined MSVC std::string capacity-based deallocation after a consumer call.
+fn verifiesInlineTidy(code: []const u8, address: u64, pointer_base: u8, slot: i64) bool {
+    var cursor: usize = 0;
+    const cap_load = decoder.decode(code[cursor..], address + cursor) catch return false;
+    const cap_mem = cap_load.effects.source_memory orelse return false;
+    if (cap_load.flow != .next or
+        cap_mem.base != pointer_base or
+        cap_mem.width != 8 or
+        cap_mem.displacement != slot + 24 or
+        cap_load.effects.destination_register != Gpr.rdx.slot()) return false;
+    cursor += cap_load.length;
+    if (cursor >= code.len) return false;
+
+    const cmp_cap = decoder.decode(code[cursor..], address + cursor) catch return false;
+    const cmp_imm = cmp_cap.immediates[0] orelse return false;
+    if (cmp_cap.flow != .next or
+        cmp_cap.effects.registers_read & Gpr.rdx.mask() == 0 or
+        cmp_imm.value != 15) return false;
+    cursor += cmp_cap.length;
+    if (cursor >= code.len) return false;
+
+    const skip = decoder.decode(code[cursor..], address + cursor) catch return false;
+    const done = skip.branch_target orelse return false;
+    if (skip.flow != .conditional or done <= address + cursor) return false;
+    cursor += skip.length;
+
+    var saw_ptr_load = false;
+    var saw_size_update = false;
+    for (0..8) |_| {
+        if (cursor >= code.len or address + cursor >= done) return false;
+        const step = decoder.decode(code[cursor..], address + cursor) catch return false;
+        if (step.flow == .call) return saw_ptr_load and saw_size_update;
+        if (step.effects.registers_written & Gpr.rdx.mask() != 0) {
+            if (step.effects.registers_read & Gpr.rdx.mask() == 0) return false;
+            saw_size_update = true;
+        }
+        if (step.flow == .next and !saw_ptr_load and step.effects.destination_register == Gpr.rcx.slot()) {
+            if (step.effects.source_memory) |ptr_mem| {
+                if (ptr_mem.base == pointer_base and
+                    ptr_mem.width == 8 and
+                    ptr_mem.displacement == slot)
+                {
+                    saw_ptr_load = true;
+                }
+            }
+        } else if (saw_ptr_load and step.effects.registers_written & Gpr.rcx.mask() != 0) {
+            return false;
+        }
+        cursor += step.length;
+    }
+    return false;
+}
+
 /// Confirms the tail passes the local string to a widget consumer and frees it with std::string's destructor.
 fn reachesWidgetWithCleanup(
     executable: []const u8,
@@ -260,21 +335,33 @@ fn reachesWidgetWithCleanup(
     pointer_base: u8,
     slot: i64,
 ) !bool {
-    if (tail.len <= pe.R8D_LOAD_SIZE or !std.mem.startsWith(u8, tail, pe.R8D_LOAD_PREFIX)) return false;
-    var cursor: usize = pe.R8D_LOAD_SIZE;
-
-    const argument = decoder.decode(tail[cursor..], address + cursor) catch return false;
-    const arg_base = argument.effects.base_address orelse return false;
-    if (argument.effects.destination_register != Gpr.rdx.slot() or
-        arg_base.register != pointer_base or
-        arg_base.displacement != slot) return false;
-    cursor += argument.length;
-    if (cursor >= tail.len) return false;
+    var cursor: usize = 0;
+    var found_arg = false;
+    for (0..4) |_| {
+        if (cursor >= tail.len) return false;
+        const step = decoder.decode(tail[cursor..], address + cursor) catch return false;
+        if (step.flow != .next or step.effects.writes_memory) return false;
+        if (step.effects.base_address) |arg_base| {
+            if (step.effects.destination_register == Gpr.rdx.slot() and
+                arg_base.register == pointer_base and
+                arg_base.displacement == slot)
+            {
+                cursor += step.length;
+                found_arg = true;
+                break;
+            }
+        }
+        if (step.effects.registers_written & Gpr.maskOf(&.{ .rdx, .rbp, .rsp }) != 0 or
+            step.effects.registers_read & Gpr.maskOf(&.{ .rcx, .r10, .r11 }) != 0) return false;
+        cursor += step.length;
+    }
+    if (!found_arg or cursor >= tail.len) return false;
 
     const this_load = decoder.decode(tail[cursor..], address + cursor) catch return false;
     if (this_load.flow != .next or
         this_load.effects.writes_memory or
-        this_load.effects.destination_register != Gpr.rcx.slot()) return false;
+        this_load.effects.destination_register != Gpr.rcx.slot() or
+        this_load.effects.registers_read & Gpr.maskOf(&.{ .rcx, .r10, .r11 }) != 0) return false;
     cursor += this_load.length;
     if (cursor >= tail.len) return false;
 
@@ -283,6 +370,8 @@ fn reachesWidgetWithCleanup(
     cursor += widget_call.length;
     if (cursor < tail.len and tail[cursor] == x86.NOP_OPCODE) cursor += 1;
     if (cursor >= tail.len) return false;
+
+    if (verifiesInlineTidy(tail[cursor..], address + cursor, pointer_base, slot)) return true;
 
     const cleanup_lea = decoder.decode(tail[cursor..], address + cursor) catch return false;
     const cleanup_base = cleanup_lea.effects.base_address orelse return false;
@@ -354,17 +443,36 @@ fn match(
         }
         if (!matched) return null;
     }
-    const min_vectors: usize = if (object.consumer == .render_immediate) 1 else 2;
-    if (vectors < min_vectors or cursor >= code.len) return null;
+    if (vectors < 1 or cursor >= code.len) return null;
     const zero = decoder.decode(code[cursor..], address + cursor) catch return null;
     if (zero.effects.memory_width != 1 or zero.effects.displacement != count) return null;
     cursor += zero.length;
     var widget_cleanup = false;
+    var render_consumer = false;
     if (object.consumer != .append_string) {
         const base = if (object.consumer == .render_packed) Gpr.rdx else Gpr.rax;
         if (zero.effects.memory_base != base.slot() or !zero.effects.immediate_source or
-            zero.immediates[0] == null or zero.immediates[0].?.value != 0 or
-            !try inline_copy.verifyConsumer(executable, code[cursor..], address + cursor, object.slot)) return null;
+            zero.immediates[0] == null or zero.immediates[0].?.value != 0) return null;
+        if (try inline_copy.verifyConsumer(executable, code[cursor..], address + cursor, object.slot)) {
+            render_consumer = true;
+        } else if (object.consumer == .render_immediate and
+            try reachesWidgetWithCleanup(
+                executable,
+                code[cursor..],
+                address + cursor,
+                object.pointer_base,
+                object.slot,
+            ))
+        {
+            widget_cleanup = true;
+        } else if (object.consumer == .render_immediate and
+            object.pointer_base == Gpr.rbp.slot() and
+            try reachesAppend(executable, code[cursor..], address + cursor, object.slot))
+        {
+            // Explicit-length append after an inline copy without mov rcx, rax.
+        } else {
+            return null;
+        }
     } else {
         if (zero.effects.memory_base != Gpr.rcx.slot()) return null;
         if (zero.effects.source_register == Gpr.r13.slot()) {
@@ -386,20 +494,28 @@ fn match(
             return null;
         }
     }
+    const packed_fields = object.size_operand == 0;
+    if (packed_fields and object.pointer_base != Gpr.rbp.slot()) return null;
     const entry = if (dictionary) |keys|
         keys.entries.getEntry(.{ .original_string = text[0..count] }) orelse return null
     else
         null;
-    const inline_render: ?InlineRender = if (object.consumer != .append_string and
+    const can_grow = if (render_consumer)
+        try inline_copy.verifiesHeapCleanup(executable, code[cursor..], address + cursor, object.slot)
+    else
+        widget_cleanup;
+    const inline_render: ?InlineRender = if (render_consumer and
         cursor - object.fields >= 2 * WRITE_LENGTH_SIZE + STUB_SIZE - JMP_REL32_SIZE)
         .{
             .address = address + object.fields,
             .file_offset = file_offset + object.fields,
             .span = cursor - object.fields,
-            .can_grow = try inline_copy.verifiesHeapCleanup(executable, code[cursor..], address + cursor, object.slot),
+            .can_grow = can_grow,
         }
     else
         null;
+    const min_inline_copy = STUB_SIZE - JMP_REL32_SIZE +
+        (if (packed_fields) 2 * WRITE_LENGTH_SIZE else @as(usize, 0));
     return .{
         .block = address,
         .address = address + object.copy,
@@ -409,13 +525,15 @@ fn match(
         .size = file_offset + object.size_operand,
         .capacity = file_offset + object.capacity_operand,
         .original_capacity = object.capacity,
-        .render_slot = if (object.consumer != .append_string)
+        .render_slot = if (render_consumer or packed_fields)
             std.math.cast(i32, object.slot + 16) orelse return null
         else
             null,
+        .packed_fields = packed_fields,
+        .can_grow = can_grow,
         .original = if (entry) |item| item.key_ptr.original_string else try allocator.dupe(u8, text[0..count]),
         .inline_render = inline_render,
-        .inline_copy = widget_cleanup and cursor - object.copy >= STUB_SIZE - JMP_REL32_SIZE,
+        .inline_copy = widget_cleanup and cursor - object.copy >= min_inline_copy,
     };
 }
 
@@ -453,9 +571,15 @@ pub fn find(
     return candidates.toOwnedSlice(allocator);
 }
 
-/// Returns the copy stub size, including the length store for a render object.
+/// Returns the copy stub size, including the length/capacity stores when needed.
 pub fn stubSize(candidate: Candidate) usize {
-    return STUB_SIZE + if (candidate.render_slot != null) WRITE_LENGTH_SIZE else @as(usize, 0);
+    const field_writes: usize = if (candidate.packed_fields)
+        2
+    else if (candidate.render_slot != null)
+        1
+    else
+        0;
+    return STUB_SIZE + field_writes * WRITE_LENGTH_SIZE;
 }
 
 /// Reports whether the replacement can reuse the original frame and cleanup.
@@ -470,14 +594,24 @@ pub fn writeInline(bytes: []u8, candidate: Candidate, target: u64, length: u32) 
     if (!canWriteInline(candidate, length)) return error.InvalidStringReference;
     if (candidate.inline_copy) {
         const capacity = @max(length | 15, candidate.original_capacity);
-        const displacement = encoder.ripLeaDisplacement(candidate.address, target) orelse
-            return error.InvalidStringReference;
         const code = bytes[candidate.file_offset..][0..candidate.span];
         @memset(code, x86.NOP_OPCODE);
-        _ = writeCopy(code, displacement, length);
+        if (candidate.packed_fields) {
+            const slot = candidate.render_slot.?;
+            const copy_address = candidate.address + 2 * WRITE_LENGTH_SIZE;
+            const displacement = encoder.ripLeaDisplacement(copy_address, target) orelse
+                return error.InvalidStringReference;
+            writeRenderField(code, slot, length);
+            writeRenderField(code[WRITE_LENGTH_SIZE..], slot + 8, capacity);
+            _ = writeCopy(code[2 * WRITE_LENGTH_SIZE ..], displacement, length);
+        } else {
+            const displacement = encoder.ripLeaDisplacement(candidate.address, target) orelse
+                return error.InvalidStringReference;
+            _ = writeCopy(code, displacement, length);
+            std.mem.writeInt(u32, bytes[candidate.size..][0..4], length, .little);
+            std.mem.writeInt(u32, bytes[candidate.capacity..][0..4], capacity, .little);
+        }
         std.mem.writeInt(u32, bytes[candidate.allocation..][0..4], capacity + 1, .little);
-        std.mem.writeInt(u32, bytes[candidate.size..][0..4], length, .little);
-        std.mem.writeInt(u32, bytes[candidate.capacity..][0..4], capacity, .little);
         return;
     }
     const render = candidate.inline_render.?;
@@ -509,7 +643,9 @@ pub fn write(
     length: u32,
     stub: layout.Section,
 ) !void {
-    if (candidate.render_slot != null and length > candidate.original_capacity) return error.InvalidStringReference;
+    if (candidate.render_slot != null and (!candidate.packed_fields or !candidate.can_grow) and
+        length > candidate.original_capacity)
+        return error.InvalidStringReference;
     const capacity = @max(length | 15, candidate.original_capacity);
     const displacement = encoder.ripLeaDisplacement(stub.address, target) orelse return error.InvalidStringReference;
     const code = bytes[stub.offset..][0..stub.size];
@@ -517,13 +653,19 @@ pub fn write(
     if (candidate.render_slot) |slot| {
         writeRenderField(code[jump..], slot, length);
         jump += WRITE_LENGTH_SIZE;
+        if (candidate.packed_fields) {
+            writeRenderField(code[jump..], slot + 8, capacity);
+            jump += WRITE_LENGTH_SIZE;
+        }
     }
     try encoder.writeNearJump(code[jump..][0..JMP_REL32_SIZE], stub.address + jump, candidate.address + candidate.span);
 
     const original = bytes[candidate.file_offset..][0..candidate.span];
     try encoder.writeNearJump(original[0..JMP_REL32_SIZE], candidate.address, stub.address);
     @memset(original[JMP_REL32_SIZE..], x86.NOP_OPCODE);
-    if (candidate.render_slot == null) {
+    if (candidate.packed_fields) {
+        std.mem.writeInt(u32, bytes[candidate.allocation..][0..4], capacity + 1, .little);
+    } else if (candidate.render_slot == null) {
         std.mem.writeInt(u32, bytes[candidate.allocation..][0..4], capacity + 1, .little);
         std.mem.writeInt(u32, bytes[candidate.size..][0..4], length, .little);
         std.mem.writeInt(u32, bytes[candidate.capacity..][0..4], capacity, .little);
@@ -796,4 +938,165 @@ test "pe_heap_copy: finds rsp-backed heap string passed to widget with destructo
     try std.testing.expectEqual(@as(u32, 64), std.mem.readInt(u32, bytes[found[0].allocation..][0..4], .little));
     try std.testing.expectEqual(@as(u32, 48), std.mem.readInt(u32, bytes[found[0].size..][0..4], .little));
     try std.testing.expectEqual(@as(u32, 63), std.mem.readInt(u32, bytes[found[0].capacity..][0..4], .little));
+}
+
+test "pe_heap_copy: matches packed header, inline tidy destructor, and byte ECX load" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [1024]u8 = @splat(0);
+    try pe_fixture.buildWithReferences(&bytes);
+
+    // .rdata is at file offset 512..576 (RVA 0x2000..0x2040):
+    // 512 (0x2000): 17-byte literal string, 544 (0x2020): packed XMM header {17, 31}.
+    const original = "HelloWorld1234567";
+    @memcpy(bytes[512..][0..original.len], original);
+    bytes[512 + original.len] = 0;
+    std.mem.writeInt(u64, bytes[544..552], 17, .little);
+    std.mem.writeInt(u64, bytes[552..560], 31, .little);
+
+    const alloc_rva: u32 = 0x1000;
+    const free_rva: u32 = 0x1040;
+    const widget_rva: u32 = 0x10b0;
+    const site_rva: u32 = 0x10c0;
+    const text_base: usize = 576;
+
+    const alloc_code =
+        "\x48\x83\xec\x28\x48\x85\xc9\x75\x07\x33\xc0\x48\x83\xc4\x28\xc3" ++
+        "\x48\x81\xf9\x00\x10\x00\x00\x72\x10\x48\x8d\x41\x27\x48\x3b\xc1\x76\x07\x48\x8b\xc8\xe8\x00\x00\x00\x00";
+    @memcpy(bytes[text_base..][0..alloc_code.len], alloc_code);
+    bytes[text_base + 0x40] = 0xc3;
+    bytes[text_base + 0xb0] = 0xc3;
+
+    const site_start: usize = text_base + 0xc0;
+    var pos: usize = site_start;
+
+    // 1. mov ecx, 0x20
+    bytes[pos..][0..5].* = "\xb9\x20\x00\x00\x00".*;
+    pos += 5;
+
+    // 2. call alloc_rva
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const alloc_disp: i32 = @as(i32, @intCast(alloc_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], alloc_disp, .little);
+    pos += 5;
+
+    // 3. mov [rbp - 0x40], rax
+    bytes[pos..][0..4].* = "\x48\x89\x45\xc0".*;
+    pos += 4;
+
+    // 4. movdqa xmm0, [rip + disp] -> RVA 0x2020
+    bytes[pos..][0..4].* = "\x66\x0f\x6f\x05".*;
+    const xmm_disp: i32 = @as(i32, 0x2020) - @as(i32, @intCast(site_rva + (pos - site_start) + 8));
+    std.mem.writeInt(i32, bytes[pos + 4 ..][0..4], xmm_disp, .little);
+    pos += 8;
+
+    // 5. movdqu [rbp - 0x30], xmm0
+    bytes[pos..][0..5].* = "\xf3\x0f\x7f\x45\xd0".*;
+    pos += 5;
+
+    // 6. movups xmm0, [rip + disp] -> RVA 0x2000 (first 16 bytes)
+    bytes[pos..][0..3].* = "\x0f\x10\x05".*;
+    const str_xmm_disp: i32 = @as(i32, 0x2000) - @as(i32, @intCast(site_rva + (pos - site_start) + 7));
+    std.mem.writeInt(i32, bytes[pos + 3 ..][0..4], str_xmm_disp, .little);
+    pos += 7;
+
+    // 7. movups [rax], xmm0
+    bytes[pos..][0..3].* = "\x0f\x11\x00".*;
+    pos += 3;
+
+    // 8. movzx ecx, byte ptr [rip + disp] -> RVA 0x2010 (17th byte)
+    bytes[pos..][0..3].* = "\x0f\xb6\x0d".*;
+    const byte_disp: i32 = @as(i32, 0x2010) - @as(i32, @intCast(site_rva + (pos - site_start) + 7));
+    std.mem.writeInt(i32, bytes[pos + 3 ..][0..4], byte_disp, .little);
+    pos += 7;
+
+    // 9. mov byte ptr [rax + 16], cl
+    bytes[pos..][0..3].* = "\x88\x48\x10".*;
+    pos += 3;
+
+    // 10. mov byte ptr [rax + 17], 0
+    bytes[pos..][0..4].* = "\xc6\x40\x11\x00".*;
+    pos += 4;
+
+    // 11. nop (to exercise 0..4 step search before lea rdx, [rbp - 0x40])
+    bytes[pos] = 0x90;
+    pos += 1;
+
+    // 12. lea rdx, [rbp - 0x40]
+    bytes[pos..][0..4].* = "\x48\x8d\x55\xc0".*;
+    pos += 4;
+
+    // 13. mov rcx, rdi
+    bytes[pos..][0..3].* = "\x48\x8b\xcf".*;
+    pos += 3;
+
+    // 13. call widget_rva
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const widget_disp: i32 = @as(i32, @intCast(widget_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], widget_disp, .little);
+    pos += 5;
+
+    // 15. Inline tidy destructor: mov rdx, [rbp - 0x28]; cmp rdx, 15
+    bytes[pos..][0..4].* = "\x48\x8b\x55\xd8".*;
+    pos += 4;
+    bytes[pos..][0..4].* = "\x48\x83\xfa\x0f".*;
+    pos += 4;
+
+    // 15. jbe +13
+    bytes[pos..][0..2].* = "\x76\x0d".*;
+    pos += 2;
+
+    // 16. mov rcx, [rbp - 0x40]
+    bytes[pos..][0..4].* = "\x48\x8b\x4d\xc0".*;
+    pos += 4;
+
+    // 17. lea rdx, [rdx + 1]
+    const size_update_offset = pos;
+    bytes[pos..][0..4].* = "\x48\x8d\x52\x01".*;
+    pos += 4;
+
+    // 18. call free_rva
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const free_disp: i32 = @as(i32, @intCast(free_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], free_disp, .little);
+    pos += 5;
+
+    // 19. ret
+    bytes[pos] = 0xc3;
+    pos += 1;
+
+    const rdata_hdr = std.mem.indexOf(u8, bytes[0..512], ".rdata\x00\x00").?;
+    std.mem.writeInt(u32, bytes[rdata_hdr + 8 ..][0..4], 64, .little);
+    std.mem.writeInt(u32, bytes[rdata_hdr + 16 ..][0..4], 64, .little);
+    const text_hdr = std.mem.indexOf(u8, bytes[0..512], ".text\x00\x00\x00").?;
+    std.mem.writeInt(u32, bytes[text_hdr + 8 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 16 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 20 ..][0..4], text_base, .little);
+
+    const strings = layout.Section{ .address = 0x2000, .offset = 512, .size = 64 };
+    const collect = struct {
+        fn empty(_: std.mem.Allocator, _: []const u8, _: *std.ArrayList(branches.DirectBranch)) !void {}
+    }.empty;
+    var branches_index: branches.BranchIndex = .{ .collect = collect };
+    defer branches_index.deinit(allocator);
+    const found = try find(allocator, &branches_index, &bytes, strings, null);
+    defer {
+        for (found) |item| allocator.free(item.original);
+        allocator.free(found);
+    }
+    try std.testing.expectEqual(@as(usize, 1), found.len);
+    try std.testing.expectEqualStrings(original, found[0].original);
+    try std.testing.expect(found[0].packed_fields);
+    try std.testing.expectEqual(@as(?i32, -0x30), found[0].render_slot);
+    try std.testing.expectEqual(@as(u32, 31), found[0].original_capacity);
+    try std.testing.expect(found[0].can_grow);
+
+    // Fixed-size / unrelated RDX write before the deallocator call must reject cleanup.
+    bytes[size_update_offset..][0..4].* = "\x89\xca\x90\x90".*;
+    const rejected = try find(allocator, &branches_index, &bytes, strings, null);
+    defer {
+        for (rejected) |item| allocator.free(item.original);
+        allocator.free(rejected);
+    }
+    try std.testing.expectEqual(@as(usize, 0), rejected.len);
 }

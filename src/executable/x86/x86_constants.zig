@@ -152,6 +152,7 @@ pub const MOV_EAX_RIP_PREFIX = "\x8b\x05";
 pub const MOVZX_EAX_WORD_RIP_PREFIX = "\x0f\xb7\x05";
 pub const MOVZX_ECX_WORD_RIP_PREFIX = "\x0f\xb7\x0d";
 pub const MOVZX_EAX_BYTE_RIP_PREFIX = "\x0f\xb6\x05";
+pub const MOVZX_ECX_BYTE_RIP_PREFIX = "\x0f\xb6\x0d";
 pub const MOV_RCX_RIP_PREFIX = "\x48\x8b\x0d";
 pub const MOV_CX_RIP_PREFIX = "\x66\x8b\x0d";
 pub const MOV_CL_RIP_PREFIX = "\x8a\x0d";
