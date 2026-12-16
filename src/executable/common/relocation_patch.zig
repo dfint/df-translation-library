@@ -682,7 +682,11 @@ pub const Plan = struct {
         if (!layout.has_code_header) return false;
         if (!switch (selection) {
             .branch => |candidate| try self.canRecordPeStub(candidate.first.source, candidate.second.source, true),
-            .cmov => |candidate| try self.canRecordPeStub(candidate.first.source, null, true),
+            .cmov => |candidate| try self.canRecordPeStub(
+                candidate.first.source,
+                null,
+                candidate.kind != .setcc,
+            ),
         }) return false;
         const first_offset = self.payload.items.len;
         const second_offset = first_offset + first.len + 1;
@@ -917,7 +921,10 @@ pub const Plan = struct {
             },
             .offset = stub.stub_offset,
             .size = stub.selection.stubSize(),
-            .allow_handlers = true,
+            .allow_handlers = switch (stub.selection) {
+                .branch => true,
+                .cmov => |candidate| candidate.kind != .setcc,
+            },
         });
         for (self.switch_arms.items) |arm| {
             if (arm.stub_offset) |offset| try stubs.append(self.allocator, .{

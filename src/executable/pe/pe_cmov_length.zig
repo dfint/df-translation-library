@@ -242,12 +242,16 @@ fn recognizePreCmov(executable: []const u8, ref: padding.Reference, original_len
     };
     const alt_len_mask: u16 = if (alt_len_modrm == x86.CMOV_R8D_EAX_MODRM) Gpr.rax.mask() else Gpr.rcx.mask();
     const lea_alt = block[CMOV_SIZE..];
-    const ptr_modrm: u8 = if (std.mem.startsWith(u8, lea_alt, x86.LEA_RAX_RIP_PREFIX))
-        x86.CMOV_RDX_RAX_MODRM
-    else if (std.mem.startsWith(u8, lea_alt, x86.LEA_RCX_RIP_PREFIX))
-        x86.CMOV_RDX_RCX_MODRM
+    // Require the pointer LEA to overwrite the same register used for the alternate length so it is not left altered.
+    const expected_lea_prefix = if (alt_len_modrm == x86.CMOV_R8D_EAX_MODRM)
+        x86.LEA_RAX_RIP_PREFIX
     else
-        return null;
+        x86.LEA_RCX_RIP_PREFIX;
+    if (!std.mem.startsWith(u8, lea_alt, expected_lea_prefix)) return null;
+    const ptr_modrm: u8 = if (alt_len_modrm == x86.CMOV_R8D_EAX_MODRM)
+        x86.CMOV_RDX_RAX_MODRM
+    else
+        x86.CMOV_RDX_RCX_MODRM;
     const rdx_cmov = block[PRE_CMOV_PREFIX + x86.RIP_LEA_SIZE ..];
     if (!std.mem.startsWith(u8, block[PRE_CMOV_PREFIX..], x86.LEA_RDX_RIP_PREFIX) or
         !std.mem.startsWith(u8, rdx_cmov, x86.REX_W_0F_PREFIX) or
