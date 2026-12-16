@@ -879,7 +879,7 @@ test "padding_patch: ELF replace can redirect a non-growing suffix without redir
     const index: intersections.Index = .{};
     var plan: relocation_patch.Plan = .{
         .allocator = allocator,
-        .elf_branches = &.{.{ .source = 0x1090, .target = pointer }},
+        .branches = &.{.{ .source = 0x1090, .target = pointer }},
     };
     defer plan.deinit();
     try std.testing.expect(!try plan.recordNonGrowingElfReferences(
@@ -891,7 +891,7 @@ test "padding_patch: ELF replace can redirect a non-growing suffix without redir
         "ABC",
         .{},
     ));
-    plan.elf_branches = &.{};
+    plan.branches = &.{};
     try std.testing.expect(try plan.recordNonGrowingElfReferences(
         &bytes,
         &refs,

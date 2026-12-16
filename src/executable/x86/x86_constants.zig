@@ -5,6 +5,7 @@ pub const RIP_LEA_SIZE = RIP_LEA_DISPLACEMENT_OFFSET + @sizeOf(i32);
 pub const NEAR_JUMP_SIZE = 1 + @sizeOf(i32);
 pub const NEAR_CONDITIONAL_JUMP_SIZE = 2 + @sizeOf(i32);
 
+pub const LEA_RAX_RIP_PREFIX = "\x48\x8d\x05";
 pub const LEA_RSI_RIP_PREFIX = "\x48\x8d\x35";
 pub const LEA_RDX_RIP_PREFIX = "\x48\x8d\x15";
 pub const LEA_RCX_RIP_PREFIX = "\x48\x8d\x0d";
@@ -60,6 +61,7 @@ pub const MOV_QWORD_RBP_DISP32_IMM32_PREFIX = "\x48\xc7\x85";
 pub const REX_R_0F_PREFIX = "\x44\x0f";
 pub const REX_W_0F_PREFIX = "\x48\x0f";
 pub const CMOV_R8D_ECX_MODRM: u8 = 0xc1;
+pub const CMOV_RDX_RAX_MODRM: u8 = 0xd0;
 pub const CMOV_RDX_RCX_MODRM: u8 = 0xd1;
 pub const CMP_R15_DISP32_EBP_PREFIX = "\x41\x39\xaf";
 pub const JNZ_REL8_OPCODE: u8 = 0x75;

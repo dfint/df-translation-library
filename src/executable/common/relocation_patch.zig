@@ -122,7 +122,7 @@ pub const Plan = struct {
     coverage: ?*Coverage = null,
     allocator: std.mem.Allocator,
     payload: std.ArrayList(u8) = .empty,
-    elf_branches: []const branch_index.DirectBranch = &.{},
+    branches: []const branch_index.DirectBranch = &.{},
     elf_payload: ?elf_translation_section.PayloadAddresses = null,
     elf_relocation_imports: elf_consumer.CStringImports = .{},
     pe_layout: ?pe.TranslationLayout = null,
@@ -402,7 +402,7 @@ pub const Plan = struct {
     ) enum { valid, overlapping_instruction, alternate_entry } {
         const width = x86_constants.RIP_LEA_SIZE;
         if (index.touchesDifferentInstruction(ref.source, width)) return .overlapping_instruction;
-        if (branch_index.hasInteriorEntry(self.elf_branches, ref.source, ref.source + width)) return .alternate_entry;
+        if (branch_index.hasInteriorEntry(self.branches, ref.source, ref.source + width)) return .alternate_entry;
         return .valid;
     }
 
@@ -418,7 +418,7 @@ pub const Plan = struct {
         allow_c_string: bool,
     ) !?padding.RelocationLengths {
         if (self.sharedElfPointerBoundary(ref, index) != .valid) return null;
-        if (try padding.elfReplaceLengthOperand(executable, ref, old_length, self.elf_branches)) |operand| {
+        if (try padding.elfReplaceLengthOperand(executable, ref, old_length, self.branches)) |operand| {
             if (old_length == new_length) return .{};
             if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
             return .{ .argument = operand.file_offset };
@@ -448,7 +448,7 @@ pub const Plan = struct {
             ref.instruction_length != x86_constants.RIP_LEA_SIZE or ref.code_remaining < x86_constants.RIP_LEA_SIZE)
             return null;
         const shared_pointer = index.touchesOtherOwner(ref.source, x86_constants.RIP_LEA_SIZE, owner);
-        if (shared_pointer and (self.pe_layout != null or selection == .elf_assign)) return null;
+        if (shared_pointer and self.pe_layout == null and selection == .elf_assign) return null;
         const code = executable[ref.file_offset..][0..ref.code_remaining];
         if (!decoder.isRipLea(code)) return null;
 
@@ -462,6 +462,7 @@ pub const Plan = struct {
                 owner,
                 address,
                 old_length,
+                self.branches,
             );
             if (assessment != .supported) return null;
             if (selection == .independent) {
@@ -495,7 +496,7 @@ pub const Plan = struct {
         const counted_independent = selection == .elf_assign or
             (selection == .independent and (address == owner or new_length <= old_length));
         if (counted_suffix or counted_independent) {
-            if (try padding.elfReplaceLengthOperand(executable, ref, old_length, self.elf_branches)) |operand| {
+            if (try padding.elfReplaceLengthOperand(executable, ref, old_length, self.branches)) |operand| {
                 if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
                 return if (new_length == old_length) .{} else .{ .argument = operand.file_offset };
             }
@@ -506,7 +507,7 @@ pub const Plan = struct {
                 executable,
                 ref,
                 self.elf_relocation_imports,
-                self.elf_branches,
+                self.branches,
             )) .{} else null;
         if (self.checked_appends.get(ref.source)) |limit|
             return if (new_length <= limit and std.mem.startsWith(
@@ -520,7 +521,7 @@ pub const Plan = struct {
                 ref,
                 old_length,
                 slot,
-                self.elf_branches,
+                self.branches,
             )) |operand| {
                 if (index.touchesOtherOwner(operand.address, 4, owner)) return null;
                 return .{ .argument = operand.file_offset };
@@ -533,7 +534,7 @@ pub const Plan = struct {
                 index,
                 old_length,
                 new_length,
-                self.elf_branches,
+                self.branches,
             )) |fields| return fields;
         }
         if (selection == .independent) {
@@ -549,7 +550,7 @@ pub const Plan = struct {
             owner,
             old_length,
             new_length,
-            self.elf_branches,
+            self.branches,
             unique and owner == address,
             self.elf_relocation_imports,
         )) |lengths| {
@@ -562,7 +563,7 @@ pub const Plan = struct {
                 old_length,
                 slot,
                 self.elf_relocation_imports.allocate,
-                self.elf_branches,
+                self.branches,
             )) |operand| {
                 if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
                 return .{ .argument = operand.file_offset };
@@ -572,7 +573,7 @@ pub const Plan = struct {
             executable,
             ref,
             self.elf_relocation_imports,
-            self.elf_branches,
+            self.branches,
         )) .{} else null;
     }
 
@@ -1158,6 +1159,7 @@ pub fn assessPeReference(
     index: *const intersections.Index,
     owner: u64,
     old_length: usize,
+    branches: []const branch_index.DirectBranch,
 ) !PeReferenceAssessment {
     return assessPeTarget(
         executable,
@@ -1166,6 +1168,7 @@ pub fn assessPeReference(
         owner,
         owner,
         old_length,
+        branches,
     );
 }
 
@@ -1177,6 +1180,7 @@ pub fn assessPeTarget(
     owner: u64,
     target: u64,
     old_length: usize,
+    branches: []const branch_index.DirectBranch,
 ) !PeReferenceAssessment {
     if (ref.pointer_table) return .pointer_table;
     if (ref.kind != .rip_relative) return .absolute_pointer;
@@ -1185,7 +1189,15 @@ pub fn assessPeTarget(
         ref.code_remaining < x86_constants.RIP_LEA_SIZE) return .unsupported_pointer;
     const code = executable[ref.file_offset..][0..ref.code_remaining];
     if (!decoder.isRipLea(code)) return .unsupported_pointer;
-    if (index.touchesOtherOwner(ref.source, x86_constants.RIP_LEA_SIZE, owner)) return .shared_pointer_instruction;
+    if (index.touchesOtherOwner(ref.source, x86_constants.RIP_LEA_SIZE, owner)) {
+        if (index.touchesDifferentInstruction(ref.source, x86_constants.RIP_LEA_SIZE) or
+            branch_index.hasInteriorEntry(branches, ref.source, ref.source + x86_constants.RIP_LEA_SIZE))
+            return .shared_pointer_instruction;
+        return switch (try pe.classifyCStringPath(executable, ref.source, code)) {
+            .recognized => .{ .supported = .{} },
+            else => .shared_pointer_instruction,
+        };
+    }
     if (try padding.peLengthOperand(executable, ref, old_length)) |operand| {
         if (index.touchesOtherOwner(operand.address, 4, owner)) return .shared_length_operand;
         return .{ .supported = .{ .argument = operand.file_offset } };

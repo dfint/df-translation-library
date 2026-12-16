@@ -7,6 +7,7 @@ const elf = @import("elf/elf.zig");
 const pe = @import("pe/pe.zig");
 const tracer = @import("x86/x86_trace.zig");
 const intersections = @import("common/trace_intersections.zig");
+const branch_index = @import("common/branch_index.zig");
 const padding_patch = patch.padding_patch;
 const stack = @import("x86/x86_stack_values.zig");
 const relocation = @import("common/relocation_patch.zig");
@@ -79,6 +80,7 @@ const LiteralContext = struct {
     trace_index: *const intersections.Index,
     skip_untranslated: bool,
     elf_plan: ?*const relocation.Plan,
+    branches: []const branch_index.DirectBranch,
     redirects: *const std.AutoHashMap(u64, void),
 };
 const Totals = struct {
@@ -203,6 +205,7 @@ pub fn analyzeExecutable(
             .c_string_imports = try patch.findCStringImports(executable),
             .skip_untranslated = skip_untranslated,
             .elf_plan = if (is_elf) &prepared.relocation_plan else null,
+            .branches = prepared.relocation_plan.branches,
             .redirects = &redirects,
         },
         &seen,
@@ -371,7 +374,7 @@ fn elfReferenceDecision(
         if (encoder.ripLeaDisplacement(ref.source, base) == null) return .relocation_layout_unavailable;
     }
     if (try padding_patch.elfReplaceLengthOperand(executable, ref, target_text.len, &.{})) |operand| {
-        if (try padding_patch.elfReplaceLengthOperand(executable, ref, target_text.len, plan.elf_branches) == null)
+        if (try padding_patch.elfReplaceLengthOperand(executable, ref, target_text.len, plan.branches) == null)
             return .alternate_length_entry;
         if (translation_length != target_text.len and
             context.trace_index.touchesOtherOwner(operand.address, @sizeOf(u32), literal.address))
@@ -405,6 +408,7 @@ fn peReferenceDecision(
         literal.address,
         ref.target,
         literal.text.len - suffix_offset,
+        context.branches,
     );
     return if (assessment == .supported) "no_verified_relocation" else @tagName(assessment);
 }
@@ -479,6 +483,7 @@ fn reportLiterals(
                         context.trace_index,
                         address,
                         text.len,
+                        context.branches,
                     ))
                 else
                     null,
