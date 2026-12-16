@@ -76,15 +76,6 @@ pub const Candidate = struct {
         };
     }
 
-    /// Returns the size of the original selection sequence.
-    pub fn span(self: Candidate) u8 {
-        return switch (self.kind) {
-            .paired => SELECTION_SIZE,
-            .setcc => SETCC_SPAN,
-            .pre_cmov => PRE_CMOV_SPAN,
-        };
-    }
-
     /// Returns the executable space reserved for this selection.
     pub fn stubSize(self: Candidate) usize {
         return switch (self.kind) {

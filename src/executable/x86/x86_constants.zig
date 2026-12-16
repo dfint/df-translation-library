@@ -23,7 +23,6 @@ pub const MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX = "\xc6\x40";
 pub const LEA_R8_RIP_PREFIX = "\x4c\x8d\x05";
 
 pub const MOV_ECX_IMM32_OPCODE: u8 = 0xb9;
-pub const MOV_EAX_IMM32_PREFIX = &[_]u8{MOV_EAX_IMM32_OPCODE};
 pub const MOV_ECX_IMM32_PREFIX = &[_]u8{MOV_ECX_IMM32_OPCODE};
 pub const MOV_EDX_IMM32_PREFIX = &[_]u8{MOV_EDX_IMM32_OPCODE};
 pub const CALL_REL32_OPCODE: u8 = 0xe8;
