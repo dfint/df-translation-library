@@ -959,62 +959,75 @@ test "analyze_executable: PE report filters preserve full patch statistics" {
 test "analyze_executable: PE partial relocation redirects verified references and keeps source bytes" {
     const fixture = @import("pe/pe_fixture.zig");
     const allocator = std.testing.allocator;
-    var bytes: [768]u8 = undefined;
-    try fixture.buildJoinedStringCalls(&bytes, pe.STRING_APPEND_PREFIX);
-    // Point the second reference to "Other" via RAX so only the first reference can be relocated.
-    @memcpy(bytes[655..662], "H\x8d\x05\xf6\x0f\x00\x00");
-    const original = bytes;
     const csv = "Other,Other longer text";
+    for ([_]bool{ false, true }) |before| {
+        var bytes: [768]u8 = undefined;
+        try fixture.buildJoinedStringCalls(&bytes, pe.STRING_APPEND_PREFIX);
+        if (before) {
+            // Place mov r8d, 5 before lea rdx, [rip+0xfff] -> "Other".
+            @memcpy(bytes[640..646], "A\xb8\x05\x00\x00\x00");
+            @memcpy(bytes[646..653], "H\x8d\x15\xff\x0f\x00\x00");
+        }
+        // Point the second reference to "Other" via RAX so only the first reference can be relocated.
+        @memcpy(bytes[655..662], "H\x8d\x05\xf6\x0f\x00\x00");
+        const original = bytes;
 
-    var output: std.Io.Writer.Allocating = .init(allocator);
-    defer output.deinit();
-    try analyzeExecutable(
-        allocator,
-        &original,
-        csv,
-        true,
-        &output.writer,
-    );
+        var output: std.Io.Writer.Allocating = .init(allocator);
+        defer output.deinit();
+        try analyzeExecutable(
+            allocator,
+            &original,
+            csv,
+            true,
+            &output.writer,
+        );
 
-    const result = try patch.patchWithRelocation(allocator, &bytes, csv);
-    const patched = result.expanded_image.?;
-    defer allocator.free(patched);
+        const result = try patch.patchWithRelocation(allocator, &bytes, csv);
+        const patched = result.expanded_image.?;
+        defer allocator.free(patched);
 
-    var redirected_count: usize = 0;
-    var unsupported_count: usize = 0;
-    var relocated_literals: usize = 0;
-    var summary_count: usize = 0;
-    var lines = std.mem.tokenizeScalar(u8, output.written(), '\n');
-    while (lines.next()) |line| {
-        const record = try std.json.parseFromSlice(struct {
-            kind: []const u8,
-            status: ?[]const u8 = null,
-            patch_stats: ?planning.Stats = null,
-            pe_reference_decision: ?[]const u8 = null,
-        }, allocator, line, .{ .ignore_unknown_fields = true });
-        defer record.deinit();
-        if (std.mem.eql(u8, record.value.kind, "summary")) {
-            try std.testing.expectEqualDeep(result.stats, record.value.patch_stats.?);
-            summary_count += 1;
-        } else if (std.mem.eql(u8, record.value.kind, "literal")) {
-            if (std.mem.eql(u8, record.value.status.?, "relocated")) relocated_literals += 1;
-        } else if (std.mem.eql(u8, record.value.kind, "reference")) {
-            if (record.value.pe_reference_decision) |decision| {
-                if (std.mem.eql(u8, decision, "redirected")) redirected_count += 1;
-                if (std.mem.eql(u8, decision, "unsupported_pointer")) unsupported_count += 1;
+        var redirected_count: usize = 0;
+        var unsupported_count: usize = 0;
+        var relocated_literals: usize = 0;
+        var summary_count: usize = 0;
+        var lines = std.mem.tokenizeScalar(u8, output.written(), '\n');
+        while (lines.next()) |line| {
+            const record = try std.json.parseFromSlice(struct {
+                kind: []const u8,
+                status: ?[]const u8 = null,
+                patch_stats: ?planning.Stats = null,
+                pe_reference_decision: ?[]const u8 = null,
+            }, allocator, line, .{ .ignore_unknown_fields = true });
+            defer record.deinit();
+            if (std.mem.eql(u8, record.value.kind, "summary")) {
+                try std.testing.expectEqualDeep(result.stats, record.value.patch_stats.?);
+                summary_count += 1;
+            } else if (std.mem.eql(u8, record.value.kind, "literal")) {
+                if (std.mem.eql(u8, record.value.status.?, "relocated")) relocated_literals += 1;
+            } else if (std.mem.eql(u8, record.value.kind, "reference")) {
+                if (record.value.pe_reference_decision) |decision| {
+                    if (std.mem.eql(u8, decision, "redirected")) redirected_count += 1;
+                    if (std.mem.eql(u8, decision, "unsupported_pointer")) unsupported_count += 1;
+                }
             }
         }
-    }
 
-    try std.testing.expectEqual(@as(usize, 1), summary_count);
-    try std.testing.expectEqual(@as(usize, 1), relocated_literals);
-    try std.testing.expectEqual(@as(usize, 1), redirected_count);
-    try std.testing.expectEqual(@as(usize, 1), unsupported_count);
-    try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
-    try std.testing.expectEqual(@as(usize, 0), result.stats.too_long);
-    // Original literal bytes and unverified reference remain intact; verified reference and length are updated.
-    try std.testing.expectEqualStrings("Other\x00", patched[524..530]);
-    try std.testing.expectEqualSlices(u8, original[655..662], patched[655..662]);
-    try std.testing.expect(!std.mem.eql(u8, original[640..647], patched[640..647]));
-    try std.testing.expectEqual(@as(u32, 17), std.mem.readInt(u32, patched[649..653], .little));
+        try std.testing.expectEqual(@as(usize, 1), summary_count);
+        try std.testing.expectEqual(@as(usize, 1), relocated_literals);
+        try std.testing.expectEqual(@as(usize, 1), redirected_count);
+        try std.testing.expectEqual(@as(usize, 1), unsupported_count);
+        try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
+        try std.testing.expectEqual(@as(usize, 0), result.stats.too_long);
+        // Original literal bytes and unverified reference remain intact; verified reference and length are updated.
+        try std.testing.expectEqualStrings("Other\x00", patched[524..530]);
+        try std.testing.expectEqualSlices(u8, original[655..662], patched[655..662]);
+        const lea_offset: usize = if (before) 646 else 640;
+        const len_offset: usize = if (before) 642 else 649;
+        try std.testing.expect(!std.mem.eql(
+            u8,
+            original[lea_offset..][0..7],
+            patched[lea_offset..][0..7],
+        ));
+        try std.testing.expectEqual(@as(u32, 17), std.mem.readInt(u32, patched[len_offset..][0..4], .little));
+    }
 }

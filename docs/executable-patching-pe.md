@@ -17,8 +17,7 @@ length operand and its connection to the consumer before changing both the addre
 The implementation recognizes several forms of conditional pointer and length selection, including shared
 length loads, paired choices, `cmov`, and `setne` patterns. For longer translations, if only some references to
 a literal can be safely redirected, the patcher relocates those verified references to `.dftr` and keeps the
-original bytes in `.rdata` for the remaining references (which stay untranslated). In that partial mode,
-length operands that precede the `LEA` are left unchanged so shared pre-loaded lengths are not altered.
+original bytes in `.rdata` for the remaining references (which stay untranslated).
 
 Translations are stored in `.dftr`; out-of-line code is stored in `.dfcp`. Before adding sections, the patcher
 checks section-table capacity, alignment, certificate constraints, and relative-branch range while preserving

@@ -465,13 +465,6 @@ pub const Plan = struct {
                 self.branches,
             );
             if (assessment != .supported) return null;
-            if (selection == .independent) {
-                // For a shared literal, change a length only when the full-string LEA
-                // precedes it on the guarded path. A preceding load may serve other entries.
-                if (assessment.supported.argument) |argument| {
-                    if (argument < ref.file_offset + x86_constants.RIP_LEA_SIZE) return null;
-                }
-            }
             return assessment.supported;
         }
         if (self.elf_payload) |payload| {
