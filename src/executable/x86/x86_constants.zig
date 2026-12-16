@@ -23,6 +23,7 @@ pub const MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX = "\xc6\x40";
 pub const LEA_R8_RIP_PREFIX = "\x4c\x8d\x05";
 
 pub const MOV_ECX_IMM32_OPCODE: u8 = 0xb9;
+pub const MOV_EAX_IMM32_PREFIX = &[_]u8{MOV_EAX_IMM32_OPCODE};
 pub const MOV_ECX_IMM32_PREFIX = &[_]u8{MOV_ECX_IMM32_OPCODE};
 pub const MOV_EDX_IMM32_PREFIX = &[_]u8{MOV_EDX_IMM32_OPCODE};
 pub const CALL_REL32_OPCODE: u8 = 0xe8;
@@ -60,6 +61,7 @@ pub const MOV_ECX_RIP_PREFIX = "\x8b\x0d";
 pub const MOV_QWORD_RBP_DISP32_IMM32_PREFIX = "\x48\xc7\x85";
 pub const REX_R_0F_PREFIX = "\x44\x0f";
 pub const REX_W_0F_PREFIX = "\x48\x0f";
+pub const CMOV_R8D_EAX_MODRM: u8 = 0xc0;
 pub const CMOV_R8D_ECX_MODRM: u8 = 0xc1;
 pub const CMOV_RDX_RAX_MODRM: u8 = 0xd0;
 pub const CMOV_RDX_RCX_MODRM: u8 = 0xd1;
