@@ -899,7 +899,6 @@ fn isR8UiLabelWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
         ));
 }
 
-const RDX_MASK = Gpr.rdx.mask();
 pub const CALLEE_SAVED_MASK: u16 = Gpr.maskOf(&.{ .rbx, .rbp, .rsi, .rdi, .r12, .r13, .r14, .r15 });
 
 pub const CStringPath = enum {
@@ -923,161 +922,449 @@ fn isCmovRdxFrom(code: []const u8, src_slot: u8) bool {
         (code[2] & 0xf0) == 0x40 and code[3] == modrm;
 }
 
+const MAX_CSTRING_EXPLORE_STATES = 64;
+const MAX_CSTRING_CHOICES: u8 = 12;
+const PRE_TRANSFER_STEP_LIMIT: u8 = 4;
+const CONSUMER_STEP_LIMIT: u8 = 12;
+
+const CStringPathState = struct {
+    offset: usize,
+    ptr_slot: u8,
+    alt_register: u16,
+    seen_cmov: bool,
+    pre_transfer: bool,
+    steps_left: u8,
+    choices_left: u8,
+};
+
+const CStringOutcome = union(enum) {
+    dead,
+    terminal: CStringPath,
+};
+
+const CStringMemoEntry = struct {
+    offset: usize,
+    ptr_slot: u8,
+    alt_register: u16,
+    seen_cmov: bool,
+    pre_transfer: bool,
+    steps_left: u8,
+    choices_left: u8,
+    outcome: CStringOutcome,
+};
+
+const CStringExplorer = struct {
+    bytes: []const u8,
+    source: u64,
+    code: []const u8,
+    visited: usize = 0,
+    memo: [MAX_CSTRING_EXPLORE_STATES]CStringMemoEntry,
+    memo_len: usize = 0,
+
+    fn lookupMemo(self: *const CStringExplorer, state: CStringPathState) ?CStringOutcome {
+        for (self.memo[0..self.memo_len]) |entry| {
+            if (entry.offset == state.offset and
+                entry.ptr_slot == state.ptr_slot and
+                entry.alt_register == state.alt_register and
+                entry.seen_cmov == state.seen_cmov and
+                entry.pre_transfer == state.pre_transfer and
+                entry.steps_left >= state.steps_left and
+                entry.choices_left >= state.choices_left)
+            {
+                return entry.outcome;
+            }
+        }
+        return null;
+    }
+
+    fn storeMemo(self: *CStringExplorer, state: CStringPathState, outcome: CStringOutcome) void {
+        for (self.memo[0..self.memo_len]) |*entry| {
+            if (entry.offset == state.offset and
+                entry.ptr_slot == state.ptr_slot and
+                entry.alt_register == state.alt_register and
+                entry.seen_cmov == state.seen_cmov and
+                entry.pre_transfer == state.pre_transfer)
+            {
+                if (state.steps_left >= entry.steps_left and state.choices_left >= entry.choices_left) {
+                    entry.steps_left = state.steps_left;
+                    entry.choices_left = state.choices_left;
+                    entry.outcome = outcome;
+                }
+                return;
+            }
+        }
+        if (self.memo_len < self.memo.len) {
+            self.memo[self.memo_len] = .{
+                .offset = state.offset,
+                .ptr_slot = state.ptr_slot,
+                .alt_register = state.alt_register,
+                .seen_cmov = state.seen_cmov,
+                .pre_transfer = state.pre_transfer,
+                .steps_left = state.steps_left,
+                .choices_left = state.choices_left,
+                .outcome = outcome,
+            };
+            self.memo_len += 1;
+        }
+    }
+};
+
+fn isSuccessPath(path: CStringPath) bool {
+    return path == .recognized or path == .lua_field_lookup or path == .comparison_lookup;
+}
+
+fn pointerOverwriteFailure(ptr_slot: u8) CStringPath {
+    return switch (ptr_slot) {
+        Gpr.r8.slot() => .r8_access,
+        Gpr.rdx.slot() => .rdx_access,
+        else => .unsupported_pointer,
+    };
+}
+
+fn combineBranchOutcomes(left: CStringOutcome, right: CStringOutcome) CStringOutcome {
+    return switch (left) {
+        .dead => right,
+        .terminal => |left_path| switch (right) {
+            .dead => left,
+            .terminal => |right_path| blk: {
+                if (left_path == right_path) break :blk left;
+                if (left_path == .lua_field_lookup or right_path == .lua_field_lookup)
+                    break :blk .{ .terminal = .lua_field_lookup };
+                if (left_path == .comparison_lookup or right_path == .comparison_lookup)
+                    break :blk .{ .terminal = .comparison_lookup };
+                if (!isSuccessPath(left_path)) break :blk left;
+                if (!isSuccessPath(right_path)) break :blk right;
+                break :blk .{ .terminal = .unsupported_consumer };
+            },
+        },
+    };
+}
+
+/// Explores bounded local paths until every live arm reaches a recognized consumer or overwrites the pointer.
+fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CStringOutcome {
+    if (explorer.lookupMemo(initial)) |cached| return cached;
+    if (explorer.visited >= MAX_CSTRING_EXPLORE_STATES) return .{ .terminal = .control_flow };
+    explorer.visited += 1;
+
+    var state = initial;
+    while (state.steps_left > 0) {
+        if (state.offset >= explorer.code.len) {
+            explorer.storeMemo(initial, .{ .terminal = .control_flow });
+            return .{ .terminal = .control_flow };
+        }
+        const step = decoder.decode(explorer.code[state.offset..], explorer.source + state.offset) catch {
+            explorer.storeMemo(initial, .{ .terminal = .control_flow });
+            return .{ .terminal = .control_flow };
+        };
+        const ptr_mask = registers.registerBit(state.ptr_slot);
+
+        if (step.flow == .conditional) {
+            if (step.effects.registers_accessed & ptr_mask != 0) {
+                return .{
+                    .terminal = if (state.pre_transfer or state.ptr_slot == Gpr.r9.slot())
+                        .unsupported_pointer
+                    else
+                        pointerOverwriteFailure(state.ptr_slot),
+                };
+            }
+            if (state.alt_register != 0 and step.effects.registers_accessed & state.alt_register != 0) {
+                return .{ .terminal = .unsupported_pointer };
+            }
+            if (state.choices_left == 0) {
+                explorer.storeMemo(initial, .{ .terminal = .control_flow });
+                return .{ .terminal = .control_flow };
+            }
+
+            var fallthrough_state = state;
+            fallthrough_state.offset += step.length;
+            fallthrough_state.choices_left -= 1;
+            const fallthrough_outcome = try exploreCStringPath(explorer, fallthrough_state);
+
+            const taken_outcome: CStringOutcome = if (step.branch_target) |target| blk: {
+                const body = (try codeAt(explorer.bytes, target)) orelse
+                    break :blk .{ .terminal = .control_flow };
+                const taken_offset = forwardCodeOffset(
+                    explorer.source,
+                    explorer.code,
+                    state.offset,
+                    target,
+                    body,
+                ) orelse break :blk .{ .terminal = .control_flow };
+                var taken_state = state;
+                taken_state.offset = taken_offset;
+                taken_state.choices_left -= 1;
+                break :blk try exploreCStringPath(explorer, taken_state);
+            } else .{ .terminal = .control_flow };
+
+            const combined = combineBranchOutcomes(fallthrough_outcome, taken_outcome);
+            explorer.storeMemo(initial, combined);
+            return combined;
+        }
+
+        if (step.flow == .call or step.flow == .jump) {
+            const target = step.branch_target orelse return .{ .terminal = .control_flow };
+            const body = (try codeAt(explorer.bytes, target)) orelse return .{ .terminal = .control_flow };
+            if (state.pre_transfer) {
+                if (step.flow != .jump) return .{ .terminal = .unsupported_pointer };
+                state.offset = forwardCodeOffset(
+                    explorer.source,
+                    explorer.code,
+                    state.offset,
+                    target,
+                    body,
+                ) orelse return .{ .terminal = .unsupported_pointer };
+                state.steps_left -= 1;
+                continue;
+            }
+            if (state.ptr_slot == Gpr.r8.slot()) {
+                if (try isR8LuaFieldWrapper(explorer.bytes, target, body)) {
+                    return .{ .terminal = .lua_field_lookup };
+                }
+                if (try isR8CStringAppendWrapper(explorer.bytes, target, body) or
+                    try isR8CStringConstructorWrapper(explorer.bytes, target, body) or
+                    try isR8UiLabelWrapper(explorer.bytes, target, body))
+                {
+                    if (state.alt_register & CALLEE_SAVED_MASK != 0) {
+                        return .{ .terminal = .unsupported_pointer };
+                    }
+                    return .{ .terminal = .recognized };
+                }
+            } else if (state.ptr_slot == Gpr.r9.slot()) {
+                if (step.flow == .call and std.mem.startsWith(u8, body, STRING_FIND_PREFIX)) {
+                    return .{ .terminal = .comparison_lookup };
+                }
+                if (step.flow != .jump) return .{ .terminal = .unsupported_pointer };
+            } else {
+                if (try isCStringLengthWrapper(explorer.bytes, target, body) or
+                    isCStringStream(body, target) or
+                    try isCStringConstructor(explorer.bytes, target, body) or
+                    try isHeapCStringWrapper(explorer.bytes, target, body) or
+                    try isCStringConcat(explorer.bytes, target, body))
+                {
+                    if (state.alt_register & CALLEE_SAVED_MASK != 0) {
+                        return .{ .terminal = .unsupported_pointer };
+                    }
+                    return .{ .terminal = .recognized };
+                }
+            }
+            if (step.flow != .jump) return .{ .terminal = .unsupported_consumer };
+            state.offset = forwardCodeOffset(
+                explorer.source,
+                explorer.code,
+                state.offset,
+                target,
+                body,
+            ) orelse return .{
+                .terminal = if (state.ptr_slot == Gpr.r9.slot()) .unsupported_pointer else .unsupported_consumer,
+            };
+            state.steps_left -= 1;
+            continue;
+        }
+
+        if (step.flow != .next) return .{ .terminal = .control_flow };
+
+        if (state.pre_transfer) {
+            if (step.length == 4 and isCmovRdxFrom(explorer.code[state.offset..], state.ptr_slot)) {
+                state.alt_register = ptr_mask;
+                state.ptr_slot = Gpr.rdx.slot();
+                state.seen_cmov = true;
+                state.pre_transfer = false;
+                state.offset += step.length;
+                state.steps_left = CONSUMER_STEP_LIMIT;
+                continue;
+            }
+            if (!step.effects.writes_memory and
+                step.effects.source_register == state.ptr_slot and
+                step.effects.move_width == 8 and
+                (step.effects.destination_register == Gpr.rdx.slot() or
+                    step.effects.destination_register == Gpr.r8.slot()))
+            {
+                state.alt_register = ptr_mask;
+                state.ptr_slot = step.effects.destination_register;
+                state.pre_transfer = false;
+                state.offset += step.length;
+                state.steps_left = CONSUMER_STEP_LIMIT;
+                continue;
+            }
+            if (step.effects.registers_accessed & ptr_mask != 0) {
+                if (step.effects.registers_read & ptr_mask == 0 and
+                    step.effects.registers_fully_written & ptr_mask != 0)
+                {
+                    return .dead;
+                }
+                return .{ .terminal = .unsupported_pointer };
+            }
+            state.offset += step.length;
+            state.steps_left -= 1;
+            continue;
+        }
+
+        if (state.ptr_slot == Gpr.r9.slot()) {
+            if (!step.effects.writes_memory and
+                step.effects.source_register == state.ptr_slot and
+                step.effects.move_width == 8 and
+                (step.effects.destination_register == Gpr.rdx.slot() or
+                    step.effects.destination_register == Gpr.r8.slot()))
+            {
+                state.alt_register = ptr_mask;
+                state.ptr_slot = step.effects.destination_register;
+                state.offset += step.length;
+                state.steps_left -= 1;
+                continue;
+            }
+            if (step.effects.registers_accessed & ptr_mask != 0) {
+                if (step.effects.registers_read & ptr_mask == 0 and
+                    step.effects.registers_fully_written & ptr_mask != 0)
+                {
+                    return .dead;
+                }
+                return .{ .terminal = .unsupported_pointer };
+            }
+            state.offset += step.length;
+            state.steps_left -= 1;
+            continue;
+        }
+
+        if (state.alt_register != 0 and step.effects.registers_accessed & state.alt_register != 0) {
+            if (step.effects.registers_read & state.alt_register != 0 or
+                step.effects.registers_fully_written & state.alt_register == 0)
+            {
+                return .{ .terminal = .unsupported_pointer };
+            }
+            state.alt_register = 0;
+        }
+
+        if (step.effects.registers_accessed & ptr_mask != 0) {
+            if (state.ptr_slot == Gpr.rdx.slot() and !state.seen_cmov and step.length == 4 and
+                (isCmovRdxFrom(explorer.code[state.offset..], Gpr.rax.slot()) or
+                    isCmovRdxFrom(explorer.code[state.offset..], Gpr.rcx.slot())))
+            {
+                state.seen_cmov = true;
+                state.offset += step.length;
+                state.steps_left -= 1;
+                continue;
+            }
+            if (state.alt_register == 0 and
+                step.effects.registers_read & ptr_mask == 0 and
+                step.effects.registers_fully_written & ptr_mask != 0)
+            {
+                return .dead;
+            }
+            return .{ .terminal = pointerOverwriteFailure(state.ptr_slot) };
+        }
+
+        state.offset += step.length;
+        state.steps_left -= 1;
+    }
+
+    const timeout_result: CStringPath = if (state.pre_transfer) .unsupported_pointer else .control_flow;
+    explorer.storeMemo(initial, .{ .terminal = timeout_result });
+    return .{ .terminal = timeout_result };
+}
+
 /// Checks that the reference reaches a known Win64 C-string consumer with its pointer register untouched.
 pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CStringPath {
     const lea_size = x86_constants.RIP_LEA_SIZE;
     if (code.len < lea_size or !decoder.isRipLea(code)) return .unsupported_pointer;
     const lea = decoder.decode(code, source) catch return .unsupported_pointer;
-    var ptr_slot = lea.effects.destination_register;
+    const ptr_slot = lea.effects.destination_register;
     if (ptr_slot == 0) return .unsupported_pointer;
-    var ptr_mask = registers.registerBit(ptr_slot);
-    var offset: usize = if (ptr_slot == Gpr.rdx.slot())
-        cStringChoiceJoin(code, source) orelse lea_size
-    else
-        lea_size;
-    var seen_cmov = false;
-    var alt_register: u16 = 0;
 
-    if (ptr_slot != Gpr.rdx.slot() and ptr_slot != Gpr.r8.slot() and ptr_slot != Gpr.r9.slot()) {
-        for (0..4) |_| {
-            if (offset >= code.len) return .control_flow;
-            const step = decoder.decode(code[offset..], source + offset) catch return .control_flow;
-            if (step.flow == .call or step.flow == .jump) {
-                const target = step.branch_target orelse return .control_flow;
-                const body = (try codeAt(bytes, target)) orelse return .control_flow;
-                if (step.flow != .jump) return .unsupported_pointer;
-                offset = forwardCodeOffset(source, code, offset, target, body) orelse return .unsupported_pointer;
-                continue;
-            }
-            if (step.flow != .next) return .control_flow;
-            if (step.length == 4 and isCmovRdxFrom(code[offset..], ptr_slot)) {
-                alt_register = ptr_mask;
-                ptr_slot = Gpr.rdx.slot();
-                ptr_mask = RDX_MASK;
-                seen_cmov = true;
-                offset += step.length;
-                break;
-            }
-            if (!step.effects.writes_memory and
-                step.effects.source_register == ptr_slot and
-                step.effects.move_width == 8 and
-                (step.effects.destination_register == Gpr.rdx.slot() or
-                    step.effects.destination_register == Gpr.r8.slot()))
-            {
-                alt_register = ptr_mask;
-                ptr_slot = step.effects.destination_register;
-                ptr_mask = registers.registerBit(ptr_slot);
-                offset += step.length;
-                break;
-            }
-            if (step.effects.registers_accessed & ptr_mask != 0) return .unsupported_pointer;
-            offset += step.length;
-        }
-        if (ptr_slot != Gpr.rdx.slot() and ptr_slot != Gpr.r8.slot()) return .unsupported_pointer;
-    }
-
-    for (0..12) |_| {
-        if (offset >= code.len) return .control_flow;
-        const step = decoder.decode(code[offset..], source + offset) catch return .control_flow;
-        if (step.flow == .call or step.flow == .jump) {
-            const target = step.branch_target orelse return .control_flow;
-            const body = (try codeAt(bytes, target)) orelse return .control_flow;
-            if (ptr_slot == Gpr.r8.slot()) {
-                if (try isR8LuaFieldWrapper(bytes, target, body)) return .lua_field_lookup;
-                if (try isR8CStringAppendWrapper(bytes, target, body) or
-                    try isR8CStringConstructorWrapper(bytes, target, body) or
-                    try isR8UiLabelWrapper(bytes, target, body))
-                {
-                    if (alt_register & CALLEE_SAVED_MASK != 0) return .unsupported_pointer;
-                    return .recognized;
-                }
-            } else if (ptr_slot == Gpr.r9.slot()) {
-                if (step.flow == .call and std.mem.startsWith(u8, body, STRING_FIND_PREFIX))
-                    return .comparison_lookup;
-                if (step.flow != .jump) return .unsupported_pointer;
-            } else {
-                if (try isCStringLengthWrapper(bytes, target, body) or isCStringStream(body, target) or
-                    try isCStringConstructor(bytes, target, body) or try isHeapCStringWrapper(bytes, target, body) or
-                    try isCStringConcat(bytes, target, body))
-                {
-                    if (alt_register & CALLEE_SAVED_MASK != 0) return .unsupported_pointer;
-                    return .recognized;
-                }
-            }
-            if (step.flow != .jump) return .unsupported_consumer;
-            offset = forwardCodeOffset(
-                source,
-                code,
-                offset,
-                target,
-                body,
-            ) orelse return if (ptr_slot == Gpr.r9.slot()) .unsupported_pointer else .unsupported_consumer;
-            continue;
-        }
-        if (step.flow != .next) return .control_flow;
-        if (ptr_slot == Gpr.r9.slot()) {
-            if (!step.effects.writes_memory and
-                step.effects.source_register == ptr_slot and
-                step.effects.move_width == 8 and
-                (step.effects.destination_register == Gpr.rdx.slot() or
-                    step.effects.destination_register == Gpr.r8.slot()))
-            {
-                alt_register = ptr_mask;
-                ptr_slot = step.effects.destination_register;
-                ptr_mask = registers.registerBit(ptr_slot);
-                offset += step.length;
-                continue;
-            }
-            if (step.effects.registers_accessed & ptr_mask != 0) return .unsupported_pointer;
-            offset += step.length;
-            continue;
-        }
-        if (step.effects.registers_accessed & alt_register != 0) {
-            if (step.effects.registers_read & alt_register != 0 or
-                step.effects.registers_fully_written & alt_register == 0) return .unsupported_pointer;
-            alt_register = 0;
-        }
-        if (step.effects.registers_accessed & ptr_mask != 0) {
-            if (ptr_slot == Gpr.rdx.slot() and !seen_cmov and step.length == 4 and
-                (isCmovRdxFrom(code[offset..], Gpr.rax.slot()) or
-                    isCmovRdxFrom(code[offset..], Gpr.rcx.slot())))
-            {
-                seen_cmov = true;
-                offset += step.length;
-                continue;
-            }
-            return if (ptr_slot == Gpr.r8.slot()) .r8_access else .rdx_access;
-        }
-        offset += step.length;
-    }
-    return .control_flow;
+    const pre_transfer = ptr_slot != Gpr.rdx.slot() and
+        ptr_slot != Gpr.r8.slot() and
+        ptr_slot != Gpr.r9.slot();
+    var explorer: CStringExplorer = .{
+        .bytes = bytes,
+        .source = source,
+        .code = code,
+        // SAFETY: Only entries in memo[0..memo_len] are read.
+        .memo = undefined,
+    };
+    const outcome = try exploreCStringPath(&explorer, .{
+        .offset = lea_size,
+        .ptr_slot = ptr_slot,
+        .alt_register = 0,
+        .seen_cmov = false,
+        .pre_transfer = pre_transfer,
+        .steps_left = if (pre_transfer) PRE_TRANSFER_STEP_LIMIT else CONSUMER_STEP_LIMIT,
+        .choices_left = MAX_CSTRING_CHOICES,
+    });
+    return switch (outcome) {
+        .dead => pointerOverwriteFailure(ptr_slot),
+        .terminal => |path| path,
+    };
 }
 
-/// Follows the surviving arm when a branch skips a second, complete RDX load.
-fn cStringChoiceJoin(code: []const u8, source: u64) ?usize {
-    const branch_start = x86_constants.RIP_LEA_SIZE;
-    if (code.len <= branch_start) return null;
-    const branch = decoder.decode(code[branch_start..], source + branch_start) catch return null;
-    if (branch.flow != .conditional) return null;
-    const alternative = branch_start + branch.length;
-    const join = alternative + x86_constants.RIP_LEA_SIZE;
-    if (join >= code.len or branch.branch_target != source + join or
-        !std.mem.startsWith(u8, code[alternative..], encoder.leaRipPrefix(.rdx))) return null;
-    return join;
-}
+test "pe: bounded choice analysis handles two-way and multi-way C-string selections" {
+    const pe_fixture = @import("pe_fixture.zig");
+    var bytes: [1024]u8 = undefined;
+    @memset(&bytes, x86_constants.NOP_OPCODE);
 
-test "pe: a conditional choice skips exactly one alternative RDX load" {
-    const lea = encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00";
-    const conditional_skip = "\x7e\x07";
-    const code = lea ++ conditional_skip ++ lea ++ x86_constants.NOP_1_BYTE;
-    try std.testing.expectEqual(@as(?usize, 16), cStringChoiceJoin(code, 0x1000));
+    // Put a minimal recognized C-string length wrapper at `wrapper`, with room after it in `.text`.
+    const body = C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00" ++ STRING_ASSIGN_PREFIX;
+    const nops: [64]u8 = @splat(x86_constants.NOP_OPCODE);
+    const wrapper = try pe_fixture.buildPaddingCandidate(&bytes, body ++ &nops, false);
+    const ctor_offset: usize = wrapper;
+    const lea_offset: usize = wrapper + body.len;
+    const lea_rva: u64 = 0x1000 + (lea_offset - 640);
 
-    var invalid = code.*;
-    invalid[x86_constants.RIP_LEA_SIZE + 1] -= 1;
-    try std.testing.expectEqual(@as(?usize, null), cStringChoiceJoin(&invalid, 0x1000));
-    invalid = code.*;
-    invalid[x86_constants.RIP_LEA_SIZE + conditional_skip.len + 2] = 0x0d;
-    try std.testing.expectEqual(@as(?usize, null), cStringChoiceJoin(&invalid, 0x1000));
+    // 1) Two-way choice: lea rdx, [rip]; jle +7; lea rdx, [rip]; call ctor
+    var disp: [4]u8 = undefined;
+    const two_way_call_off = 7 + 2 + 7;
+    std.mem.writeInt(
+        i32,
+        &disp,
+        @as(i32, @intCast(ctor_offset)) - @as(i32, @intCast(lea_offset + two_way_call_off + 5)),
+        .little,
+    );
+    const two_way = encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00" ++
+        "\x7e\x07" ++
+        encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00" ++
+        "\xe8" ++ disp ++ "\xc3";
+    @memcpy(bytes[lea_offset..][0..two_way.len], two_way);
+    try std.testing.expectEqual(CStringPath.recognized, try classifyCStringPath(&bytes, lea_rva, bytes[lea_offset..][0..two_way.len]));
+
+    // 2) Three-way choice: lea rdx -> test al, al -> je join -> lea rdx -> test cl, cl -> je join -> lea rdx -> call
+    const join_off = 7 + 2 + 2 + 7 + 2 + 2 + 7;
+    std.mem.writeInt(
+        i32,
+        &disp,
+        @as(i32, @intCast(ctor_offset)) - @as(i32, @intCast(lea_offset + join_off + 5)),
+        .little,
+    );
+    const three_way = encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00" ++
+        "\x84\xc0" ++ // test al, al
+        "\x74\x12" ++ // je +18 -> join
+        encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00" ++
+        "\x84\xc9" ++ // test cl, cl
+        "\x74\x07" ++ // je +7 -> join
+        encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00" ++
+        "\xe8" ++ disp ++ "\xc3";
+    @memcpy(bytes[lea_offset..][0..three_way.len], three_way);
+    try std.testing.expectEqual(CStringPath.recognized, try classifyCStringPath(&bytes, lea_rva, bytes[lea_offset..][0..three_way.len]));
+
+    // 3) Reject when one arm clobbers RDX by reading it (add rdx, 1) before join.
+    var bad = three_way.*;
+    @memcpy(bad[7 + 2 + 2 ..][0..4], "\x48\x83\xc2\x01"); // add rdx, 1
+    @memcpy(bytes[lea_offset..][0..bad.len], &bad);
+    try std.testing.expectEqual(CStringPath.rdx_access, try classifyCStringPath(&bytes, lea_rva, bytes[lea_offset..][0..bad.len]));
+
+    // 4) Pre-transfer choice in RCX transferred to RDX at join.
+    const rcx_join_off = 7 + 2 + 2 + 7;
+    std.mem.writeInt(
+        i32,
+        &disp,
+        @as(i32, @intCast(ctor_offset)) - @as(i32, @intCast(lea_offset + rcx_join_off + 3 + 5)),
+        .little,
+    );
+    const pre_transfer_choice = encoder.leaRipPrefix(.rcx) ++ "\x00\x00\x00\x00" ++
+        "\x84\xc0" ++ // test al, al
+        "\x74\x07" ++ // je +7 -> join
+        encoder.leaRipPrefix(.rcx) ++ "\x00\x00\x00\x00" ++
+        encoder.movRegToRm(.rdx, .rcx) ++
+        "\xe8" ++ disp ++ "\xc3";
+    @memcpy(bytes[lea_offset..][0..pre_transfer_choice.len], pre_transfer_choice);
+    try std.testing.expectEqual(CStringPath.recognized, try classifyCStringPath(&bytes, lea_rva, bytes[lea_offset..][0..pre_transfer_choice.len]));
 }
 
 /// Checks the NUL scan and the constructor that consumes its measured length.
