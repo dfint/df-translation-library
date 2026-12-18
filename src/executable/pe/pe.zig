@@ -177,7 +177,7 @@ pub fn findCrossReferencesAndBranches(
     }
     for (search.references.items) |*ref| {
         if (ref.instruction_length != x86_constants.RIP_LEA_SIZE or
-            !std.mem.startsWith(u8, bytes[ref.source_file_offset..], encoder.leaRipPrefix(.rdx))) continue;
+            !decoder.isRipLea(bytes[ref.source_file_offset..])) continue;
         search.guardLengthSetup(ref);
     }
     try scanRelocations(&search, image, bytes);
@@ -900,6 +900,7 @@ fn isR8UiLabelWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
 }
 
 const RDX_MASK = Gpr.rdx.mask();
+pub const CALLEE_SAVED_MASK: u16 = Gpr.maskOf(&.{ .rbx, .rbp, .rsi, .rdi, .r12, .r13, .r14, .r15 });
 
 pub const CStringPath = enum {
     recognized,
@@ -947,11 +948,19 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
                 if (try isR8LuaFieldWrapper(bytes, target, body)) return .lua_field_lookup;
                 if (try isR8CStringAppendWrapper(bytes, target, body) or
                     try isR8CStringConstructorWrapper(bytes, target, body) or
-                    try isR8UiLabelWrapper(bytes, target, body)) return .recognized;
+                    try isR8UiLabelWrapper(bytes, target, body))
+                {
+                    if (alt_register & CALLEE_SAVED_MASK != 0) return .unsupported_pointer;
+                    return .recognized;
+                }
             } else if (ptr_slot == Gpr.rdx.slot()) {
                 if (try isCStringLengthWrapper(bytes, target, body) or isCStringStream(body, target) or
                     try isCStringConstructor(bytes, target, body) or try isHeapCStringWrapper(bytes, target, body) or
-                    try isCStringConcat(bytes, target, body)) return .recognized;
+                    try isCStringConcat(bytes, target, body))
+                {
+                    if (alt_register & CALLEE_SAVED_MASK != 0) return .unsupported_pointer;
+                    return .recognized;
+                }
             } else if (ptr_slot == Gpr.r9.slot() and step.flow == .call and
                 std.mem.startsWith(u8, body, STRING_FIND_PREFIX))
             {
@@ -988,6 +997,7 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
                 (step.effects.destination_register == Gpr.rdx.slot() or
                     step.effects.destination_register == Gpr.r8.slot()))
             {
+                alt_register = ptr_mask;
                 ptr_slot = step.effects.destination_register;
                 ptr_mask = registers.registerBit(ptr_slot);
                 offset += step.length;

@@ -385,6 +385,7 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
     var cursor: usize = lea_size;
     var follows_jump = false;
     var temporary: u16 = 0;
+    var alt_register: u16 = 0;
     var forwarded_rax = false;
     for (0..12) |_| {
         if (cursor >= code.len) return null;
@@ -398,6 +399,7 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
                     if (!std.mem.startsWith(u8, body, PE_APPEND_CONSUMER)) return null;
                 } else if (temporary != 0 and !(step.flow == .call and
                     try peTemporaryDies(bytes, ref.source + cursor + step.length, temporary))) return null;
+                if (alt_register & pe.CALLEE_SAVED_MASK != 0) return null;
                 return operand;
             }
             // A forward branch may join a common call site without changing the arguments.
@@ -420,10 +422,16 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
             step.effects.destination_register == Gpr.rdx.slot() and
             step.effects.registers_accessed & temporary == 0)
         {
+            alt_register = ptr_mask;
             ptr_slot = Gpr.rdx.slot();
             ptr_mask = Gpr.rdx.mask();
             cursor += step.length;
             continue;
+        }
+        if (step.effects.registers_accessed & alt_register != 0) {
+            if (step.effects.registers_read & alt_register != 0 or
+                step.effects.registers_fully_written & alt_register == 0) return null;
+            alt_register = 0;
         }
         if (!follows_jump and cursor + step.length <= pe.LENGTH_SETUP_WINDOW and
             cursor + step.length <= ref.next_entry_distance)
