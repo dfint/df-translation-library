@@ -640,8 +640,28 @@ fn planLiteralEdit(
         }
         return;
     }
-    if (entry.ambiguous or entry.pointer_table or
-        entry.translation.len == old_length) return;
+    if (entry.ambiguous) return;
+    if (entry.pointer_table) {
+        if (entry.technical_table or entry.translation.len > old_length) {
+            if (relocation_plan) |plan| {
+                if (plan.pe_layout != null) {
+                    var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+                    const full = padding_patch.referencesFor(refs, &cursor, address, 1);
+                    entry.relocated = try plan.recordIndependentCodeReferences(
+                        executable,
+                        full,
+                        index,
+                        address,
+                        old_length,
+                        entry.translation,
+                        analysis.lua_protected,
+                    );
+                }
+            }
+        }
+        return;
+    }
+    if (entry.translation.len == old_length) return;
     const is_elf = analysis.is_elf;
     const shared_code = analysis.shared.contains(address);
     if (entry.translation.len < old_length) {

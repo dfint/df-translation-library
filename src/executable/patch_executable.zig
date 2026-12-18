@@ -411,3 +411,44 @@ test "patch_executable: omits technical pointer tables from untranslated report 
     try std.testing.expectEqual(1, ref_result.stats.patched);
     try ref_writer.expectComplete();
 }
+
+test "patch_executable: partially relocates verified PE references on pointer_table literals" {
+    const pe_fixture = @import("pe/pe_fixture.zig");
+    const coff = std.coff;
+    const MockRowWriter = @import("../testing/testing_utils.zig").MockRowWriter;
+    const allocator = std.testing.allocator;
+
+    var bytes: [768]u8 = undefined;
+    try pe_fixture.buildPointerTable(&bytes);
+    try pe_fixture.setImageAlignments(&bytes);
+    const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
+    const directory_offset = optional_offset + @sizeOf(coff.OptionalHeader.@"PE32+");
+    const text_offset = directory_offset + 6 * @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
+    var text = try executable_layout.read(coff.SectionHeader, &bytes, text_offset);
+    const code =
+        "\x48\x8d\x15\xf9\x0f\x00\x00" ++ // lea rdx, [rip + 0xff9] -> "One"
+        "\x41\xb8\x03\x00\x00\x00" ++ // mov r8d, 3
+        "\xe8\x01\x00\x00\x00" ++ // call +1
+        "\xc3" ++ // ret
+        pe.STRING_APPEND_PREFIX;
+    text.virtual_size = code.len;
+    text.size_of_raw_data = code.len;
+    executable_layout.writeFixture(coff.SectionHeader, &bytes, text_offset, text);
+    @memcpy(bytes[text.pointer_to_raw_data..][0..code.len], code);
+
+    var writer = MockRowWriter{ .expected = &.{&.{ "Two", "Two_long" }} };
+    const result = try patchWithReports(
+        allocator,
+        &bytes,
+        "One,One_long\nTwo,Two_long",
+        null,
+        null,
+        @as(?*MockRowWriter, &writer),
+    );
+    defer if (result.expanded_image) |image| allocator.free(image);
+    try std.testing.expectEqual(1, result.stats.patched);
+    try std.testing.expectEqual(1, result.stats.relocated);
+    try std.testing.expectEqual(1, result.stats.pointer_table);
+    try std.testing.expectEqualStrings("One\x00", bytes[512..516]);
+    try writer.expectComplete();
+}
