@@ -1278,6 +1278,16 @@ pub fn classifyLookupReferences(
                         result.comparison = true;
                         continue;
                     },
+                    .mixed_lua_field_lookup => {
+                        result.lua_field = true;
+                        result.other_ref = true;
+                        continue;
+                    },
+                    .mixed_comparison_lookup => {
+                        result.comparison = true;
+                        result.other_ref = true;
+                        continue;
+                    },
                     else => {},
                 }
             }

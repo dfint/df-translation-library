@@ -72,7 +72,8 @@ fn isProtectedTarget(
 ) !bool {
     var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareRefTarget);
     const matching = padding_patch.referencesFor(refs, &cursor, address, length);
-    if (padding_patch.hasTechnicalTableReference(matching)) return true;
+    if (padding_patch.hasTechnicalTableReference(matching) and
+        !padding_patch.hasNonTechnicalReference(matching)) return true;
     const lookup = try planning.classifyLookupReferences(
         executable,
         false,
@@ -332,4 +333,69 @@ test "extract_executable_strings: skips comparison-only protected literals and k
     writer = std.Io.Writer.fixed(&buffer);
     try extractExecutableStrings(std.testing.allocator, &bytes, &writer);
     try std.testing.expectEqualStrings("Hello\nOther\n", writer.buffered());
+}
+
+test "extract_executable_strings: keeps mixed-branch lookup and technical table with external ref" {
+    const encoder = @import("x86/x86_encoder.zig");
+    const pe_fixture = @import("pe/pe_fixture.zig");
+    const x86 = @import("x86/x86_constants.zig");
+
+    var bytes: [896]u8 = undefined;
+    const padding: [160]u8 = @splat(0xcc);
+    _ = try pe_fixture.buildPaddingCandidate(&bytes, &padding, false);
+    @memset(bytes[640..], 0xcc);
+    @memcpy(bytes[640..][0..pe.STRING_FIND_PREFIX.len], pe.STRING_FIND_PREFIX);
+
+    // Caller at 720 (RVA 0x1050): lea r9, [rip+disp] -> 512 (RVA 0x2000), je +10 -> ret, else call find.
+    var lea_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &lea_disp, @as(i32, 0x2000) - @as(i32, 0x1050 + 7), .little);
+    var call_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &call_disp, @as(i32, 640) - @as(i32, 720 + 17), .little);
+    const mixed_caller =
+        encoder.leaRipPrefix(.r9) ++ lea_disp ++ // lea r9, [rip + disp32]
+        "\x74\x09" ++ // je +9 (to ret)
+        "\x45\x33\xc0" ++ // xor r8d, r8d
+        x86.CALL_REL32_PREFIX ++ call_disp ++ // call find
+        &[_]u8{x86.RET_NEAR_OPCODE}; // ret
+    @memcpy(bytes[720..][0..mixed_caller.len], mixed_caller);
+
+    var buffer: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try extractExecutableStrings(std.testing.allocator, &bytes, &writer);
+    try std.testing.expectEqualStrings("Hello\nOther\n", writer.buffered());
+
+    // Technical table ref alone skips the target, while adding a non-technical ref keeps it.
+    const tech_only = [_]padding_patch.Reference{
+        .{
+            .source = 0x3000,
+            .file_offset = 0,
+            .target = 0x2000,
+            .instruction_length = 0,
+            .code_remaining = 0,
+            .kind = .dir64,
+            .technical_table = true,
+        },
+    };
+    try std.testing.expectEqual(true, try isProtectedTarget(&bytes, &tech_only, 0x2000, 5));
+
+    const tech_and_ui = [_]padding_patch.Reference{
+        .{
+            .source = 0x3000,
+            .file_offset = 0,
+            .target = 0x2000,
+            .instruction_length = 0,
+            .code_remaining = 0,
+            .kind = .dir64,
+            .technical_table = true,
+        },
+        .{
+            .source = 0x1050,
+            .file_offset = 720,
+            .target = 0x2000,
+            .instruction_length = 7,
+            .code_remaining = mixed_caller.len,
+            .kind = .rip_relative,
+        },
+    };
+    try std.testing.expectEqual(false, try isProtectedTarget(&bytes, &tech_and_ui, 0x2000, 5));
 }

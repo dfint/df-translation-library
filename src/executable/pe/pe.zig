@@ -905,6 +905,8 @@ pub const CStringPath = enum {
     recognized,
     lua_field_lookup,
     comparison_lookup,
+    mixed_lua_field_lookup,
+    mixed_comparison_lookup,
     unsupported_pointer,
     unsupported_consumer,
     rdx_access,
@@ -1010,7 +1012,19 @@ const CStringExplorer = struct {
 };
 
 fn isSuccessPath(path: CStringPath) bool {
-    return path == .recognized or path == .lua_field_lookup or path == .comparison_lookup;
+    return switch (path) {
+        .recognized,
+        .lua_field_lookup,
+        .comparison_lookup,
+        .mixed_lua_field_lookup,
+        .mixed_comparison_lookup,
+        => true,
+        else => false,
+    };
+}
+
+fn isPureLookupPath(path: CStringPath) bool {
+    return path == .lua_field_lookup or path == .comparison_lookup;
 }
 
 fn pointerOverwriteFailure(ptr_slot: u8) CStringPath {
@@ -1028,10 +1042,20 @@ fn combineBranchOutcomes(left: CStringOutcome, right: CStringOutcome) CStringOut
             .dead => left,
             .terminal => |right_path| blk: {
                 if (left_path == right_path) break :blk left;
-                if (left_path == .lua_field_lookup or right_path == .lua_field_lookup)
-                    break :blk .{ .terminal = .lua_field_lookup };
-                if (left_path == .comparison_lookup or right_path == .comparison_lookup)
-                    break :blk .{ .terminal = .comparison_lookup };
+                if (left_path == .mixed_lua_field_lookup or right_path == .mixed_lua_field_lookup)
+                    break :blk .{ .terminal = .mixed_lua_field_lookup };
+                if (left_path == .lua_field_lookup or right_path == .lua_field_lookup) {
+                    if (isPureLookupPath(left_path) and isPureLookupPath(right_path))
+                        break :blk .{ .terminal = .lua_field_lookup };
+                    break :blk .{ .terminal = .mixed_lua_field_lookup };
+                }
+                if (left_path == .mixed_comparison_lookup or right_path == .mixed_comparison_lookup)
+                    break :blk .{ .terminal = .mixed_comparison_lookup };
+                if (left_path == .comparison_lookup or right_path == .comparison_lookup) {
+                    if (isPureLookupPath(left_path) and isPureLookupPath(right_path))
+                        break :blk .{ .terminal = .comparison_lookup };
+                    break :blk .{ .terminal = .mixed_comparison_lookup };
+                }
                 if (!isSuccessPath(left_path)) break :blk left;
                 if (!isSuccessPath(right_path)) break :blk right;
                 break :blk .{ .terminal = .unsupported_consumer };
@@ -2698,4 +2722,21 @@ test "pe: protects literals passed to std::string::find via R9" {
         "\xe8" ++ call_disp ++ "\xc3";
     @memcpy(bytes[720..][0..long_caller.len], long_caller);
     try std.testing.expectEqual(CStringPath.comparison_lookup, try classifyCStringPath(&bytes, 0x1050, bytes[720..][0..long_caller.len]));
+
+    // Mixed branch: one arm enters find while the other returns as a non-lookup consumer.
+    std.mem.writeInt(i32, &call_disp, @as(i32, 640) - @as(i32, 720 + 17), .little);
+    const mixed_caller =
+        encoder.leaRipPrefix(.r9) ++ lea_disp ++ // lea r9, [rip + disp32]
+        "\x74\x09" ++ // je +9 (to ret)
+        "\x45\x33\xc0" ++ // xor r8d, r8d
+        x86_constants.CALL_REL32_PREFIX ++ call_disp ++ // call find
+        &[_]u8{x86_constants.RET_NEAR_OPCODE}; // ret
+    @memcpy(bytes[720..][0..mixed_caller.len], mixed_caller);
+    try std.testing.expectEqual(
+        CStringPath.mixed_comparison_lookup,
+        try classifyCStringPath(&bytes, 0x1050, bytes[720..][0..mixed_caller.len]),
+    );
+    const mixed_stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
+    try std.testing.expectEqual(@as(usize, 1), mixed_stats.protected_comparison);
+    try std.testing.expectEqualSlices(u8, "Hello\x00", bytes[512..518]);
 }
