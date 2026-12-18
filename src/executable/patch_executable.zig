@@ -449,7 +449,8 @@ test "patch_executable: partially relocates verified PE references on pointer_ta
     try std.testing.expectEqual(1, result.stats.patched);
     try std.testing.expectEqual(1, result.stats.relocated);
     try std.testing.expectEqual(1, result.stats.pointer_table);
-    try std.testing.expectEqualStrings("One\x00", bytes[512..516]);
+    try std.testing.expect(result.expanded_image != null);
+    try std.testing.expectEqualStrings("One\x00", result.expanded_image.?[512..516]);
     try writer.expectComplete();
 }
 
@@ -509,6 +510,7 @@ test "patch_executable: partially relocates shorter and equal ELF protected_inte
         try std.testing.expectEqual(1, result.stats.patched);
         try std.testing.expectEqual(1, result.stats.relocated);
         try std.testing.expectEqual(0, result.stats.protected_interior);
-        try std.testing.expectEqualStrings("Hello\x00", bytes[512..518]);
+        try std.testing.expect(result.expanded_image != null);
+        try std.testing.expectEqualStrings("Hello\x00", result.expanded_image.?[512..518]);
     }
 }
