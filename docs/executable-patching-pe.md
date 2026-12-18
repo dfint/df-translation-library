@@ -60,9 +60,9 @@ and `analyze_assembled_strings.py` scripts can be used to inspect further candid
 
 Measured against the Russian `dictionary.csv` (~25,735 matched executable strings per build):
 
-| Build | Covered keys | Full | Partial | Coverage | `too_long` literals |
-| --- | --- | --- | --- | --- | --- |
-| DF 53.15 win64 | 24,649 / 25,704 | 24,007 (93.40%) | 642 (2.50%) | 95.90% | 896 |
-| DF 53.16 win64 | 24,665 / 25,739 | 24,022 (93.33%) | 643 (2.50%) | 95.83% | 915 |
-| DF 53.17 win64 | 24,651 / 25,735 | 24,005 (93.28%) | 646 (2.51%) | 95.79% | 917 |
-| DF 53.18 win64 | 24,650 / 25,734 | 24,008 (93.29%) | 642 (2.49%) | 95.79% | 914 |
+| Build | Covered keys | Full | Partial | Coverage | Untranslated | Protected |
+| --- | --- | --- | --- | --- | --- | --- |
+| DF 53.15 win64 | 24,649 / 25,704 | 24,007 (93.40%) | 642 (2.50%) | 95.90% | 903 | 152 |
+| DF 53.16 win64 | 24,665 / 25,739 | 24,022 (93.33%) | 643 (2.50%) | 95.83% | 922 | 152 |
+| DF 53.17 win64 | 24,651 / 25,735 | 24,005 (93.28%) | 646 (2.51%) | 95.79% | 924 | 160 |
+| DF 53.18 win64 | 24,650 / 25,734 | 24,008 (93.29%) | 642 (2.49%) | 95.79% | 925 | 159 |
