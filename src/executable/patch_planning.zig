@@ -1235,6 +1235,58 @@ fn planShortening(
     return true;
 }
 
+/// Result of classifying C-string lookup references to a literal.
+pub const LookupProtection = struct {
+    lua_field: bool = false,
+    comparison: bool = false,
+    other_ref: bool = false,
+
+    /// Returns whether references only protect the target for Lua field or comparison lookups.
+    pub fn isProtectedOnly(self: LookupProtection) bool {
+        return (self.lua_field or self.comparison) and !self.other_ref;
+    }
+};
+
+/// Classifies references into `[address, address + length)` as Lua field, comparison, or other uses.
+pub fn classifyLookupReferences(
+    executable: []const u8,
+    is_elf: bool,
+    imports: CStringImports,
+    matching: []const padding_patch.Reference,
+    address: u64,
+) !LookupProtection {
+    var result: LookupProtection = .{};
+    for (matching) |ref| {
+        if (ref.kind == .rip_relative) {
+            if (is_elf) {
+                if (try elf_relocation.isLuaFieldLookup(executable, ref, imports)) {
+                    result.lua_field = true;
+                    continue;
+                }
+                if (try elf_relocation.isComparisonLookup(executable, ref, imports)) {
+                    result.comparison = true;
+                    continue;
+                }
+            } else {
+                const code = executable[ref.file_offset..][0..ref.code_remaining];
+                switch (try pe.classifyCStringPath(executable, ref.source, code)) {
+                    .lua_field_lookup => {
+                        result.lua_field = true;
+                        continue;
+                    },
+                    .comparison_lookup => {
+                        result.comparison = true;
+                        continue;
+                    },
+                    else => {},
+                }
+            }
+        }
+        if (ref.target == address) result.other_ref = true;
+    }
+    return result;
+}
+
 /// Marks literals used as Lua table field or global keys so original bytes stay intact and only UI uses relocate.
 fn markLuaFieldLookups(
     executable: []const u8,
@@ -1251,40 +1303,16 @@ fn markLuaFieldLookups(
         const address = section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
         const full = padding_patch.referencesFor(refs, &cursor, address, item.key_ptr.len);
-        var has_lua_field = false;
-        var has_comparison = false;
-        var has_other_ref = false;
-        for (full) |ref| {
-            if (ref.kind == .rip_relative) {
-                if (is_elf) {
-                    if (try elf_relocation.isLuaFieldLookup(executable, ref, imports)) {
-                        has_lua_field = true;
-                        continue;
-                    }
-                    if (try elf_relocation.isComparisonLookup(executable, ref, imports)) {
-                        has_comparison = true;
-                        continue;
-                    }
-                } else {
-                    const code = executable[ref.file_offset..][0..ref.code_remaining];
-                    switch (try pe.classifyCStringPath(executable, ref.source, code)) {
-                        .lua_field_lookup => {
-                            has_lua_field = true;
-                            continue;
-                        },
-                        .comparison_lookup => {
-                            has_comparison = true;
-                            continue;
-                        },
-                        else => {},
-                    }
-                }
-            }
-            if (ref.target == address) has_other_ref = true;
-        }
-        if (!has_lua_field and !has_comparison) continue;
-        if (has_lua_field) entry.protected_lua = true else entry.protected_comparison = true;
-        if (has_other_ref) entry.protected_lua_keyword = true;
+        const lookup = try classifyLookupReferences(
+            executable,
+            is_elf,
+            imports,
+            full,
+            address,
+        );
+        if (!lookup.lua_field and !lookup.comparison) continue;
+        if (lookup.lua_field) entry.protected_lua = true else entry.protected_comparison = true;
+        if (lookup.other_ref) entry.protected_lua_keyword = true;
     }
 }
 
