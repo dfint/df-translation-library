@@ -882,6 +882,7 @@ const R8_MASK = Gpr.r8.mask();
 
 pub const CStringPath = enum {
     recognized,
+    lua_field_lookup,
     unsupported_pointer,
     unsupported_consumer,
     rdx_access,
@@ -944,10 +945,10 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
             const target = step.branch_target orelse return .control_flow;
             const body = (try codeAt(bytes, target)) orelse return .control_flow;
             if (from_r8) {
+                if (try isR8LuaFieldWrapper(bytes, target, body)) return .lua_field_lookup;
                 if (try isR8CStringAppendWrapper(bytes, target, body) or
                     try isR8CStringConstructorWrapper(bytes, target, body) or
-                    try isR8UiLabelWrapper(bytes, target, body) or
-                    try isR8LuaFieldWrapper(bytes, target, body)) return .recognized;
+                    try isR8UiLabelWrapper(bytes, target, body)) return .recognized;
             } else {
                 if (try isCStringLengthWrapper(bytes, target, body) or isCStringStream(body, target) or
                     try isCStringConstructor(bytes, target, body) or try isHeapCStringWrapper(bytes, target, body) or
@@ -2230,7 +2231,7 @@ test "pe: relocates C-string pointers selected by CMOVcc from RAX and RCX" {
     }
 }
 
-test "pe: shortens a recognized R8 Lua field wrapper C string without spaces" {
+test "pe: protects a recognized R8 Lua field wrapper C string from in-place patching" {
     const pe_fixture = @import("pe_fixture.zig");
     const patch_executable = @import("../patch_executable.zig");
     var bytes: [1024]u8 = undefined;
@@ -2263,6 +2264,6 @@ test "pe: shortens a recognized R8 Lua field wrapper C string without spaces" {
     @memcpy(bytes[760..][0..caller.len], caller);
 
     const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
-    try std.testing.expectEqual(@as(usize, 1), stats.shortened_without_spaces);
-    try std.testing.expectEqualSlices(u8, "Hi\x00\x00\x00\x00", bytes[512..518]);
+    try std.testing.expectEqual(@as(usize, 1), stats.protected_lua);
+    try std.testing.expectEqualSlices(u8, "Hello\x00", bytes[512..518]);
 }

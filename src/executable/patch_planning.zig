@@ -610,6 +610,9 @@ fn planLiteralEdit(
     const address = section.address + entry.offset;
     const refs = analysis.refs;
     const index = analysis.index;
+    if (!analysis.is_elf and !entry.protected_lua and !entry.ambiguous) {
+        try markPeLuaFieldLookups(executable, refs, address, entry);
+    }
     if (entry.protected_lua) {
         if (entry.protected_lua_keyword and !entry.ambiguous) {
             if (relocation_plan) |plan| {
@@ -1221,6 +1224,32 @@ fn planShortening(
         } else if (!try usesNullTerminator(executable, is_elf, ref, imports)) return false;
     }
     return true;
+}
+
+/// Marks literals used as Lua table field keys so `.rdata` stays intact and only UI uses relocate.
+fn markPeLuaFieldLookups(
+    executable: []const u8,
+    refs: []const padding_patch.Reference,
+    address: u64,
+    entry: *Entry,
+) !void {
+    var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+    const full = padding_patch.referencesFor(refs, &cursor, address, 1);
+    var has_lua_field = false;
+    var has_other_ref = false;
+    for (full) |ref| {
+        if (ref.kind == .rip_relative) {
+            const code = executable[ref.file_offset..][0..ref.code_remaining];
+            if (try pe.classifyCStringPath(executable, ref.source, code) == .lua_field_lookup) {
+                has_lua_field = true;
+                continue;
+            }
+        }
+        has_other_ref = true;
+    }
+    if (!has_lua_field) return;
+    entry.protected_lua = true;
+    if (has_other_ref) entry.protected_lua_keyword = true;
 }
 
 /// Resolves platform imports for repeated C-string analysis.

@@ -1209,7 +1209,7 @@ pub fn assessPeTarget(
     return switch (try pe.classifyCStringPath(executable, ref.source, code)) {
         .recognized => .{ .supported = .{} },
         .unsupported_pointer => .unsupported_pointer,
-        .unsupported_consumer => .unsupported_consumer,
+        .lua_field_lookup, .unsupported_consumer => .unsupported_consumer,
         .rdx_access => .rdx_access,
         .r8_access => .r8_access,
         .control_flow => .control_flow,
