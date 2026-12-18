@@ -197,6 +197,10 @@ pub const CStringImports = struct {
     memcpy: ?u64 = null,
     allocate: ?u64 = null,
     counted_ostream_insert: ?u64 = null,
+    lua_getfield: ?u64 = null,
+    lua_setfield: ?u64 = null,
+    lua_getglobal: ?u64 = null,
+    lua_setglobal: ?u64 = null,
 };
 
 /// Resolves the C-string consumers used by the executable's PLT.
@@ -211,6 +215,10 @@ pub fn findCStringImports(executable: []const u8) !CStringImports {
             "_ZSt16__ostream_insertIcSt11char_traitsIcEERSt13basic_ostreamIT_T0_ES6_PKS3_l",
         ),
         .ostream_insert = try elf.findImportSlot(executable, "_ZStlsISt11char_traitsIcEERSt13basic_ostreamIcT_ES5_PKc"),
+        .lua_getfield = try elf.findImportSlot(executable, "lua_getfield"),
+        .lua_setfield = try elf.findImportSlot(executable, "lua_setfield"),
+        .lua_getglobal = try elf.findImportSlot(executable, "lua_getglobal"),
+        .lua_setglobal = try elf.findImportSlot(executable, "lua_setglobal"),
     };
 }
 
@@ -1024,6 +1032,47 @@ pub fn usesWideCStringAssign(
             return isWideCStringAssign(bytes, target, (try elf.codeAt(bytes, target)) orelse return false, imports);
         }
         if (step.flow != .next or step.effects.registers_accessed & Gpr.rsi.mask() != 0) return false;
+        offset += step.length;
+    }
+    return false;
+}
+
+/// Checks whether a reference passes its literal as a key to `lua_getfield`, `lua_setfield`,
+/// `lua_getglobal`, or `lua_setglobal`.
+pub fn isLuaFieldLookup(executable: []const u8, ref: padding.Reference, imports: CStringImports) !bool {
+    const lea_size = x86.RIP_LEA_SIZE;
+    if (ref.code_remaining < lea_size) return false;
+    const code = executable[ref.file_offset..][0..ref.code_remaining];
+    const from_rdx = std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx));
+    const from_rsi = std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rsi));
+    if (!from_rdx and !from_rsi) return false;
+    const literal_register: u16 = if (from_rdx) Gpr.rdx.mask() else Gpr.rsi.mask();
+    var offset: usize = lea_size;
+    for (0..12) |_| {
+        if (offset >= code.len) return false;
+        const step = decoder.decode(code[offset..], ref.source + offset) catch return false;
+        if (step.flow == .call or step.flow == .jump) {
+            const target = step.branch_target orelse return false;
+            if (from_rdx) {
+                if (imports.lua_getfield) |slot| {
+                    if (try elf.isImportThunk(executable, target, slot)) return true;
+                }
+                if (imports.lua_setfield) |slot| {
+                    if (try elf.isImportThunk(executable, target, slot)) return true;
+                }
+            } else {
+                if (imports.lua_getglobal) |slot| {
+                    if (try elf.isImportThunk(executable, target, slot)) return true;
+                }
+                if (imports.lua_setglobal) |slot| {
+                    if (try elf.isImportThunk(executable, target, slot)) return true;
+                }
+            }
+            if (step.flow != .jump or target <= ref.source + offset or target - ref.source >= code.len) return false;
+            offset = @intCast(target - ref.source);
+            continue;
+        }
+        if (step.flow != .next or step.effects.registers_accessed & literal_register != 0) return false;
         offset += step.length;
     }
     return false;
@@ -1923,4 +1972,40 @@ test "elf_relocation_patch: rejects assignment that calls strlen but copies a fi
     try std.testing.expect(try elf.isImportThunk(&bytes, memcpy_call, memcpy_slot));
     try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, imports));
     try std.testing.expect(!try usesWideCStringAssign(&bytes, ref, imports, &.{}));
+}
+
+test "elf_relocation_patch: detects Lua field and global lookup thunks" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const thunk_offset = 640;
+    const thunk_address = 0x1000 + (thunk_offset - 544);
+    const thunk = "\xf3\x0f\x1e\xfa\xff\x25\x00\x00\x00\x00";
+    const field_slot: u64 = 0x3000;
+    const global_slot: u64 = 0x3008;
+
+    for ([_]bool{ true, false }) |is_field| {
+        var bytes: [1024]u8 = undefined;
+        try elf_fixture.buildCStringCandidate(&bytes, "\xc3", false, false);
+        @memcpy(bytes[thunk_offset..][0..thunk.len], thunk);
+        const slot = if (is_field) field_slot else global_slot;
+        std.mem.writeInt(i32, bytes[thunk_offset + 6 ..][0..4], @intCast(slot - thunk_address - thunk.len), .little);
+
+        const lea = if (is_field) encoder.leaRipPrefix(.rdx) else encoder.leaRipPrefix(.rsi);
+        const call_disp: i32 = @intCast(@as(i64, thunk_address) - @as(i64, 0x1000 + 12));
+        var disp_bytes: [4]u8 = undefined;
+        std.mem.writeInt(i32, &disp_bytes, call_disp, .little);
+        const caller = lea ++ "\x00\x00\x00\x00" ++ "\xe8" ++ disp_bytes;
+        @memcpy(bytes[544..][0..caller.len], caller);
+
+        const ref: padding.Reference = .{
+            .kind = .rip_relative,
+            .source = 0x1000,
+            .file_offset = 544,
+            .target = 0,
+            .instruction_length = 7,
+            .code_remaining = caller.len,
+        };
+        const imports: CStringImports = .{ .lua_setfield = field_slot, .lua_getglobal = global_slot };
+        try std.testing.expect(try isLuaFieldLookup(&bytes, ref, imports));
+        try std.testing.expect(!try isLuaFieldLookup(&bytes, ref, .{}));
+    }
 }

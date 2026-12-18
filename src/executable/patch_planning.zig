@@ -448,8 +448,9 @@ fn planLiteralEdits(
     if (timings) |profile| profile.references = started.durationTo(timestamp(timings));
     lua_protected.* = try lua_protection.findProtected(allocator, executable, section, refs);
     if (relocation_plan == null and entries.count() == 0) return 0;
+    const imports = try findCStringImports(executable);
     markLuaProtectedEntries(section, lua_protected, refs, entries);
-    if (!is_elf) try markPeLuaFieldLookups(executable, section, refs, entries);
+    try markLuaFieldLookups(executable, section, is_elf, imports, refs, entries);
     if (is_elf) markInteriorReferences(section, refs, entries) else markTableEntries(section, refs, entries);
     markAmbiguousExternalRefs(
         executable[section.offset..][0..section.size],
@@ -491,7 +492,6 @@ fn planLiteralEdits(
         profile.planning = started.durationTo(timestamp(timings));
     };
 
-    const imports = try findCStringImports(executable);
     if (relocation_plan) |plan| {
         plan.branches = branches.branches orelse &.{};
         plan.elf_relocation_imports = .{
@@ -1224,10 +1224,12 @@ fn planShortening(
     return true;
 }
 
-/// Marks PE literals used as Lua table field keys so `.rdata` stays intact and only UI uses relocate.
-fn markPeLuaFieldLookups(
+/// Marks literals used as Lua table field or global keys so original bytes stay intact and only UI uses relocate.
+fn markLuaFieldLookups(
     executable: []const u8,
     section: executable_layout.Section,
+    is_elf: bool,
+    imports: CStringImports,
     refs: []const padding_patch.Reference,
     entries: *Entries,
 ) !void {
@@ -1242,8 +1244,13 @@ fn markPeLuaFieldLookups(
         var has_other_ref = false;
         for (full) |ref| {
             if (ref.kind == .rip_relative) {
-                const code = executable[ref.file_offset..][0..ref.code_remaining];
-                if (try pe.classifyCStringPath(executable, ref.source, code) == .lua_field_lookup) {
+                const is_lookup = if (is_elf)
+                    try elf_relocation.isLuaFieldLookup(executable, ref, imports)
+                else blk: {
+                    const code = executable[ref.file_offset..][0..ref.code_remaining];
+                    break :blk try pe.classifyCStringPath(executable, ref.source, code) == .lua_field_lookup;
+                };
+                if (is_lookup) {
                     has_lua_field = true;
                     continue;
                 }
