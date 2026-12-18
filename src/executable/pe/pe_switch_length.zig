@@ -25,15 +25,18 @@ const dispatch_end =
 const arm_size = 15;
 const NEAR_JUMP_SIZE = x86_constants.NEAR_JUMP_SIZE;
 const SHORT_JUMP_SIZE = 2;
-const TEMPORARY_LENGTH_LOAD_SIZE = encoder.movImm32Prefix(.r15).len + @sizeOf(u32);
-const OBJECT_MOVE_SIZE = 3;
 const CMP_EDX_IMM8_SIZE = x86_constants.CMP_EDX_IMM8_PREFIX.len + 1;
 const NEAR_CONDITIONAL_SIZE = 6;
 const CHOICE_PRELUDE_SIZE = pe.R8D_LOAD_SIZE + CMP_EDX_IMM8_SIZE + x86_constants.RIP_LEA_SIZE + NEAR_CONDITIONAL_SIZE;
+const MAX_PRESERVED_SETUP = 24;
 const PreservedLength = struct {
-    length_load: [TEMPORARY_LENGTH_LOAD_SIZE]u8,
-    join_load: ?[TEMPORARY_LENGTH_LOAD_SIZE]u8,
-    object_move: ?[OBJECT_MOVE_SIZE]u8,
+    bytes: [MAX_PRESERVED_SETUP]u8,
+    len: u8,
+};
+
+const SharedContinuation = struct {
+    continuation: u64,
+    preserved_length: ?PreservedLength = null,
 };
 
 pub const SHARED_LENGTH_STUB_SIZE = x86_constants.RIP_LEA_SIZE + pe.R8D_LOAD_SIZE + NEAR_JUMP_SIZE;
@@ -69,9 +72,7 @@ pub const Candidate = struct {
     /// Returns the executable space for this arm's independent setup.
     pub fn sharedStubSize(self: Candidate) usize {
         const preserved = self.preserved_length orelse return SHARED_LENGTH_STUB_SIZE;
-        const join_size: usize = if (preserved.join_load != null) TEMPORARY_LENGTH_LOAD_SIZE else 0;
-        const object_size: usize = if (preserved.object_move != null) OBJECT_MOVE_SIZE else 0;
-        return SHARED_LENGTH_STUB_SIZE + TEMPORARY_LENGTH_LOAD_SIZE + join_size + object_size;
+        return SHARED_LENGTH_STUB_SIZE + preserved.len;
     }
 
     /// Replaces one pointer-and-jump arm with a jump to its own argument setup.
@@ -90,15 +91,10 @@ pub const Candidate = struct {
         @memcpy(load[0..pe.R8D_LOAD_PREFIX.len], pe.R8D_LOAD_PREFIX);
         std.mem.writeInt(u32, load[pe.R8D_LOAD_PREFIX.len..][0..4], length, .little);
         if (self.preserved_length) |preserved| {
-            var cursor: usize = x86_constants.RIP_LEA_SIZE + pe.R8D_LOAD_SIZE;
-            @memcpy(code[cursor..][0..TEMPORARY_LENGTH_LOAD_SIZE], &preserved.length_load);
-            cursor += TEMPORARY_LENGTH_LOAD_SIZE;
-            if (preserved.join_load) |load_at_join| {
-                @memcpy(code[cursor..][0..TEMPORARY_LENGTH_LOAD_SIZE], &load_at_join);
-                cursor += TEMPORARY_LENGTH_LOAD_SIZE;
-            }
-            if (preserved.object_move) |move|
-                @memcpy(code[cursor..][0..OBJECT_MOVE_SIZE], &move);
+            @memcpy(
+                code[x86_constants.RIP_LEA_SIZE + pe.R8D_LOAD_SIZE ..][0..preserved.len],
+                preserved.bytes[0..preserved.len],
+            );
         }
         const jump_offset = code.len - NEAR_JUMP_SIZE;
         try encoder.writeNearJump(code[jump_offset..][0..NEAR_JUMP_SIZE], stub.address + jump_offset, continuation);
@@ -138,14 +134,15 @@ pub fn recognizeSharedLength(bytes: []const u8, ref: padding.Reference, length: 
     const jump = decoder.decode(code[x86_constants.RIP_LEA_SIZE..span], jump_address) catch return null;
     const target = jump.branch_target orelse return null;
     if (target < ref.source + span) return null;
-    const continuation = (try sharedLengthContinuation(bytes, target, length)) orelse return null;
+    const shared = (try sharedLengthContinuation(bytes, target, length)) orelse return null;
     return .{
         .ref = ref,
         .init = 0,
         .dispatch_end = 0,
         .relay = 0,
-        .continuation = continuation,
+        .continuation = shared.continuation,
         .shared_arm_size = span,
+        .preserved_length = shared.preserved_length,
     };
 }
 
@@ -154,14 +151,15 @@ pub fn recognizeFallthroughSharedLength(bytes: []const u8, ref: padding.Referenc
     const span = x86_constants.RIP_LEA_SIZE;
     if (ref.code_remaining < span or ref.next_entry_distance != span or
         !std.mem.startsWith(u8, bytes[ref.file_offset..][0..span], encoder.leaRipPrefix(.rdx))) return null;
-    const continuation = (try sharedLengthContinuation(bytes, ref.source + span, length)) orelse return null;
+    const shared = (try sharedLengthContinuation(bytes, ref.source + span, length)) orelse return null;
     return .{
         .ref = ref,
         .init = 0,
         .dispatch_end = 0,
         .relay = 0,
-        .continuation = continuation,
+        .continuation = shared.continuation,
         .shared_arm_size = span,
+        .preserved_length = shared.preserved_length,
     };
 }
 
@@ -264,40 +262,35 @@ fn hasChoicePrelude(code: []const u8, length: usize) bool {
 
 /// Recognizes branches that preserve their original length register while overriding the outgoing R8 length.
 pub fn recognizeTemporaryLength(bytes: []const u8, ref: padding.Reference, length: usize) !?Candidate {
-    const setup = x86_constants.RIP_LEA_SIZE + TEMPORARY_LENGTH_LOAD_SIZE;
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
-    if (code.len <= setup or !std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx))) return null;
-    const length_load = code[x86_constants.RIP_LEA_SIZE..][0..TEMPORARY_LENGTH_LOAD_SIZE];
-    const uses_r13 = std.mem.startsWith(u8, length_load, encoder.movImm32Prefix(.r13));
-    if (!uses_r13 and !std.mem.startsWith(u8, length_load, encoder.movImm32Prefix(.r15))) return null;
-    const original = std.mem.readInt(u32, length_load[encoder.movImm32Prefix(.r15).len..][0..4], .little);
-    if (original != length) return null;
+    if (code.len <= x86_constants.RIP_LEA_SIZE or !std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx)))
+        return null;
+    const length_load = parseMovReg32Imm32(
+        code[x86_constants.RIP_LEA_SIZE..],
+        ref.source + x86_constants.RIP_LEA_SIZE,
+        length,
+    ) orelse return null;
 
-    var span = setup;
-    var join = ref.source + setup;
-    const next = decoder.decode(code[setup..], join) catch return null;
+    var span: usize = x86_constants.RIP_LEA_SIZE + length_load.size;
+    var join = ref.source + span;
+    if (code.len <= span) return null;
+    const next = decoder.decode(code[span..], join) catch return null;
     if (next.flow == .jump) {
         join = next.branch_target orelse return null;
         span += next.length;
         if (join < ref.source + span) return null;
     }
     const tail = (try pe.codeAt(bytes, join)) orelse return null;
-    const join_load = if (uses_r13 and tail.len >= TEMPORARY_LENGTH_LOAD_SIZE and
-        std.mem.startsWith(u8, tail, encoder.movImm32Prefix(.r12)))
-        tail[0..TEMPORARY_LENGTH_LOAD_SIZE].*
-    else
-        null;
-    const object_offset: usize = if (join_load != null) TEMPORARY_LENGTH_LOAD_SIZE else 0;
-    const object_code = tail[object_offset..];
-    const transfer_prefix = if (uses_r13) encoder.movRmToReg(.r8, .r13) else encoder.movRmToReg(.r8, .r15);
-    const object_move = if (std.mem.startsWith(u8, object_code, transfer_prefix))
-        null
-    else
-        recognizeObjectMove(object_code, join + object_offset) orelse return null;
-    const move_size: usize = if (object_move != null) OBJECT_MOVE_SIZE else 0;
-    if (object_code.len < move_size or !std.mem.startsWith(u8, object_code[move_size..], transfer_prefix)) return null;
-    const transfer = object_offset + move_size + transfer_prefix.len;
-    if (!try reachesStringConsumer(bytes, tail, join, transfer)) return null;
+    var preserved: PreservedLength = .{
+        // SAFETY: Only bytes[0..len] are read.
+        .bytes = undefined,
+        .len = length_load.size,
+    };
+    @memcpy(
+        preserved.bytes[0..length_load.size],
+        code[x86_constants.RIP_LEA_SIZE..][0..length_load.size],
+    );
+    const transfer = (try recognizeJoinSetup(bytes, tail, join, length_load.reg_slot, &preserved)) orelse return null;
     return .{
         .ref = ref,
         .init = 0,
@@ -305,30 +298,88 @@ pub fn recognizeTemporaryLength(bytes: []const u8, ref: padding.Reference, lengt
         .relay = 0,
         .continuation = join + transfer,
         .shared_arm_size = @intCast(span),
-        .preserved_length = .{
-            .length_load = length_load.*,
-            .join_load = join_load,
-            .object_move = object_move,
-        },
+        .preserved_length = preserved,
     };
 }
 
-/// Recognizes a register-to-register setup of the string object in RCX.
-fn recognizeObjectMove(code: []const u8, address: u64) ?[OBJECT_MOVE_SIZE]u8 {
-    const object = decoder.decode(code, address) catch return null;
-    const source_register = object.effects.source_register;
-    if (object.length != OBJECT_MOVE_SIZE or object.effects.destination_register != Gpr.rcx.slot() or
-        object.effects.move_width != 8 or object.effects.source_size != 8 or
-        source_register == 0 or source_register == Gpr.rdx.slot() or source_register == Gpr.r8.slot()) return null;
-    return code[0..OBJECT_MOVE_SIZE].*;
+/// Parses a 32-bit immediate move into a non-argument GPR matching `expected_len`.
+fn parseMovReg32Imm32(code: []const u8, address: u64, expected_len: usize) ?struct { reg_slot: u8, size: u8 } {
+    if (code.len < 5) return null;
+    const is_base = code[0] >= 0xb8 and code[0] <= 0xbf;
+    const is_ext = code.len >= 6 and code[0] == 0x41 and code[1] >= 0xb8 and code[1] <= 0xbf;
+    if (!is_base and !is_ext) return null;
+    const step = decoder.decode(code, address) catch return null;
+    const reg_slot = step.effects.destination_register;
+    if (step.flow != .next or step.effects.writes_memory or step.effects.move_width != 4 or
+        step.effects.registers_read != 0 or reg_slot == 0 or
+        reg_slot == Gpr.rdx.slot() or reg_slot == Gpr.r8.slot() or reg_slot == Gpr.rsp.slot()) return null;
+    if (step.length != 5 and step.length != 6) return null;
+    if (std.mem.readInt(u32, code[step.length - 4 ..][0..4], .little) != expected_len) return null;
+    return .{ .reg_slot = reg_slot, .size = @intCast(step.length) };
+}
+
+/// Scans up to four setup instructions at `join` until `mov r8/r8d, temp_reg` and a recognized consumer.
+fn recognizeJoinSetup(
+    bytes: []const u8,
+    tail: []const u8,
+    join: u64,
+    temp_reg_slot: u8,
+    preserved: *PreservedLength,
+) !?usize {
+    const temp_mask = registers.registerBit(temp_reg_slot);
+    const forbidden = pe.LENGTH_REGISTERS | temp_mask | Gpr.rsp.mask();
+    var cursor: usize = 0;
+    for (0..4) |_| {
+        if (cursor >= tail.len) return null;
+        const step = decoder.decode(tail[cursor..], join + cursor) catch return null;
+        if (step.flow != .next) return null;
+        if (!step.effects.writes_memory and
+            step.effects.destination_register == Gpr.r8.slot() and
+            step.effects.source_register == temp_reg_slot and
+            (step.effects.move_width == 8 or step.effects.move_width == 4) and
+            step.effects.source_size == step.effects.move_width)
+        {
+            const transfer_end = cursor + step.length;
+            if (!try reachesStringConsumer(bytes, tail, join, transfer_end)) return null;
+            return transfer_end;
+        }
+        if (step.rip_relative_address != null or
+            step.effects.registers_accessed & forbidden != 0 or
+            preserved.len + step.length > MAX_PRESERVED_SETUP) return null;
+        @memcpy(preserved.bytes[preserved.len..][0..step.length], tail[cursor..][0..step.length]);
+        preserved.len += @intCast(step.length);
+        cursor += step.length;
+    }
+    return null;
 }
 
 /// Validates the common length load and its straight-line path to a string consumer.
-fn sharedLengthContinuation(bytes: []const u8, target: u64, length: usize) !?u64 {
+fn sharedLengthContinuation(bytes: []const u8, target: u64, length: usize) !?SharedContinuation {
     const tail = (try pe.codeAt(bytes, target)) orelse return null;
-    if (tail.len < pe.R8D_LOAD_SIZE or !std.mem.startsWith(u8, tail, pe.R8D_LOAD_PREFIX) or
-        std.mem.readInt(u32, tail[pe.R8D_LOAD_PREFIX.len..][0..4], .little) != length) return null;
-    return if (try reachesStringConsumer(bytes, tail, target, pe.R8D_LOAD_SIZE)) target + pe.R8D_LOAD_SIZE else null;
+    if (tail.len >= pe.R8D_LOAD_SIZE and std.mem.startsWith(u8, tail, pe.R8D_LOAD_PREFIX) and
+        std.mem.readInt(u32, tail[pe.R8D_LOAD_PREFIX.len..][0..4], .little) == length)
+    {
+        if (!try reachesStringConsumer(bytes, tail, target, pe.R8D_LOAD_SIZE)) return null;
+        return .{ .continuation = target + pe.R8D_LOAD_SIZE };
+    }
+    const length_load = parseMovReg32Imm32(tail, target, length) orelse return null;
+    var preserved: PreservedLength = .{
+        // SAFETY: Only bytes[0..len] are read.
+        .bytes = undefined,
+        .len = length_load.size,
+    };
+    @memcpy(preserved.bytes[0..length_load.size], tail[0..length_load.size]);
+    const transfer = (try recognizeJoinSetup(
+        bytes,
+        tail[length_load.size..],
+        target + length_load.size,
+        length_load.reg_slot,
+        &preserved,
+    )) orelse return null;
+    return .{
+        .continuation = target + length_load.size + transfer,
+        .preserved_length = preserved,
+    };
 }
 
 /// Checks that the selected pointer and length are untouched up to the consumer.
@@ -652,4 +703,81 @@ test "pe_switch_length: fallthrough choice preserves the taken path and guards e
     try std.testing.expect((try recognizeChoiceFallthrough(&bytes, ref, 6)) == null);
     bytes[start + CHOICE_PRELUDE_SIZE - 4] += 1;
     try std.testing.expect((try recognizeChoiceFallthrough(&bytes, ref, 5)) == null);
+}
+
+test "pe_switch_length: follows temporary EAX length across join lea rcx" {
+    const fixture = @import("pe_fixture.zig");
+    const gap: [48]u8 = @splat(x86_constants.NOP_OPCODE);
+    const consumer = gap ++ pe.STRING_APPEND_PREFIX;
+    var bytes: [896]u8 = undefined;
+    const consumer_offset = try fixture.buildPaddingCandidate(&bytes, consumer, false);
+    const start = 640;
+    const address = 0x1000;
+    const block = encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00" ++
+        "\xb8\x05\x00\x00\x00" ++ // mov eax, 5
+        "\xeb\x02" ++ // jmp +2
+        "\x90\x90" ++
+        "\x48\x8d\x4d\xc7" ++ // lea rcx, [rbp-0x39]
+        "\x4c\x8b\xc0"; // mov r8, rax
+    @memcpy(bytes[start..][0..block.len], block);
+    const call = start + block.len;
+    bytes[call] = x86_constants.CALL_REL32_OPCODE;
+    std.mem.writeInt(i32, bytes[call + 1 ..][0..4], @intCast(consumer_offset + 48 - call - 5), .little);
+    const ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = address,
+        .file_offset = start,
+        .target = 0x2000,
+        .instruction_length = x86_constants.RIP_LEA_SIZE,
+        .code_remaining = block.len + 5,
+    };
+    const candidate = (try recognizeTemporaryLength(&bytes, ref, 5)).?;
+    try std.testing.expectEqual(@as(?u64, address + block.len), candidate.continuation);
+    try std.testing.expectEqual(@as(u8, 14), candidate.shared_arm_size);
+    try std.testing.expectEqual(@as(u8, 9), candidate.preserved_length.?.len);
+}
+
+test "pe_switch_length: shared EBX length after join accepts jumping and fallthrough arms" {
+    const fixture = @import("pe_fixture.zig");
+    const gap: [48]u8 = @splat(x86_constants.NOP_OPCODE);
+    const consumer = gap ++ pe.STRING_APPEND_PREFIX;
+    var bytes: [896]u8 = undefined;
+    const consumer_offset = try fixture.buildPaddingCandidate(&bytes, consumer, false);
+    const start = 640;
+    const address = 0x1000;
+    const block = encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00" ++
+        "\xeb\x07" ++ // jmp +7 -> join
+        encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00" ++
+        "\xbb\x05\x00\x00\x00" ++ // mov ebx, 5
+        "\x49\x8b\xce" ++ // mov rcx, r14
+        "\x4c\x8b\xc3"; // mov r8, rbx
+    @memcpy(bytes[start..][0..block.len], block);
+    const call = start + block.len;
+    bytes[call] = x86_constants.CALL_REL32_OPCODE;
+    std.mem.writeInt(i32, bytes[call + 1 ..][0..4], @intCast(consumer_offset + 48 - call - 5), .little);
+
+    const first_ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = address,
+        .file_offset = start,
+        .target = 0x2000,
+        .instruction_length = x86_constants.RIP_LEA_SIZE,
+        .code_remaining = block.len + 5,
+    };
+    const first = (try recognizeSharedLength(&bytes, first_ref, 5)).?;
+    try std.testing.expectEqual(@as(?u64, address + block.len), first.continuation);
+    try std.testing.expectEqual(@as(u8, 8), first.preserved_length.?.len);
+
+    const second_ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = address + 9,
+        .file_offset = start + 9,
+        .target = 0x2004,
+        .instruction_length = x86_constants.RIP_LEA_SIZE,
+        .code_remaining = block.len - 9 + 5,
+        .next_entry_distance = x86_constants.RIP_LEA_SIZE,
+    };
+    const second = (try recognizeFallthroughSharedLength(&bytes, second_ref, 5)).?;
+    try std.testing.expectEqual(@as(?u64, address + block.len), second.continuation);
+    try std.testing.expectEqual(@as(u8, 8), second.preserved_length.?.len);
 }

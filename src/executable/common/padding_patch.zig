@@ -875,11 +875,13 @@ test "padding_patch: PE append keeps independent EAX lengths at a shared R8 tran
     try std.testing.expectEqual(@as(u32, second.len), std.mem.readInt(u32, output[666..670], .little));
     try std.testing.expectEqualSlices(u8, bytes[670..678], output[670..678]);
 
-    // Enter the second length load directly, skipping the matching literal load.
+    // Enter the second length load directly; the fallthrough arm gets a stub and keeps the shared EAX load.
     bytes[643] = 0x15;
-    const blocked = try patch_executable.patchWithRelocation(allocator, &bytes, "Other," ++ second);
-    try std.testing.expectEqual(@as(usize, 0), blocked.stats.relocated);
-    try std.testing.expect(blocked.expanded_image == null);
+    const shared = try patch_executable.patchWithRelocation(allocator, &bytes, "Other," ++ second);
+    const shared_output = shared.expanded_image.?;
+    defer allocator.free(shared_output);
+    try std.testing.expectEqual(@as(usize, 1), shared.stats.relocated);
+    try std.testing.expectEqual(@as(u32, 5), std.mem.readInt(u32, shared_output[666..670], .little));
 }
 
 test "padding_patch: ELF replace can redirect a non-growing suffix without redirecting other uses" {
