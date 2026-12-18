@@ -47,7 +47,7 @@ See [docs/project-structure.md](docs/project-structure.md) for a high-level repo
 - Prefer structs with descriptive field names over tuples when grouping values with different meanings.
 - Prefer declaring large multiline iteration lists, such as lists of structs, as named constants before the loop.
 - Prefer Zig for implementation code whenever practical. Keep C adapters as thin as possible and limit them to interoperability. Implement in Zig any logic that can reasonably be expressed there.
-- Follow DRY (Don't Repeat Yourself): when you find duplicated functionality, such as similar functions or structures, or substantial similar code blocks, suggest consolidating it or extracting it into a suitable shared module (for example, `utils.zig`) when feasible.
+- Follow DRY (Don't Repeat Yourself): when you find duplicated functionality, such as similar functions or structures, or substantial similar code blocks, suggest consolidating it or extracting it into a suitable shared module (for example, `utils.zig`) when feasible. Do not extract a helper solely to wrap a few trivial lines or an existing abstraction if it merely forwards many parameters without simplifying call sites or encapsulating non-trivial logic.
 - Add documentation for every new function.
 - Prefer implementing pure, easily testable functions.
 - Add tests for new functions when their behavior can be meaningfully tested in isolation.

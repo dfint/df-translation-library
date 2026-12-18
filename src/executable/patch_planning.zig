@@ -607,30 +607,6 @@ const LiteralAnalysis = struct {
     lua_protected: *const lua_protection.Protected,
 };
 
-/// Redirects verified full-string code references while keeping the source literal intact.
-fn relocateIndependentReferences(
-    plan: *relocation.Plan,
-    executable: []const u8,
-    refs: []const padding_patch.Reference,
-    index: *const trace_intersections.Index,
-    address: u64,
-    old_length: usize,
-    translation: []const u8,
-    lua_protected: *const lua_protection.Protected,
-) !bool {
-    var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
-    const full = padding_patch.referencesFor(refs, &cursor, address, 1);
-    return plan.recordIndependentCodeReferences(
-        executable,
-        full,
-        index,
-        address,
-        old_length,
-        translation,
-        lua_protected,
-    );
-}
-
 /// Plans shortening or relocation for one literal and records the outcome on its entry.
 fn planLiteralEdit(
     allocator: std.mem.Allocator,
@@ -649,10 +625,11 @@ fn planLiteralEdit(
     if (entry.isProtected()) {
         if (entry.protected_lua_keyword and !entry.ambiguous) {
             if (relocation_plan) |plan| {
-                entry.relocated = try relocateIndependentReferences(
-                    plan,
+                var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+                const full = padding_patch.referencesFor(refs, &cursor, address, 1);
+                entry.relocated = try plan.recordIndependentCodeReferences(
                     executable,
-                    refs,
+                    full,
                     index,
                     address,
                     old_length,
@@ -668,10 +645,11 @@ fn planLiteralEdit(
         if (entry.technical_table or entry.translation.len > old_length) {
             if (relocation_plan) |plan| {
                 if (plan.pe_layout != null) {
-                    entry.relocated = try relocateIndependentReferences(
-                        plan,
+                    var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+                    const full = padding_patch.referencesFor(refs, &cursor, address, 1);
+                    entry.relocated = try plan.recordIndependentCodeReferences(
                         executable,
-                        refs,
+                        full,
                         index,
                         address,
                         old_length,
@@ -685,10 +663,11 @@ fn planLiteralEdit(
     }
     if (entry.protected_interior) {
         if (relocation_plan) |plan| {
-            entry.relocated = try relocateIndependentReferences(
-                plan,
+            var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+            const full = padding_patch.referencesFor(refs, &cursor, address, 1);
+            entry.relocated = try plan.recordIndependentCodeReferences(
                 executable,
-                refs,
+                full,
                 index,
                 address,
                 old_length,
