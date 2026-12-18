@@ -452,3 +452,66 @@ test "patch_executable: partially relocates verified PE references on pointer_ta
     try std.testing.expectEqualStrings("One\x00", bytes[512..516]);
     try writer.expectComplete();
 }
+
+test "patch_executable: partially relocates shorter and equal ELF protected_interior literals" {
+    const elf_fixture = @import("elf/elf_fixture.zig");
+    const allocator = std.testing.allocator;
+
+    for ([_][]const u8{ "Hello,Hi", "Hello,World" }) |csv| {
+        var bytes: [1280]u8 = undefined;
+        try elf_fixture.buildReferenceImage(&bytes, 0);
+        const code =
+            "\x41\xb8\x05\x00\x00\x00" ++ // mov r8d, 5
+            "\x31\xd2" ++ // xor edx, edx
+            "\x31\xf6" ++ // xor esi, esi
+            "\x48\x89\xef" ++ // mov rdi, rbp
+            "\x48\x8d\x0d\xec\xef\xff\xff" ++ // lea rcx, [rip - 0x1014] -> "Hello"
+            "\xe8\x08\x00\x00\x00" ++ // call +8
+            "\xc3" ++ // ret
+            "\x48\x8d\x05\xe1\xef\xff\xff" ++ // lea rax, [rip - 0x101f] -> "llo"
+            "\xf3\x0f\x1e\xfa" ++ // endbr64
+            "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f" ++ // movabs rax, 0x7fffffffffffffff
+            "\x41\x57\x41\x56\x41\x55\x49\x89\xd5\x41\x54\x4c\x01\xe8" ++
+            "\x55\x53\x48\x83\xec\x18\x48\x8b\x57\x08\x48\x29\xd0\x49\x39\xc0";
+        @memset(bytes[544..], 0x90);
+        @memcpy(bytes[544..][0..code.len], code);
+        const text_offset = @sizeOf(std.elf.Elf64.Ehdr) + 3 * @sizeOf(std.elf.Elf64.Shdr);
+        var text = try executable_layout.read(std.elf.Elf64.Shdr, &bytes, text_offset);
+        text.size = code.len;
+        executable_layout.writeFixture(std.elf.Elf64.Shdr, &bytes, text_offset, text);
+
+        var header = try executable_layout.read(std.elf.Elf64.Ehdr, &bytes, 0);
+        header.ehsize = @sizeOf(std.elf.Elf64.Ehdr);
+        header.phoff = 896;
+        header.phentsize = @sizeOf(std.elf.Elf64.Phdr);
+        header.phnum = 2;
+        executable_layout.writeFixture(std.elf.Elf64.Ehdr, &bytes, 0, header);
+        executable_layout.writeFixture(std.elf.Elf64.Phdr, &bytes, 896, .{
+            .type = .PHDR,
+            .flags = .{ .R = true },
+            .offset = 896,
+            .vaddr = 896,
+            .paddr = 896,
+            .filesz = 2 * @sizeOf(std.elf.Elf64.Phdr),
+            .memsz = 2 * @sizeOf(std.elf.Elf64.Phdr),
+            .@"align" = 8,
+        });
+        executable_layout.writeFixture(std.elf.Elf64.Phdr, &bytes, 896 + @sizeOf(std.elf.Elf64.Phdr), .{
+            .type = .LOAD,
+            .flags = .{ .R = true, .X = true },
+            .offset = 0,
+            .vaddr = 0,
+            .paddr = 0,
+            .filesz = bytes.len,
+            .memsz = 0x2000,
+            .@"align" = 0x1000,
+        });
+
+        const result = try patchWithRelocation(allocator, &bytes, csv);
+        defer if (result.expanded_image) |image| allocator.free(image);
+        try std.testing.expectEqual(1, result.stats.patched);
+        try std.testing.expectEqual(1, result.stats.relocated);
+        try std.testing.expectEqual(0, result.stats.protected_interior);
+        try std.testing.expectEqualStrings("Hello\x00", bytes[512..518]);
+    }
+}
