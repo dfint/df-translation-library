@@ -34,6 +34,7 @@ pub const LiteralDecision = enum {
     relocated,
     protected_interior,
     protected_lua,
+    protected_comparison,
     resized,
     too_long,
     in_place,
@@ -49,17 +50,24 @@ const Entry = struct {
     technical_table_external_ref: bool = false,
     protected_interior: bool = false,
     protected_lua: bool = false,
+    protected_comparison: bool = false,
     protected_lua_keyword: bool = false,
     length_operand: ?usize = null,
     relocated: bool = false,
     shorten_at_nul: bool = false,
     padding_operand_shared: bool = false,
 
+    /// Returns whether in-place rewriting is forbidden due to Lua or comparison protection.
+    pub fn isProtected(self: Entry) bool {
+        return self.protected_lua or self.protected_comparison;
+    }
+
     /// Resolves the final action after all planning passes have updated this literal.
     pub fn decision(self: Entry, size: usize) LiteralDecision {
         if (self.ambiguous) return .ambiguous;
         if (self.relocated) return .relocated;
         if (self.protected_lua) return .protected_lua;
+        if (self.protected_comparison) return .protected_comparison;
         if (self.technical_table) return .pointer_table;
         if (self.protected_interior) return .protected_interior;
         if (self.length_operand != null or self.shorten_at_nul) return .resized;
@@ -72,9 +80,9 @@ const Entry = struct {
     pub fn shouldReportUntranslated(self: Entry, size: usize) bool {
         switch (self.decision(size)) {
             .relocated, .resized, .in_place => return false,
-            .ambiguous, .pointer_table, .protected_interior, .protected_lua, .too_long => {},
+            .ambiguous, .pointer_table, .protected_interior, .protected_lua, .protected_comparison, .too_long => {},
         }
-        if (self.protected_lua and !self.protected_lua_keyword) return false;
+        if (self.isProtected() and !self.protected_lua_keyword) return false;
         if (self.technical_table and !self.technical_table_external_ref) return false;
         return true;
     }
@@ -219,6 +227,7 @@ pub const Stats = struct {
     pointer_table: usize = 0,
     protected_interior: usize = 0,
     protected_lua: usize = 0,
+    protected_comparison: usize = 0,
 
     /// Counts final decisions for complete dictionary literals, including duplicate occurrences.
     pub fn fromLiterals(entries: *const Entries) Stats {
@@ -232,6 +241,7 @@ pub const Stats = struct {
                 .pointer_table => result.pointer_table += 1,
                 .protected_interior => result.protected_interior += 1,
                 .protected_lua => result.protected_lua += 1,
+                .protected_comparison => result.protected_comparison += 1,
                 .too_long => result.too_long += 1,
                 .relocated => {
                     result.patched += 1;
@@ -253,7 +263,8 @@ pub const Stats = struct {
 
     /// Returns the number of matched originals that were skipped.
     pub fn skipped(self: Stats) usize {
-        return self.too_long + self.ambiguous + self.pointer_table + self.protected_interior + self.protected_lua;
+        return self.too_long + self.ambiguous + self.pointer_table +
+            self.protected_interior + self.protected_lua + self.protected_comparison;
     }
 
     /// Returns the total number of patched and skipped positions.
@@ -611,7 +622,7 @@ fn planLiteralEdit(
     const address = section.address + entry.offset;
     const refs = analysis.refs;
     const index = analysis.index;
-    if (entry.protected_lua) {
+    if (entry.isProtected()) {
         if (entry.protected_lua_keyword and !entry.ambiguous) {
             if (relocation_plan) |plan| {
                 var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
@@ -733,7 +744,7 @@ fn planElfRemainingLongLiterals(
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const old_length = item.key_ptr.len;
-        if (entry.relocated or entry.ambiguous or entry.protected_lua or entry.length_operand != null or
+        if (entry.relocated or entry.ambiguous or entry.isProtected() or entry.length_operand != null or
             entry.translation.len <= old_length) continue;
         const address = section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
@@ -779,7 +790,7 @@ fn planSwitchArms(
         const length = item.key_ptr.len;
         const needs_relocation = entry.translation.len > length or
             (entry.translation.len < length and !entry.shorten_at_nul);
-        if (!needs_relocation or entry.ambiguous or entry.protected_lua or entry.pointer_table or
+        if (!needs_relocation or entry.ambiguous or entry.isProtected() or entry.pointer_table or
             entry.protected_interior or entry.relocated or entry.length_operand != null) continue;
         const address = section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
@@ -841,7 +852,7 @@ fn planPePairs(
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const original = item.key_ptr.*;
-        if (entry.relocated or entry.ambiguous or entry.protected_lua or entry.pointer_table or
+        if (entry.relocated or entry.ambiguous or entry.isProtected() or entry.pointer_table or
             entry.length_operand != null or entry.shorten_at_nul) continue;
         const first = uniqueReference(refs, section.address + entry.offset, original.len) orelse continue;
         const choice = pe_pair.alternate(executable, first) orelse continue;
@@ -850,7 +861,7 @@ fn planPePairs(
         const alternate = std.mem.sliceTo(data[offset..], 0);
         if (alternate.len != original.len) continue;
         const other = entries.get(alternate) orelse continue;
-        if (other.offset != offset or other.relocated or other.ambiguous or other.protected_lua or
+        if (other.offset != offset or other.relocated or other.ambiguous or other.isProtected() or
             other.pointer_table or other.length_operand != null or other.shorten_at_nul) continue;
         const second = uniqueReference(refs, choice.target, alternate.len) orelse continue;
         if (try pe_pair.verify(executable, first, second, original.len)) |candidate|
@@ -893,7 +904,7 @@ fn planPeCmovPairs(
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const original = item.key_ptr.*;
-        if (entry.relocated or entry.ambiguous or entry.protected_lua or entry.pointer_table or
+        if (entry.relocated or entry.ambiguous or entry.isProtected() or entry.pointer_table or
             entry.length_operand != null or entry.shorten_at_nul) continue;
         const first = uniqueReference(refs, section.address + entry.offset, original.len) orelse continue;
         const candidate = (try pe_cmov.recognize(executable, first, original.len)) orelse continue;
@@ -903,7 +914,7 @@ fn planPeCmovPairs(
         const alternate = std.mem.sliceTo(data[offset..], 0);
         if (alternate.len != candidate.alternate_length) continue;
         const other = entries.get(alternate) orelse continue;
-        if (other.offset != offset or other.relocated or other.ambiguous or other.protected_lua or
+        if (other.offset != offset or other.relocated or other.ambiguous or other.isProtected() or
             other.pointer_table or other.length_operand != null or other.shorten_at_nul) continue;
         const second = uniqueReference(refs, candidate.alternate_target, alternate.len) orelse continue;
         if (second.source != candidate.alternate_source or second.source == first.source or
@@ -1055,7 +1066,7 @@ fn planBranchMutations(
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const original = item.key_ptr.*;
-        if (entry.relocated or entry.ambiguous or entry.protected_lua or entry.technical_table or
+        if (entry.relocated or entry.ambiguous or entry.isProtected() or entry.technical_table or
             entry.length_operand != null) continue;
         const mirror = entry.translation.len <= original.len;
         if (mirror and (entry.decision(original.len) != .in_place or entry.translation.len == 0 or
@@ -1153,7 +1164,7 @@ fn markAmbiguousExternalRefs(
     while (check_iter.next()) |entry| {
         if (!entry.ambiguous) continue;
         if ((entry.technical_table and !entry.technical_table_external_ref) or
-            (entry.protected_lua and !entry.protected_lua_keyword))
+            (entry.isProtected() and !entry.protected_lua_keyword))
         {
             has_candidate = true;
             break;
@@ -1172,7 +1183,7 @@ fn markAmbiguousExternalRefs(
                 entry.technical_table_external_ref = true;
             }
         }
-        if (entry.protected_lua and !entry.protected_lua_keyword) {
+        if (entry.isProtected() and !entry.protected_lua_keyword) {
             if (lua_protected.hasGameCodeReference(refs, address)) {
                 entry.protected_lua_keyword = true;
             }
@@ -1236,29 +1247,43 @@ fn markLuaFieldLookups(
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
-        if (entry.protected_lua or entry.ambiguous) continue;
+        if (entry.isProtected() or entry.ambiguous) continue;
         const address = section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
         const full = padding_patch.referencesFor(refs, &cursor, address, item.key_ptr.len);
         var has_lua_field = false;
+        var has_comparison = false;
         var has_other_ref = false;
         for (full) |ref| {
             if (ref.kind == .rip_relative) {
-                const is_lookup = if (is_elf)
-                    try elf_relocation.isLuaFieldLookup(executable, ref, imports)
-                else blk: {
+                if (is_elf) {
+                    if (try elf_relocation.isLuaFieldLookup(executable, ref, imports)) {
+                        has_lua_field = true;
+                        continue;
+                    }
+                    if (try elf_relocation.isComparisonLookup(executable, ref, imports)) {
+                        has_comparison = true;
+                        continue;
+                    }
+                } else {
                     const code = executable[ref.file_offset..][0..ref.code_remaining];
-                    break :blk try pe.classifyCStringPath(executable, ref.source, code) == .lua_field_lookup;
-                };
-                if (is_lookup) {
-                    has_lua_field = true;
-                    continue;
+                    switch (try pe.classifyCStringPath(executable, ref.source, code)) {
+                        .lua_field_lookup => {
+                            has_lua_field = true;
+                            continue;
+                        },
+                        .comparison_lookup => {
+                            has_comparison = true;
+                            continue;
+                        },
+                        else => {},
+                    }
                 }
             }
             if (ref.target == address) has_other_ref = true;
         }
-        if (!has_lua_field) continue;
-        entry.protected_lua = true;
+        if (!has_lua_field and !has_comparison) continue;
+        if (has_lua_field) entry.protected_lua = true else entry.protected_comparison = true;
         if (has_other_ref) entry.protected_lua_keyword = true;
     }
 }
@@ -1345,12 +1370,12 @@ fn planSuffixes(
         if (plan.pe_layout == null and references.len != 0 and references[references.len - 1].target != owner) {
             const entry = entries.getPtr(text);
             const translate_parent = if (entry) |parent|
-                !owner_protected and !parent.ambiguous and !parent.protected_lua and !parent.relocated and
+                !owner_protected and !parent.ambiguous and !parent.isProtected() and !parent.relocated and
                     !parent.shorten_at_nul and parent.offset == offset
             else
                 false;
             const parent_written = if (entry) |parent|
-                !owner_protected and !parent.ambiguous and !parent.protected_lua and !parent.protected_interior and
+                !owner_protected and !parent.ambiguous and !parent.isProtected() and !parent.protected_interior and
                     !parent.relocated and (parent.translation.len <= text.len or parent.length_operand != null)
             else
                 false;

@@ -177,7 +177,7 @@ pub fn findCrossReferencesAndBranches(
     }
     for (search.references.items) |*ref| {
         if (ref.instruction_length != x86_constants.RIP_LEA_SIZE or
-            !std.mem.startsWith(u8, bytes[ref.source_file_offset..], encoder.leaRipPrefix(.rdx))) continue;
+            !decoder.isRipLea(bytes[ref.source_file_offset..])) continue;
         search.guardLengthSetup(ref);
     }
     try scanRelocations(&search, image, bytes);
@@ -548,6 +548,28 @@ const CONCAT_SECOND_COPY_OFFSET = CONCAT_SUFFIX_OFFSET + C_STRING_CONCAT_SUFFIX_
 const CONCAT_RETURN_OFFSET = CONCAT_SECOND_COPY_OFFSET + DIRECT_CALL_SIZE;
 const CONCAT_END = CONCAT_RETURN_OFFSET + C_STRING_CONCAT_RETURN.len;
 
+// MSVC std::string::find(size_t, size_t, const char* ptr, size_t count) reads ptr via R9.
+pub const STRING_FIND_PREFIX =
+    "\x48\x89\x5c\x24\x08" ++ // mov QWORD PTR [rsp+0x8], rbx
+    "\x48\x89\x6c\x24\x10" ++ // mov QWORD PTR [rsp+0x10], rbp
+    "\x48\x89\x74\x24\x18" ++ // mov QWORD PTR [rsp+0x18], rsi
+    "\x57\x41\x56\x41\x57" ++ // push rdi; push r14; push r15
+    "\x48\x83\xec\x20" ++ // sub rsp, 0x20
+    "\x48\x8b\x7c\x24\x60" ++ // mov rdi, QWORD PTR [rsp+0x60]
+    "\x49\x8b\xf1" ++ // mov rsi, r9
+    "\x4c\x8b\xf9" ++ // mov r15, rcx
+    "\x48\x3b\xfa" ++ // cmp rdi, rdx
+    "\x77\x77" ++ // ja rel8
+    "\x48\x8b\xc2" ++ // mov rax, rdx
+    "\x48\x2b\xc7" ++ // sub rax, rdi
+    "\x4c\x3b\xc0" ++ // cmp r8, rax
+    "\x77\x6c" ++ // ja rel8
+    "\x48\x85\xff" ++ // test rdi, rdi
+    "\x75\x05" ++ // jne +5
+    "\x49\x8b\xc0" ++ // mov rax, r8
+    "\xeb\x69" ++ // jmp rel8
+    "\x45\x0f\xbe\x31"; // movsx r14d, BYTE PTR [r9]
+
 // MSVC assignment compares R8 with capacity and stores it as the new byte count.
 pub const STRING_ASSIGN_PREFIX =
     "\x48\x89\x5c\x24\x10" ++ // mov QWORD PTR [rsp+0x10], rbx
@@ -878,11 +900,12 @@ fn isR8UiLabelWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
 }
 
 const RDX_MASK = Gpr.rdx.mask();
-const R8_MASK = Gpr.r8.mask();
+pub const CALLEE_SAVED_MASK: u16 = Gpr.maskOf(&.{ .rbx, .rbp, .rsi, .rdi, .r12, .r13, .r14, .r15 });
 
 pub const CStringPath = enum {
     recognized,
     lua_field_lookup,
+    comparison_lookup,
     unsupported_pointer,
     unsupported_consumer,
     rdx_access,
@@ -890,69 +913,96 @@ pub const CStringPath = enum {
     control_flow,
 };
 
-/// Matches `cmovCC rdx, rax` or `cmovCC rdx, rcx`.
-fn isCmovRdxFromAlt(code: []const u8, modrm: u8) bool {
-    return code.len >= 4 and
-        std.mem.startsWith(u8, code, x86_constants.REX_W_0F_PREFIX) and
-        (code[2] & 0xf0) == 0x40 and
-        code[3] == modrm;
-}
-
-/// Follows a conditional RDX transfer from RAX or RCX to the join point.
-fn cmovAltOffset(code: []const u8, source: u64, alt_mask: u16, modrm: u8) ?usize {
-    var offset: usize = x86_constants.RIP_LEA_SIZE;
-    for (0..4) |_| {
-        if (offset >= code.len) return null;
-        if (isCmovRdxFromAlt(code[offset..], modrm)) return offset + 4;
-        const step = decoder.decode(code[offset..], source + offset) catch return null;
-        if (step.flow != .next or step.effects.registers_accessed & alt_mask != 0) return null;
-        offset += step.length;
-    }
-    return null;
+/// Matches `cmovCC rdx, src` for any 64-bit GPR slot.
+fn isCmovRdxFrom(code: []const u8, src_slot: u8) bool {
+    if (code.len < 4 or src_slot == 0) return false;
+    const enc = src_slot - 1;
+    const rex: u8 = if (enc >= 8) 0x49 else 0x48;
+    const modrm: u8 = 0xd0 | (enc & 7);
+    return code[0] == rex and code[1] == x86_constants.TWO_BYTE_OPCODE_ESCAPE and
+        (code[2] & 0xf0) == 0x40 and code[3] == modrm;
 }
 
 /// Checks that the reference reaches a known Win64 C-string consumer with its pointer register untouched.
 pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CStringPath {
     const lea_size = x86_constants.RIP_LEA_SIZE;
-    if (code.len < lea_size) return .unsupported_pointer;
-    const from_r8 = std.mem.startsWith(u8, code, encoder.leaRipPrefix(.r8));
-    const from_rdx = std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx));
-    var offset: usize = 0;
+    if (code.len < lea_size or !decoder.isRipLea(code)) return .unsupported_pointer;
+    const lea = decoder.decode(code, source) catch return .unsupported_pointer;
+    var ptr_slot = lea.effects.destination_register;
+    if (ptr_slot == 0) return .unsupported_pointer;
+    var ptr_mask = registers.registerBit(ptr_slot);
+    var offset: usize = if (ptr_slot == Gpr.rdx.slot())
+        cStringChoiceJoin(code, source) orelse lea_size
+    else
+        lea_size;
     var seen_cmov = false;
     var alt_register: u16 = 0;
-    if (from_r8) {
-        offset = lea_size;
-    } else if (from_rdx) {
-        offset = cStringChoiceJoin(code, source) orelse lea_size;
-    } else if (std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rax))) {
-        offset = cmovAltOffset(code, source, Gpr.rax.mask(), x86_constants.CMOV_RDX_RAX_MODRM) orelse
-            return .unsupported_pointer;
-        seen_cmov = true;
-        alt_register = Gpr.rax.mask();
-    } else if (std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rcx))) {
-        offset = cmovAltOffset(code, source, Gpr.rcx.mask(), x86_constants.CMOV_RDX_RCX_MODRM) orelse
-            return .unsupported_pointer;
-        seen_cmov = true;
-        alt_register = Gpr.rcx.mask();
-    } else {
-        return .unsupported_pointer;
+
+    if (ptr_slot != Gpr.rdx.slot() and ptr_slot != Gpr.r8.slot() and ptr_slot != Gpr.r9.slot()) {
+        for (0..4) |_| {
+            if (offset >= code.len) return .control_flow;
+            const step = decoder.decode(code[offset..], source + offset) catch return .control_flow;
+            if (step.flow == .call or step.flow == .jump) {
+                const target = step.branch_target orelse return .control_flow;
+                const body = (try codeAt(bytes, target)) orelse return .control_flow;
+                if (step.flow != .jump) return .unsupported_pointer;
+                offset = forwardCodeOffset(source, code, offset, target, body) orelse return .unsupported_pointer;
+                continue;
+            }
+            if (step.flow != .next) return .control_flow;
+            if (step.length == 4 and isCmovRdxFrom(code[offset..], ptr_slot)) {
+                alt_register = ptr_mask;
+                ptr_slot = Gpr.rdx.slot();
+                ptr_mask = RDX_MASK;
+                seen_cmov = true;
+                offset += step.length;
+                break;
+            }
+            if (!step.effects.writes_memory and
+                step.effects.source_register == ptr_slot and
+                step.effects.move_width == 8 and
+                (step.effects.destination_register == Gpr.rdx.slot() or
+                    step.effects.destination_register == Gpr.r8.slot()))
+            {
+                alt_register = ptr_mask;
+                ptr_slot = step.effects.destination_register;
+                ptr_mask = registers.registerBit(ptr_slot);
+                offset += step.length;
+                break;
+            }
+            if (step.effects.registers_accessed & ptr_mask != 0) return .unsupported_pointer;
+            offset += step.length;
+        }
+        if (ptr_slot != Gpr.rdx.slot() and ptr_slot != Gpr.r8.slot()) return .unsupported_pointer;
     }
-    const pointer_register = if (from_r8) R8_MASK else RDX_MASK;
+
     for (0..12) |_| {
         if (offset >= code.len) return .control_flow;
         const step = decoder.decode(code[offset..], source + offset) catch return .control_flow;
         if (step.flow == .call or step.flow == .jump) {
             const target = step.branch_target orelse return .control_flow;
             const body = (try codeAt(bytes, target)) orelse return .control_flow;
-            if (from_r8) {
+            if (ptr_slot == Gpr.r8.slot()) {
                 if (try isR8LuaFieldWrapper(bytes, target, body)) return .lua_field_lookup;
                 if (try isR8CStringAppendWrapper(bytes, target, body) or
                     try isR8CStringConstructorWrapper(bytes, target, body) or
-                    try isR8UiLabelWrapper(bytes, target, body)) return .recognized;
+                    try isR8UiLabelWrapper(bytes, target, body))
+                {
+                    if (alt_register & CALLEE_SAVED_MASK != 0) return .unsupported_pointer;
+                    return .recognized;
+                }
+            } else if (ptr_slot == Gpr.r9.slot()) {
+                if (step.flow == .call and std.mem.startsWith(u8, body, STRING_FIND_PREFIX))
+                    return .comparison_lookup;
+                if (step.flow != .jump) return .unsupported_pointer;
             } else {
                 if (try isCStringLengthWrapper(bytes, target, body) or isCStringStream(body, target) or
                     try isCStringConstructor(bytes, target, body) or try isHeapCStringWrapper(bytes, target, body) or
-                    try isCStringConcat(bytes, target, body)) return .recognized;
+                    try isCStringConcat(bytes, target, body))
+                {
+                    if (alt_register & CALLEE_SAVED_MASK != 0) return .unsupported_pointer;
+                    return .recognized;
+                }
             }
             if (step.flow != .jump) return .unsupported_consumer;
             offset = forwardCodeOffset(
@@ -961,25 +1011,42 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
                 offset,
                 target,
                 body,
-            ) orelse return .unsupported_consumer;
+            ) orelse return if (ptr_slot == Gpr.r9.slot()) .unsupported_pointer else .unsupported_consumer;
             continue;
         }
         if (step.flow != .next) return .control_flow;
+        if (ptr_slot == Gpr.r9.slot()) {
+            if (!step.effects.writes_memory and
+                step.effects.source_register == ptr_slot and
+                step.effects.move_width == 8 and
+                (step.effects.destination_register == Gpr.rdx.slot() or
+                    step.effects.destination_register == Gpr.r8.slot()))
+            {
+                alt_register = ptr_mask;
+                ptr_slot = step.effects.destination_register;
+                ptr_mask = registers.registerBit(ptr_slot);
+                offset += step.length;
+                continue;
+            }
+            if (step.effects.registers_accessed & ptr_mask != 0) return .unsupported_pointer;
+            offset += step.length;
+            continue;
+        }
         if (step.effects.registers_accessed & alt_register != 0) {
             if (step.effects.registers_read & alt_register != 0 or
                 step.effects.registers_fully_written & alt_register == 0) return .unsupported_pointer;
             alt_register = 0;
         }
-        if (step.effects.registers_accessed & pointer_register != 0) {
-            if (!from_r8 and !seen_cmov and step.length == 4 and
-                (isCmovRdxFromAlt(code[offset..], x86_constants.CMOV_RDX_RAX_MODRM) or
-                    isCmovRdxFromAlt(code[offset..], x86_constants.CMOV_RDX_RCX_MODRM)))
+        if (step.effects.registers_accessed & ptr_mask != 0) {
+            if (ptr_slot == Gpr.rdx.slot() and !seen_cmov and step.length == 4 and
+                (isCmovRdxFrom(code[offset..], Gpr.rax.slot()) or
+                    isCmovRdxFrom(code[offset..], Gpr.rcx.slot())))
             {
                 seen_cmov = true;
                 offset += step.length;
                 continue;
             }
-            return if (from_r8) .r8_access else .rdx_access;
+            return if (ptr_slot == Gpr.r8.slot()) .r8_access else .rdx_access;
         }
         offset += step.length;
     }
@@ -1904,6 +1971,34 @@ test "pe: R8 C-string wrapper must receive the pointer and call append" {
     try std.testing.expectEqual(CStringPath.unsupported_consumer, try classifyCStringPath(&bytes, lea_rva, code));
 }
 
+test "pe: tracks pointer register transfers into RDX and R8" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const body = R8_C_STRING_APPEND_WRAPPER_PREFIX ++ "\x00\x00\x00\x00" ++ STRING_APPEND_PREFIX;
+    var bytes: [896]u8 = undefined;
+    const wrapper = try pe_fixture.buildPaddingCandidate(&bytes, body, false);
+    bytes[wrapper - DIRECT_CALL_SIZE] = x86_constants.CALL_REL32_OPCODE;
+    const lea_offset = 652;
+    const lea_rva = 0x100c;
+    const code = bytes[lea_offset .. wrapper + body.len];
+
+    // lea r9, [rip+disp]; mov r8, r9 (4d 89 c8); nops -> call R8 wrapper
+    @memcpy(code[0..encoder.leaRipPrefix(.r9).len], encoder.leaRipPrefix(.r9));
+    @memset(code[x86_constants.RIP_LEA_SIZE..][0..R8D_LOAD_SIZE], x86_constants.NOP_OPCODE);
+    @memcpy(code[x86_constants.RIP_LEA_SIZE..][0..3], encoder.movRegToRm(.r8, .r9));
+    try std.testing.expectEqual(CStringPath.recognized, try classifyCStringPath(&bytes, lea_rva, code));
+
+    // Clobbering r9 before transferring it to r8 (add r9, 1 -> 49 83 c1 01) must reject.
+    var clobbered = bytes;
+    const clobbered_code = clobbered[lea_offset .. wrapper + body.len];
+    @memcpy(clobbered_code[x86_constants.RIP_LEA_SIZE..][0..4], "\x49\x83\xc1\x01");
+    try std.testing.expectEqual(CStringPath.unsupported_pointer, try classifyCStringPath(&clobbered, lea_rva, clobbered_code));
+
+    // Transferring rcx -> rdx (mov rdx, rcx) reaches RDX consumers (not R8 wrapper).
+    @memcpy(code[0..encoder.leaRipPrefix(.rcx).len], encoder.leaRipPrefix(.rcx));
+    @memcpy(code[x86_constants.RIP_LEA_SIZE..][0..3], encoder.movRegToRm(.rdx, .rcx));
+    try std.testing.expectEqual(CStringPath.unsupported_consumer, try classifyCStringPath(&bytes, lea_rva, code));
+}
+
 test "pe: R8 constructor requires memcpy on both buffer paths" {
     const pe_fixture = @import("pe_fixture.zig");
     const call = x86_constants.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
@@ -2277,4 +2372,43 @@ test "pe: protects a recognized R8 Lua field wrapper C string from in-place patc
     const interior_stats = try patch_executable.patch(std.testing.allocator, &bytes, "SayHello,SayWorld");
     try std.testing.expectEqual(@as(usize, 1), interior_stats.protected_lua);
     try std.testing.expectEqualSlices(u8, "SayHello\x00", bytes[512..521]);
+}
+
+test "pe: protects literals passed to std::string::find via R9" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../patch_executable.zig");
+    var bytes: [896]u8 = undefined;
+    const padding: [160]u8 = @splat(0xcc);
+    _ = try pe_fixture.buildPaddingCandidate(&bytes, &padding, false);
+    @memset(bytes[640..], 0xcc);
+
+    @memcpy(bytes[640..][0..STRING_FIND_PREFIX.len], STRING_FIND_PREFIX);
+
+    // Caller at 720 (RVA 0x1050): lea r9, [rip+disp] -> 512 (RVA 0x2000), xor r8d, r8d, call 640.
+    var lea_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &lea_disp, @as(i32, 0x2000) - @as(i32, 0x1050 + 7), .little);
+    var call_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &call_disp, @as(i32, 640) - @as(i32, 720 + 15), .little);
+    const caller = encoder.leaRipPrefix(.r9) ++ lea_disp ++ "\x45\x33\xc0" ++ "\xe8" ++ call_disp ++ "\xc3";
+    @memcpy(bytes[720..][0..caller.len], caller);
+
+    try std.testing.expectEqual(CStringPath.comparison_lookup, try classifyCStringPath(&bytes, 0x1050, bytes[720..736]));
+
+    for ([_][]const u8{ "Hello,Hi", "Hello,World" }) |csv| {
+        var copy = bytes;
+        const stats = try patch_executable.patch(std.testing.allocator, &copy, csv);
+        try std.testing.expectEqual(@as(usize, 1), stats.protected_comparison);
+        try std.testing.expectEqualSlices(u8, "Hello\x00", copy[512..518]);
+    }
+
+    // Also recognize longer R9 argument setups (> 4 instructions before call find).
+    std.mem.writeInt(i32, &call_disp, @as(i32, 640) - @as(i32, 720 + 30), .little);
+    const long_caller = encoder.leaRipPrefix(.r9) ++ lea_disp ++
+        "\x48\xc7\x44\x24\x20\x05\x00\x00\x00" ++ // mov qword ptr [rsp+0x20], 5
+        "\x45\x33\xc0" ++ // xor r8d, r8d
+        encoder.movRegToRm(.rdx, .rbx) ++
+        encoder.movRegToRm(.rcx, .rdi) ++
+        "\xe8" ++ call_disp ++ "\xc3";
+    @memcpy(bytes[720..][0..long_caller.len], long_caller);
+    try std.testing.expectEqual(CStringPath.comparison_lookup, try classifyCStringPath(&bytes, 0x1050, bytes[720..][0..long_caller.len]));
 }

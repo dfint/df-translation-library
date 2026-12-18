@@ -375,12 +375,17 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
     const lea_size = x86_constants.RIP_LEA_SIZE;
     if (ref.code_remaining < lea_size) return null;
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
-    if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx))) return null;
+    if (!decoder.isRipLea(code)) return null;
+    const lea = decoder.decode(code, ref.source) catch return null;
+    var ptr_slot = lea.effects.destination_register;
+    if (ptr_slot == 0 or ptr_slot == Gpr.r8.slot()) return null;
+    var ptr_mask = registers.registerBit(ptr_slot);
 
     var operand = beforePeLength(bytes, ref, old_length);
     var cursor: usize = lea_size;
     var follows_jump = false;
     var temporary: u16 = 0;
+    var alt_register: u16 = 0;
     var forwarded_rax = false;
     for (0..12) |_| {
         if (cursor >= code.len) return null;
@@ -388,12 +393,13 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
         if (step.flow == .call or step.flow == .jump) {
             const target = step.branch_target orelse return null;
             const body = (try pe.codeAt(bytes, target)) orelse return null;
-            if (isPeLengthConsumer(body)) {
+            if (ptr_slot == Gpr.rdx.slot() and isPeLengthConsumer(body)) {
                 if (forwarded_rax) {
                     // MSVC append overwrites RAX before its first use.
                     if (!std.mem.startsWith(u8, body, PE_APPEND_CONSUMER)) return null;
                 } else if (temporary != 0 and !(step.flow == .call and
                     try peTemporaryDies(bytes, ref.source + cursor + step.length, temporary))) return null;
+                if (alt_register & pe.CALLEE_SAVED_MASK != 0) return null;
                 return operand;
             }
             // A forward branch may join a common call site without changing the arguments.
@@ -409,6 +415,24 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
             continue;
         }
         if (step.flow != .next) return null;
+        if (ptr_slot != Gpr.rdx.slot() and
+            !step.effects.writes_memory and
+            step.effects.source_register == ptr_slot and
+            step.effects.move_width == 8 and
+            step.effects.destination_register == Gpr.rdx.slot() and
+            step.effects.registers_accessed & temporary == 0)
+        {
+            alt_register = ptr_mask;
+            ptr_slot = Gpr.rdx.slot();
+            ptr_mask = Gpr.rdx.mask();
+            cursor += step.length;
+            continue;
+        }
+        if (step.effects.registers_accessed & alt_register != 0) {
+            if (step.effects.registers_read & alt_register != 0 or
+                step.effects.registers_fully_written & alt_register == 0) return null;
+            alt_register = 0;
+        }
         if (!follows_jump and cursor + step.length <= pe.LENGTH_SETUP_WINDOW and
             cursor + step.length <= ref.next_entry_distance)
         {
@@ -421,6 +445,7 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
                     step,
                     old_length,
                 )) |transfer_end| {
+                    if (ptr_slot == RAX_MASK_SLOT) return null;
                     operand = .{ .file_offset = ref.file_offset + cursor + 1, .address = ref.source + cursor + 1 };
                     temporary = RAX_MASK;
                     forwarded_rax = true;
@@ -431,8 +456,9 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
                 if (peForwardedLength(code[cursor..], ref.file_offset + cursor, ref.source +
                     cursor, old_length)) |forwarded|
                 {
-                    if (cursor + forwarded.size <= pe.LENGTH_SETUP_WINDOW and cursor +
-                        forwarded.size <= ref.next_entry_distance)
+                    if (ptr_slot != RAX_MASK_SLOT and
+                        cursor + forwarded.size <= pe.LENGTH_SETUP_WINDOW and
+                        cursor + forwarded.size <= ref.next_entry_distance)
                     {
                         operand = forwarded.operand;
                         temporary = forwarded.register;
@@ -448,13 +474,14 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
                 continue;
             }
         }
-        if (step.effects.registers_accessed & (pe.LENGTH_REGISTERS | temporary) != 0) return null;
+        if (step.effects.registers_accessed & (Gpr.r8.mask() | ptr_mask | temporary) != 0) return null;
         cursor += step.length;
     }
     return null;
 }
 
 const RAX_MASK = Gpr.rax.mask();
+const RAX_MASK_SLOT = Gpr.rax.slot();
 const MOV_EAX_IMM32_SIZE = 1 + @sizeOf(u32);
 
 /// Follows a verified MOV EAX, imm32 to a local, possibly shared MOV R8, RAX.
@@ -1127,4 +1154,30 @@ test "padding_patch: marks FMOD biome parameter pointer tables as technical" {
     for (refs) |ref| {
         try std.testing.expectEqual(true, ref.technical_table);
     }
+}
+
+test "padding_patch: tracks PE pointer loaded into another register before MOV RDX" {
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    const patch_executable = @import("../patch_executable.zig");
+    var bytes: [768]u8 = undefined;
+    const consumer = try pe_fixture.buildPaddingCandidate(&bytes, PE_APPEND_CONSUMER, false);
+    // Replace lea rdx (652..659) + mov r8d, 5 (659..665) + call (665..670)
+    // with: lea rcx, [rip+disp] (652..659); mov r8d, 5 (659..665); mov rdx, rcx (665..668); nop (668..670)
+    // and shift call to 670..675 -> wait: buildPaddingCandidate places consumer at `consumer`,
+    // so let's place lea rcx at 649..656, mov r8d, 5 at 656..662, mov rdx, rcx at 662..665, call at 665..670!
+    const lea_bytes = bytes[652..659].*;
+    @memset(bytes[640..652], x86_constants.NOP_OPCODE);
+    @memcpy(bytes[649..656], &lea_bytes);
+    bytes[651] = 0x0d; // lea rcx, [rip + disp]
+    std.mem.writeInt(i32, bytes[652..656], std.mem.readInt(i32, lea_bytes[3..7], .little) + 3, .little);
+    @memcpy(bytes[656..662], encoder.movImm32Prefix(.r8) ++ "\x05\x00\x00\x00");
+    @memcpy(bytes[662..665], encoder.movRegToRm(.rdx, .rcx));
+    const call_disp: i32 = @intCast(@as(isize, @intCast(consumer)) - 670);
+    bytes[665] = x86_constants.CALL_REL32_OPCODE;
+    std.mem.writeInt(i32, bytes[666..670], call_disp, .little);
+
+    const allocator = std.testing.allocator;
+    const stats = try patch_executable.patch(allocator, &bytes, "Hello,Hello!!");
+    try std.testing.expectEqual(@as(usize, 1), stats.patched_with_padding);
+    try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, bytes[658..662], .little));
 }
