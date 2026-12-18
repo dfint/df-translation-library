@@ -878,7 +878,6 @@ fn isR8UiLabelWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
 }
 
 const RDX_MASK = Gpr.rdx.mask();
-const R8_MASK = Gpr.r8.mask();
 
 pub const CStringPath = enum {
     recognized,
@@ -890,69 +889,48 @@ pub const CStringPath = enum {
     control_flow,
 };
 
-/// Matches `cmovCC rdx, rax` or `cmovCC rdx, rcx`.
-fn isCmovRdxFromAlt(code: []const u8, modrm: u8) bool {
-    return code.len >= 4 and
-        std.mem.startsWith(u8, code, x86_constants.REX_W_0F_PREFIX) and
-        (code[2] & 0xf0) == 0x40 and
-        code[3] == modrm;
-}
-
-/// Follows a conditional RDX transfer from RAX or RCX to the join point.
-fn cmovAltOffset(code: []const u8, source: u64, alt_mask: u16, modrm: u8) ?usize {
-    var offset: usize = x86_constants.RIP_LEA_SIZE;
-    for (0..4) |_| {
-        if (offset >= code.len) return null;
-        if (isCmovRdxFromAlt(code[offset..], modrm)) return offset + 4;
-        const step = decoder.decode(code[offset..], source + offset) catch return null;
-        if (step.flow != .next or step.effects.registers_accessed & alt_mask != 0) return null;
-        offset += step.length;
-    }
-    return null;
+/// Matches `cmovCC rdx, src` for any 64-bit GPR slot.
+fn isCmovRdxFrom(code: []const u8, src_slot: u8) bool {
+    if (code.len < 4 or src_slot == 0) return false;
+    const enc = src_slot - 1;
+    const rex: u8 = if (enc >= 8) 0x49 else 0x48;
+    const modrm: u8 = 0xd0 | (enc & 7);
+    return code[0] == rex and code[1] == x86_constants.TWO_BYTE_OPCODE_ESCAPE and
+        (code[2] & 0xf0) == 0x40 and code[3] == modrm;
 }
 
 /// Checks that the reference reaches a known Win64 C-string consumer with its pointer register untouched.
 pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CStringPath {
     const lea_size = x86_constants.RIP_LEA_SIZE;
-    if (code.len < lea_size) return .unsupported_pointer;
-    const from_r8 = std.mem.startsWith(u8, code, encoder.leaRipPrefix(.r8));
-    const from_rdx = std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx));
-    var offset: usize = 0;
+    if (code.len < lea_size or !decoder.isRipLea(code)) return .unsupported_pointer;
+    const lea = decoder.decode(code, source) catch return .unsupported_pointer;
+    var ptr_slot = lea.effects.destination_register;
+    if (ptr_slot == 0) return .unsupported_pointer;
+    var ptr_mask = registers.registerBit(ptr_slot);
+    var offset: usize = if (ptr_slot == Gpr.rdx.slot())
+        cStringChoiceJoin(code, source) orelse lea_size
+    else
+        lea_size;
     var seen_cmov = false;
     var alt_register: u16 = 0;
-    if (from_r8) {
-        offset = lea_size;
-    } else if (from_rdx) {
-        offset = cStringChoiceJoin(code, source) orelse lea_size;
-    } else if (std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rax))) {
-        offset = cmovAltOffset(code, source, Gpr.rax.mask(), x86_constants.CMOV_RDX_RAX_MODRM) orelse
-            return .unsupported_pointer;
-        seen_cmov = true;
-        alt_register = Gpr.rax.mask();
-    } else if (std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rcx))) {
-        offset = cmovAltOffset(code, source, Gpr.rcx.mask(), x86_constants.CMOV_RDX_RCX_MODRM) orelse
-            return .unsupported_pointer;
-        seen_cmov = true;
-        alt_register = Gpr.rcx.mask();
-    } else {
-        return .unsupported_pointer;
-    }
-    const pointer_register = if (from_r8) R8_MASK else RDX_MASK;
+
     for (0..12) |_| {
         if (offset >= code.len) return .control_flow;
         const step = decoder.decode(code[offset..], source + offset) catch return .control_flow;
         if (step.flow == .call or step.flow == .jump) {
             const target = step.branch_target orelse return .control_flow;
             const body = (try codeAt(bytes, target)) orelse return .control_flow;
-            if (from_r8) {
+            if (ptr_slot == Gpr.r8.slot()) {
                 if (try isR8LuaFieldWrapper(bytes, target, body)) return .lua_field_lookup;
                 if (try isR8CStringAppendWrapper(bytes, target, body) or
                     try isR8CStringConstructorWrapper(bytes, target, body) or
                     try isR8UiLabelWrapper(bytes, target, body)) return .recognized;
-            } else {
+            } else if (ptr_slot == Gpr.rdx.slot()) {
                 if (try isCStringLengthWrapper(bytes, target, body) or isCStringStream(body, target) or
                     try isCStringConstructor(bytes, target, body) or try isHeapCStringWrapper(bytes, target, body) or
                     try isCStringConcat(bytes, target, body)) return .recognized;
+            } else if (step.flow != .jump) {
+                return .unsupported_pointer;
             }
             if (step.flow != .jump) return .unsupported_consumer;
             offset = forwardCodeOffset(
@@ -961,25 +939,52 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
                 offset,
                 target,
                 body,
-            ) orelse return .unsupported_consumer;
+            ) orelse return if (ptr_slot == Gpr.rdx.slot() or ptr_slot == Gpr.r8.slot())
+                .unsupported_consumer
+            else
+                .unsupported_pointer;
             continue;
         }
         if (step.flow != .next) return .control_flow;
+        if (ptr_slot != Gpr.rdx.slot() and ptr_slot != Gpr.r8.slot()) {
+            if (step.length == 4 and isCmovRdxFrom(code[offset..], ptr_slot)) {
+                alt_register = ptr_mask;
+                ptr_slot = Gpr.rdx.slot();
+                ptr_mask = RDX_MASK;
+                seen_cmov = true;
+                offset += step.length;
+                continue;
+            }
+            if (!step.effects.writes_memory and
+                step.effects.source_register == ptr_slot and
+                step.effects.move_width == 8 and
+                (step.effects.destination_register == Gpr.rdx.slot() or
+                    step.effects.destination_register == Gpr.r8.slot()))
+            {
+                ptr_slot = step.effects.destination_register;
+                ptr_mask = registers.registerBit(ptr_slot);
+                offset += step.length;
+                continue;
+            }
+            if (step.effects.registers_accessed & ptr_mask != 0) return .unsupported_pointer;
+            offset += step.length;
+            continue;
+        }
         if (step.effects.registers_accessed & alt_register != 0) {
             if (step.effects.registers_read & alt_register != 0 or
                 step.effects.registers_fully_written & alt_register == 0) return .unsupported_pointer;
             alt_register = 0;
         }
-        if (step.effects.registers_accessed & pointer_register != 0) {
-            if (!from_r8 and !seen_cmov and step.length == 4 and
-                (isCmovRdxFromAlt(code[offset..], x86_constants.CMOV_RDX_RAX_MODRM) or
-                    isCmovRdxFromAlt(code[offset..], x86_constants.CMOV_RDX_RCX_MODRM)))
+        if (step.effects.registers_accessed & ptr_mask != 0) {
+            if (ptr_slot == Gpr.rdx.slot() and !seen_cmov and step.length == 4 and
+                (isCmovRdxFrom(code[offset..], Gpr.rax.slot()) or
+                    isCmovRdxFrom(code[offset..], Gpr.rcx.slot())))
             {
                 seen_cmov = true;
                 offset += step.length;
                 continue;
             }
-            return if (from_r8) .r8_access else .rdx_access;
+            return if (ptr_slot == Gpr.r8.slot()) .r8_access else .rdx_access;
         }
         offset += step.length;
     }
@@ -1901,6 +1906,34 @@ test "pe: R8 C-string wrapper must receive the pointer and call append" {
     try std.testing.expectEqual(CStringPath.unsupported_consumer, try classifyCStringPath(&bytes, lea_rva, code));
     @memcpy(code[0..encoder.leaRipPrefix(.r8).len], encoder.leaRipPrefix(.r8));
     bytes[wrapper + R8_C_STRING_APPEND_WRAPPER_PREFIX.len + 4] = x86_constants.NOP_OPCODE;
+    try std.testing.expectEqual(CStringPath.unsupported_consumer, try classifyCStringPath(&bytes, lea_rva, code));
+}
+
+test "pe: tracks pointer register transfers into RDX and R8" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const body = R8_C_STRING_APPEND_WRAPPER_PREFIX ++ "\x00\x00\x00\x00" ++ STRING_APPEND_PREFIX;
+    var bytes: [896]u8 = undefined;
+    const wrapper = try pe_fixture.buildPaddingCandidate(&bytes, body, false);
+    bytes[wrapper - DIRECT_CALL_SIZE] = x86_constants.CALL_REL32_OPCODE;
+    const lea_offset = 652;
+    const lea_rva = 0x100c;
+    const code = bytes[lea_offset .. wrapper + body.len];
+
+    // lea r9, [rip+disp]; mov r8, r9 (4d 89 c8); nops -> call R8 wrapper
+    @memcpy(code[0..encoder.leaRipPrefix(.r9).len], encoder.leaRipPrefix(.r9));
+    @memset(code[x86_constants.RIP_LEA_SIZE..][0..R8D_LOAD_SIZE], x86_constants.NOP_OPCODE);
+    @memcpy(code[x86_constants.RIP_LEA_SIZE..][0..3], encoder.movRegToRm(.r8, .r9));
+    try std.testing.expectEqual(CStringPath.recognized, try classifyCStringPath(&bytes, lea_rva, code));
+
+    // Clobbering r9 before transferring it to r8 (add r9, 1 -> 49 83 c1 01) must reject.
+    var clobbered = bytes;
+    const clobbered_code = clobbered[lea_offset .. wrapper + body.len];
+    @memcpy(clobbered_code[x86_constants.RIP_LEA_SIZE..][0..4], "\x49\x83\xc1\x01");
+    try std.testing.expectEqual(CStringPath.unsupported_pointer, try classifyCStringPath(&clobbered, lea_rva, clobbered_code));
+
+    // Transferring rcx -> rdx (mov rdx, rcx) reaches RDX consumers (not R8 wrapper).
+    @memcpy(code[0..encoder.leaRipPrefix(.rcx).len], encoder.leaRipPrefix(.rcx));
+    @memcpy(code[x86_constants.RIP_LEA_SIZE..][0..3], encoder.movRegToRm(.rdx, .rcx));
     try std.testing.expectEqual(CStringPath.unsupported_consumer, try classifyCStringPath(&bytes, lea_rva, code));
 }
 
