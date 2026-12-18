@@ -938,6 +938,46 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
     var seen_cmov = false;
     var alt_register: u16 = 0;
 
+    if (ptr_slot != Gpr.rdx.slot() and ptr_slot != Gpr.r8.slot()) {
+        for (0..4) |_| {
+            if (offset >= code.len) return .control_flow;
+            const step = decoder.decode(code[offset..], source + offset) catch return .control_flow;
+            if (step.flow == .call or step.flow == .jump) {
+                const target = step.branch_target orelse return .control_flow;
+                const body = (try codeAt(bytes, target)) orelse return .control_flow;
+                if (ptr_slot == Gpr.r9.slot() and step.flow == .call and
+                    std.mem.startsWith(u8, body, STRING_FIND_PREFIX)) return .comparison_lookup;
+                if (step.flow != .jump) return .unsupported_pointer;
+                offset = forwardCodeOffset(source, code, offset, target, body) orelse return .unsupported_pointer;
+                continue;
+            }
+            if (step.flow != .next) return .control_flow;
+            if (step.length == 4 and isCmovRdxFrom(code[offset..], ptr_slot)) {
+                alt_register = ptr_mask;
+                ptr_slot = Gpr.rdx.slot();
+                ptr_mask = RDX_MASK;
+                seen_cmov = true;
+                offset += step.length;
+                break;
+            }
+            if (!step.effects.writes_memory and
+                step.effects.source_register == ptr_slot and
+                step.effects.move_width == 8 and
+                (step.effects.destination_register == Gpr.rdx.slot() or
+                    step.effects.destination_register == Gpr.r8.slot()))
+            {
+                alt_register = ptr_mask;
+                ptr_slot = step.effects.destination_register;
+                ptr_mask = registers.registerBit(ptr_slot);
+                offset += step.length;
+                break;
+            }
+            if (step.effects.registers_accessed & ptr_mask != 0) return .unsupported_pointer;
+            offset += step.length;
+        }
+        if (ptr_slot != Gpr.rdx.slot() and ptr_slot != Gpr.r8.slot()) return .unsupported_pointer;
+    }
+
     for (0..12) |_| {
         if (offset >= code.len) return .control_flow;
         const step = decoder.decode(code[offset..], source + offset) catch return .control_flow;
@@ -953,7 +993,7 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
                     if (alt_register & CALLEE_SAVED_MASK != 0) return .unsupported_pointer;
                     return .recognized;
                 }
-            } else if (ptr_slot == Gpr.rdx.slot()) {
+            } else {
                 if (try isCStringLengthWrapper(bytes, target, body) or isCStringStream(body, target) or
                     try isCStringConstructor(bytes, target, body) or try isHeapCStringWrapper(bytes, target, body) or
                     try isCStringConcat(bytes, target, body))
@@ -961,12 +1001,6 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
                     if (alt_register & CALLEE_SAVED_MASK != 0) return .unsupported_pointer;
                     return .recognized;
                 }
-            } else if (ptr_slot == Gpr.r9.slot() and step.flow == .call and
-                std.mem.startsWith(u8, body, STRING_FIND_PREFIX))
-            {
-                return .comparison_lookup;
-            } else if (step.flow != .jump) {
-                return .unsupported_pointer;
             }
             if (step.flow != .jump) return .unsupported_consumer;
             offset = forwardCodeOffset(
@@ -975,38 +1009,10 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
                 offset,
                 target,
                 body,
-            ) orelse return if (ptr_slot == Gpr.rdx.slot() or ptr_slot == Gpr.r8.slot())
-                .unsupported_consumer
-            else
-                .unsupported_pointer;
+            ) orelse return .unsupported_consumer;
             continue;
         }
         if (step.flow != .next) return .control_flow;
-        if (ptr_slot != Gpr.rdx.slot() and ptr_slot != Gpr.r8.slot()) {
-            if (step.length == 4 and isCmovRdxFrom(code[offset..], ptr_slot)) {
-                alt_register = ptr_mask;
-                ptr_slot = Gpr.rdx.slot();
-                ptr_mask = RDX_MASK;
-                seen_cmov = true;
-                offset += step.length;
-                continue;
-            }
-            if (!step.effects.writes_memory and
-                step.effects.source_register == ptr_slot and
-                step.effects.move_width == 8 and
-                (step.effects.destination_register == Gpr.rdx.slot() or
-                    step.effects.destination_register == Gpr.r8.slot()))
-            {
-                alt_register = ptr_mask;
-                ptr_slot = step.effects.destination_register;
-                ptr_mask = registers.registerBit(ptr_slot);
-                offset += step.length;
-                continue;
-            }
-            if (step.effects.registers_accessed & ptr_mask != 0) return .unsupported_pointer;
-            offset += step.length;
-            continue;
-        }
         if (step.effects.registers_accessed & alt_register != 0) {
             if (step.effects.registers_read & alt_register != 0 or
                 step.effects.registers_fully_written & alt_register == 0) return .unsupported_pointer;
