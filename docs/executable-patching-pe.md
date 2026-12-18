@@ -58,10 +58,10 @@ and `analyze_assembled_strings.py` scripts can be used to inspect further candid
 
 ## Tested versions
 
-Measured against the Russian `dfint_dictionary.csv` (25,427 keys):
+Measured against the Russian `dfint_dictionary.csv` (25,427 keys; DF 53.17 re-measured with `dictionary.csv` of 25,735 keys):
 
 | Build | Covered keys | Coverage | `too_long` literals |
 | --- | --- | --- | --- |
-| DF 53.15 win64 | 24,531 | 96.48% | 959 |
-| DF 53.16 win64 | 24,535 | 96.49% | 956 |
-| DF 53.17 win64 | 24,524 | 96.45% | 959 |
+| DF 53.15 win64 | 24,531 / 25,427 | 96.48% | 959 |
+| DF 53.16 win64 | 24,535 / 25,427 | 96.49% | 956 |
+| DF 53.17 win64 | 24,632 / 25,735 | 95.71% | 936 |
