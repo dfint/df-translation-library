@@ -1022,6 +1022,10 @@ fn combineBranchOutcomes(left: CStringOutcome, right: CStringOutcome) CStringOut
             .dead => left,
             .terminal => |right_path| blk: {
                 if (left_path == right_path) break :blk left;
+                if (left_path == .lua_field_lookup or right_path == .lua_field_lookup)
+                    break :blk .{ .terminal = .lua_field_lookup };
+                if (left_path == .comparison_lookup or right_path == .comparison_lookup)
+                    break :blk .{ .terminal = .comparison_lookup };
                 if (!isSuccessPath(left_path)) break :blk left;
                 if (!isSuccessPath(right_path)) break :blk right;
                 break :blk .{ .terminal = .unsupported_consumer };
@@ -1217,7 +1221,8 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
                 state.steps_left -= 1;
                 continue;
             }
-            if (step.effects.registers_read & ptr_mask == 0 and
+            if (state.alt_register == 0 and
+                step.effects.registers_read & ptr_mask == 0 and
                 step.effects.registers_fully_written & ptr_mask != 0)
             {
                 return .dead;
@@ -1295,8 +1300,8 @@ test "pe: bounded choice analysis handles two-way and multi-way C-string selecti
     @memcpy(bytes[lea_offset..][0..two_way.len], two_way);
     try std.testing.expectEqual(CStringPath.recognized, try classifyCStringPath(&bytes, lea_rva, bytes[lea_offset..][0..two_way.len]));
 
-    // 2) Three-way choice: lea rdx -> test al, al -> je join -> lea rdx -> je join -> lea rdx -> join: call ctor
-    const join_off = 7 + 2 + 2 + 7 + 2 + 7;
+    // 2) Three-way choice: lea rdx -> test al, al -> je join -> lea rdx -> test cl, cl -> je join -> lea rdx -> call
+    const join_off = 7 + 2 + 2 + 7 + 2 + 2 + 7;
     std.mem.writeInt(
         i32,
         &disp,
@@ -1305,8 +1310,9 @@ test "pe: bounded choice analysis handles two-way and multi-way C-string selecti
     );
     const three_way = encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00" ++
         "\x84\xc0" ++ // test al, al
-        "\x74\x10" ++ // je +16 -> join
+        "\x74\x12" ++ // je +18 -> join
         encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00" ++
+        "\x84\xc9" ++ // test cl, cl
         "\x74\x07" ++ // je +7 -> join
         encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00" ++
         "\xe8" ++ disp ++ "\xc3";
