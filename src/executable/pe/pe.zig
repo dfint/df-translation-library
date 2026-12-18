@@ -923,7 +923,7 @@ fn isCmovRdxFrom(code: []const u8, src_slot: u8) bool {
 }
 
 const MAX_CSTRING_EXPLORE_STATES = 64;
-const MAX_CSTRING_CHOICES: u8 = 4;
+const MAX_CSTRING_CHOICES: u8 = 12;
 const PRE_TRANSFER_STEP_LIMIT: u8 = 4;
 const CONSUMER_STEP_LIMIT: u8 = 12;
 
