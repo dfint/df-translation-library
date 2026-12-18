@@ -776,8 +776,10 @@ fn planSwitchArms(
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const length = item.key_ptr.len;
-        if (entry.translation.len <= length or entry.ambiguous or entry.protected_lua or entry.pointer_table or
-            entry.relocated or entry.length_operand != null) continue;
+        const needs_relocation = entry.translation.len > length or
+            (entry.translation.len < length and !entry.shorten_at_nul);
+        if (!needs_relocation or entry.ambiguous or entry.protected_lua or entry.pointer_table or
+            entry.protected_interior or entry.relocated or entry.length_operand != null) continue;
         const address = section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
         for (padding_patch.referencesFor(refs, &cursor, address, length + 1)) |ref| {
@@ -1750,4 +1752,18 @@ test "patch_planning: markAmbiguousExternalRefs checks duplicate occurrences" {
     markAmbiguousExternalRefs(data, section, &lua_protected, &refs, &entries);
     try std.testing.expectEqual(true, entries.get("a_b").?.shouldReportUntranslated(3));
     try std.testing.expectEqual(false, entries.get("only_tech").?.shouldReportUntranslated(9));
+}
+
+test "patch_planning: relocates a shortened switch arm without space padding" {
+    const pe_fixture = @import("pe/pe_fixture.zig");
+    const patch_executable = @import("patch_executable.zig");
+    var bytes: [1024]u8 = undefined;
+    try pe_fixture.buildSharedImmediateLengthArms(&bytes, pe.STRING_APPEND_PREFIX, false);
+    const allocator = std.testing.allocator;
+    const result = try patch_executable.patchWithRelocation(allocator, &bytes, "Hello,Hi");
+    const output = result.expanded_image.?;
+    defer allocator.free(output);
+    try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
+    try std.testing.expectEqual(@as(usize, 0), result.stats.shortened_with_spaces);
+    try std.testing.expectEqualSlices(u8, "Hello\x00", output[512..518]);
 }
