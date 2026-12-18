@@ -923,6 +923,7 @@ fn isCmovRdxFrom(code: []const u8, src_slot: u8) bool {
 }
 
 const MAX_CSTRING_EXPLORE_STATES = 64;
+const MAX_CSTRING_CHOICES: u8 = 4;
 const PRE_TRANSFER_STEP_LIMIT: u8 = 4;
 const CONSUMER_STEP_LIMIT: u8 = 12;
 
@@ -933,6 +934,7 @@ const CStringPathState = struct {
     seen_cmov: bool,
     pre_transfer: bool,
     steps_left: u8,
+    choices_left: u8,
 };
 
 const CStringOutcome = union(enum) {
@@ -947,6 +949,7 @@ const CStringMemoEntry = struct {
     seen_cmov: bool,
     pre_transfer: bool,
     steps_left: u8,
+    choices_left: u8,
     outcome: CStringOutcome,
 };
 
@@ -965,7 +968,8 @@ const CStringExplorer = struct {
                 entry.alt_register == state.alt_register and
                 entry.seen_cmov == state.seen_cmov and
                 entry.pre_transfer == state.pre_transfer and
-                entry.steps_left >= state.steps_left)
+                entry.steps_left >= state.steps_left and
+                entry.choices_left >= state.choices_left)
             {
                 return entry.outcome;
             }
@@ -981,8 +985,9 @@ const CStringExplorer = struct {
                 entry.seen_cmov == state.seen_cmov and
                 entry.pre_transfer == state.pre_transfer)
             {
-                if (state.steps_left > entry.steps_left) {
+                if (state.steps_left >= entry.steps_left and state.choices_left >= entry.choices_left) {
                     entry.steps_left = state.steps_left;
+                    entry.choices_left = state.choices_left;
                     entry.outcome = outcome;
                 }
                 return;
@@ -996,6 +1001,7 @@ const CStringExplorer = struct {
                 .seen_cmov = state.seen_cmov,
                 .pre_transfer = state.pre_transfer,
                 .steps_left = state.steps_left,
+                .choices_left = state.choices_left,
                 .outcome = outcome,
             };
             self.memo_len += 1;
@@ -1053,26 +1059,43 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
         const ptr_mask = registers.registerBit(state.ptr_slot);
 
         if (step.flow == .conditional) {
-            const target = step.branch_target orelse return .{ .terminal = .control_flow };
-            const body = (try codeAt(explorer.bytes, target)) orelse return .{ .terminal = .control_flow };
-            const taken_offset = forwardCodeOffset(
-                explorer.source,
-                explorer.code,
-                state.offset,
-                target,
-                body,
-            ) orelse return .{ .terminal = .control_flow };
+            if (step.effects.registers_accessed & ptr_mask != 0) {
+                return .{
+                    .terminal = if (state.pre_transfer or state.ptr_slot == Gpr.r9.slot())
+                        .unsupported_pointer
+                    else
+                        pointerOverwriteFailure(state.ptr_slot),
+                };
+            }
+            if (state.alt_register != 0 and step.effects.registers_accessed & state.alt_register != 0) {
+                return .{ .terminal = .unsupported_pointer };
+            }
+            if (state.choices_left == 0) {
+                explorer.storeMemo(initial, .{ .terminal = .control_flow });
+                return .{ .terminal = .control_flow };
+            }
 
             var fallthrough_state = state;
             fallthrough_state.offset += step.length;
-            fallthrough_state.steps_left -= 1;
-
-            var taken_state = state;
-            taken_state.offset = taken_offset;
-            taken_state.steps_left -= 1;
-
+            fallthrough_state.choices_left -= 1;
             const fallthrough_outcome = try exploreCStringPath(explorer, fallthrough_state);
-            const taken_outcome = try exploreCStringPath(explorer, taken_state);
+
+            const taken_outcome: CStringOutcome = if (step.branch_target) |target| blk: {
+                const body = (try codeAt(explorer.bytes, target)) orelse
+                    break :blk .{ .terminal = .control_flow };
+                const taken_offset = forwardCodeOffset(
+                    explorer.source,
+                    explorer.code,
+                    state.offset,
+                    target,
+                    body,
+                ) orelse break :blk .{ .terminal = .control_flow };
+                var taken_state = state;
+                taken_state.offset = taken_offset;
+                taken_state.choices_left -= 1;
+                break :blk try exploreCStringPath(explorer, taken_state);
+            } else .{ .terminal = .control_flow };
+
             const combined = combineBranchOutcomes(fallthrough_outcome, taken_outcome);
             explorer.storeMemo(initial, combined);
             return combined;
@@ -1264,6 +1287,7 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
         .seen_cmov = false,
         .pre_transfer = pre_transfer,
         .steps_left = if (pre_transfer) PRE_TRANSFER_STEP_LIMIT else CONSUMER_STEP_LIMIT,
+        .choices_left = MAX_CSTRING_CHOICES,
     });
     return switch (outcome) {
         .dead => pointerOverwriteFailure(ptr_slot),

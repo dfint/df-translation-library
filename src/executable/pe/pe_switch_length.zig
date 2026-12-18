@@ -346,6 +346,7 @@ fn recognizeJoinSetup(
         if (step.rip_relative_address != null or
             step.effects.reads_memory or
             step.effects.writes_memory or
+            (step.effects.immediate_source and step.effects.move_width == 8) or
             step.effects.registers_accessed & forbidden != 0 or
             preserved.len + step.length > MAX_PRESERVED_SETUP) return null;
         @memcpy(preserved.bytes[preserved.len..][0..step.length], tail[cursor..][0..step.length]);
