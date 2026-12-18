@@ -201,6 +201,8 @@ pub const CStringImports = struct {
     lua_setfield: ?u64 = null,
     lua_getglobal: ?u64 = null,
     lua_setglobal: ?u64 = null,
+    strcmp: ?u64 = null,
+    memcmp: ?u64 = null,
 };
 
 /// Resolves the C-string consumers used by the executable's PLT.
@@ -219,6 +221,8 @@ pub fn findCStringImports(executable: []const u8) !CStringImports {
         .lua_setfield = try elf.findImportSlot(executable, "lua_setfield"),
         .lua_getglobal = try elf.findImportSlot(executable, "lua_getglobal"),
         .lua_setglobal = try elf.findImportSlot(executable, "lua_setglobal"),
+        .strcmp = try elf.findImportSlot(executable, "strcmp"),
+        .memcmp = try elf.findImportSlot(executable, "memcmp"),
     };
 }
 
@@ -1037,34 +1041,31 @@ pub fn usesWideCStringAssign(
     return false;
 }
 
-/// Checks whether a reference passes its literal as a key to `lua_getfield`, `lua_setfield`,
-/// `lua_getglobal`, or `lua_setglobal`.
-pub fn isLuaFieldLookup(executable: []const u8, ref: padding.Reference, imports: CStringImports) !bool {
+/// Follows an untouched pointer register from `first`/`second` LEA to one of the matching PLT import slots.
+fn reachesImportLookup(
+    executable: []const u8,
+    ref: padding.Reference,
+    comptime first_reg: Gpr,
+    first_slots: [2]?u64,
+    comptime second_reg: Gpr,
+    second_slots: [2]?u64,
+) !bool {
     const lea_size = x86.RIP_LEA_SIZE;
     if (ref.code_remaining < lea_size) return false;
     const code = executable[ref.file_offset..][0..ref.code_remaining];
-    const from_rdx = std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx));
-    const from_rsi = std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rsi));
-    if (!from_rdx and !from_rsi) return false;
-    const literal_register: u16 = if (from_rdx) Gpr.rdx.mask() else Gpr.rsi.mask();
+    const from_first = std.mem.startsWith(u8, code, encoder.leaRipPrefix(first_reg));
+    const from_second = std.mem.startsWith(u8, code, encoder.leaRipPrefix(second_reg));
+    if (!from_first and !from_second) return false;
+    const literal_register = if (from_first) first_reg.mask() else second_reg.mask();
+    const slots = if (from_first) first_slots else second_slots;
     var offset: usize = lea_size;
     for (0..12) |_| {
         if (offset >= code.len) return false;
         const step = decoder.decode(code[offset..], ref.source + offset) catch return false;
         if (step.flow == .call or step.flow == .jump) {
             const target = step.branch_target orelse return false;
-            if (from_rdx) {
-                if (imports.lua_getfield) |slot| {
-                    if (try elf.isImportThunk(executable, target, slot)) return true;
-                }
-                if (imports.lua_setfield) |slot| {
-                    if (try elf.isImportThunk(executable, target, slot)) return true;
-                }
-            } else {
-                if (imports.lua_getglobal) |slot| {
-                    if (try elf.isImportThunk(executable, target, slot)) return true;
-                }
-                if (imports.lua_setglobal) |slot| {
+            for (slots) |maybe_slot| {
+                if (maybe_slot) |slot| {
                     if (try elf.isImportThunk(executable, target, slot)) return true;
                 }
             }
@@ -1076,6 +1077,31 @@ pub fn isLuaFieldLookup(executable: []const u8, ref: padding.Reference, imports:
         offset += step.length;
     }
     return false;
+}
+
+/// Checks whether a reference passes its literal as a key to `lua_getfield`, `lua_setfield`,
+/// `lua_getglobal`, or `lua_setglobal`.
+pub fn isLuaFieldLookup(executable: []const u8, ref: padding.Reference, imports: CStringImports) !bool {
+    return reachesImportLookup(
+        executable,
+        ref,
+        .rdx,
+        .{ imports.lua_getfield, imports.lua_setfield },
+        .rsi,
+        .{ imports.lua_getglobal, imports.lua_setglobal },
+    );
+}
+
+/// Checks whether a reference passes its literal to `strcmp` or `memcmp` in RDI or RSI.
+pub fn isComparisonLookup(executable: []const u8, ref: padding.Reference, imports: CStringImports) !bool {
+    return reachesImportLookup(
+        executable,
+        ref,
+        .rdi,
+        .{ imports.strcmp, imports.memcmp },
+        .rsi,
+        .{ imports.strcmp, imports.memcmp },
+    );
 }
 
 /// Checks for C-string consumers recognized directly by their implementation.
@@ -2007,5 +2033,41 @@ test "elf_relocation_patch: detects Lua field and global lookup thunks" {
         const imports: CStringImports = .{ .lua_setfield = field_slot, .lua_getglobal = global_slot };
         try std.testing.expect(try isLuaFieldLookup(&bytes, ref, imports));
         try std.testing.expect(!try isLuaFieldLookup(&bytes, ref, .{}));
+    }
+}
+
+test "elf_relocation_patch: isComparisonLookup matches strcmp and memcmp" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const thunk = x86.ENDBR64 ++ x86.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00";
+    const thunk_offset: usize = 564;
+    const thunk_address: u64 = 0x1014;
+    const strcmp_slot: u64 = 0x4020;
+    const memcmp_slot: u64 = 0x4028;
+
+    for ([_]bool{ true, false }) |use_rdi| {
+        var bytes: [1024]u8 = undefined;
+        try elf_fixture.buildCStringCandidate(&bytes, "\xc3", false, false);
+        @memcpy(bytes[thunk_offset..][0..thunk.len], thunk);
+        const slot = if (use_rdi) strcmp_slot else memcmp_slot;
+        std.mem.writeInt(i32, bytes[thunk_offset + 6 ..][0..4], @intCast(slot - thunk_address - thunk.len), .little);
+
+        const lea = if (use_rdi) encoder.leaRipPrefix(.rdi) else encoder.leaRipPrefix(.rsi);
+        const call_disp: i32 = @intCast(@as(i64, thunk_address) - @as(i64, 0x1000 + 12));
+        var disp_bytes: [4]u8 = undefined;
+        std.mem.writeInt(i32, &disp_bytes, call_disp, .little);
+        const caller = lea ++ "\x00\x00\x00\x00" ++ "\xe8" ++ disp_bytes;
+        @memcpy(bytes[544..][0..caller.len], caller);
+
+        const ref: padding.Reference = .{
+            .kind = .rip_relative,
+            .source = 0x1000,
+            .file_offset = 544,
+            .target = 0,
+            .instruction_length = 7,
+            .code_remaining = caller.len,
+        };
+        const imports: CStringImports = .{ .strcmp = strcmp_slot, .memcmp = memcmp_slot };
+        try std.testing.expect(try isComparisonLookup(&bytes, ref, imports));
+        try std.testing.expect(!try isComparisonLookup(&bytes, ref, .{}));
     }
 }

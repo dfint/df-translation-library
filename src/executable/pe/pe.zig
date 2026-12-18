@@ -548,6 +548,28 @@ const CONCAT_SECOND_COPY_OFFSET = CONCAT_SUFFIX_OFFSET + C_STRING_CONCAT_SUFFIX_
 const CONCAT_RETURN_OFFSET = CONCAT_SECOND_COPY_OFFSET + DIRECT_CALL_SIZE;
 const CONCAT_END = CONCAT_RETURN_OFFSET + C_STRING_CONCAT_RETURN.len;
 
+// MSVC std::string::find(size_t, size_t, const char* ptr, size_t count) reads ptr via R9.
+pub const STRING_FIND_PREFIX =
+    "\x48\x89\x5c\x24\x08" ++ // mov QWORD PTR [rsp+0x8], rbx
+    "\x48\x89\x6c\x24\x10" ++ // mov QWORD PTR [rsp+0x10], rbp
+    "\x48\x89\x74\x24\x18" ++ // mov QWORD PTR [rsp+0x18], rsi
+    "\x57\x41\x56\x41\x57" ++ // push rdi; push r14; push r15
+    "\x48\x83\xec\x20" ++ // sub rsp, 0x20
+    "\x48\x8b\x7c\x24\x60" ++ // mov rdi, QWORD PTR [rsp+0x60]
+    "\x49\x8b\xf1" ++ // mov rsi, r9
+    "\x4c\x8b\xf9" ++ // mov r15, rcx
+    "\x48\x3b\xfa" ++ // cmp rdi, rdx
+    "\x77\x77" ++ // ja rel8
+    "\x48\x8b\xc2" ++ // mov rax, rdx
+    "\x48\x2b\xc7" ++ // sub rax, rdi
+    "\x4c\x3b\xc0" ++ // cmp r8, rax
+    "\x77\x6c" ++ // ja rel8
+    "\x48\x85\xff" ++ // test rdi, rdi
+    "\x75\x05" ++ // jne +5
+    "\x49\x8b\xc0" ++ // mov rax, r8
+    "\xeb\x69" ++ // jmp rel8
+    "\x45\x0f\xbe\x31"; // movsx r14d, BYTE PTR [r9]
+
 // MSVC assignment compares R8 with capacity and stores it as the new byte count.
 pub const STRING_ASSIGN_PREFIX =
     "\x48\x89\x5c\x24\x10" ++ // mov QWORD PTR [rsp+0x10], rbx
@@ -882,6 +904,7 @@ const RDX_MASK = Gpr.rdx.mask();
 pub const CStringPath = enum {
     recognized,
     lua_field_lookup,
+    comparison_lookup,
     unsupported_pointer,
     unsupported_consumer,
     rdx_access,
@@ -929,6 +952,10 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
                 if (try isCStringLengthWrapper(bytes, target, body) or isCStringStream(body, target) or
                     try isCStringConstructor(bytes, target, body) or try isHeapCStringWrapper(bytes, target, body) or
                     try isCStringConcat(bytes, target, body)) return .recognized;
+            } else if (ptr_slot == Gpr.r9.slot() and step.flow == .call and
+                std.mem.startsWith(u8, body, STRING_FIND_PREFIX))
+            {
+                return .comparison_lookup;
             } else if (step.flow != .jump) {
                 return .unsupported_pointer;
             }
@@ -2310,4 +2337,32 @@ test "pe: protects a recognized R8 Lua field wrapper C string from in-place patc
     const interior_stats = try patch_executable.patch(std.testing.allocator, &bytes, "SayHello,SayWorld");
     try std.testing.expectEqual(@as(usize, 1), interior_stats.protected_lua);
     try std.testing.expectEqualSlices(u8, "SayHello\x00", bytes[512..521]);
+}
+
+test "pe: protects literals passed to std::string::find via R9" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../patch_executable.zig");
+    var bytes: [896]u8 = undefined;
+    const padding: [160]u8 = @splat(0xcc);
+    _ = try pe_fixture.buildPaddingCandidate(&bytes, &padding, false);
+    @memset(bytes[640..], 0xcc);
+
+    @memcpy(bytes[640..][0..STRING_FIND_PREFIX.len], STRING_FIND_PREFIX);
+
+    // Caller at 720 (RVA 0x1050): lea r9, [rip+disp] -> 512 (RVA 0x2000), xor r8d, r8d, call 640.
+    var lea_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &lea_disp, @as(i32, 0x2000) - @as(i32, 0x1050 + 7), .little);
+    var call_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &call_disp, @as(i32, 640) - @as(i32, 720 + 15), .little);
+    const caller = encoder.leaRipPrefix(.r9) ++ lea_disp ++ "\x45\x33\xc0" ++ "\xe8" ++ call_disp ++ "\xc3";
+    @memcpy(bytes[720..][0..caller.len], caller);
+
+    try std.testing.expectEqual(CStringPath.comparison_lookup, try classifyCStringPath(&bytes, 0x1050, bytes[720..736]));
+
+    for ([_][]const u8{ "Hello,Hi", "Hello,World" }) |csv| {
+        var copy = bytes;
+        const stats = try patch_executable.patch(std.testing.allocator, &copy, csv);
+        try std.testing.expectEqual(@as(usize, 1), stats.protected_lua);
+        try std.testing.expectEqualSlices(u8, "Hello\x00", copy[512..518]);
+    }
 }

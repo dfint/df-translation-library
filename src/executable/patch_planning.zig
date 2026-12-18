@@ -1245,10 +1245,12 @@ fn markLuaFieldLookups(
         for (full) |ref| {
             if (ref.kind == .rip_relative) {
                 const is_lookup = if (is_elf)
-                    try elf_relocation.isLuaFieldLookup(executable, ref, imports)
+                    (try elf_relocation.isLuaFieldLookup(executable, ref, imports)) or
+                        (try elf_relocation.isComparisonLookup(executable, ref, imports))
                 else blk: {
                     const code = executable[ref.file_offset..][0..ref.code_remaining];
-                    break :blk try pe.classifyCStringPath(executable, ref.source, code) == .lua_field_lookup;
+                    const path = try pe.classifyCStringPath(executable, ref.source, code);
+                    break :blk path == .lua_field_lookup or path == .comparison_lookup;
                 };
                 if (is_lookup) {
                     has_lua_field = true;
