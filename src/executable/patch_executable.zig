@@ -469,10 +469,7 @@ test "patch_executable: partially relocates shorter and equal ELF protected_inte
             "\xe8\x08\x00\x00\x00" ++ // call +8
             "\xc3" ++ // ret
             "\x48\x8d\x05\xe1\xef\xff\xff" ++ // lea rax, [rip - 0x101f] -> "llo"
-            "\xf3\x0f\x1e\xfa" ++ // endbr64
-            "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f" ++ // movabs rax, 0x7fffffffffffffff
-            "\x41\x57\x41\x56\x41\x55\x49\x89\xd5\x41\x54\x4c\x01\xe8" ++
-            "\x55\x53\x48\x83\xec\x18\x48\x8b\x57\x08\x48\x29\xd0\x49\x39\xc0";
+            padding_patch.ELF_REPLACE_PREFIX;
         @memset(bytes[544..], 0x90);
         @memcpy(bytes[544..][0..code.len], code);
         const text_offset = @sizeOf(std.elf.Elf64.Ehdr) + 3 * @sizeOf(std.elf.Elf64.Shdr);

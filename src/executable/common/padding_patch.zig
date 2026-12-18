@@ -319,7 +319,7 @@ const replace_arguments =
     x86_constants.XOR_ESI_ESI ++ // xor esi, esi
     encoder.movRegToRm(.rdi, .rbp) ++ // mov rdi, rbp
     encoder.leaRipPrefix(.rcx); // lea rcx, [rip + disp32] (operand follows)
-const replace_prefix =
+pub const ELF_REPLACE_PREFIX =
     x86_constants.ENDBR64 ++ // endbr64
     "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x7f" ++ // movabs rax, 0x7fffffffffffffff
     "\x41\x57" ++ // push r15
@@ -361,7 +361,7 @@ pub fn elfReplaceLengthOperand(
     )) return null;
     const target = branch.branch_target orelse return null;
     const body = (try elf.codeAt(executable, target)) orelse return null;
-    if (!std.mem.startsWith(u8, body, replace_prefix)) return null;
+    if (!std.mem.startsWith(u8, body, ELF_REPLACE_PREFIX)) return null;
     return .{ .file_offset = start + immediate.byte_offset, .address = address + immediate.byte_offset };
 }
 
@@ -894,7 +894,7 @@ test "padding_patch: ELF replace can redirect a non-growing suffix without redir
     const setup = encoder.movImm32Prefix(.r8) ++ "\x03\x00\x00\x00" ++ replace_arguments ++
         "\xee\x0f\x00\x00\xe8\x00\x00\x00\x00";
     @memcpy(bytes[544..][0..setup.len], setup);
-    @memcpy(bytes[544 + setup.len ..][0..replace_prefix.len], replace_prefix);
+    @memcpy(bytes[544 + setup.len ..][0..ELF_REPLACE_PREFIX.len], ELF_REPLACE_PREFIX);
     const pointer_offset = 557;
     const pointer: u64 = 0x100d;
     const owner: u64 = 0x2000;
