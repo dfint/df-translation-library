@@ -938,15 +938,13 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
     var seen_cmov = false;
     var alt_register: u16 = 0;
 
-    if (ptr_slot != Gpr.rdx.slot() and ptr_slot != Gpr.r8.slot()) {
+    if (ptr_slot != Gpr.rdx.slot() and ptr_slot != Gpr.r8.slot() and ptr_slot != Gpr.r9.slot()) {
         for (0..4) |_| {
             if (offset >= code.len) return .control_flow;
             const step = decoder.decode(code[offset..], source + offset) catch return .control_flow;
             if (step.flow == .call or step.flow == .jump) {
                 const target = step.branch_target orelse return .control_flow;
                 const body = (try codeAt(bytes, target)) orelse return .control_flow;
-                if (ptr_slot == Gpr.r9.slot() and step.flow == .call and
-                    std.mem.startsWith(u8, body, STRING_FIND_PREFIX)) return .comparison_lookup;
                 if (step.flow != .jump) return .unsupported_pointer;
                 offset = forwardCodeOffset(source, code, offset, target, body) orelse return .unsupported_pointer;
                 continue;
@@ -993,6 +991,10 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
                     if (alt_register & CALLEE_SAVED_MASK != 0) return .unsupported_pointer;
                     return .recognized;
                 }
+            } else if (ptr_slot == Gpr.r9.slot()) {
+                if (step.flow == .call and std.mem.startsWith(u8, body, STRING_FIND_PREFIX))
+                    return .comparison_lookup;
+                if (step.flow != .jump) return .unsupported_pointer;
             } else {
                 if (try isCStringLengthWrapper(bytes, target, body) or isCStringStream(body, target) or
                     try isCStringConstructor(bytes, target, body) or try isHeapCStringWrapper(bytes, target, body) or
@@ -1009,10 +1011,27 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
                 offset,
                 target,
                 body,
-            ) orelse return .unsupported_consumer;
+            ) orelse return if (ptr_slot == Gpr.r9.slot()) .unsupported_pointer else .unsupported_consumer;
             continue;
         }
         if (step.flow != .next) return .control_flow;
+        if (ptr_slot == Gpr.r9.slot()) {
+            if (!step.effects.writes_memory and
+                step.effects.source_register == ptr_slot and
+                step.effects.move_width == 8 and
+                (step.effects.destination_register == Gpr.rdx.slot() or
+                    step.effects.destination_register == Gpr.r8.slot()))
+            {
+                alt_register = ptr_mask;
+                ptr_slot = step.effects.destination_register;
+                ptr_mask = registers.registerBit(ptr_slot);
+                offset += step.length;
+                continue;
+            }
+            if (step.effects.registers_accessed & ptr_mask != 0) return .unsupported_pointer;
+            offset += step.length;
+            continue;
+        }
         if (step.effects.registers_accessed & alt_register != 0) {
             if (step.effects.registers_read & alt_register != 0 or
                 step.effects.registers_fully_written & alt_register == 0) return .unsupported_pointer;
@@ -2381,4 +2400,15 @@ test "pe: protects literals passed to std::string::find via R9" {
         try std.testing.expectEqual(@as(usize, 1), stats.protected_comparison);
         try std.testing.expectEqualSlices(u8, "Hello\x00", copy[512..518]);
     }
+
+    // Also recognize longer R9 argument setups (> 4 instructions before call find).
+    std.mem.writeInt(i32, &call_disp, @as(i32, 640) - @as(i32, 720 + 30), .little);
+    const long_caller = encoder.leaRipPrefix(.r9) ++ lea_disp ++
+        "\x48\xc7\x44\x24\x20\x05\x00\x00\x00" ++ // mov qword ptr [rsp+0x20], 5
+        "\x45\x33\xc0" ++ // xor r8d, r8d
+        encoder.movRegToRm(.rdx, .rbx) ++
+        encoder.movRegToRm(.rcx, .rdi) ++
+        "\xe8" ++ call_disp ++ "\xc3";
+    @memcpy(bytes[720..][0..long_caller.len], long_caller);
+    try std.testing.expectEqual(CStringPath.comparison_lookup, try classifyCStringPath(&bytes, 0x1050, bytes[720..][0..long_caller.len]));
 }
