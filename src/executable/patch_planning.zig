@@ -449,6 +449,7 @@ fn planLiteralEdits(
     lua_protected.* = try lua_protection.findProtected(allocator, executable, section, refs);
     if (relocation_plan == null and entries.count() == 0) return 0;
     markLuaProtectedEntries(section, lua_protected, refs, entries);
+    if (!is_elf) try markPeLuaFieldLookups(executable, section, refs, entries);
     if (is_elf) markInteriorReferences(section, refs, entries) else markTableEntries(section, refs, entries);
     markAmbiguousExternalRefs(
         executable[section.offset..][0..section.size],
@@ -610,9 +611,6 @@ fn planLiteralEdit(
     const address = section.address + entry.offset;
     const refs = analysis.refs;
     const index = analysis.index;
-    if (!analysis.is_elf and !entry.protected_lua and !entry.ambiguous) {
-        try markPeLuaFieldLookups(executable, refs, address, entry);
-    }
     if (entry.protected_lua) {
         if (entry.protected_lua_keyword and !entry.ambiguous) {
             if (relocation_plan) |plan| {
@@ -1226,30 +1224,36 @@ fn planShortening(
     return true;
 }
 
-/// Marks literals used as Lua table field keys so `.rdata` stays intact and only UI uses relocate.
+/// Marks PE literals used as Lua table field keys so `.rdata` stays intact and only UI uses relocate.
 fn markPeLuaFieldLookups(
     executable: []const u8,
+    section: executable_layout.Section,
     refs: []const padding_patch.Reference,
-    address: u64,
-    entry: *Entry,
+    entries: *Entries,
 ) !void {
-    var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
-    const full = padding_patch.referencesFor(refs, &cursor, address, 1);
-    var has_lua_field = false;
-    var has_other_ref = false;
-    for (full) |ref| {
-        if (ref.kind == .rip_relative) {
-            const code = executable[ref.file_offset..][0..ref.code_remaining];
-            if (try pe.classifyCStringPath(executable, ref.source, code) == .lua_field_lookup) {
-                has_lua_field = true;
-                continue;
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        if (entry.protected_lua or entry.ambiguous) continue;
+        const address = section.address + entry.offset;
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+        const full = padding_patch.referencesFor(refs, &cursor, address, 1);
+        var has_lua_field = false;
+        var has_other_ref = false;
+        for (full) |ref| {
+            if (ref.kind == .rip_relative) {
+                const code = executable[ref.file_offset..][0..ref.code_remaining];
+                if (try pe.classifyCStringPath(executable, ref.source, code) == .lua_field_lookup) {
+                    has_lua_field = true;
+                    continue;
+                }
             }
+            has_other_ref = true;
         }
-        has_other_ref = true;
+        if (!has_lua_field) continue;
+        entry.protected_lua = true;
+        if (has_other_ref) entry.protected_lua_keyword = true;
     }
-    if (!has_lua_field) return;
-    entry.protected_lua = true;
-    if (has_other_ref) entry.protected_lua_keyword = true;
 }
 
 /// Resolves platform imports for repeated C-string analysis.
@@ -1786,13 +1790,22 @@ test "patch_planning: markAmbiguousExternalRefs checks duplicate occurrences" {
 test "patch_planning: relocates a shortened switch arm without space padding" {
     const pe_fixture = @import("pe/pe_fixture.zig");
     const patch_executable = @import("patch_executable.zig");
-    var bytes: [1024]u8 = undefined;
-    try pe_fixture.buildSharedImmediateLengthArms(&bytes, pe.STRING_APPEND_PREFIX, false);
     const allocator = std.testing.allocator;
-    const result = try patch_executable.patchWithRelocation(allocator, &bytes, "Hello,Hi");
-    const output = result.expanded_image.?;
-    defer allocator.free(output);
-    try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
-    try std.testing.expectEqual(@as(usize, 0), result.stats.shortened_with_spaces);
-    try std.testing.expectEqualSlices(u8, "Hello\x00", output[512..518]);
+    for ([_][]const u8{ "Hi", "H" }) |translation| {
+        var bytes: [1024]u8 = undefined;
+        try pe_fixture.buildSharedImmediateLengthArms(&bytes, pe.STRING_APPEND_PREFIX, false);
+        const csv = if (translation.len == 1) "Hello,H" else "Hello,Hi";
+        const result = try patch_executable.patchWithRelocation(allocator, &bytes, csv);
+        const output = result.expanded_image.?;
+        defer allocator.free(output);
+        try std.testing.expectEqual(@as(usize, 1), result.stats.relocated);
+        try std.testing.expectEqual(@as(usize, 0), result.stats.shortened_with_spaces);
+        try std.testing.expectEqualSlices(u8, "Hello\x00", output[512..518]);
+        const stub = output[1024 + 512 ..];
+        try std.testing.expectEqual(
+            @as(u32, @intCast(translation.len)),
+            std.mem.readInt(u32, stub[7 + pe.R8D_LOAD_PREFIX.len ..][0..4], .little),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, output[1024..1536], translation) != null);
+    }
 }

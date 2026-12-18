@@ -2263,7 +2263,10 @@ test "pe: protects a recognized R8 Lua field wrapper C string from in-place patc
     const caller = encoder.leaRipPrefix(.r8) ++ lea_disp ++ "\xe8" ++ call_disp ++ "\xc3";
     @memcpy(bytes[760..][0..caller.len], caller);
 
-    const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
-    try std.testing.expectEqual(@as(usize, 1), stats.protected_lua);
-    try std.testing.expectEqualSlices(u8, "Hello\x00", bytes[512..518]);
+    for ([_][]const u8{ "Hello,Hi", "Hello,World" }) |csv| {
+        var copy = bytes;
+        const stats = try patch_executable.patch(std.testing.allocator, &copy, csv);
+        try std.testing.expectEqual(@as(usize, 1), stats.protected_lua);
+        try std.testing.expectEqualSlices(u8, "Hello\x00", copy[512..518]);
+    }
 }
