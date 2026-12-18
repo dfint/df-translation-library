@@ -1239,7 +1239,7 @@ fn markLuaFieldLookups(
         if (entry.protected_lua or entry.ambiguous) continue;
         const address = section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
-        const full = padding_patch.referencesFor(refs, &cursor, address, 1);
+        const full = padding_patch.referencesFor(refs, &cursor, address, item.key_ptr.len);
         var has_lua_field = false;
         var has_other_ref = false;
         for (full) |ref| {
@@ -1255,7 +1255,7 @@ fn markLuaFieldLookups(
                     continue;
                 }
             }
-            has_other_ref = true;
+            if (ref.target == address) has_other_ref = true;
         }
         if (!has_lua_field) continue;
         entry.protected_lua = true;

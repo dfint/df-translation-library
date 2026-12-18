@@ -2269,4 +2269,12 @@ test "pe: protects a recognized R8 Lua field wrapper C string from in-place patc
         try std.testing.expectEqual(@as(usize, 1), stats.protected_lua);
         try std.testing.expectEqualSlices(u8, "Hello\x00", copy[512..518]);
     }
+
+    // Also protect an enclosing literal when an interior slice is passed to the Lua field wrapper.
+    @memcpy(bytes[512..521], "SayHello\x00");
+    std.mem.writeInt(i32, &lea_disp, @as(i32, 0x2003) - @as(i32, 0x1078 + 7), .little);
+    @memcpy(bytes[760 + 3 ..][0..4], &lea_disp);
+    const interior_stats = try patch_executable.patch(std.testing.allocator, &bytes, "SayHello,SayWorld");
+    try std.testing.expectEqual(@as(usize, 1), interior_stats.protected_lua);
+    try std.testing.expectEqualSlices(u8, "SayHello\x00", bytes[512..521]);
 }
