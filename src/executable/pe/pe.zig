@@ -946,7 +946,8 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
             if (from_r8) {
                 if (try isR8CStringAppendWrapper(bytes, target, body) or
                     try isR8CStringConstructorWrapper(bytes, target, body) or
-                    try isR8UiLabelWrapper(bytes, target, body)) return .recognized;
+                    try isR8UiLabelWrapper(bytes, target, body) or
+                    try isR8LuaFieldWrapper(bytes, target, body)) return .recognized;
             } else {
                 if (try isCStringLengthWrapper(bytes, target, body) or isCStringStream(body, target) or
                     try isCStringConstructor(bytes, target, body) or try isHeapCStringWrapper(bytes, target, body) or
@@ -1051,11 +1052,69 @@ fn isMemcpyThunk(bytes: []const u8, address: u64) !bool {
     return isNamedImport(bytes, std.math.cast(u32, slot) orelse return false, "VCRUNTIME140.dll", "memcpy");
 }
 
+const R8_LUA_GETFIELD_WRAPPER_PREFIX =
+    "\x48\x83\xec\x28" ++ // sub rsp, 0x28
+    "\x4d\x8b\xd0"; // mov r10, r8
+const R8_LUA_GETFIELD_WRAPPER_SUFFIX =
+    "\x48\x8b\xd0" ++ // mov rdx, rax
+    "\x4d\x8b\xc2" ++ // mov r8, r10
+    "\x48\x83\xc4\x28" ++ // add rsp, 0x28
+    "\xe9"; // jmp rel32
+const R8_LUA_FIELD_WRAPPER_PREFIX =
+    "\x48\x89\x5c\x24\x08" ++ // mov QWORD PTR [rsp+0x8], rbx
+    "\x48\x89\x74\x24\x10" ++ // mov QWORD PTR [rsp+0x10], rsi
+    "\x57" ++ // push rdi
+    "\x48\x83\xec\x30" ++ // sub rsp, 0x30
+    "\x48\x8b\xfa" ++ // mov rdi, rdx
+    "\x48\x8b\xd9" ++ // mov rbx, rcx
+    "\x49\x8b\xd0" ++ // mov rdx, r8
+    "\xe8"; // call rel32
+const LUA_STRING_CACHE_LOOKUP_PREFIX =
+    "\x48\x89\x5c\x24\x08" ++ // mov QWORD PTR [rsp+0x8], rbx
+    "\x57" ++ // push rdi
+    "\x48\x83\xec\x20" ++ // sub rsp, 0x20
+    "\x4c\x8b\xd2" ++ // mov r10, rdx
+    "\xb8\xb3\xcf\x21\x35" ++ // mov eax, 0x3521cfb3
+    "\xf7\xe2"; // mul edx
+
+/// Verifies a Lua field-lookup wrapper that passes R8 as a NUL-terminated key string.
+fn isR8LuaFieldWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
+    var field_addr = address;
+    var field_body = body;
+    const call_offset = R8_LUA_GETFIELD_WRAPPER_PREFIX.len;
+    const suffix_offset = call_offset + DIRECT_CALL_SIZE;
+    const jmp_offset = suffix_offset + R8_LUA_GETFIELD_WRAPPER_SUFFIX.len - 1;
+    if (body.len >= jmp_offset + DIRECT_CALL_SIZE and
+        std.mem.startsWith(u8, body, R8_LUA_GETFIELD_WRAPPER_PREFIX) and
+        body[call_offset] == x86_constants.CALL_REL32_OPCODE and
+        std.mem.startsWith(u8, body[suffix_offset..], R8_LUA_GETFIELD_WRAPPER_SUFFIX))
+    {
+        field_addr = directJumpTarget(body, address, jmp_offset) orelse return false;
+        field_body = (try codeAt(bytes, field_addr)) orelse return false;
+    }
+    const lookup_call = R8_LUA_FIELD_WRAPPER_PREFIX.len - 1;
+    if (field_body.len < lookup_call + DIRECT_CALL_SIZE or
+        !std.mem.startsWith(u8, field_body, R8_LUA_FIELD_WRAPPER_PREFIX)) return false;
+    const lookup_target = directCallTarget(field_body, field_addr, lookup_call) orelse return false;
+    const lookup_body = (try codeAt(bytes, lookup_target)) orelse return false;
+    return std.mem.startsWith(u8, lookup_body, LUA_STRING_CACHE_LOOKUP_PREFIX);
+}
+
 /// Reads the target of a direct rel32 call.
 fn directCallTarget(body: []const u8, address: u64, offset: usize) ?u64 {
-    if (body[offset] != x86_constants.CALL_REL32_OPCODE) return null;
-    const call = decoder.decode(body[offset..], address + offset) catch return null;
-    return call.branch_target;
+    return directBranchTarget(body, address, offset, x86_constants.CALL_REL32_OPCODE);
+}
+
+/// Reads the target of a direct rel32 jump.
+fn directJumpTarget(body: []const u8, address: u64, offset: usize) ?u64 {
+    return directBranchTarget(body, address, offset, x86_constants.JMP_REL32_OPCODE);
+}
+
+/// Reads the target of a direct rel32 call or jump matching `opcode`.
+fn directBranchTarget(body: []const u8, address: u64, offset: usize, opcode: u8) ?u64 {
+    if (offset >= body.len or body[offset] != opcode) return null;
+    const instruction = decoder.decode(body[offset..], address + offset) catch return null;
+    return instruction.branch_target;
 }
 
 /// Resolves an import-address slot through its descriptor and lookup-table entry.
@@ -2169,4 +2228,41 @@ test "pe: relocates C-string pointers selected by CMOVcc from RAX and RCX" {
         defer if (result.expanded_image) |image| allocator.free(image);
         try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
     }
+}
+
+test "pe: shortens a recognized R8 Lua field wrapper C string without spaces" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../patch_executable.zig");
+    var bytes: [1024]u8 = undefined;
+    var padding: [200]u8 = undefined;
+    @memset(&padding, 0xc3);
+    _ = try pe_fixture.buildPaddingCandidate(&bytes, &padding, false);
+    @memset(bytes[640..], 0xcc);
+
+    // Place the getfield wrapper at 640 -> field wrapper at 680 -> cache lookup at 720.
+    var getfield_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &getfield_disp, @as(i32, 680) - @as(i32, 640 + 27), .little);
+    const getfield =
+        R8_LUA_GETFIELD_WRAPPER_PREFIX ++
+        "\xe8\x00\x00\x00\x00" ++ // call index2addr
+        R8_LUA_GETFIELD_WRAPPER_SUFFIX ++ getfield_disp;
+    @memcpy(bytes[640..][0..getfield.len], getfield);
+
+    var lookup_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &lookup_disp, @as(i32, 720) - @as(i32, 680 + 29), .little);
+    const field = R8_LUA_FIELD_WRAPPER_PREFIX ++ lookup_disp;
+    @memcpy(bytes[680..][0..field.len], field);
+    @memcpy(bytes[720..][0..LUA_STRING_CACHE_LOOKUP_PREFIX.len], LUA_STRING_CACHE_LOOKUP_PREFIX);
+
+    // Caller at 760 (RVA 0x1078): lea r8, [rip+disp] -> 512 (RVA 0x2000), call getfield (640).
+    var lea_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &lea_disp, @as(i32, 0x2000) - @as(i32, 0x1078 + 7), .little);
+    var call_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &call_disp, @as(i32, 640) - @as(i32, 760 + 12), .little);
+    const caller = encoder.leaRipPrefix(.r8) ++ lea_disp ++ "\xe8" ++ call_disp ++ "\xc3";
+    @memcpy(bytes[760..][0..caller.len], caller);
+
+    const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
+    try std.testing.expectEqual(@as(usize, 1), stats.shortened_without_spaces);
+    try std.testing.expectEqualSlices(u8, "Hi\x00\x00\x00\x00", bytes[512..518]);
 }
