@@ -640,12 +640,47 @@ fn planLiteralEdit(
         }
         return;
     }
-    if (entry.ambiguous or entry.pointer_table or
-        entry.translation.len == old_length) return;
+    if (entry.ambiguous) return;
+    if (entry.pointer_table) {
+        if (entry.technical_table or entry.translation.len > old_length) {
+            if (relocation_plan) |plan| {
+                if (plan.pe_layout != null) {
+                    var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+                    const full = padding_patch.referencesFor(refs, &cursor, address, 1);
+                    entry.relocated = try plan.recordIndependentCodeReferences(
+                        executable,
+                        full,
+                        index,
+                        address,
+                        old_length,
+                        entry.translation,
+                        analysis.lua_protected,
+                    );
+                }
+            }
+        }
+        return;
+    }
+    if (entry.protected_interior) {
+        if (relocation_plan) |plan| {
+            var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+            const full = padding_patch.referencesFor(refs, &cursor, address, 1);
+            entry.relocated = try plan.recordIndependentCodeReferences(
+                executable,
+                full,
+                index,
+                address,
+                old_length,
+                entry.translation,
+                analysis.lua_protected,
+            );
+        }
+        return;
+    }
+    if (entry.translation.len == old_length) return;
     const is_elf = analysis.is_elf;
     const shared_code = analysis.shared.contains(address);
     if (entry.translation.len < old_length) {
-        if (entry.protected_interior) return;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
         const matching = padding_patch.referencesFor(refs, &cursor, address, old_length + 1);
         const edit_count = short_edits.items.len;
@@ -745,7 +780,7 @@ fn planElfRemainingLongLiterals(
         const entry = item.value_ptr;
         const old_length = item.key_ptr.len;
         if (entry.relocated or entry.ambiguous or entry.isProtected() or entry.length_operand != null or
-            entry.translation.len <= old_length) continue;
+            (!entry.protected_interior and entry.translation.len <= old_length)) continue;
         const address = section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
         const matching = padding_patch.referencesFor(refs, &cursor, address, 1);
