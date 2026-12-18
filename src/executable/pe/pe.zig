@@ -2362,7 +2362,7 @@ test "pe: protects literals passed to std::string::find via R9" {
     for ([_][]const u8{ "Hello,Hi", "Hello,World" }) |csv| {
         var copy = bytes;
         const stats = try patch_executable.patch(std.testing.allocator, &copy, csv);
-        try std.testing.expectEqual(@as(usize, 1), stats.protected_lua);
+        try std.testing.expectEqual(@as(usize, 1), stats.protected_comparison);
         try std.testing.expectEqualSlices(u8, "Hello\x00", copy[512..518]);
     }
 }

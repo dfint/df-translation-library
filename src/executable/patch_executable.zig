@@ -141,7 +141,7 @@ fn patchImage(
             const entry = item.value_ptr.*;
             switch (entry.decision(item.key_ptr.len)) {
                 .relocated, .resized, .in_place => try plan.recordKey(item.key_ptr.*),
-                .ambiguous, .pointer_table, .protected_interior, .protected_lua, .too_long => {},
+                .ambiguous, .pointer_table, .protected_interior, .protected_lua, .protected_comparison, .too_long => {},
             }
             if (untranslated_writer) |writer| {
                 if (entry.shouldReportUntranslated(item.key_ptr.len)) {
@@ -175,7 +175,14 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) void
         const offset = entry.offset;
         const size = item.key_ptr.len;
         switch (entry.decision(size)) {
-            .ambiguous, .pointer_table, .protected_interior, .protected_lua, .too_long, .relocated => {},
+            .ambiguous,
+            .pointer_table,
+            .protected_interior,
+            .protected_lua,
+            .protected_comparison,
+            .too_long,
+            .relocated,
+            => {},
             .resized => {
                 const destination = data[offset..][0 .. @max(size, entry.translation.len) + 1];
                 @memcpy(destination[0..entry.translation.len], entry.translation);
