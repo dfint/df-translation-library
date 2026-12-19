@@ -3,6 +3,7 @@
 ## Project
 
 - [Project structure](project-structure.md)
+- [Shared library C ABI](c-abi.md)
 - [Backups, restoration, and recovery](backup-and-restore.md)
 
 ## Executable patching
