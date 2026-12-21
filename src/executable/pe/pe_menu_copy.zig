@@ -63,6 +63,11 @@ pub const Candidate = struct {
     capacity: usize = 0,
     blocked: bool = false,
 
+    /// Returns the half-open `[start, end)` target range checked by `blocksBranch`.
+    pub fn branchTargetRange(self: Candidate) struct { start: u64, end: u64 } {
+        return .{ .start = self.address - BUFFER_LEA_SIZE, .end = self.address + self.span };
+    }
+
     /// Rejects entries that bypass the verified dispatch to this scratch buffer.
     pub fn blocksBranch(self: Candidate, _: u64, target: u64) bool {
         return target >= self.address - BUFFER_LEA_SIZE and target < self.address + self.span;

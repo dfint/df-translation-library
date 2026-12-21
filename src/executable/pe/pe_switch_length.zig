@@ -55,6 +55,18 @@ pub const Candidate = struct {
     choice_guard: ?ChoiceGuard = null,
     blocked: bool = false,
 
+    /// Returns the half-open `[start, end)` target range checked by `blocksBranch`.
+    pub fn branchTargetRange(self: Candidate) struct { start: u64, end: u64 } {
+        if (self.continuation != null) {
+            if (self.choice_guard) |guard|
+                return .{ .start = guard.start + 1, .end = self.ref.source + self.shared_arm_size };
+            const start = self.ref.source - self.prefix_size;
+            return .{ .start = start + 1, .end = start + self.shared_arm_size };
+        }
+        const arm = self.ref.source - 3;
+        return .{ .start = @min(self.init + 1, arm), .end = @max(self.dispatch_end, arm + arm_size) };
+    }
+
     /// Rejects bypasses of the length initialization or entries inside the rewritten arm.
     pub fn blocksBranch(self: Candidate, source: u64, target: u64) bool {
         if (self.continuation != null) {

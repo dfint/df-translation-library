@@ -62,6 +62,11 @@ pub const Candidate = struct {
     kind: Kind = .paired,
     alt_len_opcode: u8 = x86.MOV_EAX_IMM32_OPCODE,
 
+    /// Returns the half-open `[start, end)` target range checked by `blocksBranch`.
+    pub fn branchTargetRange(self: Candidate) struct { start: u64, end: u64 } {
+        return .{ .start = self.prelude + 1, .end = self.selectionEnd() };
+    }
+
     /// Rejects incoming edges that bypass the verified default length load.
     pub fn blocksBranch(self: Candidate, _: u64, target: u64) bool {
         return target > self.prelude and target < self.selectionEnd();

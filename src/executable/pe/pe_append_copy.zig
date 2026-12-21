@@ -104,6 +104,11 @@ const Family = struct {
     edge_count: usize = 0,
     blocked: bool = false,
 
+    /// Returns the half-open `[start, end)` target range checked by `blocksBranch`.
+    pub fn branchTargetRange(self: Family) struct { start: u64, end: u64 } {
+        return .{ .start = self.address + 1, .end = self.end };
+    }
+
     /// Blocks any direct entry that can bypass the shortened prefix or the scans.
     pub fn blocksBranch(self: Family, source: u64, target: u64) bool {
         if (target <= self.address or target >= self.end) return false;

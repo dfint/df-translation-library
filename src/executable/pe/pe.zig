@@ -198,6 +198,17 @@ fn rvaToOffset(image: Image, rva: u32, size: u32) executable_layout.FormatError!
     return error.InvalidExecutable;
 }
 
+/// Checks whether any instruction in `window` breaks a preceding `mov r8d, imm32` setup.
+fn breaksR8dSetup(window: []const u8, start_address: u64) bool {
+    var cursor: usize = 0;
+    while (cursor < window.len) {
+        const step = decoder.decode(window[cursor..], start_address + cursor) catch return true;
+        if (step.flow != .next or step.effects.registers_accessed & LENGTH_REGISTERS != 0) return true;
+        cursor += step.length;
+    }
+    return false;
+}
+
 /// Decodes an executable section in file order, advancing a byte after decode errors.
 fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: []const u8) !void {
     const code = try executable_layout.region(bytes, entry.pointer_to_raw_data, @min(
@@ -210,7 +221,7 @@ fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: 
         const source = std.math.cast(u32, @as(u64, entry.virtual_address) + offset) orelse
             return error.InvalidExecutable;
         const address = std.math.add(u64, search.image_base, source) catch return error.InvalidExecutable;
-        const instruction = decoder.decode(code[offset..], address) catch {
+        const instruction = decoder.scanAddresses(code[offset..], address) catch {
             offset += 1;
             preceding_r8d_load = null;
             continue;
@@ -218,8 +229,6 @@ fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: 
         defer {
             if (instruction.length == R8D_LOAD_SIZE and std.mem.startsWith(u8, code[offset..], R8D_LOAD_PREFIX)) {
                 preceding_r8d_load = offset;
-            } else if (instruction.flow != .next or instruction.effects.registers_accessed & LENGTH_REGISTERS != 0) {
-                preceding_r8d_load = null;
             }
             offset += instruction.length;
         }
@@ -236,6 +245,14 @@ fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: 
         const target = instruction.rip_relative_address orelse continue;
         if (target < search.image_base) continue;
         const target_rva = std.math.cast(u32, target - search.image_base) orelse continue;
+        if (target_rva < search.string_rva or target_rva - search.string_rva >= search.string_size) continue;
+        const r8d_distance: u8 = if (preceding_r8d_load) |load| blk: {
+            const distance = offset - load;
+            if (distance > LENGTH_SETUP_WINDOW) break :blk 0;
+            const load_end = load + R8D_LOAD_SIZE;
+            const window_addr = search.image_base + entry.virtual_address + load_end;
+            break :blk if (breaksR8dSetup(code[load_end..offset], window_addr)) 0 else @intCast(distance);
+        } else 0;
         try search.record(.{
             .kind = .rip_relative,
             .source_rva = source,
@@ -244,10 +261,7 @@ fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: 
             .offset_in_string = 0,
             .code_bytes_remaining = code.len - offset,
             .instruction_length = instruction.length,
-            .preceding_r8d_distance = if (preceding_r8d_load) |load|
-                if (offset - load <= LENGTH_SETUP_WINDOW) @intCast(offset - load) else 0
-            else
-                0,
+            .preceding_r8d_distance = r8d_distance,
         });
     }
 }
@@ -970,10 +984,32 @@ const CStringMemoEntry = struct {
     outcome: CStringOutcome,
 };
 
+const R8CalleeKind = enum {
+    lua_field,
+    recognized,
+    other,
+};
+
+/// Caches PE C-string path and callee classification across references in one executable.
+pub const CStringClassificationCache = struct {
+    paths: std.AutoHashMapUnmanaged(u64, CStringPath) = .empty,
+    r8_callees: std.AutoHashMapUnmanaged(u64, R8CalleeKind) = .empty,
+    rdx_callees: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+
+    /// Releases cached classification entries.
+    pub fn deinit(self: *CStringClassificationCache, allocator: std.mem.Allocator) void {
+        self.paths.deinit(allocator);
+        self.r8_callees.deinit(allocator);
+        self.rdx_callees.deinit(allocator);
+    }
+};
+
 const CStringExplorer = struct {
     bytes: []const u8,
     source: u64,
     code: []const u8,
+    cache: ?*CStringClassificationCache = null,
+    cache_allocator: ?std.mem.Allocator = null,
     visited: usize = 0,
     memo: [MAX_CSTRING_EXPLORE_STATES]CStringMemoEntry,
     memo_len: usize = 0,
@@ -1156,13 +1192,17 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
                 continue;
             }
             if (state.ptr_slot == Gpr.r8.slot()) {
-                if (try isR8LuaFieldWrapper(explorer.bytes, target, body)) {
+                const kind = try classifyR8Callee(
+                    explorer.bytes,
+                    target,
+                    body,
+                    explorer.cache,
+                    explorer.cache_allocator,
+                );
+                if (kind == .lua_field) {
                     return .{ .terminal = .lua_field_lookup };
                 }
-                if (try isR8CStringAppendWrapper(explorer.bytes, target, body) or
-                    try isR8CStringConstructorWrapper(explorer.bytes, target, body) or
-                    try isR8UiLabelWrapper(explorer.bytes, target, body))
-                {
+                if (kind == .recognized) {
                     if (state.alt_register & CALLEE_SAVED_MASK != 0) {
                         return .{ .terminal = .unsupported_pointer };
                     }
@@ -1174,12 +1214,13 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
                 }
                 if (step.flow != .jump) return .{ .terminal = .unsupported_pointer };
             } else {
-                if (try isCStringLengthWrapper(explorer.bytes, target, body) or
-                    isCStringStream(body, target) or
-                    try isCStringConstructor(explorer.bytes, target, body) or
-                    try isHeapCStringWrapper(explorer.bytes, target, body) or
-                    try isCStringConcat(explorer.bytes, target, body))
-                {
+                if (try isRdxCStringCallee(
+                    explorer.bytes,
+                    target,
+                    body,
+                    explorer.cache,
+                    explorer.cache_allocator,
+                )) {
                     if (state.alt_register & CALLEE_SAVED_MASK != 0) {
                         return .{ .terminal = .unsupported_pointer };
                     }
@@ -1302,7 +1343,64 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
 }
 
 /// Checks that the reference reaches a known Win64 C-string consumer with its pointer register untouched.
-pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CStringPath {
+/// Classifies an R8-receiving callee with optional memoization.
+fn classifyR8Callee(
+    bytes: []const u8,
+    target: u64,
+    body: []const u8,
+    cache: ?*CStringClassificationCache,
+    cache_allocator: ?std.mem.Allocator,
+) !R8CalleeKind {
+    if (cache) |c| {
+        if (c.r8_callees.get(target)) |cached| return cached;
+    }
+    const kind: R8CalleeKind = if (try isR8LuaFieldWrapper(bytes, target, body))
+        .lua_field
+    else if (try isR8CStringAppendWrapper(bytes, target, body) or
+        try isR8CStringConstructorWrapper(bytes, target, body) or
+        try isR8UiLabelWrapper(bytes, target, body))
+        .recognized
+    else
+        .other;
+    if (cache) |c| {
+        if (cache_allocator) |alloc| try c.r8_callees.put(alloc, target, kind);
+    }
+    return kind;
+}
+
+/// Checks whether an RDX-receiving callee is a recognized C-string consumer with optional memoization.
+fn isRdxCStringCallee(
+    bytes: []const u8,
+    target: u64,
+    body: []const u8,
+    cache: ?*CStringClassificationCache,
+    cache_allocator: ?std.mem.Allocator,
+) !bool {
+    if (cache) |c| {
+        if (c.rdx_callees.get(target)) |cached| return cached;
+    }
+    const recognized = try isCStringLengthWrapper(bytes, target, body) or
+        isCStringStream(body, target) or
+        try isCStringConstructor(bytes, target, body) or
+        try isHeapCStringWrapper(bytes, target, body) or
+        try isCStringConcat(bytes, target, body);
+    if (cache) |c| {
+        if (cache_allocator) |alloc| try c.rdx_callees.put(alloc, target, recognized);
+    }
+    return recognized;
+}
+
+/// Classifies the C-string path starting at a RIP-relative LEA, using `cache` when provided.
+pub fn classifyCStringPathCached(
+    cache: ?*CStringClassificationCache,
+    allocator: ?std.mem.Allocator,
+    bytes: []const u8,
+    source: u64,
+    code: []const u8,
+) !CStringPath {
+    if (cache) |c| {
+        if (c.paths.get(source)) |cached| return cached;
+    }
     const lea_size = x86_constants.RIP_LEA_SIZE;
     if (code.len < lea_size or !decoder.isRipLea(code)) return .unsupported_pointer;
     const lea = decoder.decode(code, source) catch return .unsupported_pointer;
@@ -1316,6 +1414,8 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
         .bytes = bytes,
         .source = source,
         .code = code,
+        .cache = cache,
+        .cache_allocator = allocator,
         // SAFETY: Only entries in memo[0..memo_len] are read.
         .memo = undefined,
     };
@@ -1328,10 +1428,25 @@ pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CS
         .steps_left = if (pre_transfer) PRE_TRANSFER_STEP_LIMIT else CONSUMER_STEP_LIMIT,
         .choices_left = MAX_CSTRING_CHOICES,
     });
-    return switch (outcome) {
+    const result: CStringPath = switch (outcome) {
         .dead => pointerOverwriteFailure(ptr_slot),
         .terminal => |path| path,
     };
+    if (cache) |c| {
+        if (allocator) |alloc| try c.paths.put(alloc, source, result);
+    }
+    return result;
+}
+
+/// Classifies the C-string path starting at a RIP-relative LEA.
+pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CStringPath {
+    return classifyCStringPathCached(
+        null,
+        null,
+        bytes,
+        source,
+        code,
+    );
 }
 
 test "pe: bounded choice analysis handles two-way and multi-way C-string selections" {
@@ -1679,6 +1794,23 @@ pub fn forwardCodeOffset(
     if (target <= source + cursor or target - source >= code.len) return null;
     const next: usize = @intCast(target - source);
     return if (mapped.ptr == code[next..].ptr) next else null;
+}
+
+/// Returns whether the source reaches a recognized C-string consumer, using `cache` when provided.
+pub fn usesNullTerminatorCached(
+    cache: ?*CStringClassificationCache,
+    allocator: ?std.mem.Allocator,
+    bytes: []const u8,
+    source: u64,
+    code: []const u8,
+) !bool {
+    return try classifyCStringPathCached(
+        cache,
+        allocator,
+        bytes,
+        source,
+        code,
+    ) == .recognized;
 }
 
 /// Returns whether the source reaches a recognized C-string consumer.

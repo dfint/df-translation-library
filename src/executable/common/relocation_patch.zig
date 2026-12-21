@@ -145,6 +145,7 @@ pub const Plan = struct {
     inline_code_size: usize = 0,
     stub_count: usize = 0,
     checked_appends: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+    pe_cstring_cache: pe.CStringClassificationCache = .{},
 
     /// Records an accepted dictionary original using the dictionary's stable storage.
     pub fn recordKey(self: *Plan, original: []const u8) !void {
@@ -168,6 +169,7 @@ pub const Plan = struct {
         self.switch_arms.deinit(self.allocator);
         self.pe_pair_stubs.deinit(self.allocator);
         self.checked_appends.deinit(self.allocator);
+        self.pe_cstring_cache.deinit(self.allocator);
     }
 
     /// Records a move only when every reference uses a recognized consumer.
@@ -455,7 +457,9 @@ pub const Plan = struct {
         if (self.pe_layout) |layout| {
             const target = try std.math.add(u64, layout.address, offset);
             if (encoder.ripLeaDisplacement(ref.source, target) == null) return null;
-            const assessment = try assessPeTarget(
+            const assessment = try assessPeTargetCached(
+                &self.pe_cstring_cache,
+                self.allocator,
                 executable,
                 ref,
                 index,
@@ -1177,7 +1181,10 @@ pub fn assessPeReference(
 }
 
 /// Checks an exact PE target while retaining the enclosing literal as trace owner.
-pub fn assessPeTarget(
+/// Assesses whether a PE reference to `target` can be relocated, using `cache` when provided.
+pub fn assessPeTargetCached(
+    cache: ?*pe.CStringClassificationCache,
+    allocator: ?std.mem.Allocator,
     executable: []const u8,
     ref: padding.Reference,
     index: *const intersections.Index,
@@ -1197,7 +1204,7 @@ pub fn assessPeTarget(
         if (index.touchesDifferentInstruction(ref.source, x86_constants.RIP_LEA_SIZE) or
             branch_index.hasInteriorEntry(branches, ref.source, ref.source + x86_constants.RIP_LEA_SIZE))
             return .shared_pointer_instruction;
-        return switch (try pe.classifyCStringPath(executable, ref.source, code)) {
+        return switch (try pe.classifyCStringPathCached(cache, allocator, executable, ref.source, code)) {
             .recognized => .{ .supported = .{} },
             else => .shared_pointer_instruction,
         };
@@ -1206,7 +1213,7 @@ pub fn assessPeTarget(
         if (index.touchesOtherOwner(operand.address, 4, owner)) return .shared_length_operand;
         return .{ .supported = .{ .argument = operand.file_offset } };
     }
-    return switch (try pe.classifyCStringPath(executable, ref.source, code)) {
+    return switch (try pe.classifyCStringPathCached(cache, allocator, executable, ref.source, code)) {
         .recognized => .{ .supported = .{} },
         .unsupported_pointer => .unsupported_pointer,
         .lua_field_lookup,
@@ -1219,6 +1226,28 @@ pub fn assessPeTarget(
         .r8_access => .r8_access,
         .control_flow => .control_flow,
     };
+}
+
+pub fn assessPeTarget(
+    executable: []const u8,
+    ref: padding.Reference,
+    index: *const intersections.Index,
+    owner: u64,
+    target: u64,
+    old_length: usize,
+    branches: []const branch_index.DirectBranch,
+) !PeReferenceAssessment {
+    return assessPeTargetCached(
+        null,
+        null,
+        executable,
+        ref,
+        index,
+        owner,
+        target,
+        old_length,
+        branches,
+    );
 }
 
 test "relocation_patch: trims legacy padding on both sides before sizing centered menu copies" {

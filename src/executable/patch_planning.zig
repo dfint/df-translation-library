@@ -116,14 +116,21 @@ pub const PatchPlanningContext = struct {
 
 pub const Timings = struct {
     io: std.Io,
+    dictionary: std.Io.Duration = .zero,
+    literals: std.Io.Duration = .zero,
     references: std.Io.Duration = .zero,
+    protection: std.Io.Duration = .zero,
+    branches: std.Io.Duration = .zero,
+    checked_append: std.Io.Duration = .zero,
     traces: std.Io.Duration = .zero,
     intersections: std.Io.Duration = .zero,
     planning: std.Io.Duration = .zero,
+    extra_copies: std.Io.Duration = .zero,
+    apply: std.Io.Duration = .zero,
 };
 
 /// Reads a monotonic timestamp when timing has been requested.
-fn timestamp(timings: ?*const Timings) std.Io.Timestamp {
+pub fn timestamp(timings: ?*const Timings) std.Io.Timestamp {
     return if (timings) |profile| .now(profile.io, .awake) else .zero;
 }
 
@@ -155,11 +162,13 @@ fn planEdits(
         context,
         entries,
         relocation_plan,
+        &plan.pe_cstring_cache,
         allow_relocation and !is_elf,
         &lua_protected,
         timings,
         short_edits,
     );
+    const extra_started = timestamp(timings);
     if (is_elf and relocation_plan != null) {
         try planInlineCopies(allocator, context, plan, &lua_protected);
         try planAllocatedCopies(allocator, context, plan, &lua_protected);
@@ -208,6 +217,7 @@ fn planEdits(
         accepted += 1;
         try plan.recordKey(edit.original[0..edit.original_len]);
     }
+    if (timings) |profile| profile.extra_copies = extra_started.durationTo(timestamp(timings));
     return .{
         .extra_relocations = extra_relocations,
         .append_edits = try allocator.realloc(append_edits, accepted),
@@ -299,6 +309,7 @@ pub const PreparedPlan = struct {
         };
         errdefer result.deinit();
         const data = executable[section.offset..][0..section.size];
+        const literals_started = timestamp(timings);
         try findLiterals(data, section.literal_alignment, dictionary, &result.entries);
         if (allow_relocation) {
             if (is_elf) {
@@ -308,6 +319,7 @@ pub const PreparedPlan = struct {
                 result.relocation_plan.pe_source = executable;
             }
         }
+        if (timings) |profile| profile.literals = literals_started.durationTo(timestamp(timings));
         result.edits = try planEdits(
             allocator,
             &.{ .branches = &result.branches, .executable = executable, .section = section, .dictionary = dictionary },
@@ -432,6 +444,7 @@ fn planLiteralEdits(
     context: *const PatchPlanningContext,
     entries: *Entries,
     relocation_plan: ?*relocation.Plan,
+    pe_cache: ?*pe.CStringClassificationCache,
     needs_lua_protection: bool,
     lua_protected: *lua_protection.Protected,
     timings: ?*Timings,
@@ -457,11 +470,21 @@ fn planLiteralEdits(
     );
     defer allocator.free(refs);
     if (timings) |profile| profile.references = started.durationTo(timestamp(timings));
+    started = timestamp(timings);
     lua_protected.* = try lua_protection.findProtected(allocator, executable, section, refs);
     if (relocation_plan == null and entries.count() == 0) return 0;
     const imports = try findCStringImports(executable);
     markLuaProtectedEntries(section, lua_protected, refs, entries);
-    try markLuaFieldLookups(executable, section, is_elf, imports, refs, entries);
+    try markLuaFieldLookups(
+        allocator,
+        executable,
+        section,
+        is_elf,
+        imports,
+        refs,
+        entries,
+        pe_cache,
+    );
     if (is_elf) markInteriorReferences(section, refs, entries) else markTableEntries(section, refs, entries);
     markAmbiguousExternalRefs(
         executable[section.offset..][0..section.size],
@@ -470,9 +493,13 @@ fn planLiteralEdits(
         refs,
         entries,
     );
+    if (timings) |profile| profile.protection = started.durationTo(timestamp(timings));
     if (!needs_resize) return 0;
+    started = timestamp(timings);
     if (is_elf or (relocation_plan != null and section.size != 0)) try branches.adopt(allocator, &direct_branches);
+    if (timings) |profile| profile.branches = started.durationTo(timestamp(timings));
     if (relocation_plan) |plan| {
+        started = timestamp(timings);
         if (is_elf) try checked_append.plan(
             allocator,
             branches,
@@ -481,6 +508,7 @@ fn planLiteralEdits(
             dictionary,
             plan,
         );
+        if (timings) |profile| profile.checked_append = started.durationTo(timestamp(timings));
     }
     var index: trace_intersections.Index = .{};
     defer index.deinit(allocator);
@@ -520,6 +548,7 @@ fn planLiteralEdits(
         .imports = imports,
         .is_elf = is_elf,
         .lua_protected = lua_protected,
+        .pe_cache = pe_cache,
     };
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
@@ -605,6 +634,7 @@ const LiteralAnalysis = struct {
     imports: CStringImports,
     is_elf: bool,
     lua_protected: *const lua_protection.Protected,
+    pe_cache: ?*pe.CStringClassificationCache = null,
 };
 
 /// Plans shortening or relocation for one literal and records the outcome on its entry.
@@ -695,6 +725,7 @@ fn planLiteralEdit(
             analysis.imports,
             context.branches.branches orelse &.{},
             short_edits,
+            analysis.pe_cache,
         )) {
             entry.shorten_at_nul = true;
         } else {
@@ -1238,6 +1269,7 @@ fn planShortening(
     imports: elf_relocation.CStringImports,
     branches: []const branch_index.DirectBranch,
     edits: *std.ArrayList(ShorteningEdit),
+    pe_cache: ?*pe.CStringClassificationCache,
 ) !bool {
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     if (refs.len == 0) return false;
@@ -1265,7 +1297,14 @@ fn planShortening(
         if (operand) |edit| {
             if (index.touchesOtherOwner(edit.address, 4, address)) return false;
             try edits.append(allocator, .{ .fields = .{ .argument = edit.file_offset }, .length = new_length });
-        } else if (!try usesNullTerminator(executable, is_elf, ref, imports)) return false;
+        } else if (!try usesNullTerminatorCached(
+            pe_cache,
+            allocator,
+            executable,
+            is_elf,
+            ref,
+            imports,
+        )) return false;
     }
     return true;
 }
@@ -1282,8 +1321,11 @@ pub const LookupProtection = struct {
     }
 };
 
-/// Classifies references into `[address, address + length)` as Lua field, comparison, or other uses.
-pub fn classifyLookupReferences(
+/// Classifies references into `[address, address + length)` as Lua field, comparison, or other uses,
+/// using `pe_cache` when provided.
+fn classifyLookupReferencesCached(
+    pe_cache: ?*pe.CStringClassificationCache,
+    allocator: ?std.mem.Allocator,
     executable: []const u8,
     is_elf: bool,
     imports: CStringImports,
@@ -1304,7 +1346,13 @@ pub fn classifyLookupReferences(
                 }
             } else {
                 const code = executable[ref.file_offset..][0..ref.code_remaining];
-                switch (try pe.classifyCStringPath(executable, ref.source, code)) {
+                switch (try pe.classifyCStringPathCached(
+                    pe_cache,
+                    allocator,
+                    executable,
+                    ref.source,
+                    code,
+                )) {
                     .lua_field_lookup => {
                         result.lua_field = true;
                         continue;
@@ -1332,14 +1380,35 @@ pub fn classifyLookupReferences(
     return result;
 }
 
+/// Classifies references into `[address, address + length)` as Lua field, comparison, or other uses.
+pub fn classifyLookupReferences(
+    executable: []const u8,
+    is_elf: bool,
+    imports: CStringImports,
+    matching: []const padding_patch.Reference,
+    address: u64,
+) !LookupProtection {
+    return classifyLookupReferencesCached(
+        null,
+        null,
+        executable,
+        is_elf,
+        imports,
+        matching,
+        address,
+    );
+}
+
 /// Marks literals used as Lua table field or global keys so original bytes stay intact and only UI uses relocate.
 fn markLuaFieldLookups(
+    allocator: std.mem.Allocator,
     executable: []const u8,
     section: executable_layout.Section,
     is_elf: bool,
     imports: CStringImports,
     refs: []const padding_patch.Reference,
     entries: *Entries,
+    pe_cache: ?*pe.CStringClassificationCache,
 ) !void {
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
@@ -1348,7 +1417,9 @@ fn markLuaFieldLookups(
         const address = section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
         const full = padding_patch.referencesFor(refs, &cursor, address, item.key_ptr.len);
-        const lookup = try classifyLookupReferences(
+        const lookup = try classifyLookupReferencesCached(
+            pe_cache,
+            allocator,
             executable,
             is_elf,
             imports,
@@ -1397,8 +1468,10 @@ fn isFullLiteralReference(ref: padding_patch.Reference, address: u64) bool {
     return ref.kind == .rip_relative and ref.instruction_length == 7 and ref.target == address;
 }
 
-/// Checks the platform's calling convention and known null-terminated consumers.
-fn usesNullTerminator(
+/// Checks the platform's calling convention and known null-terminated consumers, using `pe_cache` when provided.
+fn usesNullTerminatorCached(
+    pe_cache: ?*pe.CStringClassificationCache,
+    allocator: ?std.mem.Allocator,
     executable: []const u8,
     is_elf: bool,
     ref: padding_patch.Reference,
@@ -1407,7 +1480,30 @@ fn usesNullTerminator(
     return if (is_elf)
         elf_relocation.usesNullTerminatorWithImports(executable, ref, imports)
     else
-        pe.usesNullTerminator(executable, ref.source, executable[ref.file_offset..][0..ref.code_remaining]);
+        pe.usesNullTerminatorCached(
+            pe_cache,
+            allocator,
+            executable,
+            ref.source,
+            executable[ref.file_offset..][0..ref.code_remaining],
+        );
+}
+
+/// Checks the platform's calling convention and known null-terminated consumers.
+fn usesNullTerminator(
+    executable: []const u8,
+    is_elf: bool,
+    ref: padding_patch.Reference,
+    imports: elf_relocation.CStringImports,
+) !bool {
+    return usesNullTerminatorCached(
+        null,
+        null,
+        executable,
+        is_elf,
+        ref,
+        imports,
+    );
 }
 
 /// Compares a literal address with the target of an ordered reference.
@@ -1650,11 +1746,7 @@ fn collectPaddingTraces(
 fn collectSharedAddresses(allocator: std.mem.Allocator, index: *trace_intersections.Index) !std.AutoHashMap(u64, void) {
     var shared = std.AutoHashMap(u64, void).init(allocator);
     errdefer shared.deinit();
-    var overlaps = try index.intersections(allocator);
-    defer overlaps.deinit();
-    while (try overlaps.next()) |overlap| {
-        for (overlap.owners) |owner| try shared.put(owner.address, {});
-    }
+    try index.collectSharedOwners(&shared);
     return shared;
 }
 

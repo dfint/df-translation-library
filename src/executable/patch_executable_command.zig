@@ -130,12 +130,21 @@ pub fn patchExecutable(
             .{stats.out_of_line_copies},
         );
         if (show_timings) try stdout.interface.print(
-            "Patch timings (ms): references {d}, traces {d}, intersections {d}, planning {d}\n",
+            "Patch timings (ms): dictionary {d}, literals {d}, references {d}, protection {d}, " ++
+                "branches {d}, checked_append {d}, traces {d}, intersections {d}, planning {d}, " ++
+                "extra_copies {d}, apply {d}\n",
             .{
+                timings.dictionary.toMilliseconds(),
+                timings.literals.toMilliseconds(),
                 timings.references.toMilliseconds(),
+                timings.protection.toMilliseconds(),
+                timings.branches.toMilliseconds(),
+                timings.checked_append.toMilliseconds(),
                 timings.traces.toMilliseconds(),
                 timings.intersections.toMilliseconds(),
                 timings.planning.toMilliseconds(),
+                timings.extra_copies.toMilliseconds(),
+                timings.apply.toMilliseconds(),
             },
         );
     }

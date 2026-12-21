@@ -267,6 +267,27 @@ pub const Candidate = struct {
     mirror: ?StackMirror = null,
     shape: GuardShape = .legacy,
 
+    /// Returns the half-open `[start, end)` target range checked by `blocksBranch`.
+    pub fn branchTargetRange(self: Candidate) struct { start: u64, end: u64 } {
+        if (self.mirror != null) {
+            return .{ .start = @min(self.guard + 1, self.slow), .end = @max(self.rejoin, self.slow_end) };
+        }
+        if (self.frame != null) {
+            return .{
+                .start = @min(self.guard + 1, self.slow),
+                .end = @max(self.rejoin + FRAME_FINAL_SIZE, self.slow_end),
+            };
+        }
+        const final = self.shape.finalize();
+        const guard_start = self.guard - self.shape.limitSize();
+        const sso_entry = self.sso_exit - LOAD_SSO_CAPACITY.len;
+        const protected_end = self.rejoin + if (self.shape == .rsi_indexed) @as(usize, 0) else final.len + 2;
+        return .{
+            .start = @min(@min(sso_entry, guard_start + 1), self.slow),
+            .end = @max(@max(self.sso_exit + 1, protected_end), self.slow_end),
+        };
+    }
+
     /// Rejects entries that would skip the length calculation or enter a replaced path.
     pub fn blocksBranch(self: Candidate, source: u64, target: u64) bool {
         if (self.mirror != null) {
