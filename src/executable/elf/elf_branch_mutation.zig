@@ -807,6 +807,8 @@ fn parseGeneralRejoin(
     var ptr_load_base: u8 = 0;
     var ptr_load_disp: i64 = 0;
     var ptr_load_dst: u8 = 0;
+    var len_store_base: u8 = 0;
+    var len_store_disp: i64 = 0;
     var saw_heap_len = false;
     var saw_stack_len = false;
     for (0..8) |_| {
@@ -816,10 +818,13 @@ fn parseGeneralRejoin(
         const e = step.effects;
         if (e.destination_register != 0) {
             if (e.source_memory) |sm| {
-                if (sm.width == 8 and (sm.base == Gpr.rsp.slot() or sm.base == Gpr.rbp.slot())) {
+                if (sm.width == 8 and sm.base != 0) {
                     ptr_load_base = sm.base;
                     ptr_load_disp = sm.displacement;
                     ptr_load_dst = e.destination_register;
+                    if (len_store_base == sm.base and len_store_disp == sm.displacement + 8) {
+                        saw_stack_len = true;
+                    }
                 }
             }
         }
@@ -827,11 +832,13 @@ fn parseGeneralRejoin(
             if (e.displacement == 8) {
                 saw_heap_len = true;
                 length_store_regs |= e.registers_read & ~registers.registerBit(e.memory_base);
-            } else if (ptr_load_base != 0 and e.memory_base == ptr_load_base and
-                e.displacement == ptr_load_disp + 8)
-            {
-                saw_stack_len = true;
-                length_store_regs |= e.registers_read & ~registers.registerBit(e.memory_base);
+            } else if (e.memory_base != 0) {
+                len_store_base = e.memory_base;
+                len_store_disp = e.displacement;
+                length_store_regs = e.registers_read & ~registers.registerBit(e.memory_base);
+                if (ptr_load_base == e.memory_base and e.displacement == ptr_load_disp + 8) {
+                    saw_stack_len = true;
+                }
             }
         }
         if (e.indexed_write) |iw| {
