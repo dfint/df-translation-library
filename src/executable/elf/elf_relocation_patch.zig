@@ -615,10 +615,12 @@ fn measuresCStringStructurally(
     const input_slot: u8 = if (from_rdx) Gpr.rdx.slot() else Gpr.rsi.slot();
     const input_mask: u16 = if (from_rdx) Gpr.rdx.mask() else Gpr.rsi.mask();
     var rdi_holds_input = false;
+    var tested_input_null = false;
     var offset: usize = 0;
     for (0..16) |_| {
         if (offset >= body.len) return false;
         const step = decoder.decode(body[offset..], address + offset) catch return false;
+        const bytes = body[offset..][0..step.length];
         if (step.flow == .call) {
             if (!rdi_holds_input or step.length != 5) return false;
             const target = step.branch_target orelse return false;
@@ -626,11 +628,24 @@ fn measuresCStringStructurally(
             return verifiesMeasuredStdString(body[offset + step.length ..], address + offset + step.length);
         }
         if (step.flow == .conditional) {
-            if (step.effects.registers_written & (Gpr.rdi.mask() | input_mask) != 0) return false;
+            const is_je = bytes[0] == 0x74 or (bytes.len >= 2 and bytes[0] == 0x0f and bytes[1] == 0x84);
+            if (!tested_input_null or !is_je or
+                step.effects.registers_written & (Gpr.rdi.mask() | input_mask) != 0)
+                return false;
+            tested_input_null = false;
             offset += step.length;
             continue;
         }
         if (step.flow != .next) return false;
+        const is_null_test = if (from_rdx)
+            std.mem.eql(u8, bytes, "\x48\x85\xd2") or std.mem.eql(u8, bytes, "\x85\xd2")
+        else
+            std.mem.eql(u8, bytes, "\x48\x85\xf6") or std.mem.eql(u8, bytes, "\x85\xf6");
+        if (is_null_test) {
+            tested_input_null = true;
+        } else {
+            tested_input_null = false;
+        }
         if (step.effects.registers_written & Gpr.rdi.mask() != 0) {
             rdi_holds_input = step.effects.source_register == input_slot and
                 step.effects.destination_register == Gpr.rdi.slot() and
@@ -650,7 +665,7 @@ fn verifiesMeasuredStdString(code: []const u8, address: u64) bool {
     const max_size_bytes = "\xff\xff\xff\xff\xff\xff\xff\x7f"; // 0x7fffffffffffffff
     var rax_read = false;
     var has_std_string_check = false;
-    var saw_imm_rdx = false;
+    var measured_mask: u16 = Gpr.rax.mask();
     var offset: usize = 0;
     for (0..16) |_| {
         if (offset >= code.len) break;
@@ -663,11 +678,15 @@ fn verifiesMeasuredStdString(code: []const u8, address: u64) bool {
                 return false;
             }
         }
-        if (step.effects.destination_register == Gpr.rdx.slot()) {
-            saw_imm_rdx = step.effects.source_register == 0 and
-                step.effects.source_memory == null and
-                step.effects.base_address == null and
-                !step.effects.writes_memory;
+        if (step.effects.destination_register != 0 and
+            !step.effects.writes_memory and
+            step.effects.source_register != 0 and
+            (registers.registerBit(step.effects.source_register) & measured_mask != 0) and
+            step.effects.memory_base == 0)
+        {
+            measured_mask |= registers.registerBit(step.effects.destination_register);
+        } else if (step.effects.registers_written & measured_mask != 0) {
+            measured_mask &= ~step.effects.registers_written;
         }
         const is_sso_address = if (step.effects.base_address) |base|
             base.displacement == 0x10
@@ -677,8 +696,10 @@ fn verifiesMeasuredStdString(code: []const u8, address: u64) bool {
         const is_max_size = bytes.len >= max_size_bytes.len and
             std.mem.indexOf(u8, bytes, max_size_bytes) != null;
         if (is_sso_address or is_sso_cmp or is_max_size) has_std_string_check = true;
-        if (step.flow == .call) return !saw_imm_rdx and rax_read and has_std_string_check;
-        if (step.flow != .next and step.flow != .conditional) break;
+        if (step.flow == .call) {
+            return (measured_mask & (Gpr.rdx.mask() | Gpr.r8.mask())) != 0 and rax_read and has_std_string_check;
+        }
+        if (step.flow != .next) break;
         offset += step.length;
     }
     return rax_read and has_std_string_check;
@@ -2302,5 +2323,53 @@ test "elf_relocation_patch: structurally recognizes strlen std::string wrappers 
             ref,
             .{ .errorlog_string = errorlog_slot },
         ));
+    }
+
+    // 4. Reject indirect fixed-count copy (mov ecx, 5; mov edx, ecx; call memcpy) and unverified conditional branch.
+    {
+        const bad_copy_prefix =
+            "\x49\x89\xfc" ++ // mov r12, rdi
+            "\x48\x89\xf7" ++ // mov rdi, rsi
+            "\xe8"; // call strlen
+        const bad_copy_suffix =
+            "\x48\x89\xc3" ++ // mov rbx, rax
+            "\x49\x8d\x44\x24\x10" ++ // lea rax, [r12+0x10]
+            "\xb9\x05\x00\x00\x00" ++ // mov ecx, 5
+            "\x89\xca" ++ // mov edx, ecx
+            "\xe8\x00\x00\x00\x00"; // call memcpy
+        const body_len = bad_copy_prefix.len + 4 + bad_copy_suffix.len;
+        var body: [body_len + thunk.len]u8 = undefined;
+        @memcpy(body[0..bad_copy_prefix.len], bad_copy_prefix);
+        std.mem.writeInt(
+            i32,
+            body[bad_copy_prefix.len..][0..4],
+            @intCast(@as(i64, @intCast(body_len)) - @as(i64, @intCast(bad_copy_prefix.len + 4))),
+            .little,
+        );
+        @memcpy(body[bad_copy_prefix.len + 4 ..][0..bad_copy_suffix.len], bad_copy_suffix);
+        @memcpy(body[body_len..][0..thunk.len], thunk);
+        const stub_address = thunk_address + body_len;
+        std.mem.writeInt(
+            i32,
+            body[body_len + 6 ..][0..4],
+            @intCast(strlen_slot - stub_address - thunk.len),
+            .little,
+        );
+        var bytes: [1024]u8 = undefined;
+        try elf_fixture.buildCStringCandidate(&bytes, &body, false, false);
+        const call_wrapper_disp: i32 = @intCast(@as(i64, thunk_address) - @as(i64, 0x1000 + 12));
+        var wrapper_disp_bytes: [4]u8 = undefined;
+        std.mem.writeInt(i32, &wrapper_disp_bytes, call_wrapper_disp, .little);
+        const caller = encoder.leaRipPrefix(.rsi) ++ "\x00\x00\x00\x00" ++ "\xe8" ++ wrapper_disp_bytes;
+        @memcpy(bytes[544..][0..caller.len], caller);
+        const ref: padding.Reference = .{
+            .kind = .rip_relative,
+            .source = 0x1000,
+            .file_offset = 544,
+            .target = 0,
+            .instruction_length = 7,
+            .code_remaining = caller.len,
+        };
+        try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot }));
     }
 }

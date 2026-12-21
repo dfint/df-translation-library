@@ -71,6 +71,7 @@ pub fn collectReferencesAndBranches(
             .kind = .rip_relative,
             .source = ref.source_address,
             .previous_instruction_length = ref.previous_instruction_length,
+            .preceding_r8d_distance = ref.preceding_r8d_distance,
             .file_offset = ref.source_file_offset,
             .target = ref.target_address,
             .instruction_length = ref.instruction_length,
@@ -361,7 +362,7 @@ pub fn elfReplaceLengthOperand(
             break;
         }
         if (step.flow != .next or
-            step.effects.registers_written & (registers.Gpr.rcx.mask() | registers.Gpr.r8.mask()) != 0)
+            step.effects.registers_accessed & (registers.Gpr.rcx.mask() | registers.Gpr.r8.mask()) != 0)
             return null;
         post_offset += step.length;
     }
@@ -369,31 +370,27 @@ pub fn elfReplaceLengthOperand(
     const body = (try elf.codeAt(executable, consumer)) orelse return null;
     if (!std.mem.startsWith(u8, body, ELF_REPLACE_PREFIX)) return null;
 
-    const lookback = @min(ref.file_offset, @min(ref.source, 32));
-    const mov_prefix = encoder.movImm32Prefix(.r8);
-    var back: usize = 6;
-    while (back <= lookback) : (back += 1) {
-        const start = ref.file_offset - back;
-        const address = ref.source - back;
-        const window = (try elf.codeAt(executable, address)) orelse continue;
-        if (window.len < back or window.ptr != executable[start..].ptr or
-            !std.mem.startsWith(u8, window, mov_prefix)) continue;
-        const mov = decoder.decode(window, address) catch continue;
-        const immediate = mov.immediates[0] orelse continue;
-        if (mov.length != 6 or immediate.bit_size != 32 or immediate.value != old_length) continue;
-        if (!reachesLeaWithoutClobber(window[6..back], address + 6)) continue;
-        if (branch_index.hasInteriorEntry(branches, address, call_end)) continue;
-        return .{ .file_offset = start + immediate.byte_offset, .address = address + immediate.byte_offset };
-    }
-    return null;
+    const back: usize = ref.preceding_r8d_distance;
+    if (back < 6 or back > ref.file_offset or back > ref.source) return null;
+    const start = ref.file_offset - back;
+    const address = ref.source - back;
+    const window = (try elf.codeAt(executable, address)) orelse return null;
+    if (window.len < back or window.ptr != executable[start..].ptr or
+        !std.mem.startsWith(u8, window, encoder.movImm32Prefix(.r8))) return null;
+    const mov = decoder.decode(window, address) catch return null;
+    const immediate = mov.immediates[0] orelse return null;
+    if (mov.length != 6 or immediate.bit_size != 32 or immediate.value != old_length) return null;
+    if (!reachesLeaWithoutClobber(window[6..back], address + 6)) return null;
+    if (branch_index.hasInteriorEntry(branches, address, call_end)) return null;
+    return .{ .file_offset = start + immediate.byte_offset, .address = address + immediate.byte_offset };
 }
 
-/// Verifies linear instructions between `mov r8d, imm32` and `lea rcx` without overwriting `r8`.
+/// Verifies linear instructions between `mov r8d, imm32` and `lea rcx` without reading or writing `r8`.
 fn reachesLeaWithoutClobber(code: []const u8, address: u64) bool {
     var offset: usize = 0;
     while (offset < code.len) {
         const step = decoder.decode(code[offset..], address + offset) catch return false;
-        if (step.flow != .next or step.effects.registers_written & registers.Gpr.r8.mask() != 0) return false;
+        if (step.flow != .next or step.effects.registers_accessed & registers.Gpr.r8.mask() != 0) return false;
         offset += step.length;
     }
     return offset == code.len;
@@ -930,7 +927,7 @@ test "padding_patch: ELF replace can redirect a non-growing suffix without redir
     const pointer: u64 = 0x100d;
     const owner: u64 = 0x2000;
     const refs = [_]Reference{
-        .{ .kind = .rip_relative, .source = pointer, .file_offset = pointer_offset, .target = owner +
+        .{ .kind = .rip_relative, .source = pointer, .preceding_r8d_distance = 13, .file_offset = pointer_offset, .target = owner +
             2, .instruction_length = 7, .code_remaining = 12 },
         .{ .kind = .rip_relative, .source = 0x1050, .file_offset = 624, .target = owner +
             2, .instruction_length = 7, .code_remaining = 7 },
@@ -1254,6 +1251,7 @@ test "padding_patch: recognizes ELF _M_replace with reordered arguments" {
     const ref: Reference = .{
         .kind = .rip_relative,
         .source = 0x1000 + 6,
+        .preceding_r8d_distance = 6,
         .file_offset = 544 + 6,
         .target = 0,
         .instruction_length = 7,
@@ -1261,4 +1259,34 @@ test "padding_patch: recognizes ELF _M_replace with reordered arguments" {
     };
     const edit = (try elfReplaceLengthOperand(&bytes, ref, 5, &.{})).?;
     try std.testing.expectEqual(@as(usize, 544 + 2), edit.file_offset);
+
+    // Reject a movabs immediate whose tail bytes resemble `mov r8d, 5` (no instruction boundary).
+    const unaligned_ref: Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000 + 6,
+        .preceding_r8d_distance = 0,
+        .file_offset = 544 + 6,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = caller.len - 6,
+    };
+    try std.testing.expect((try elfReplaceLengthOperand(&bytes, unaligned_ref, 5, &.{})) == null);
+
+    // Reject an independent read of r8d before or after lea rcx.
+    const r8_read_caller =
+        encoder.movImm32Prefix(.r8) ++ "\x05\x00\x00\x00" ++ // mov r8d, 5
+        encoder.leaRipPrefix(.rcx) ++ "\x00\x00\x00\x00" ++ // lea rcx, [rip+0]
+        "\x44\x89\xc3" ++ // mov ebx, r8d
+        "\xe8\x00\x00\x00\x00"; // call _M_replace
+    @memcpy(bytes[544..][0..r8_read_caller.len], r8_read_caller);
+    const r8_read_ref: Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000 + 6,
+        .preceding_r8d_distance = 6,
+        .file_offset = 544 + 6,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = r8_read_caller.len - 6,
+    };
+    try std.testing.expect((try elfReplaceLengthOperand(&bytes, r8_read_ref, 5, &.{})) == null);
 }
