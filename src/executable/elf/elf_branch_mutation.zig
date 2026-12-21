@@ -1033,21 +1033,28 @@ fn findGeneralMutation(
     var addr_base: ?Gpr = null;
     var addr_index: ?Gpr = null;
     var saw_first_add = false;
+    var pre_add_written: u16 = 0;
     var cur = fast_start_pos;
     while (cur < ENCODING_WINDOW) {
         const step = decoder.decode(window[cur..ENCODING_WINDOW], window_addr + cur) catch return null;
         if (step.flow != .next) return null;
         if ((step.effects.registers_written & rejoin_info.new_len_reg.mask()) != 0) return null;
-        if (!saw_first_add and cur == fast_start_pos) {
+        if (!saw_first_add) {
             if (step.effects.alu) |alu| {
                 if (alu.kind == .add and step.effects.destination_register != 0 and
-                    alu.source_register == rejoin_info.old_size_reg.slot())
+                    alu.source_register == rejoin_info.old_size_reg.slot() and
+                    (pre_add_written & (registers.registerBit(step.effects.destination_register) |
+                        rejoin_info.old_size_reg.mask())) == 0)
                 {
                     copy_pos = cur + step.length;
                     saw_first_add = true;
                     const dst = gprFromSlot(step.effects.destination_register);
                     if (dst != null and dst.? != .rax) addr_base = dst;
+                    addr_index = null;
                 }
+            }
+            if (!saw_first_add and !step.effects.writes_memory) {
+                pre_add_written |= step.effects.registers_written;
             }
         }
         if (!saw_first_add and addr_base == null) {
@@ -1111,7 +1118,7 @@ fn findGeneralMutation(
         sso_jmp_addr,
         sso_return,
     ) or branch_index.hasInteriorEntry(branches, slow + 1, slow_info.slow_end)) return null;
-    if (index.touchesOtherOwner(guard, @intCast(fast_copy - guard), ref.target) or
+    if (index.touchesOtherOwner(guard, @intCast(window_addr + fast_start_pos - guard), ref.target) or
         index.touchesOtherOwner(slow, @intCast(slow_info.slow_end - slow), ref.target)) return null;
     _ = allocator;
     _ = new_len;
