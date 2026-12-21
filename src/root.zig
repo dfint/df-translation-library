@@ -247,5 +247,8 @@ test "root: runCAbi forwards arguments and maps operation results" {
 }
 
 test {
-    _ = @import("executable/extract_executable_strings.zig");
+    const extract_executable_strings_tests = @import("executable/extract_executable_strings.zig");
+    const extract_context_strings_tests = @import("executable/extract_context_strings.zig");
+    _ = extract_executable_strings_tests;
+    _ = extract_context_strings_tests;
 }

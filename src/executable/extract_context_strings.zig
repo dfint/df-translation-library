@@ -5,9 +5,9 @@ const CsvRowWriter = @import("../dictionary/CsvRowWriter.zig");
 const branch_index = @import("common/branch_index.zig");
 const extract_strings = @import("extract_executable_strings.zig");
 const pe = @import("pe/pe.zig");
-const planning = @import("patch_planning.zig");
 
 const DEFAULT_MAX_CONTEXTS: usize = 10;
+const MIN_ANCHOR_BYTES: usize = 3;
 const MAX_ANCHOR_BYTES: usize = 120;
 
 pub const FuncBounds = struct {
@@ -64,7 +64,9 @@ const ContextIndex = struct {
                 if (std.mem.eql(u8, candidate, excl)) continue;
             }
             const formatted = formatAnchor(candidate);
+            if (formatted.len < MIN_ANCHOR_BYTES) continue;
             const freq = self.anchorFuncCount(formatted);
+            if (freq != 1) continue;
             if (isBetterAnchor(formatted, freq, best, best_freq)) {
                 best = formatted;
                 best_freq = freq;
@@ -82,9 +84,7 @@ const ContextIndex = struct {
     ) ![]const u8 {
         const strings = self.func_strings.get(func);
         if (strings != null and strings.?.count() > 1) {
-            if (self.bestAnchorInFunc(func, null)) |anchor| {
-                return anchor;
-            }
+            return self.bestAnchorInFunc(func, null) orelse "";
         }
 
         // Fall back to direct callers when the function contains no other string literals.
@@ -178,10 +178,16 @@ pub fn extractContextStrings(
         }
     }.lessThan);
 
-    // Build a lookup set of valid extracted texts so context indexing matches the standard extractor's filtering.
+    // Index accepted data-section offsets and unique texts in discovery order.
+    var valid_offsets: std.AutoHashMapUnmanaged(usize, []const u8) = .empty;
     var valid_texts: StringSet = .empty;
     var ordered_texts: std.ArrayList([]const u8) = .empty;
     for (scan.candidates.items.items) |candidate| {
+        if (candidate.offset >= scan.section.offset and
+            candidate.offset - scan.section.offset < scan.section.size)
+        {
+            _ = try valid_offsets.getOrPutValue(scratch, candidate.offset, candidate.text);
+        }
         const entry = try valid_texts.getOrPut(scratch, candidate.text);
         if (!entry.found_existing) try ordered_texts.append(scratch, candidate.text);
     }
@@ -196,8 +202,8 @@ pub fn extractContextStrings(
     for (scan.refs) |ref| {
         if (ref.technical_table) continue;
         if (ref.target < scan.section.address or ref.target - scan.section.address >= data.len) continue;
-        const raw_text = planning.literalAt(data, scan.section.address, ref.target) orelse continue;
-        const canonical_key = valid_texts.getKey(raw_text) orelse continue;
+        const offset = scan.section.offset + @as(usize, @intCast(ref.target - scan.section.address));
+        const canonical_key = valid_offsets.get(offset) orelse continue;
         const bounds = (try pe.runtimeFunctionBounds(executable, ref.source)) orelse continue;
         try ctx_index.addRelation(.{ .begin = bounds.begin, .end = bounds.end }, canonical_key);
     }
@@ -261,6 +267,7 @@ test "extract_context_strings: disambiguates shared string by function anchor an
 
     // Layout: headers (0..512), .rdata (512..640, RVA 0x2000), .text (640..896, RVA 0x1000), .pdata (896..960, RVA 0x3000).
     var image: [960]u8 = @splat(0);
+    @memcpy(image[0..2], "MZ");
     const dos_lfanew_offset = 60;
     executable_layout.writeFixture(u32, &image, dos_lfanew_offset, 64);
     @memcpy(image[64..68], coff.pe_signature);
@@ -276,10 +283,11 @@ test "extract_context_strings: disambiguates shared string by function anchor an
     });
     const opt_offset = coff_offset + @sizeOf(coff.Header);
     var opt: coff.OptionalHeader.@"PE32+" = std.mem.zeroes(coff.OptionalHeader.@"PE32+");
-    opt.magic = coff.OptionalHeader.@"PE32+".magic_number;
+    opt.standard.magic = .@"PE32+";
     opt.image_base = 0x140000000;
     opt.section_alignment = 0x1000;
     opt.file_alignment = 0x200;
+    opt.size_of_headers = 512;
     opt.number_of_rva_and_sizes = 16;
     executable_layout.writeFixture(coff.OptionalHeader.@"PE32+", &image, opt_offset, opt);
     const dir_offset = opt_offset + @sizeOf(coff.OptionalHeader.@"PE32+");
@@ -333,7 +341,7 @@ test "extract_context_strings: disambiguates shared string by function anchor an
             var cur_rva = rva;
             for (targets) |t| {
                 const prefix = encoder.leaRipPrefix(.rcx);
-                @memcpy(buf[cursor..][0..prefix.len], &prefix);
+                @memcpy(buf[cursor..][0..prefix.len], prefix);
                 const disp: i32 = @intCast(@as(i64, @intCast(t)) - @as(i64, @intCast(cur_rva + 7)));
                 std.mem.writeInt(i32, buf[cursor + prefix.len ..][0..4], disp, .little);
                 cursor += 7;
@@ -343,6 +351,7 @@ test "extract_context_strings: disambiguates shared string by function anchor an
         }
     }.write;
 
+    @memset(image[640 .. 640 + 256], 0xcc);
     writeLeaRet(&image, 640, 0x1000, &.{ 0x2000, 0x2005, 0x2023, 0x202a });
     writeLeaRet(&image, 640 + 0x20, 0x1020, &.{ 0x2000, 0x2014, 0x2023, 0x202a });
     writeLeaRet(&image, 640 + 0x40, 0x1040, &.{0x2023});
