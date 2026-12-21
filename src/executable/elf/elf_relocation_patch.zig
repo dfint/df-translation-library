@@ -17,7 +17,11 @@ const MUTATION_ARGUMENT_SETUP_PREFIX =
     x86.XOR_ESI_ESI ++ // xor esi, esi
     encoder.leaRipPrefix(.rcx); // lea rcx, [rip + disp32] (operand follows)
 
-const StackMutation = struct { argument: usize, finalization: padding.RelocationLengths.Finalization };
+const StackMutation = struct {
+    argument: usize,
+    finalization: padding.RelocationLengths.Finalization,
+    suffix_len: usize,
+};
 const MUTATION_PREFIX_SIZE = 18;
 const MUTATION_SUFFIX_SIZE = 39;
 
@@ -65,9 +69,9 @@ pub fn mutationLengths(
 ) !?padding.RelocationLengths {
     const match = (try stackMutation(executable, ref, old_length, new_length)) orelse return null;
     const start = ref.source - MUTATION_PREFIX_SIZE;
-    const end = ref.source + MUTATION_SUFFIX_SIZE;
+    const end = ref.source + match.suffix_len;
     if (branch_index.hasInteriorEntry(branches, start, end) or
-        index.touchesOtherOwner(start, MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE, owner)) return null;
+        index.touchesOtherOwner(start, @intCast(MUTATION_PREFIX_SIZE + match.suffix_len), owner)) return null;
     return .{ .argument = match.argument, .finalization = match.finalization };
 }
 
@@ -75,10 +79,10 @@ pub fn mutationLengths(
 fn stackMutation(bytes: []const u8, ref: padding.Reference, old_length: usize, new_length: usize) !?StackMutation {
     if (old_length > std.math.maxInt(i8) or new_length > std.math.maxInt(i8) or
         ref.source < MUTATION_PREFIX_SIZE or ref.file_offset < MUTATION_PREFIX_SIZE or
-        ref.code_remaining < MUTATION_SUFFIX_SIZE) return null;
+        ref.code_remaining < MUTATION_SUFFIX_SIZE - 3) return null;
     const start = ref.file_offset - MUTATION_PREFIX_SIZE;
     const code = (try elf.codeAt(bytes, ref.source - MUTATION_PREFIX_SIZE)) orelse return null;
-    if (code.ptr != bytes[start..].ptr or code.len < MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE) return null;
+    if (code.ptr != bytes[start..].ptr or code.len < MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE - 3) return null;
 
     if (!std.mem.startsWith(u8, code, x86.LEA_RDI_RSP_DISP32_PREFIX) or
         !std.mem.eql(u8, code[8..10], encoder.movImm32Prefix(.r8)) or
@@ -90,18 +94,28 @@ fn stackMutation(bytes: []const u8, ref: padding.Reference, old_length: usize, n
     const body = (try elf.codeAt(bytes, mutate_target)) orelse return null;
     if (!elf.isMutatePrologue(body, mutate_target)) return null;
 
-    if (!std.mem.eql(u8, code[30..34], x86.MOV_RAX_RSP_DISP32_PREFIX) or
-        !std.mem.eql(u8, code[41..45], x86.MOV_QWORD_RSP_DISP32_IMM32_PREFIX) or
-        !std.mem.eql(u8, code[53..55], x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX) or code[56] != 0) return null;
-    // Only a self-XOR of a high register may separate the pointer load from the size store.
-    if (code[38] != 0x45 or code[39] != 0x31 or code[40] & 0xc0 != 0xc0 or
-        (code[40] >> 3) & 7 != code[40] & 7) return null;
+    if (!std.mem.eql(u8, code[30..34], x86.MOV_RAX_RSP_DISP32_PREFIX)) return null;
+    // Allow an optional self-XOR of a high register between the pointer load and the size store.
+    const has_high_xor = code.len >= MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE and
+        code[38] == 0x45 and code[39] == 0x31 and code[40] & 0xc0 == 0xc0 and
+        (code[40] >> 3) & 7 == code[40] & 7;
+    const size_store_off: usize = if (has_high_xor) 41 else 38;
+    const suffix_len: usize = if (has_high_xor) MUTATION_SUFFIX_SIZE else MUTATION_SUFFIX_SIZE - 3;
+    if (ref.code_remaining < suffix_len or code.len < MUTATION_PREFIX_SIZE + suffix_len) return null;
+    if (!std.mem.eql(u8, code[size_store_off..][0..4], x86.MOV_QWORD_RSP_DISP32_IMM32_PREFIX) or
+        !std.mem.eql(u8, code[size_store_off + 12 ..][0..2], x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX) or
+        code[size_store_off + 15] != 0) return null;
     const slot = std.mem.readInt(i32, code[4..8], .little);
     if (std.mem.readInt(i32, code[34..38], .little) != slot or
-        std.mem.readInt(i32, code[45..49], .little) != @as(i64, slot) + 8 or
-        std.mem.readInt(u32, code[49..53], .little) != old_length or code[55] != old_length) return null;
+        std.mem.readInt(i32, code[size_store_off + 4 ..][0..4], .little) != @as(i64, slot) + 8 or
+        std.mem.readInt(u32, code[size_store_off + 8 ..][0..4], .little) != old_length or
+        code[size_store_off + 14] != old_length) return null;
 
-    return .{ .argument = start + 10, .finalization = .{ .size = start + 49, .terminator = start + 55 } };
+    return .{
+        .argument = start + 10,
+        .finalization = .{ .size = start + size_store_off + 8, .terminator = start + size_store_off + 14 },
+        .suffix_len = suffix_len,
+    };
 }
 
 const HEAP_OBJECT_SETUP =
@@ -1701,6 +1715,7 @@ test "elf_relocation_patch: stack mutation requires matching size and terminator
     try std.testing.expectEqualDeep(StackMutation{
         .argument = 554,
         .finalization = .{ .size = 593, .terminator = 599 },
+        .suffix_len = MUTATION_SUFFIX_SIZE,
     }, (try stackMutation(&bytes, ref, 5, 20)).?);
     try std.testing.expectEqual(@as(?StackMutation, null), try stackMutation(&bytes, ref, 5, 128));
     const index: intersections.Index = .{};
