@@ -623,7 +623,6 @@ fn matchStrlenPrologue(
     slot: u64,
     from_rdx: bool,
 ) !?StrlenPrologue {
-    const input_slot: u8 = if (from_rdx) Gpr.rdx.slot() else Gpr.rsi.slot();
     const input_mask: u16 = if (from_rdx) Gpr.rdx.mask() else Gpr.rsi.mask();
     var rdi_holds_input = false;
     var tested_input_null = false;
@@ -657,12 +656,8 @@ fn matchStrlenPrologue(
             std.mem.eql(u8, bytes, x86.TEST_RSI_RSI) or std.mem.eql(u8, bytes, x86.TEST_ESI_ESI);
         tested_input_null = is_null_test;
         saved_input_mask = updateTrackedRegisterMask(saved_input_mask, step.effects);
-        if (step.effects.registers_written & Gpr.rdi.mask() != 0) {
-            rdi_holds_input = step.effects.source_register == input_slot and
-                step.effects.destination_register == Gpr.rdi.slot() and
-                step.effects.memory_base == 0 and
-                !step.effects.writes_memory;
-        } else if (step.effects.registers_written & input_mask != 0 and !rdi_holds_input) {
+        rdi_holds_input = (saved_input_mask & Gpr.rdi.mask()) != 0;
+        if (step.effects.registers_written & input_mask != 0 and !rdi_holds_input) {
             return null;
         }
         offset += step.length;
@@ -720,7 +715,10 @@ fn isCStringAssign(
         }
         switch (step.flow) {
             .next => {
-                saw_input_cmp = (step.effects.registers_read & input_mask) != 0;
+                saw_input_cmp = step.effects.registers_written == 0 and
+                    !step.effects.writes_memory and
+                    (step.effects.registers_read & input_mask) != 0 and
+                    (step.effects.registers_read & ~input_mask) != 0;
                 saw_len_cmp = (step.effects.registers_read & len_mask) != 0;
                 offset += step.length;
             },
@@ -728,6 +726,10 @@ fn isCStringAssign(
                 const target = step.branch_target orelse return false;
                 const bytes = code[offset..][0..step.length];
                 const is_je = bytes[0] == x86.JE_REL8_OPCODE or std.mem.startsWith(u8, bytes, x86.JE_REL32_PREFIX);
+                const is_jbe_or_jb = bytes[0] == 0x76 or
+                    bytes[0] == 0x72 or
+                    std.mem.startsWith(u8, bytes, x86.JBE_REL32_PREFIX) or
+                    std.mem.startsWith(u8, bytes, "\x0f\x82");
                 if (saw_sso_lea and !saw_grow_check and is_je) {
                     const sso_code = (try elf.codeAt(executable, target)) orelse return false;
                     if (!verifiesAssignSsoBranch(target, sso_code, pc + offset + step.length)) return false;
@@ -741,8 +743,8 @@ fn isCStringAssign(
                     offset += step.length;
                     continue;
                 }
-                if (saw_grow_check and saw_input_cmp and !is_je) {
-                    // Unreachable `.rodata` self-overlap branch (`cmp ptr, input; jbe overlap`).
+                if (saw_grow_check and saw_input_cmp and is_jbe_or_jb) {
+                    // Unreachable `.rodata` self-overlap branch (`cmp ptr, input; jbe/jb overlap`).
                     offset += step.length;
                     continue;
                 }
@@ -869,13 +871,18 @@ const MeasuredBlock = struct {
 
 /// Updates a tracked register bitmask across a linear instruction.
 fn updateTrackedRegisterMask(mask: u16, effects: decoder.Effects) u16 {
-    if (effects.destination_register != 0 and
-        !effects.writes_memory and
-        effects.source_register != 0 and
-        (registers.registerBit(effects.source_register) & mask != 0) and
-        effects.memory_base == 0)
-    {
-        return mask | registers.registerBit(effects.destination_register);
+    if (effects.destination_register != 0 and !effects.writes_memory) {
+        if (effects.source_register != 0 and
+            (registers.registerBit(effects.source_register) & mask != 0) and
+            effects.memory_base == 0)
+        {
+            return mask | registers.registerBit(effects.destination_register);
+        }
+        if (effects.base_address) |base| {
+            if (base.displacement == 0 and (registers.registerBit(base.register) & mask) != 0) {
+                return mask | registers.registerBit(effects.destination_register);
+            }
+        }
     }
     return mask & ~effects.registers_written;
 }

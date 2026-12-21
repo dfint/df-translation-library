@@ -3096,7 +3096,14 @@ test "elf_allocated_copy: matchRepCopy accepts disp32 NUL stores for strings ove
     const original: [128]u8 = @splat('A');
     const literals = original ++ .{0};
     const strings: executable_layout.Section = .{ .offset = 0, .address = 0x2000, .size = original.len + 1 };
-    const candidate = matchRepCopy(&body, 0x1000, 0, original.len, &literals, strings).?;
+    const candidate = matchRepCopy(
+        &body,
+        0x1000,
+        0,
+        original.len,
+        &literals,
+        strings,
+    ).?;
     try std.testing.expect(candidate.rep_copy);
     try write(&body, candidate, 0x3000, 200);
     try std.testing.expectEqual(@as(u32, 201), std.mem.readInt(u32, body[1..5], .little));
