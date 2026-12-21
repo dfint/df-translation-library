@@ -26,6 +26,11 @@ pub const Candidate = struct {
     operand: padding.Edit,
     blocked: bool = false,
 
+    /// Returns the half-open `[start, end)` target range checked by `blocksBranch`.
+    pub fn branchTargetRange(self: Candidate) struct { start: u64, end: u64 } {
+        return .{ .start = self.first.source + 1, .end = self.second.source + RIP_LEA_SIZE + pe.R8D_LOAD_SIZE };
+    }
+
     /// Allows entry at either pointer but only the verified conditional at the shared length.
     pub fn blocksBranch(self: Candidate, source: u64, target: u64) bool {
         const length = self.second.source + RIP_LEA_SIZE;

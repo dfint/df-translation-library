@@ -136,10 +136,22 @@ pub const BranchIndex = struct {
         const branches = try self.get(allocator, bytes);
         for (candidates) |*candidate| {
             if (@hasDecl(Candidate, "blocksBranch")) {
-                for (branches) |branch| {
-                    if (candidate.blocksBranch(branch.source, branch.target)) {
-                        candidate.blocked = true;
-                        break;
+                if (@hasDecl(Candidate, "branchTargetRange")) {
+                    const range = candidate.branchTargetRange();
+                    const first = std.sort.lowerBound(DirectBranch, branches, range.start, DirectBranch.targetOrder);
+                    for (branches[first..]) |branch| {
+                        if (branch.target >= range.end) break;
+                        if (candidate.blocksBranch(branch.source, branch.target)) {
+                            candidate.blocked = true;
+                            break;
+                        }
+                    }
+                } else {
+                    for (branches) |branch| {
+                        if (candidate.blocksBranch(branch.source, branch.target)) {
+                            candidate.blocked = true;
+                            break;
+                        }
                     }
                 }
             } else {
