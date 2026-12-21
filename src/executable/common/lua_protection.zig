@@ -2,10 +2,10 @@
 
 const std = @import("std");
 const elf = @import("../elf/elf.zig");
-const executable_layout = @import("executable_layout.zig");
-const padding_patch = @import("padding_patch.zig");
 const pe = @import("../pe/pe.zig");
 const pe_fixture = @import("../pe/pe_fixture.zig");
+const executable_layout = @import("executable_layout.zig");
+const padding_patch = @import("padding_patch.zig");
 
 /// Unambiguous Lua keywords used to verify `luaX_tokens` without relying on fixed table indices.
 const lua_keyword_anchors = [_][]const u8{

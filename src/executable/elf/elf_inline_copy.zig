@@ -1,13 +1,13 @@
 //! Recognizes bounded copies into the shared ELF menu-label buffer.
 
-const elf_constants = @import("elf_constants.zig");
-const x86 = @import("../x86/x86_constants.zig");
-const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
-const elf = @import("elf.zig");
+const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
+const x86 = @import("../x86/x86_constants.zig");
 const decoder = @import("../x86/x86_decoder.zig");
-const registers = @import("../x86/x86_registers.zig");
 const encoder = @import("../x86/x86_encoder.zig");
+const registers = @import("../x86/x86_registers.zig");
+const elf = @import("elf.zig");
+const elf_constants = @import("elf_constants.zig");
 const Gpr = registers.Gpr;
 const executable_layout = @import("../common/executable_layout.zig");
 

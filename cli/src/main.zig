@@ -1,10 +1,10 @@
 const std = @import("std");
 const argsParser = @import("zig_args");
 
+const library = @import("df_translation_library");
 const analyzeExecutable = @import("analyze_executable.zig").analyzeExecutable;
 const extractContextStrings = @import("extract_context_strings.zig").extractContextStrings;
 const extractExecutableStrings = @import("extract_executable_strings.zig").extractExecutableStrings;
-const library = @import("df_translation_library");
 
 const dev = @import("build_options").dev;
 

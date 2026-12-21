@@ -1,29 +1,29 @@
 //! Plans and applies relocations for both executable formats.
 
-const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
 const Dictionary = @import("../../dictionary/Dictionary.zig");
-const decoder = @import("../x86/x86_decoder.zig");
-const encoder = @import("../x86/x86_encoder.zig");
 const elf = @import("../elf/elf.zig");
-const inline_copy = @import("../elf/elf_inline_copy.zig");
 const allocated_copy = @import("../elf/elf_allocated_copy.zig");
 const mutation_copy = @import("../elf/elf_branch_mutation.zig");
+const inline_copy = @import("../elf/elf_inline_copy.zig");
 const elf_consumer = @import("../elf/elf_relocation_patch.zig");
+const elf_translation_section = @import("../elf/elf_translation_section.zig");
 const pe = @import("../pe/pe.zig");
+const pe_append = @import("../pe/pe_append_copy.zig");
+const pe_cmov = @import("../pe/pe_cmov_length.zig");
 const pe_heap = @import("../pe/pe_heap_copy.zig");
 const pe_inline = @import("../pe/pe_inline_copy.zig");
-const switch_length = @import("../pe/pe_switch_length.zig");
-const pe_cmov = @import("../pe/pe_cmov_length.zig");
-const pe_pair = @import("../pe/pe_paired_length.zig");
 const pe_menu = @import("../pe/pe_menu_copy.zig");
-const pe_append = @import("../pe/pe_append_copy.zig");
-const padding = @import("padding_patch.zig");
+const pe_pair = @import("../pe/pe_paired_length.zig");
+const switch_length = @import("../pe/pe_switch_length.zig");
+const x86_constants = @import("../x86/x86_constants.zig");
+const decoder = @import("../x86/x86_decoder.zig");
+const encoder = @import("../x86/x86_encoder.zig");
 const branch_index = @import("branch_index.zig");
-const intersections = @import("trace_intersections.zig");
-const elf_translation_section = @import("../elf/elf_translation_section.zig");
 const executable_layout = @import("executable_layout.zig");
 const lua_protection = @import("lua_protection.zig");
+const padding = @import("padding_patch.zig");
+const intersections = @import("trace_intersections.zig");
 
 const ReferenceSelection = union(enum) {
     all,

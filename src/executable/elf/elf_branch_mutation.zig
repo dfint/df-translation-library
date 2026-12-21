@@ -1,20 +1,20 @@
 //! Recognizes GCC append shapes with inline and _M_mutate paths.
 
-const x86 = @import("../x86/x86_constants.zig");
 const std = @import("std");
-const elf = @import("elf.zig");
+const x86 = @import("../x86/x86_constants.zig");
 const decoder = @import("../x86/x86_decoder.zig");
-const tracer = @import("../x86/x86_trace.zig");
-const registers = @import("../x86/x86_registers.zig");
 const encoder = @import("../x86/x86_encoder.zig");
+const registers = @import("../x86/x86_registers.zig");
+const tracer = @import("../x86/x86_trace.zig");
+const elf = @import("elf.zig");
 const Gpr = registers.Gpr;
-const copied = @import("elf_allocated_copy.zig");
-const assembled = @import("../common/assembled_strings.zig");
-const padding = @import("../common/padding_patch.zig");
 const Dictionary = @import("../../dictionary/Dictionary.zig");
-const executable_layout = @import("../common/executable_layout.zig");
+const assembled = @import("../common/assembled_strings.zig");
 const branch_index = @import("../common/branch_index.zig");
+const executable_layout = @import("../common/executable_layout.zig");
+const padding = @import("../common/padding_patch.zig");
 const intersections = @import("../common/trace_intersections.zig");
+const copied = @import("elf_allocated_copy.zig");
 
 const MUTATE_ARGUMENT_SETUP =
     x86.XOR_EDX_EDX ++ // xor edx, edx

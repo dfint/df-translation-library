@@ -1,16 +1,16 @@
 //! Recognizes ELF string consumers and their length fields.
 
-const elf_constants = @import("elf_constants.zig");
-const x86 = @import("../x86/x86_constants.zig");
-const encoder = @import("../x86/x86_encoder.zig");
 const std = @import("std");
+const x86 = @import("../x86/x86_constants.zig");
 const decoder = @import("../x86/x86_decoder.zig");
+const encoder = @import("../x86/x86_encoder.zig");
 const registers = @import("../x86/x86_registers.zig");
+const elf_constants = @import("elf_constants.zig");
 const Gpr = registers.Gpr;
-const elf = @import("elf.zig");
-const padding = @import("../common/padding_patch.zig");
 const branch_index = @import("../common/branch_index.zig");
+const padding = @import("../common/padding_patch.zig");
 const intersections = @import("../common/trace_intersections.zig");
+const elf = @import("elf.zig");
 
 const MUTATION_ARGUMENT_SETUP_PREFIX =
     x86.XOR_EDX_EDX ++ // xor edx, edx

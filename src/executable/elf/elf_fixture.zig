@@ -1,6 +1,6 @@
 const std = @import("std");
-const x86_constants = @import("../x86/x86_constants.zig");
 const executable_layout = @import("../common/executable_layout.zig");
+const x86_constants = @import("../x86/x86_constants.zig");
 const spec = @import("elf_constants.zig");
 
 const Header = std.elf.Elf64.Ehdr;

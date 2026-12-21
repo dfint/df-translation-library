@@ -1,12 +1,12 @@
 //! Recognizes two literal choices with a common explicit length on Win64.
 
-const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
+const executable_layout = @import("../common/executable_layout.zig");
+const padding = @import("../common/padding_patch.zig");
+const x86_constants = @import("../x86/x86_constants.zig");
 const decoder = @import("../x86/x86_decoder.zig");
 const encoder = @import("../x86/x86_encoder.zig");
-const padding = @import("../common/padding_patch.zig");
 const pe = @import("pe.zig");
-const executable_layout = @import("../common/executable_layout.zig");
 
 const JUMP_OVER_SECOND_LEA = "\xeb\x07";
 

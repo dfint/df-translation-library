@@ -1,15 +1,15 @@
 //! Copies verified short Win64 string objects from the PE translation section.
 
-const x86_constants = @import("../x86/x86_constants.zig");
-const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
+const Dictionary = @import("../../dictionary/Dictionary.zig");
+const assembled = @import("../common/assembled_strings.zig");
+const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
+const layout = @import("../common/executable_layout.zig");
+const x86_constants = @import("../x86/x86_constants.zig");
 const decoder = @import("../x86/x86_decoder.zig");
 const encoder = @import("../x86/x86_encoder.zig");
-const pe = @import("pe.zig");
-const assembled = @import("../common/assembled_strings.zig");
-const layout = @import("../common/executable_layout.zig");
-const Dictionary = @import("../../dictionary/Dictionary.zig");
 const registers = @import("../x86/x86_registers.zig");
+const pe = @import("pe.zig");
 const Gpr = registers.Gpr;
 const Xmm = registers.Xmm;
 

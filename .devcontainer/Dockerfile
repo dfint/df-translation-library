@@ -1,7 +1,7 @@
 FROM mcr.microsoft.com/devcontainers/base:ubuntu
 
 ARG ZIG_VERSION=0.17.1
-ARG ZLINT_VERSION=0.10.0
+ARG ZLINT_VERSION=0.11.0
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \

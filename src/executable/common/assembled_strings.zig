@@ -1,10 +1,10 @@
 //! Finds string candidates in straight-line constant writes to a machine-code buffer.
 
 const std = @import("std");
-const decoder = @import("../x86/x86_decoder.zig");
-const x86 = @import("../x86/x86_constants.zig");
-const encoder = @import("../x86/x86_encoder.zig");
 const Dictionary = @import("../../dictionary/Dictionary.zig");
+const x86 = @import("../x86/x86_constants.zig");
+const decoder = @import("../x86/x86_decoder.zig");
+const encoder = @import("../x86/x86_encoder.zig");
 
 const REGISTER_COUNT = 16;
 const VECTOR_COUNT = 32;

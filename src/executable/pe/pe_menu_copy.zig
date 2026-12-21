@@ -1,14 +1,14 @@
 //! Replaces split C-string copies into a verified shared PE menu buffer.
 
-const Gpr = @import("../x86/x86_registers.zig").Gpr;
-const x86 = @import("../x86/x86_constants.zig");
-const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
-const decoder = @import("../x86/x86_decoder.zig");
-const inline_copy = @import("pe_inline_copy.zig");
-const pe = @import("pe.zig");
-const encoder = @import("../x86/x86_encoder.zig");
+const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const executable_layout = @import("../common/executable_layout.zig");
+const x86 = @import("../x86/x86_constants.zig");
+const decoder = @import("../x86/x86_decoder.zig");
+const encoder = @import("../x86/x86_encoder.zig");
+const Gpr = @import("../x86/x86_registers.zig").Gpr;
+const pe = @import("pe.zig");
+const inline_copy = @import("pe_inline_copy.zig");
 
 const DISPATCH =
     "\x4a\x63\x0c\x28" ++ // movsxd rcx, DWORD PTR [rax+r13*1]

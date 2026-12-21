@@ -1,9 +1,9 @@
 const std = @import("std");
 const BackupManager = @import("../common/BackupManager.zig");
 const error_log = @import("../common/error_log.zig");
-const external = @import("external_file_paths.zig");
 const Dictionary = @import("../dictionary/Dictionary.zig");
 const load_csv_dictionary = @import("../dictionary/load_csv_dictionary.zig");
+const external = @import("external_file_paths.zig");
 const translate_external_file = @import("translate_external_file.zig");
 const Dictionaries = translate_external_file.Dictionaries;
 

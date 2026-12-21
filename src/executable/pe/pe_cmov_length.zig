@@ -2,12 +2,12 @@
 
 const std = @import("std");
 const decoder = @import("../x86/x86_decoder.zig");
-const registers = @import("../x86/x86_registers.zig");
 const encoder = @import("../x86/x86_encoder.zig");
+const registers = @import("../x86/x86_registers.zig");
 const Gpr = registers.Gpr;
-const x86 = @import("../x86/x86_constants.zig");
-const padding = @import("../common/padding_patch.zig");
 const layout = @import("../common/executable_layout.zig");
+const padding = @import("../common/padding_patch.zig");
+const x86 = @import("../x86/x86_constants.zig");
 const pe = @import("pe.zig");
 
 const CMOV_SIZE = 4;

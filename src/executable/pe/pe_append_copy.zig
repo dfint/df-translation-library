@@ -1,15 +1,15 @@
 //! Translates a bounded prefix and the branches that append to it in a PE scratch buffer.
 
-const x86_constants = @import("../x86/x86_constants.zig");
-const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
+const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
+const x86_constants = @import("../x86/x86_constants.zig");
 const decoder = @import("../x86/x86_decoder.zig");
-const registers = @import("../x86/x86_registers.zig");
 const encoder = @import("../x86/x86_encoder.zig");
+const registers = @import("../x86/x86_registers.zig");
 const Gpr = registers.Gpr;
-const pe = @import("pe.zig");
-const executable_layout = @import("../common/executable_layout.zig");
 const Dictionary = @import("../../dictionary/Dictionary.zig");
+const executable_layout = @import("../common/executable_layout.zig");
+const pe = @import("pe.zig");
 
 const LEA_RCX_AT_RBX_MINUS_ONE = encoder.leaBase(.rcx, .rbx, @as(i8, -1));
 const LEA_RAX_AT_RBX_MINUS_ONE = encoder.leaBase(.rax, .rbx, @as(i8, -1));

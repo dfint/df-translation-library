@@ -1,12 +1,12 @@
 //! PE32+ section lookup.
 
-const x86_constants = @import("../x86/x86_constants.zig");
-const branch_index = @import("../common/branch_index.zig");
 const std = @import("std");
+const branch_index = @import("../common/branch_index.zig");
 const executable_layout = @import("../common/executable_layout.zig");
+const x86_constants = @import("../x86/x86_constants.zig");
 const decoder = @import("../x86/x86_decoder.zig");
-const registers = @import("../x86/x86_registers.zig");
 const encoder = @import("../x86/x86_encoder.zig");
+const registers = @import("../x86/x86_registers.zig");
 const Gpr = registers.Gpr;
 const spec = @import("pe_constants.zig");
 

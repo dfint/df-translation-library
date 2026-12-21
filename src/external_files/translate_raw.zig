@@ -1,9 +1,9 @@
 const std = @import("std");
 
-const Dictionary = @import("../dictionary/Dictionary.zig");
 const utils = @import("../common/utils.zig");
-const TagPartsIterator = @import("parse_raws.zig").TagPartsIterator;
+const Dictionary = @import("../dictionary/Dictionary.zig");
 const RawTokenizer = @import("parse_raws.zig").StringTokenizer;
+const TagPartsIterator = @import("parse_raws.zig").TagPartsIterator;
 const getContextFromTag = @import("parse_raws.zig").getContextFromTag;
 
 /// Translates complete RAW tags and preserves all text outside tags.

@@ -1,15 +1,15 @@
 const std = @import("std");
 
-pub const CsvRowWriter = @import("dictionary/CsvRowWriter.zig");
 pub const BackupManager = @import("common/BackupManager.zig");
+const error_log = @import("common/error_log.zig");
+pub const CsvRowWriter = @import("dictionary/CsvRowWriter.zig");
 pub const analyzeExecutable = @import("executable/analyze_executable.zig").analyzeExecutable;
-pub const extractExecutableStrings = @import("executable/extract_executable_strings.zig").extractExecutableStrings;
 pub const extractContextStrings = @import("executable/extract_context_strings.zig").extractContextStrings;
+pub const extractExecutableStrings = @import("executable/extract_executable_strings.zig").extractExecutableStrings;
 pub const patch_executable = @import("executable/patch_executable.zig");
+const patch_command = @import("executable/patch_executable_command.zig");
 const batch = @import("external_files/translate_external_files.zig");
 const batch_command = @import("external_files/translate_external_files_command.zig");
-const patch_command = @import("executable/patch_executable_command.zig");
-const error_log = @import("common/error_log.zig");
 pub const translateExternalFiles = batch.translateExternalFiles;
 pub const cleanGame = @import("external_files/clean_game.zig").cleanGame;
 pub const restoreExternalFiles = batch.restoreExternalFiles;

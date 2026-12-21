@@ -1,8 +1,8 @@
 const std = @import("std");
 
 const BackupManager = @import("../common/BackupManager.zig");
-const CsvRowWriter = @import("../dictionary/CsvRowWriter.zig");
 const error_log = @import("../common/error_log.zig");
+const CsvRowWriter = @import("../dictionary/CsvRowWriter.zig");
 const patch_executable = @import("patch_executable.zig");
 
 /// Patches an executable in place with a backup, or writes a separate copy.
