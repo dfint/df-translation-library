@@ -1323,7 +1323,15 @@ fn findGeneralMutationDiagnosed(
         setRejection(reason_out, .touches_other_owner);
         return null;
     }
-    if (!try generalStubWritesAreDead(allocator, executable, rejoin, ref, new_len)) {
+    if (!try generalStubWritesAreDead(
+        allocator,
+        executable,
+        rejoin,
+        ref,
+        new_len,
+        fast_copy_slice,
+        fast_copy,
+    )) {
         setRejection(reason_out, .live_scratch_register);
         return null;
     }
@@ -1352,6 +1360,18 @@ fn findGeneralMutationDiagnosed(
             setRejection(reason_out, .fast_copy_text_mismatch);
             return null;
         }
+    } else if (!try indexedGeneralFastCopyMatchesText(
+        allocator,
+        executable,
+        strings,
+        window[fast_start_pos..copy_pos],
+        window_addr + fast_start_pos,
+        fast_copy_slice,
+        fast_copy,
+        original,
+    )) {
+        setRejection(reason_out, .fast_copy_text_mismatch);
+        return null;
     }
 
     return .{
@@ -1419,16 +1439,134 @@ fn validGeneralFastCopy(
     return cursor == code.len;
 }
 
+fn indexedGeneralFastCopyMatchesText(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    strings: executable_layout.Section,
+    prefix_code: []const u8,
+    prefix_address: u64,
+    fast_copy_code: []const u8,
+    fast_copy_address: u64,
+    original: []const u8,
+) !bool {
+    const buf = try allocator.alloc(u8, original.len);
+    defer allocator.free(buf);
+    const seen = try allocator.alloc(bool, original.len);
+    defer allocator.free(seen);
+    @memset(seen, false);
+
+    var gpr_imm: [17]?u64 = @splat(null);
+    var xmm_bytes: [33]?[16]u8 = @splat(null);
+
+    const updateLoadedValues = struct {
+        fn run(
+            exec: []const u8,
+            str_sec: executable_layout.Section,
+            step: decoder.Instruction,
+            gpr: *[17]?u64,
+            xmm: *[33]?[16]u8,
+        ) void {
+            if (step.vector.load_register != 0 and step.vector.width > 0 and step.vector.width <= 16) {
+                if (step.rip_relative_address) |rip| {
+                    if (rip >= str_sec.address and
+                        rip - str_sec.address + step.vector.width <= str_sec.size)
+                    {
+                        var vec: [16]u8 = @splat(0);
+                        const src_off = str_sec.offset + @as(usize, @intCast(rip - str_sec.address));
+                        @memcpy(vec[0..step.vector.width], exec[src_off..][0..step.vector.width]);
+                        xmm[step.vector.load_register] = vec;
+                        return;
+                    }
+                }
+            }
+            if (step.effects.destination_register != 0 and step.effects.immediate_source) {
+                if (step.immediates[0]) |imm| {
+                    gpr[step.effects.destination_register] = imm.value;
+                    return;
+                }
+            }
+            if (step.effects.destination_register != 0 and step.effects.zero_source) {
+                gpr[step.effects.destination_register] = 0;
+                return;
+            }
+            var gw = step.effects.registers_written;
+            while (gw != 0) {
+                const bit = @ctz(gw);
+                gpr[bit + 1] = null;
+                gw &= gw - 1;
+            }
+            var vw = step.vector.written;
+            while (vw != 0) {
+                const bit = @ctz(vw);
+                xmm[bit + 1] = null;
+                vw &= vw - 1;
+            }
+        }
+    }.run;
+
+    var prefix_cursor: usize = 0;
+    while (prefix_cursor < prefix_code.len) {
+        const step = decoder.decode(prefix_code[prefix_cursor..], prefix_address + prefix_cursor) catch return false;
+        updateLoadedValues(executable, strings, step, &gpr_imm, &xmm_bytes);
+        prefix_cursor += step.length;
+    }
+
+    var cursor: usize = 0;
+    while (cursor < fast_copy_code.len) {
+        const step = decoder.decode(fast_copy_code[cursor..], fast_copy_address + cursor) catch return false;
+        if (isFastCopyPadding(fast_copy_code[cursor..][0..step.length])) {
+            cursor += step.length;
+            continue;
+        }
+        if (step.effects.writes_memory) {
+            const iw = step.effects.indexed_write orelse return false;
+            const off: usize = @intCast(iw.displacement);
+            const width: usize = iw.width;
+            if (off + width > original.len) return false;
+            var val_bytes: [16]u8 = @splat(0);
+            if (step.effects.immediate_source) {
+                const imm = step.immediates[0] orelse return false;
+                std.mem.writeInt(u64, val_bytes[0..8], imm.value, .little);
+            } else if (step.effects.source_register != 0) {
+                const imm = gpr_imm[step.effects.source_register] orelse return false;
+                std.mem.writeInt(u64, val_bytes[0..8], imm, .little);
+            } else if (step.vector.store_register != 0) {
+                val_bytes = xmm_bytes[step.vector.store_register] orelse return false;
+            } else {
+                return false;
+            }
+            @memcpy(buf[off..][0..width], val_bytes[0..width]);
+            @memset(seen[off..][0..width], true);
+        } else {
+            updateLoadedValues(executable, strings, step, &gpr_imm, &xmm_bytes);
+        }
+        cursor += step.length;
+    }
+    for (seen) |is_seen| {
+        if (!is_seen) return false;
+    }
+    return std.mem.eql(u8, buf, original);
+}
+
 fn generalStubWritesAreDead(
     allocator: std.mem.Allocator,
     executable: []const u8,
     rejoin: u64,
     ref: padding.Reference,
     translation_len: usize,
+    fast_copy_code: []const u8,
+    fast_copy_address: u64,
 ) !bool {
     const scalar = translation_len + 1 < copied.PAYLOAD_SIZE;
-    const general: u16 = Gpr.rax.mask() | if (scalar) Gpr.rcx.mask() else 0;
-    const vector: u32 = if (scalar) 0 else registers.Xmm.xmm0.mask();
+    var general: u16 = Gpr.rax.mask() | if (scalar) Gpr.rcx.mask() else 0;
+    var vector: u32 = if (scalar) 0 else registers.Xmm.xmm0.mask();
+    var copy_cursor: usize = 0;
+    while (copy_cursor < fast_copy_code.len) {
+        const step = decoder.decode(fast_copy_code[copy_cursor..], fast_copy_address + copy_cursor) catch return false;
+        general |= step.effects.registers_written;
+        vector |= step.vector.written;
+        copy_cursor += step.length;
+    }
     const section = (try elf.codeSectionAt(executable, rejoin)) orelse return false;
     if (ref.source < section.address or ref.source - section.address >= section.size) return false;
     const code = executable[section.offset..][0..section.size];
@@ -1440,17 +1578,18 @@ fn generalStubWritesAreDead(
         .{ .max_paths = 8, .max_instructions_per_path = 64 },
     ) catch |err| switch (err) {
         error.PathLimitExceeded => {
-            // Check the linear prefix at `rejoin`: `call _M_mutate; jmp rejoin` already guarantees
-            // `xmm0` is dead at `rejoin`, and `rax`/`rcx` are normally reloaded before any branch.
             var pending = general;
+            var pending_vector = vector;
             var off: usize = @intCast(rejoin - section.address);
             for (0..16) |_| {
                 if (off >= code.len) return false;
                 const step = decoder.decode(code[off..], section.address + off) catch return false;
                 if ((step.effects.registers_read & pending) != 0 or
-                    (step.vector.read & vector) != 0) return false;
+                    (step.vector.read & pending_vector) != 0) return false;
                 pending &= ~step.effects.registers_fully_written;
-                if (pending == 0) return true;
+                if (step.vector.load_register != 0 and step.vector.width == 16)
+                    pending_vector &= ~step.vector.written;
+                if (pending == 0 and pending_vector == 0) return true;
                 if (step.flow != .next) return false;
                 off += step.length;
             }
@@ -1460,14 +1599,7 @@ fn generalStubWritesAreDead(
     };
     defer trace.deinit(allocator);
     for (trace.paths) |path| {
-        if (!discardsCopyWrites(path, general, 0)) return false;
-        var pending_vec = vector;
-        for (path.steps) |step| {
-            if (pending_vec == 0) break;
-            if ((step.instruction.vector.read & pending_vec) != 0) return false;
-            if (step.instruction.vector.load_register != 0 and step.instruction.vector.width == 16)
-                pending_vec &= ~step.instruction.vector.written;
-        }
+        if (!discardsCopyWrites(path, general, vector)) return false;
     }
     return true;
 }
@@ -2316,6 +2448,7 @@ test "elf_branch_mutation: general mutation matches [rbp-disp32] append with _M_
         "\x48\x8b\x01" ++ // mov rax, [rcx]
         "\x4c\x89\x71\x08" ++ // mov [rcx+0x8], r14
         "\x42\xc6\x44\x28\x18\x00" ++ // mov byte [rax+r13*1+0x18], 0x0
+        "\x66\x0f\x6f\x05\x00\x00\x00\x00" ++ // movdqa xmm0, [rip+0]
         "\xc3"; // ret
     const slow_code =
         "\x48\x8b\xbd\x58\xfe\xff\xff" ++ // mov rdi, [rbp-0x1a8]
@@ -2370,7 +2503,8 @@ test "elf_branch_mutation: general mutation matches [rbp-disp32] append with _M_
     var index: intersections.Index = .{};
     defer index.deinit(std.testing.allocator);
     const original_text = "123456781234567812345678";
-    var dictionary = try @import("../../dictionary/load_csv_dictionary.zig").loadFromBytes(
+    const load_csv = @import("../../dictionary/load_csv_dictionary.zig");
+    var dictionary = try load_csv.loadFromBytes(
         std.testing.allocator,
         "\"" ++ original_text ++ "\",\"1234567890123456789012345678901234567890\"\n",
         .context_free,
