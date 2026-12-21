@@ -1440,7 +1440,13 @@ pub fn classifyCStringPathCached(
 
 /// Classifies the C-string path starting at a RIP-relative LEA.
 pub fn classifyCStringPath(bytes: []const u8, source: u64, code: []const u8) !CStringPath {
-    return classifyCStringPathCached(null, null, bytes, source, code);
+    return classifyCStringPathCached(
+        null,
+        null,
+        bytes,
+        source,
+        code,
+    );
 }
 
 test "pe: bounded choice analysis handles two-way and multi-way C-string selections" {
@@ -1798,7 +1804,13 @@ pub fn usesNullTerminatorCached(
     source: u64,
     code: []const u8,
 ) !bool {
-    return try classifyCStringPathCached(cache, allocator, bytes, source, code) == .recognized;
+    return try classifyCStringPathCached(
+        cache,
+        allocator,
+        bytes,
+        source,
+        code,
+    ) == .recognized;
 }
 
 /// Returns whether the source reaches a recognized C-string consumer.

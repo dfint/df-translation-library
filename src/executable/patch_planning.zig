@@ -475,7 +475,16 @@ fn planLiteralEdits(
     if (relocation_plan == null and entries.count() == 0) return 0;
     const imports = try findCStringImports(executable);
     markLuaProtectedEntries(section, lua_protected, refs, entries);
-    try markLuaFieldLookups(allocator, executable, section, is_elf, imports, refs, entries, pe_cache);
+    try markLuaFieldLookups(
+        allocator,
+        executable,
+        section,
+        is_elf,
+        imports,
+        refs,
+        entries,
+        pe_cache,
+    );
     if (is_elf) markInteriorReferences(section, refs, entries) else markTableEntries(section, refs, entries);
     markAmbiguousExternalRefs(
         executable[section.offset..][0..section.size],
@@ -1288,7 +1297,14 @@ fn planShortening(
         if (operand) |edit| {
             if (index.touchesOtherOwner(edit.address, 4, address)) return false;
             try edits.append(allocator, .{ .fields = .{ .argument = edit.file_offset }, .length = new_length });
-        } else if (!try usesNullTerminatorCached(pe_cache, allocator, executable, is_elf, ref, imports)) return false;
+        } else if (!try usesNullTerminatorCached(
+            pe_cache,
+            allocator,
+            executable,
+            is_elf,
+            ref,
+            imports,
+        )) return false;
     }
     return true;
 }
@@ -1330,7 +1346,13 @@ fn classifyLookupReferencesCached(
                 }
             } else {
                 const code = executable[ref.file_offset..][0..ref.code_remaining];
-                switch (try pe.classifyCStringPathCached(pe_cache, allocator, executable, ref.source, code)) {
+                switch (try pe.classifyCStringPathCached(
+                    pe_cache,
+                    allocator,
+                    executable,
+                    ref.source,
+                    code,
+                )) {
                     .lua_field_lookup => {
                         result.lua_field = true;
                         continue;
@@ -1366,7 +1388,15 @@ pub fn classifyLookupReferences(
     matching: []const padding_patch.Reference,
     address: u64,
 ) !LookupProtection {
-    return classifyLookupReferencesCached(null, null, executable, is_elf, imports, matching, address);
+    return classifyLookupReferencesCached(
+        null,
+        null,
+        executable,
+        is_elf,
+        imports,
+        matching,
+        address,
+    );
 }
 
 /// Marks literals used as Lua table field or global keys so original bytes stay intact and only UI uses relocate.
@@ -1466,7 +1496,14 @@ fn usesNullTerminator(
     ref: padding_patch.Reference,
     imports: elf_relocation.CStringImports,
 ) !bool {
-    return usesNullTerminatorCached(null, null, executable, is_elf, ref, imports);
+    return usesNullTerminatorCached(
+        null,
+        null,
+        executable,
+        is_elf,
+        ref,
+        imports,
+    );
 }
 
 /// Compares a literal address with the target of an ordered reference.

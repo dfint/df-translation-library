@@ -152,10 +152,10 @@ fn patchImage(
             }
         }
     }
+    if (coverage_writer) |writer| try writeCoverage(writer, &coverage);
     const apply_started = patch_planning.timestamp(timings);
     const expanded = try plan.apply(executable);
     errdefer if (expanded) |image| allocator.free(image);
-    if (coverage_writer) |writer| try writeCoverage(writer, &coverage);
     const destination = expanded orelse executable;
     for (edits.append_edits) |edit| {
         if (!edit.needsStub())

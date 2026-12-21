@@ -1237,7 +1237,17 @@ pub fn assessPeTarget(
     old_length: usize,
     branches: []const branch_index.DirectBranch,
 ) !PeReferenceAssessment {
-    return assessPeTargetCached(null, null, executable, ref, index, owner, target, old_length, branches);
+    return assessPeTargetCached(
+        null,
+        null,
+        executable,
+        ref,
+        index,
+        owner,
+        target,
+        old_length,
+        branches,
+    );
 }
 
 test "relocation_patch: trims legacy padding on both sides before sizing centered menu copies" {
