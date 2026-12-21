@@ -793,7 +793,11 @@ const RejoinInfo = struct {
     rejoin_end: u64,
     new_len_reg: Gpr,
     old_size_reg: Gpr,
+    new_len_spill_base: u8 = 0,
+    new_len_spill_disp: i64 = 0,
 };
+
+const StackLoad = struct { base: u8 = 0, disp: i64 = 0 };
 
 fn parseGeneralRejoin(
     executable: []const u8,
@@ -811,6 +815,7 @@ fn parseGeneralRejoin(
     var len_store_disp: i64 = 0;
     var saw_heap_len = false;
     var saw_stack_len = false;
+    var stack_loads: [17]StackLoad = @splat(.{});
     for (0..8) |_| {
         if (offset >= code.len) return null;
         const step = decoder.decode(code[offset..], rejoin + offset) catch return null;
@@ -822,10 +827,19 @@ fn parseGeneralRejoin(
                     ptr_load_base = sm.base;
                     ptr_load_disp = sm.displacement;
                     ptr_load_dst = e.destination_register;
+                    if (sm.base == Gpr.rsp.slot() or sm.base == Gpr.rbp.slot()) {
+                        stack_loads[e.destination_register] = .{ .base = sm.base, .disp = sm.displacement };
+                    } else {
+                        stack_loads[e.destination_register] = .{};
+                    }
                     if (len_store_base == sm.base and len_store_disp == sm.displacement + 8) {
                         saw_stack_len = true;
                     }
+                } else {
+                    stack_loads[e.destination_register] = .{};
                 }
+            } else {
+                stack_loads[e.destination_register] = .{};
             }
         }
         if (e.writes_memory and e.memory_width == 8) {
@@ -851,11 +865,14 @@ fn parseGeneralRejoin(
                 if (!saw_heap_len and (!saw_stack_len or iw.base != ptr_load_dst)) return null;
                 const old_size_reg = gprFromSlot(iw.index) orelse return null;
                 const new_len_reg = gprFromSlot(@as(u8, @intCast(@ctz(length_store_regs) + 1))) orelse return null;
+                const spill = stack_loads[new_len_reg.slot()];
                 return .{
                     .nul_disp_file_offset = base_file_offset + offset + step.length - 2,
                     .rejoin_end = rejoin + offset + step.length,
                     .new_len_reg = new_len_reg,
                     .old_size_reg = old_size_reg,
+                    .new_len_spill_base = spill.base,
+                    .new_len_spill_disp = spill.disp,
                 };
             }
         }
@@ -997,18 +1014,35 @@ fn findGeneralMutation(
     const slow_info = matched_slow orelse return null;
     const rejoin_info = (try parseGeneralRejoin(executable, rejoin, original.len)) orelse return null;
 
-    // Locate `lea new_len_reg, [old_size_reg + old_len]` before `ja slow`.
+    // Locate `lea new_len_reg, [old_size_reg + old_len]` (or spilled temp) before `ja slow`.
     var lea_pos: ?usize = null;
     const search_start = if (ja_pos > 64) ja_pos - 64 else 0;
     for (search_start..ja_pos) |pos| {
         const step = decoder.decode(window[pos..ja_pos], window_addr + pos) catch continue;
         const base = step.effects.base_address orelse continue;
-        if (step.effects.destination_register == rejoin_info.new_len_reg.slot() and
-            base.register == rejoin_info.old_size_reg.slot() and
-            base.displacement == original.len and
-            window[pos + step.length - 1] == @as(u8, @intCast(original.len)))
-        {
+        if (base.register != rejoin_info.old_size_reg.slot() or
+            base.displacement != original.len or
+            window[pos + step.length - 1] != @as(u8, @intCast(original.len))) continue;
+        if (step.effects.destination_register == rejoin_info.new_len_reg.slot()) {
             lea_pos = pos;
+        } else if (rejoin_info.new_len_spill_base != 0 and step.effects.destination_register != 0) {
+            const tmp_bit = registers.registerBit(step.effects.destination_register);
+            var sp = pos + step.length;
+            for (0..4) |_| {
+                if (sp >= ja_pos) break;
+                const sstep = decoder.decode(window[sp..ja_pos], window_addr + sp) catch break;
+                const se = sstep.effects;
+                if (se.writes_memory and se.memory_width == 8 and
+                    se.memory_base == rejoin_info.new_len_spill_base and
+                    se.displacement == rejoin_info.new_len_spill_disp and
+                    (se.registers_read & tmp_bit) != 0)
+                {
+                    lea_pos = pos;
+                    break;
+                }
+                if ((se.registers_written & tmp_bit) != 0) break;
+                sp += sstep.length;
+            }
         }
     }
     const guard_pos = lea_pos orelse return null;
@@ -1041,7 +1075,8 @@ fn findGeneralMutation(
     while (cur < ENCODING_WINDOW) {
         const step = decoder.decode(window[cur..ENCODING_WINDOW], window_addr + cur) catch return null;
         if (step.flow != .next) return null;
-        if ((step.effects.registers_written & rejoin_info.new_len_reg.mask()) != 0) return null;
+        if (rejoin_info.new_len_spill_base == 0 and
+            (step.effects.registers_written & rejoin_info.new_len_reg.mask()) != 0) return null;
         if (!saw_first_add) {
             if (step.effects.alu) |alu| {
                 if (alu.kind == .add and step.effects.destination_register != 0 and
