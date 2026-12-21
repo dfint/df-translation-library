@@ -107,6 +107,32 @@ The scan includes aligned literals, referenced text, targets of pointer tables a
 recognized instructions. It keeps printable ASCII strings with at least one letter and excludes strings
 containing `$`, `^` or `@`. Leading and trailing spaces are preserved.
 
+## extract_context_strings
+
+Use the developer build to extract potential translation keys with function-derived context identifiers from a
+Windows x86-64 PE32+ executable into a two-column headerless CSV (`original`, `context`). Pass the executable with
+`--source`, a new CSV file path with `--output`, and optionally `--max_contexts` (defaults to `10`).
+
+```shell
+zig build run -Ddev=true -Doptimize=ReleaseFast -- extract_context_strings \
+  --source "path/to/Dwarf Fortress.exe" --output executable-context-strings.csv
+```
+
+The command reuses the candidate scan from `extract_executable_strings` and maps both `.rdata` references and
+code-reconstructed candidates to enclosing `.pdata` runtime functions. For each function, it selects the shortest
+trimmed unique anchor string (capped at 120 bytes, with uniqueness counted after whitespace trimming) as the
+context label, or falls back to `caller: <anchor>` for single-string functions when a direct caller has strings.
+
+- Strings referenced by `1..max_contexts` functions receive one row per function context.
+- Strings referenced by `2..max_contexts` functions also receive a context-free fallback row (`""`).
+- Strings with `0` or more than `max_contexts` functions receive only a single row with an empty context (`""`).
+- Rows are grouped by non-empty context in discovery order, followed by empty-context rows.
+
+Planned:
+
+- Support blocking entire contexts from translation so that all references within a blocked context stay untranslated,
+  even when a context-free fallback translation exists in the dictionary.
+
 ## analyze_executable
 
 This developer-only command inspects a PE32+ or ELF64 executable and writes a JSON Lines report to standard output. Pass the exact file to inspect with `--source`. Use the original or its `.bak` to compare against the original strings in the dictionary.
