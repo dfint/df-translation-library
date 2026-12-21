@@ -209,8 +209,8 @@ pub const Index = struct {
         return false;
     }
 
-    /// Sorts and deduplicates ranges before enumerating cross-string overlaps.
-    pub fn intersections(self: *Index, allocator: std.mem.Allocator) !Iterator {
+    /// Sorts and deduplicates spans, updating `max_span_length`.
+    fn sortAndDeduplicate(self: *Index) void {
         std.mem.sort(Span, self.spans.items, {}, Span.lessThan);
         var count: usize = 0;
         self.max_span_length = 0;
@@ -221,6 +221,40 @@ pub const Index = struct {
             count += 1;
         }
         self.spans.shrinkRetainingCapacity(count);
+    }
+
+    /// Sorts spans and inserts every owner address whose trace overlaps a different owner.
+    pub fn collectSharedOwners(self: *Index, shared: *std.AutoHashMap(u64, void)) !void {
+        self.sortAndDeduplicate();
+        var active_end: u64 = 0;
+        var active_owner: u64 = 0;
+        var active_marked = false;
+        for (self.spans.items) |span| {
+            if (span.start < active_end) {
+                if (span.owner.address != active_owner) {
+                    try shared.put(span.owner.address, {});
+                    if (!active_marked) {
+                        try shared.put(active_owner, {});
+                        active_marked = true;
+                    }
+                }
+                if (span.end > active_end) {
+                    active_end = span.end;
+                    active_owner = span.owner.address;
+                    active_marked = shared.contains(active_owner);
+                }
+            } else {
+                active_end = span.end;
+                active_owner = span.owner.address;
+                active_marked = false;
+            }
+        }
+    }
+
+    /// Sorts and deduplicates ranges before enumerating cross-string overlaps.
+    pub fn intersections(self: *Index, allocator: std.mem.Allocator) !Iterator {
+        self.sortAndDeduplicate();
+        const count = self.spans.items.len;
         const events = try allocator.alloc(Event, try std.math.mul(usize, count, 2));
         for (self.spans.items, 0..) |span, index| {
             events[index * 2] = .{ .address = span.start, .owner = span.owner, .begins = true };

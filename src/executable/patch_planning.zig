@@ -1709,11 +1709,7 @@ fn collectPaddingTraces(
 fn collectSharedAddresses(allocator: std.mem.Allocator, index: *trace_intersections.Index) !std.AutoHashMap(u64, void) {
     var shared = std.AutoHashMap(u64, void).init(allocator);
     errdefer shared.deinit();
-    var overlaps = try index.intersections(allocator);
-    defer overlaps.deinit();
-    while (try overlaps.next()) |overlap| {
-        for (overlap.owners) |owner| try shared.put(owner.address, {});
-    }
+    try index.collectSharedOwners(&shared);
     return shared;
 }
 
