@@ -108,9 +108,6 @@ dictionary key coverage from `22,357 / 25,427` (87.93%) to `22,721 / 25,427` (89
 - **Non-`jmp` post-call `_M_mutate` sites (~62 callers)**: inspection (e.g., `0xb694b4`, `0xb7e924`,
   `0xda6f53`) showed these are straight-line stack initializations/assignments without `jmp rejoin`, not
   branch-append mutations.
-- **`analyze_executable` vs `patch_executable` for `rep movsd`**: `analyze_executable` reports ~102
-  `curses_text_boxst::add_paragraph` strings as `too_long` because it does not run `elf_allocated_copy`,
-  whereas `patch_executable` already covers them via `matchRepCopy`.
 - **Remaining `elf_branch_mutation` rejections on DF 53.18 Linux** (reported via `patch_executable --coverage`
   `"rejection"` records): 268 `ja_not_found`, 88 `guard_not_found`, 70 `touches_other_owner` (earlier string
   traces in the same function overlapping `guard`/`slow`), 57 `interior_entry` (shared `rejoin` or external

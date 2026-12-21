@@ -83,6 +83,7 @@ const LiteralContext = struct {
     elf_plan: ?*const relocation.Plan,
     branches: []const branch_index.DirectBranch,
     redirects: *const std.AutoHashMap(u64, void),
+    allocated_originals: *const std.StringHashMap(void),
 };
 const Totals = struct {
     statuses: std.EnumArray(Status, usize) = .initFill(0),
@@ -180,6 +181,22 @@ pub fn analyzeExecutable(
     for (relocation_plan.mutation_copies.items) |copy| {
         try redirects.put(copy.candidate.ref.source, {});
     }
+    var allocated_originals = std.StringHashMap(void).init(allocator);
+    defer allocated_originals.deinit();
+    for (relocation_plan.allocated_copies.items) |copy| {
+        if (copy.candidate.rep_copy or copy.candidate.load_file_offset != 0) {
+            try allocated_originals.put(copy.candidate.original, {});
+        }
+        if (copy.candidate.load_file_offset != 0) {
+            if (try elf.codeSectionAt(executable, copy.candidate.address)) |code_sec| {
+                if (copy.candidate.load_file_offset >= code_sec.offset and
+                    copy.candidate.load_file_offset - code_sec.offset < code_sec.size)
+                {
+                    try redirects.put(code_sec.address + (copy.candidate.load_file_offset - code_sec.offset), {});
+                }
+            }
+        }
+    }
     for (relocation_plan.switch_arms.items) |arm| try redirects.put(arm.candidate.ref.source, {});
     for (relocation_plan.pe_pair_stubs.items) |pair| {
         switch (pair.selection) {
@@ -208,6 +225,7 @@ pub fn analyzeExecutable(
             .elf_plan = if (is_elf) &prepared.relocation_plan else null,
             .branches = prepared.relocation_plan.branches,
             .redirects = &redirects,
+            .allocated_originals = &allocated_originals,
         },
         &seen,
         &totals,
@@ -585,7 +603,7 @@ fn reportLiteral(
             .resized => if (planned.translation.len > text.len) .patchable_with_padding else .patchable,
             .relocated => .relocated,
             .ambiguous => .ambiguous,
-            .too_long => .too_long,
+            .too_long => if (context.allocated_originals.contains(text)) .relocated else .too_long,
             .pointer_table => .pointer_table,
             .protected_interior => .protected_interior,
             .protected_lua => .protected_lua,
