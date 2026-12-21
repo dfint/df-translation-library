@@ -1194,7 +1194,7 @@ test "padding_patch: follows backward jump to PE length consumer" {
     bytes[645] = x86_constants.RET_NEAR_OPCODE;
     @memcpy(bytes[646..652], encoder.movImm32Prefix(.r8) ++ "\x05\x00\x00\x00");
     @memcpy(bytes[652..659], &lea_bytes);
-    bytes[659] = 0xeb; // jmp rel8
+    bytes[659] = x86_constants.JMP_REL8_OPCODE; // jmp rel8
     bytes[660] = @bitCast(@as(i8, 640 - 661));
 
     const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hello!!");

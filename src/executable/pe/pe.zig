@@ -2881,7 +2881,7 @@ test "pe: follows backward jump to C-string consumer" {
     std.mem.writeInt(i32, &lea_disp, @as(i32, 0x2000) - @as(i32, 0x1050 + 7), .little);
     const caller =
         encoder.leaRipPrefix(.r9) ++ lea_disp ++ // lea r9, [rip + disp32]
-        "\xeb" ++ &[_]u8{@bitCast(@as(i8, 710 - 729))}; // jmp 0x1046
+        &[_]u8{x86_constants.JMP_REL8_OPCODE} ++ &[_]u8{@bitCast(@as(i8, 710 - 729))}; // jmp 0x1046
     @memcpy(bytes[720..][0..caller.len], caller);
 
     try std.testing.expectEqual(
