@@ -84,7 +84,13 @@ const ContextIndex = struct {
     ) ![]const u8 {
         const strings = self.func_strings.get(func);
         if (strings != null and strings.?.count() > 1) {
-            return self.bestAnchorInFunc(func, null) orelse "";
+            const anchor = self.bestAnchorInFunc(func, null) orelse return "";
+            if (std.mem.startsWith(u8, anchor, "caller: ") or
+                std.mem.startsWith(u8, anchor, "literal: "))
+            {
+                return std.fmt.allocPrint(allocator, "literal: {s}", .{anchor});
+            }
+            return anchor;
         }
 
         // Fall back to direct callers when the function contains no other string literals.
