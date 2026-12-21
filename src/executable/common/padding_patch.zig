@@ -342,27 +342,61 @@ pub fn elfReplaceLengthOperand(
     old_length: usize,
     branches: []const branch_index.DirectBranch,
 ) !?Edit {
-    const prefix_size = 13;
-    if (ref.file_offset < prefix_size or ref.source < prefix_size or ref.code_remaining < 12) return null;
-    const start = ref.file_offset - prefix_size;
-    const address = ref.source - prefix_size;
-    const code = (try elf.codeAt(executable, address)) orelse return null;
-    if (code.len < prefix_size + 12 or code.ptr != executable[start..].ptr or
-        !std.mem.startsWith(u8, code, encoder.movImm32Prefix(.r8)) or
-        !std.mem.eql(u8, code[6..16], replace_arguments)) return null;
-    const mov = decoder.decode(code, address) catch return null;
-    const immediate = mov.immediates[0] orelse return null;
-    if (mov.length != 6 or immediate.bit_size != 32 or immediate.value != old_length) return null;
-    const branch = decoder.decode(code[prefix_size + 7 ..], ref.source + 7) catch return null;
-    if (branch.flow != .call or branch_index.hasInteriorEntry(
-        branches,
-        address,
-        ref.source + 7 + branch.length,
-    )) return null;
-    const target = branch.branch_target orelse return null;
-    const body = (try elf.codeAt(executable, target)) orelse return null;
+    if (ref.instruction_length != x86_constants.RIP_LEA_SIZE or ref.code_remaining < x86_constants.RIP_LEA_SIZE)
+        return null;
+    const lea_code = executable[ref.file_offset..][0..ref.code_remaining];
+    if (!std.mem.startsWith(u8, lea_code, encoder.leaRipPrefix(.rcx))) return null;
+
+    const after_lea = (try elf.codeAt(executable, ref.source + x86_constants.RIP_LEA_SIZE)) orelse return null;
+    var post_offset: usize = 0;
+    var call_end: u64 = 0;
+    var target: ?u64 = null;
+    for (0..6) |_| {
+        if (post_offset >= after_lea.len) return null;
+        const step = decoder.decode(after_lea[post_offset..], ref.source + x86_constants.RIP_LEA_SIZE + post_offset) catch
+            return null;
+        if (step.flow == .call or step.flow == .jump) {
+            call_end = ref.source + x86_constants.RIP_LEA_SIZE + post_offset + step.length;
+            target = step.branch_target;
+            break;
+        }
+        if (step.flow != .next or
+            step.effects.registers_written & (registers.Gpr.rcx.mask() | registers.Gpr.r8.mask()) != 0)
+            return null;
+        post_offset += step.length;
+    }
+    const consumer = target orelse return null;
+    const body = (try elf.codeAt(executable, consumer)) orelse return null;
     if (!std.mem.startsWith(u8, body, ELF_REPLACE_PREFIX)) return null;
-    return .{ .file_offset = start + immediate.byte_offset, .address = address + immediate.byte_offset };
+
+    const lookback = @min(ref.file_offset, @min(ref.source, 32));
+    const mov_prefix = encoder.movImm32Prefix(.r8);
+    var back: usize = 6;
+    while (back <= lookback) : (back += 1) {
+        const start = ref.file_offset - back;
+        const address = ref.source - back;
+        const window = (try elf.codeAt(executable, address)) orelse continue;
+        if (window.len < back or window.ptr != executable[start..].ptr or
+            !std.mem.startsWith(u8, window, mov_prefix)) continue;
+        const mov = decoder.decode(window, address) catch continue;
+        const immediate = mov.immediates[0] orelse continue;
+        if (mov.length != 6 or immediate.bit_size != 32 or immediate.value != old_length) continue;
+        if (!reachesLeaWithoutClobber(window[6..back], address + 6)) continue;
+        if (branch_index.hasInteriorEntry(branches, address, call_end)) continue;
+        return .{ .file_offset = start + immediate.byte_offset, .address = address + immediate.byte_offset };
+    }
+    return null;
+}
+
+/// Verifies linear instructions between `mov r8d, imm32` and `lea rcx` without overwriting `r8`.
+fn reachesLeaWithoutClobber(code: []const u8, address: u64) bool {
+    var offset: usize = 0;
+    while (offset < code.len) {
+        const step = decoder.decode(code[offset..], address + offset) catch return false;
+        if (step.flow != .next or step.effects.registers_written & registers.Gpr.r8.mask() != 0) return false;
+        offset += step.length;
+    }
+    return offset == code.len;
 }
 
 /// Recognizes MSVC string assignment and append with an explicit byte count.
@@ -1200,4 +1234,31 @@ test "padding_patch: follows backward jump to PE length consumer" {
     const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hello!!");
     try std.testing.expectEqual(@as(usize, 1), stats.patched_with_padding);
     try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, bytes[648..652], .little));
+}
+
+test "padding_patch: recognizes ELF _M_replace with reordered arguments" {
+    const elf_fixture = @import("../elf/elf_fixture.zig");
+    var bytes: [768]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, ELF_REPLACE_PREFIX, false, false);
+    // mov r8d, 5 (6) + lea rcx, [rip+0] (7) + xor esi, esi (2) + call 0x1014 (5) = 20 bytes at 544..564
+    const call_disp: i32 = @intCast(@as(i64, 0x1014) - @as(i64, 0x1000 + 20));
+    var disp_bytes: [4]u8 = undefined;
+    std.mem.writeInt(i32, &disp_bytes, call_disp, .little);
+    const caller =
+        encoder.movImm32Prefix(.r8) ++ "\x05\x00\x00\x00" ++ // mov r8d, 5
+        encoder.leaRipPrefix(.rcx) ++ "\x00\x00\x00\x00" ++ // lea rcx, [rip+0]
+        x86_constants.XOR_ESI_ESI ++ // xor esi, esi
+        "\xe8" ++ disp_bytes; // call _M_replace
+    @memcpy(bytes[544..][0..caller.len], caller);
+
+    const ref: Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000 + 6,
+        .file_offset = 544 + 6,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = caller.len - 6,
+    };
+    const edit = (try elfReplaceLengthOperand(&bytes, ref, 5, &.{})).?;
+    try std.testing.expectEqual(@as(usize, 544 + 2), edit.file_offset);
 }
