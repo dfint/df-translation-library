@@ -158,7 +158,8 @@ const OutputRow = struct {
 
 /// Extracts strings from an AMD64 PE32+ executable as CSV rows (`original,context`).
 /// Strings referenced by `1..max_contexts` distinct `.pdata` functions get one row per context;
-/// strings with 0 or more than `max_contexts` functions get a single row with an empty context.
+/// strings in `2..max_contexts` functions also get a context-free fallback row (`""`).
+/// Strings with 0 or more than `max_contexts` functions get a single row with an empty context.
 pub fn extractContextStrings(
     allocator: std.mem.Allocator,
     executable: []const u8,
@@ -201,6 +202,14 @@ pub fn extractContextStrings(
         try ctx_index.addRelation(.{ .begin = bounds.begin, .end = bounds.end }, canonical_key);
     }
 
+    for (scan.candidates.items.items) |candidate| {
+        if (candidate.offset >= scan.section.offset and
+            candidate.offset - scan.section.offset < scan.section.size) continue;
+        const rva = (try pe.codeOffsetToRva(executable, candidate.offset)) orelse continue;
+        const bounds = (try pe.runtimeFunctionBounds(executable, rva)) orelse continue;
+        try ctx_index.addRelation(.{ .begin = bounds.begin, .end = bounds.end }, candidate.text);
+    }
+
     var rows: std.ArrayList(OutputRow) = .empty;
     for (ordered_texts.items, 0..) |text, order| {
         const funcs = ctx_index.string_funcs.get(text);
@@ -223,12 +232,17 @@ pub fn extractContextStrings(
         }.lessThan);
 
         var prev: ?[]const u8 = null;
+        var has_empty = false;
         for (contexts.items) |label| {
             if (prev) |p| {
                 if (std.mem.eql(u8, p, label)) continue;
             }
             prev = label;
+            if (label.len == 0) has_empty = true;
             try rows.append(scratch, .{ .text = text, .context = label, .order = order });
+        }
+        if (count >= 2 and !has_empty) {
+            try rows.append(scratch, .{ .text = text, .context = "", .order = order });
         }
     }
 
@@ -343,8 +357,8 @@ test "extract_context_strings: disambiguates shared string by function anchor an
 
     var buffer: [512]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    // max_contexts = 2: strings in 1..2 funcs ("Well", "Ok", "Drink water", "Feeling rested")
-    // share their function's anchor context; "Cancel" (3 funcs) gets empty context.
+    // max_contexts = 2: strings in 1..2 funcs share their function's anchor context;
+    // strings in 2 funcs ("Well", "Ok") also get a context-free fallback row; "Cancel" (3 funcs) gets only "".
     try extractContextStrings(std.testing.allocator, &image, &writer, 2);
     try std.testing.expectEqualStrings(
         "\"Well\",\"Drink water\"\n" ++
@@ -353,7 +367,9 @@ test "extract_context_strings: disambiguates shared string by function anchor an
             "\"Well\",\"Feeling rested\"\n" ++
             "\"Feeling rested\",\"Feeling rested\"\n" ++
             "\"Ok\",\"Feeling rested\"\n" ++
-            "\"Cancel\",\"\"\n",
+            "\"Well\",\"\"\n" ++
+            "\"Cancel\",\"\"\n" ++
+            "\"Ok\",\"\"\n",
         writer.buffered(),
     );
 }
