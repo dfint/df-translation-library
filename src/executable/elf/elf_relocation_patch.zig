@@ -1205,48 +1205,49 @@ pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Refere
         Gpr.rdi.mask()
     else
         Gpr.rsi.mask();
-    var offset: usize = 7;
+    var current_code = code[7..];
+    var current_address = ref.source + 7;
     for (0..12) |_| {
-        if (offset >= code.len) return false;
-        const step = decoder.decode(code[offset..], ref.source + offset) catch return false;
+        if (current_code.len == 0) return false;
+        const step = decoder.decode(current_code, current_address) catch return false;
         if (step.flow == .call or step.flow == .jump) {
             const target = step.branch_target orelse return false;
             if (from_rdi) {
                 if (imports.errorlog_string) |slot| {
                     if (try elf.isImportThunk(executable, target, slot)) return true;
                 }
-                if (step.flow != .jump or target <= ref.source + offset or target - ref.source >= code.len) return false;
-                offset = @intCast(target - ref.source);
-                continue;
-            }
-            const body = (try elf.codeAt(executable, target)) orelse return false;
-            if (!from_rdx) {
-                if (try isHealthDescriptionConsumer(executable, target, body, imports) or
-                    try isOrdersAppend(executable, target, body, imports)) return true;
-                if (step.flow == .call and std.mem.startsWith(u8, body, elf_constants.C_STRING_CONSTRUCTOR_PREFIX))
-                    return true;
-                if (imports.checked_append) |slot| {
-                    if (try elf.isImportThunk(executable, target, slot)) return true;
+            } else {
+                const body = (try elf.codeAt(executable, target)) orelse return false;
+                if (!from_rdx) {
+                    if (try isHealthDescriptionConsumer(executable, target, body, imports) or
+                        try isOrdersAppend(executable, target, body, imports)) return true;
+                    if (step.flow == .call and std.mem.startsWith(u8, body, elf_constants.C_STRING_CONSTRUCTOR_PREFIX))
+                        return true;
+                    if (imports.checked_append) |slot| {
+                        if (try elf.isImportThunk(executable, target, slot)) return true;
+                    }
+                    if (imports.ostream_insert) |slot| {
+                        if (try elf.isImportThunk(executable, target, slot)) return true;
+                    }
                 }
-                if (imports.ostream_insert) |slot| {
-                    if (try elf.isImportThunk(executable, target, slot)) return true;
+                if (imports.strlen) |slot| {
+                    if (try measuresCString(
+                        executable,
+                        target,
+                        body,
+                        slot,
+                        from_rdx,
+                    )) return true;
                 }
             }
-            if (imports.strlen) |slot| {
-                if (try measuresCString(
-                    executable,
-                    target,
-                    body,
-                    slot,
-                    from_rdx,
-                )) return true;
-            }
-            if (step.flow != .jump or target <= ref.source + offset or target - ref.source >= code.len) return false;
-            offset = @intCast(target - ref.source);
+            if (step.flow != .jump or target == current_address) return false;
+            current_code = (try elf.codeAt(executable, target)) orelse return false;
+            current_address = target;
             continue;
         }
         if (step.flow != .next or step.effects.registers_accessed & literal_register != 0) return false;
-        offset += step.length;
+        current_code = current_code[step.length..];
+        current_address += step.length;
     }
     return false;
 }
@@ -2262,5 +2263,44 @@ test "elf_relocation_patch: structurally recognizes strlen std::string wrappers 
             .{ .errorlog_string = errorlog_slot },
         ));
         try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{}));
+    }
+
+    // 3. Backward jump to errorlog_string@plt.
+    {
+        var bytes: [1024]u8 = undefined;
+        const body = "\xe8\x00\x00\x00\x00" ++ thunk ++ encoder.leaRipPrefix(.rdi) ++ "\x00\x00\x00\x00\xeb\x00";
+        try elf_fixture.buildCStringCandidate(&bytes, body, false, false);
+        const target_thunk_offset = 564 + 5;
+        const target_thunk_address = 0x1014 + 5;
+        @memcpy(bytes[target_thunk_offset..][0..thunk.len], thunk);
+        std.mem.writeInt(
+            i32,
+            bytes[target_thunk_offset + 6 ..][0..4],
+            @intCast(errorlog_slot - target_thunk_address - thunk.len),
+            .little,
+        );
+        const call_to_target: i32 = @intCast(@as(i64, target_thunk_address) - @as(i64, 0x1014 + 5));
+        std.mem.writeInt(i32, bytes[564 + 1 ..][0..4], call_to_target, .little);
+        const lea_offset = 564 + 5 + thunk.len;
+        const lea_address = 0x1014 + 5 + thunk.len;
+        const caller = encoder.leaRipPrefix(.rdi) ++ "\x00\x00\x00\x00";
+        @memcpy(bytes[lea_offset..][0..caller.len], caller);
+        const back_disp: i8 = @intCast(@as(i64, 0x1014) - @as(i64, lea_address + caller.len + 2));
+        bytes[lea_offset + caller.len] = 0xeb;
+        bytes[lea_offset + caller.len + 1] = @bitCast(back_disp);
+
+        const ref: padding.Reference = .{
+            .kind = .rip_relative,
+            .source = lea_address,
+            .file_offset = lea_offset,
+            .target = 0,
+            .instruction_length = 7,
+            .code_remaining = caller.len + 2,
+        };
+        try std.testing.expect(try usesNullTerminatorWithImports(
+            &bytes,
+            ref,
+            .{ .errorlog_string = errorlog_slot },
+        ));
     }
 }
