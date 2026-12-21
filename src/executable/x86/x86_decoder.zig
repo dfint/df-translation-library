@@ -25,6 +25,8 @@ pub const BaseAddress = struct { register: u8, displacement: i64 };
 
 pub const MemoryRead = struct { base: u8, displacement: i64, width: u16 };
 
+pub const IndexedMemoryWrite = struct { base: u8, index: u8, displacement: i64, width: u16 };
+
 pub const AluKind = enum { add, sub };
 
 pub const AluOp = struct { kind: AluKind, source_register: u8 };
@@ -32,6 +34,7 @@ pub const AluOp = struct { kind: AluKind, source_register: u8 };
 pub const Effects = struct {
     base_address: ?BaseAddress = null,
     source_memory: ?MemoryRead = null,
+    indexed_write: ?IndexedMemoryWrite = null,
     alu: ?AluOp = null,
     displacement: i64 = 0,
     memory_width: u16 = 0,
@@ -208,6 +211,17 @@ fn decodeEffects(decoded: *const c.DfDecodedInstruction) Effects {
                     effects.memory_width = operand.bit_size / 8;
                 } else {
                     effects.memory_base = 0;
+                    if (!effects.writes_memory and operand.has_index and operand.flat_segment and
+                        decoded.address_width == 64 and operand.bit_size > 0 and operand.bit_size % 8 == 0 and
+                        operand.memory_base != 0 and operand.memory_index != 0)
+                    {
+                        effects.indexed_write = .{
+                            .base = operand.memory_base,
+                            .index = operand.memory_index,
+                            .displacement = operand.displacement,
+                            .width = operand.bit_size / 8,
+                        };
+                    }
                 }
                 effects.writes_memory = true;
             },
