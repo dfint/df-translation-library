@@ -448,8 +448,9 @@ pub fn findStackMirror(
     if (slot < 0) return null;
     const invoke = decoder.decode(body[call..], slow + call) catch return null;
     if (invoke.flow != .call or invoke.length != CALL_SIZE) return null;
-    const consumer = (try elf.codeAt(executable, invoke.branch_target orelse return null)) orelse return null;
-    if (!std.mem.startsWith(u8, consumer, padding.ELF_CONSUMER)) return null;
+    const invoke_target = invoke.branch_target orelse return null;
+    const consumer = (try elf.codeAt(executable, invoke_target)) orelse return null;
+    if (!elf.isMutatePrologue(consumer, invoke_target)) return null;
     const jump = decoder.decode(body[exit..], slow + exit) catch return null;
     if (jump.flow != .jump or jump.length != JUMP_SIZE) return null;
     const rejoin = jump.branch_target orelse return null;
@@ -581,8 +582,9 @@ pub fn find(
     const call_offset = slow_size + x86.RIP_LEA_SIZE;
     const call = decoder.decode(code[call_offset..], slow + call_offset) catch return null;
     if (call.flow != .call or call.length != CALL_SIZE) return null;
-    const body = (try elf.codeAt(executable, call.branch_target orelse return null)) orelse return null;
-    if (!std.mem.startsWith(u8, body, padding.ELF_CONSUMER)) return null;
+    const mutate_target = call.branch_target orelse return null;
+    const body = (try elf.codeAt(executable, mutate_target)) orelse return null;
+    if (!elf.isMutatePrologue(body, mutate_target)) return null;
     const after_call = call_offset + CALL_SIZE;
     if (rbx and !std.mem.startsWith(u8, code[after_call..], RBX_RESTORE_POSITION)) return null;
     const exit_offset = after_call + if (rbx) @as(usize, RBX_RESTORE_POSITION.len) else 0;
@@ -819,8 +821,9 @@ fn findFrameMutation(
         !std.mem.startsWith(u8, code[FRAME_SLOW_PREFIX + x86.RIP_LEA_SIZE ..], encoder.movRegToRm(.rdi, .r13))) return null;
     const call = decoder.decode(code[call_offset..], slow + call_offset) catch return null;
     if (call.flow != .call or call.length != CALL_SIZE) return null;
-    const consumer = (try elf.codeAt(executable, call.branch_target orelse return null)) orelse return null;
-    if (!std.mem.startsWith(u8, consumer, padding.ELF_CONSUMER)) return null;
+    const mutate_target = call.branch_target orelse return null;
+    const consumer = (try elf.codeAt(executable, mutate_target)) orelse return null;
+    if (!elf.isMutatePrologue(consumer, mutate_target)) return null;
     const exit = decoder.decode(code[exit_offset..], slow + exit_offset) catch return null;
     if (exit.flow != .jump) return null;
     const rejoin = exit.branch_target orelse return null;

@@ -25,9 +25,14 @@ pub const BaseAddress = struct { register: u8, displacement: i64 };
 
 pub const MemoryRead = struct { base: u8, displacement: i64, width: u16 };
 
+pub const AluKind = enum { add, sub };
+
+pub const AluOp = struct { kind: AluKind, source_register: u8 };
+
 pub const Effects = struct {
     base_address: ?BaseAddress = null,
     source_memory: ?MemoryRead = null,
+    alu: ?AluOp = null,
     displacement: i64 = 0,
     memory_width: u16 = 0,
     registers_written: u16 = 0,
@@ -247,6 +252,17 @@ fn decodeEffects(decoded: *const c.DfDecodedInstruction) Effects {
         },
         c.DF_OPCODE_XOR => effects.zero_source = effects.destination_register != 0 and
             source.kind == c.DF_OPERAND_REGISTER and source.register_id == destination.register_id,
+        c.DF_OPCODE_ADD, c.DF_OPCODE_SUB => {
+            if (effects.destination_register != 0 and destination.bit_size == 64 and
+                source.kind == c.DF_OPERAND_REGISTER and !source.high_byte and source.bit_size == 64 and
+                source.register_slot != 0)
+            {
+                effects.alu = .{
+                    .kind = if (decoded.opcode == c.DF_OPCODE_ADD) .add else .sub,
+                    .source_register = source.register_slot,
+                };
+            }
+        },
         else => {},
     }
     effects.move_width = @intCast(destination.bit_size / 8);

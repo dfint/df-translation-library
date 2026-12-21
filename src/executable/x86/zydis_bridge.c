@@ -132,6 +132,8 @@ bool df_decode_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
     case ZYDIS_MNEMONIC_MOVQ:
         result->opcode = DF_OPCODE_VECTOR_MOV; break;
     case ZYDIS_MNEMONIC_XOR: result->opcode = DF_OPCODE_XOR; break;
+    case ZYDIS_MNEMONIC_ADD: result->opcode = DF_OPCODE_ADD; break;
+    case ZYDIS_MNEMONIC_SUB: result->opcode = DF_OPCODE_SUB; break;
     default: break;
     }
     for (uint8_t i = 0; i < instruction.operand_count; ++i) {

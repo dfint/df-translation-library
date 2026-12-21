@@ -33,6 +33,8 @@ typedef enum {
     DF_OPCODE_LEA,
     DF_OPCODE_VECTOR_MOV,
     DF_OPCODE_XOR,
+    DF_OPCODE_ADD,
+    DF_OPCODE_SUB,
 } DfOpcode;
 
 enum { DF_MAX_OPERANDS = 10 };
