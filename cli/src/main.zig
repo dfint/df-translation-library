@@ -2,6 +2,7 @@ const std = @import("std");
 const argsParser = @import("zig_args");
 
 const analyzeExecutable = @import("analyze_executable.zig").analyzeExecutable;
+const extractContextStrings = @import("extract_context_strings.zig").extractContextStrings;
 const extractExecutableStrings = @import("extract_executable_strings.zig").extractExecutableStrings;
 const library = @import("df_translation_library");
 
@@ -20,6 +21,11 @@ const DevVerbs = union(enum) {
     extract_executable_strings: struct {
         source: ?[]const u8 = null,
         output: ?[]const u8 = null,
+    },
+    extract_context_strings: struct {
+        source: ?[]const u8 = null,
+        output: ?[]const u8 = null,
+        max_contexts: ?usize = null,
     },
     patch_executable: struct {
         source: ?[]const u8 = null,
@@ -120,6 +126,13 @@ fn runVerb(io: std.Io, allocator: std.mem.Allocator, verb: DevVerbs) !void {
             allocator,
             opts.source orelse return error.MissingExecutablePath,
             opts.output orelse return error.MissingOutputPath,
+        ) else unreachable,
+        .extract_context_strings => |opts| if (dev) try extractContextStrings(
+            io,
+            allocator,
+            opts.source orelse return error.MissingExecutablePath,
+            opts.output orelse return error.MissingOutputPath,
+            opts.max_contexts,
         ) else unreachable,
         .analyze_executable => |opts| if (dev) try analyzeExecutable(
             io,

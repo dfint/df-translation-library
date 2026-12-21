@@ -363,6 +363,21 @@ pub fn codeSectionAt(bytes: []const u8, rva: u64) executable_layout.FormatError!
     return null;
 }
 
+/// Maps a file offset inside an executable section to its RVA.
+pub fn codeOffsetToRva(bytes: []const u8, file_offset: usize) executable_layout.FormatError!?u64 {
+    const image = try readImage(bytes);
+    const stride = @sizeOf(coff.SectionHeader);
+    for (0..image.sections.len / stride) |index| {
+        const entry = try executable_layout.read(coff.SectionHeader, image.sections, index * stride);
+        const size = @min(entry.virtual_size, entry.size_of_raw_data);
+        if (!entry.flags.MEM_EXECUTE or
+            file_offset < entry.pointer_to_raw_data or
+            file_offset - entry.pointer_to_raw_data >= size) continue;
+        return entry.virtual_address + (file_offset - entry.pointer_to_raw_data);
+    }
+    return null;
+}
+
 // MSVC wrappers that compute the byte count from RDX before passing it in R8.
 const C_STRING_LENGTH_LOOP =
     "\x49\xc7\xc0\xff\xff\xff\xff" ++ // mov r8, 0xffffffffffffffff
