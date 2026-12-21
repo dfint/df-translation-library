@@ -779,7 +779,7 @@ fn planLiteralEdit(
             old_length,
             entry.translation,
         );
-        if (!entry.relocated and plan.pe_layout != null) {
+        if (!entry.relocated) {
             // Some references are unverified: redirect the verified ones and keep the source bytes for the rest.
             cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
             const full = padding_patch.referencesFor(refs, &cursor, address, 1);
