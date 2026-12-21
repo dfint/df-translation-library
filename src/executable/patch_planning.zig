@@ -155,6 +155,7 @@ fn planEdits(
         context,
         entries,
         relocation_plan,
+        &plan.pe_cstring_cache,
         allow_relocation and !is_elf,
         &lua_protected,
         timings,
@@ -432,6 +433,7 @@ fn planLiteralEdits(
     context: *const PatchPlanningContext,
     entries: *Entries,
     relocation_plan: ?*relocation.Plan,
+    pe_cache: ?*pe.CStringClassificationCache,
     needs_lua_protection: bool,
     lua_protected: *lua_protection.Protected,
     timings: ?*Timings,
@@ -461,7 +463,7 @@ fn planLiteralEdits(
     if (relocation_plan == null and entries.count() == 0) return 0;
     const imports = try findCStringImports(executable);
     markLuaProtectedEntries(section, lua_protected, refs, entries);
-    try markLuaFieldLookups(executable, section, is_elf, imports, refs, entries);
+    try markLuaFieldLookups(allocator, executable, section, is_elf, imports, refs, entries, pe_cache);
     if (is_elf) markInteriorReferences(section, refs, entries) else markTableEntries(section, refs, entries);
     markAmbiguousExternalRefs(
         executable[section.offset..][0..section.size],
@@ -520,6 +522,7 @@ fn planLiteralEdits(
         .imports = imports,
         .is_elf = is_elf,
         .lua_protected = lua_protected,
+        .pe_cache = pe_cache,
     };
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
@@ -605,6 +608,7 @@ const LiteralAnalysis = struct {
     imports: CStringImports,
     is_elf: bool,
     lua_protected: *const lua_protection.Protected,
+    pe_cache: ?*pe.CStringClassificationCache = null,
 };
 
 /// Plans shortening or relocation for one literal and records the outcome on its entry.
@@ -695,6 +699,7 @@ fn planLiteralEdit(
             analysis.imports,
             context.branches.branches orelse &.{},
             short_edits,
+            analysis.pe_cache,
         )) {
             entry.shorten_at_nul = true;
         } else {
@@ -1238,6 +1243,7 @@ fn planShortening(
     imports: elf_relocation.CStringImports,
     branches: []const branch_index.DirectBranch,
     edits: *std.ArrayList(ShorteningEdit),
+    pe_cache: ?*pe.CStringClassificationCache,
 ) !bool {
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     if (refs.len == 0) return false;
@@ -1265,7 +1271,7 @@ fn planShortening(
         if (operand) |edit| {
             if (index.touchesOtherOwner(edit.address, 4, address)) return false;
             try edits.append(allocator, .{ .fields = .{ .argument = edit.file_offset }, .length = new_length });
-        } else if (!try usesNullTerminator(executable, is_elf, ref, imports)) return false;
+        } else if (!try usesNullTerminatorCached(pe_cache, allocator, executable, is_elf, ref, imports)) return false;
     }
     return true;
 }
@@ -1282,8 +1288,11 @@ pub const LookupProtection = struct {
     }
 };
 
-/// Classifies references into `[address, address + length)` as Lua field, comparison, or other uses.
-pub fn classifyLookupReferences(
+/// Classifies references into `[address, address + length)` as Lua field, comparison, or other uses,
+/// using `pe_cache` when provided.
+fn classifyLookupReferencesCached(
+    pe_cache: ?*pe.CStringClassificationCache,
+    allocator: ?std.mem.Allocator,
     executable: []const u8,
     is_elf: bool,
     imports: CStringImports,
@@ -1304,7 +1313,7 @@ pub fn classifyLookupReferences(
                 }
             } else {
                 const code = executable[ref.file_offset..][0..ref.code_remaining];
-                switch (try pe.classifyCStringPath(executable, ref.source, code)) {
+                switch (try pe.classifyCStringPathCached(pe_cache, allocator, executable, ref.source, code)) {
                     .lua_field_lookup => {
                         result.lua_field = true;
                         continue;
@@ -1332,14 +1341,27 @@ pub fn classifyLookupReferences(
     return result;
 }
 
+/// Classifies references into `[address, address + length)` as Lua field, comparison, or other uses.
+pub fn classifyLookupReferences(
+    executable: []const u8,
+    is_elf: bool,
+    imports: CStringImports,
+    matching: []const padding_patch.Reference,
+    address: u64,
+) !LookupProtection {
+    return classifyLookupReferencesCached(null, null, executable, is_elf, imports, matching, address);
+}
+
 /// Marks literals used as Lua table field or global keys so original bytes stay intact and only UI uses relocate.
 fn markLuaFieldLookups(
+    allocator: std.mem.Allocator,
     executable: []const u8,
     section: executable_layout.Section,
     is_elf: bool,
     imports: CStringImports,
     refs: []const padding_patch.Reference,
     entries: *Entries,
+    pe_cache: ?*pe.CStringClassificationCache,
 ) !void {
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
@@ -1348,7 +1370,9 @@ fn markLuaFieldLookups(
         const address = section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
         const full = padding_patch.referencesFor(refs, &cursor, address, item.key_ptr.len);
-        const lookup = try classifyLookupReferences(
+        const lookup = try classifyLookupReferencesCached(
+            pe_cache,
+            allocator,
             executable,
             is_elf,
             imports,
@@ -1397,8 +1421,10 @@ fn isFullLiteralReference(ref: padding_patch.Reference, address: u64) bool {
     return ref.kind == .rip_relative and ref.instruction_length == 7 and ref.target == address;
 }
 
-/// Checks the platform's calling convention and known null-terminated consumers.
-fn usesNullTerminator(
+/// Checks the platform's calling convention and known null-terminated consumers, using `pe_cache` when provided.
+fn usesNullTerminatorCached(
+    pe_cache: ?*pe.CStringClassificationCache,
+    allocator: ?std.mem.Allocator,
     executable: []const u8,
     is_elf: bool,
     ref: padding_patch.Reference,
@@ -1407,7 +1433,23 @@ fn usesNullTerminator(
     return if (is_elf)
         elf_relocation.usesNullTerminatorWithImports(executable, ref, imports)
     else
-        pe.usesNullTerminator(executable, ref.source, executable[ref.file_offset..][0..ref.code_remaining]);
+        pe.usesNullTerminatorCached(
+            pe_cache,
+            allocator,
+            executable,
+            ref.source,
+            executable[ref.file_offset..][0..ref.code_remaining],
+        );
+}
+
+/// Checks the platform's calling convention and known null-terminated consumers.
+fn usesNullTerminator(
+    executable: []const u8,
+    is_elf: bool,
+    ref: padding_patch.Reference,
+    imports: elf_relocation.CStringImports,
+) !bool {
+    return usesNullTerminatorCached(null, null, executable, is_elf, ref, imports);
 }
 
 /// Compares a literal address with the target of an ordered reference.
