@@ -374,13 +374,14 @@ pub fn isPeLengthConsumer(body: []const u8) bool {
 pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?Edit {
     const lea_size = x86_constants.RIP_LEA_SIZE;
     if (ref.code_remaining < lea_size) return null;
-    const code = bytes[ref.file_offset..][0..ref.code_remaining];
+    var code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!decoder.isRipLea(code)) return null;
     const lea = decoder.decode(code, ref.source) catch return null;
     var ptr_slot = lea.effects.destination_register;
     if (ptr_slot == 0 or ptr_slot == Gpr.r8.slot()) return null;
     var ptr_mask = registers.registerBit(ptr_slot);
 
+    var pc: u64 = ref.source;
     var operand = beforePeLength(bytes, ref, old_length);
     var cursor: usize = lea_size;
     var follows_jump = false;
@@ -389,7 +390,7 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
     var forwarded_rax = false;
     for (0..12) |_| {
         if (cursor >= code.len) return null;
-        const step = decoder.decode(code[cursor..], ref.source + cursor) catch return null;
+        const step = decoder.decode(code[cursor..], pc + cursor) catch return null;
         if (step.flow == .call or step.flow == .jump) {
             const target = step.branch_target orelse return null;
             const body = (try pe.codeAt(bytes, target)) orelse return null;
@@ -398,19 +399,15 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
                     // MSVC append overwrites RAX before its first use.
                     if (!std.mem.startsWith(u8, body, PE_APPEND_CONSUMER)) return null;
                 } else if (temporary != 0 and !(step.flow == .call and
-                    try peTemporaryDies(bytes, ref.source + cursor + step.length, temporary))) return null;
+                    try peTemporaryDies(bytes, pc + cursor + step.length, temporary))) return null;
                 if (alt_register & pe.CALLEE_SAVED_MASK != 0) return null;
                 return operand;
             }
-            // A forward branch may join a common call site without changing the arguments.
+            // A branch may join a common call site without changing the arguments.
             if (step.flow != .jump or operand == null) return null;
-            cursor = pe.forwardCodeOffset(
-                ref.source,
-                code,
-                cursor,
-                target,
-                body,
-            ) orelse return null;
+            code = body;
+            pc = target;
+            cursor = 0;
             follows_jump = true;
             continue;
         }
@@ -1182,4 +1179,25 @@ test "padding_patch: tracks PE pointer loaded into another register before MOV R
     const stats = try patch_executable.patch(allocator, &bytes, "Hello,Hello!!");
     try std.testing.expectEqual(@as(usize, 1), stats.patched_with_padding);
     try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, bytes[658..662], .little));
+}
+
+test "padding_patch: follows backward jump to PE length consumer" {
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    const patch_executable = @import("../patch_executable.zig");
+    var bytes: [768]u8 = undefined;
+    const consumer = try pe_fixture.buildPaddingCandidate(&bytes, PE_APPEND_CONSUMER, false);
+    const lea_bytes = bytes[652..659].*;
+    @memset(bytes[640..670], x86_constants.NOP_OPCODE);
+    const call_disp: i32 = @intCast(@as(isize, @intCast(consumer)) - 645);
+    bytes[640] = x86_constants.CALL_REL32_OPCODE;
+    std.mem.writeInt(i32, bytes[641..645], call_disp, .little);
+    bytes[645] = x86_constants.RET_NEAR_OPCODE;
+    @memcpy(bytes[646..652], encoder.movImm32Prefix(.r8) ++ "\x05\x00\x00\x00");
+    @memcpy(bytes[652..659], &lea_bytes);
+    bytes[659] = 0xeb; // jmp rel8
+    bytes[660] = @bitCast(@as(i8, 640 - 661));
+
+    const stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hello!!");
+    try std.testing.expectEqual(@as(usize, 1), stats.patched_with_padding);
+    try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, bytes[648..652], .little));
 }
