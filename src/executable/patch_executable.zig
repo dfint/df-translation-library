@@ -106,6 +106,17 @@ fn writeCoverage(writer: *std.Io.Writer, coverage: *const relocation.Coverage) !
         try std.json.Stringify.value(.{ .kind = "uncovered_key", .original = key.original_string }, .{}, writer);
         try writer.writeByte('\n');
     }
+    for (coverage.rejections.items) |rej| {
+        if (coverage.keys.contains(rej.original)) continue;
+        try std.json.Stringify.value(.{
+            .kind = "rejection",
+            .original = rej.original,
+            .source = rej.source,
+            .stage = rej.stage,
+            .reason = rej.reason,
+        }, .{}, writer);
+        try writer.writeByte('\n');
+    }
 }
 
 /// Patches the executable by planning edits against the original image, then applying them.
@@ -124,7 +135,7 @@ fn patchImage(
     defer dictionary.deinit();
     if (timings) |profile| profile.dictionary = dict_started.durationTo(patch_planning.timestamp(timings));
     var coverage: relocation.Coverage = .{ .dictionary = &dictionary };
-    defer coverage.keys.deinit(allocator);
+    defer coverage.deinit(allocator);
     var prepared = try patch_planning.PreparedPlan.init(
         allocator,
         executable,

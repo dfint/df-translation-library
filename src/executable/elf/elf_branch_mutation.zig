@@ -607,6 +607,19 @@ pub fn findStackMirror(
 }
 
 /// Matches an append procedure and verifies both copy paths.
+pub const RejectionReason = enum {
+    invalid_bounds,
+    window_unavailable,
+    ja_not_found,
+    rejoin_mismatch,
+    guard_not_found,
+    fast_copy_not_linear,
+    fast_copy_too_short,
+    fast_copy_no_address,
+    interior_entry,
+    touches_other_owner,
+};
+
 pub fn find(
     allocator: std.mem.Allocator,
     executable: []const u8,
@@ -618,6 +631,34 @@ pub fn find(
     index: *const intersections.Index,
     unique: bool,
     branches: []const branch_index.DirectBranch,
+) !?Candidate {
+    return findDiagnosed(
+        allocator,
+        executable,
+        strings,
+        ref,
+        original,
+        translation,
+        dictionary,
+        index,
+        unique,
+        branches,
+        null,
+    );
+}
+
+pub fn findDiagnosed(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    strings: executable_layout.Section,
+    ref: padding.Reference,
+    original: []const u8,
+    translation: []const u8,
+    dictionary: *const Dictionary,
+    index: *const intersections.Index,
+    unique: bool,
+    branches: []const branch_index.DirectBranch,
+    reason_out: ?*?RejectionReason,
 ) !?Candidate {
     if (original.len > 127 or translation.len == 0 or translation.len > 127 or
         std.mem.indexOfScalar(u8, translation, 0) != null or ref.kind != .rip_relative or
@@ -648,7 +689,16 @@ pub fn find(
         branches,
     )) |candidate| return candidate;
 
-    return findGeneralMutation(allocator, executable, ref, original, translation.len, index, branches);
+    return findGeneralMutationDiagnosed(
+        allocator,
+        executable,
+        ref,
+        original,
+        translation.len,
+        index,
+        branches,
+        reason_out,
+    );
 }
 
 fn findFixedMutation(
@@ -951,6 +1001,10 @@ fn parseGeneralSlowPath(
     };
 }
 
+fn setRejection(reason_out: ?*?RejectionReason, reason: RejectionReason) void {
+    if (reason_out) |out| out.* = reason;
+}
+
 fn findGeneralMutation(
     allocator: std.mem.Allocator,
     executable: []const u8,
@@ -959,6 +1013,19 @@ fn findGeneralMutation(
     new_len: usize,
     index: *const intersections.Index,
     branches: []const branch_index.DirectBranch,
+) !?Candidate {
+    return findGeneralMutationDiagnosed(allocator, executable, ref, original, new_len, index, branches, null);
+}
+
+fn findGeneralMutationDiagnosed(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    ref: padding.Reference,
+    original: []const u8,
+    new_len: usize,
+    index: *const intersections.Index,
+    branches: []const branch_index.DirectBranch,
+    reason_out: ?*?RejectionReason,
 ) !?Candidate {
     // Check right after `lea rcx, [rip+...]` to reject non-_M_mutate references quickly.
     const after_ref = (try elf.codeAt(executable, ref.source + x86.RIP_LEA_SIZE)) orelse return null;
@@ -983,10 +1050,19 @@ fn findGeneralMutation(
         probe_off += step.length;
     }
     const rejoin = rejoin_opt orelse return null;
-    if (rejoin >= ref.source or rejoin < ENCODING_WINDOW) return null;
+    if (rejoin >= ref.source or rejoin < ENCODING_WINDOW) {
+        setRejection(reason_out, .invalid_bounds);
+        return null;
+    }
 
-    const window = (try elf.codeAt(executable, rejoin - ENCODING_WINDOW)) orelse return null;
-    if (window.len < ENCODING_WINDOW) return null;
+    const window = (try elf.codeAt(executable, rejoin - ENCODING_WINDOW)) orelse {
+        setRejection(reason_out, .window_unavailable);
+        return null;
+    };
+    if (window.len < ENCODING_WINDOW) {
+        setRejection(reason_out, .window_unavailable);
+        return null;
+    }
     const window_addr = rejoin - ENCODING_WINDOW;
     const window_file_offset = @intFromPtr(window.ptr) - @intFromPtr(executable.ptr);
 
@@ -1008,11 +1084,17 @@ fn findGeneralMutation(
             matched_slow = slow_candidate;
         }
     }
-    const ja_pos = branch_pos orelse return null;
+    const ja_pos = branch_pos orelse {
+        setRejection(reason_out, .ja_not_found);
+        return null;
+    };
     const ja = branch_instr orelse return null;
     const slow = ja.branch_target.?;
     const slow_info = matched_slow orelse return null;
-    const rejoin_info = (try parseGeneralRejoin(executable, rejoin, original.len)) orelse return null;
+    const rejoin_info = (try parseGeneralRejoin(executable, rejoin, original.len)) orelse {
+        setRejection(reason_out, .rejoin_mismatch);
+        return null;
+    };
 
     // Locate `lea new_len_reg, [old_size_reg + old_len]` (or spilled temp) before `ja slow`.
     var lea_pos: ?usize = null;
@@ -1045,7 +1127,10 @@ fn findGeneralMutation(
             }
         }
     }
-    const guard_pos = lea_pos orelse return null;
+    const guard_pos = lea_pos orelse {
+        setRejection(reason_out, .guard_not_found);
+        return null;
+    };
 
     // Optional overflow limit `cmp reg, old_len - 1` + `jbe` right before `guard_pos`.
     var limit_pos: ?usize = null;
@@ -1073,10 +1158,20 @@ fn findGeneralMutation(
     var pre_add_written: u16 = 0;
     var cur = fast_start_pos;
     while (cur < ENCODING_WINDOW) {
-        const step = decoder.decode(window[cur..ENCODING_WINDOW], window_addr + cur) catch return null;
-        if (step.flow != .next) return null;
+        const step = decoder.decode(window[cur..ENCODING_WINDOW], window_addr + cur) catch {
+            setRejection(reason_out, .fast_copy_not_linear);
+            return null;
+        };
+        if (step.flow != .next) {
+            setRejection(reason_out, .fast_copy_not_linear);
+            return null;
+        }
         if (rejoin_info.new_len_spill_base == 0 and
-            (step.effects.registers_written & rejoin_info.new_len_reg.mask()) != 0) return null;
+            (step.effects.registers_written & rejoin_info.new_len_reg.mask()) != 0)
+        {
+            setRejection(reason_out, .fast_copy_not_linear);
+            return null;
+        }
         if (!saw_first_add) {
             if (step.effects.alu) |alu| {
                 if (alu.kind == .add and step.effects.destination_register != 0 and
@@ -1105,9 +1200,18 @@ fn findGeneralMutation(
         }
         cur += step.length;
     }
-    if (cur != ENCODING_WINDOW) return null;
-    if (ENCODING_WINDOW - copy_pos < JUMP_SIZE) return null;
-    if (!saw_first_add and (addr_base == null or addr_index == null)) return null;
+    if (cur != ENCODING_WINDOW) {
+        setRejection(reason_out, .fast_copy_not_linear);
+        return null;
+    }
+    if (ENCODING_WINDOW - copy_pos < JUMP_SIZE) {
+        setRejection(reason_out, .fast_copy_too_short);
+        return null;
+    }
+    if (!saw_first_add and (addr_base == null or addr_index == null)) {
+        setRejection(reason_out, .fast_copy_no_address);
+        return null;
+    }
 
     const fast_copy = window_addr + copy_pos;
     const guard = window_addr + effective_guard_pos;
@@ -1155,9 +1259,16 @@ fn findGeneralMutation(
         rejoin,
         sso_jmp_addr,
         sso_return,
-    ) or branch_index.hasInteriorEntry(branches, slow + 1, slow_info.slow_end)) return null;
+    ) or branch_index.hasInteriorEntry(branches, slow + 1, slow_info.slow_end)) {
+        setRejection(reason_out, .interior_entry);
+        return null;
+    }
     if (index.touchesOtherOwner(guard, @intCast(window_addr + fast_start_pos - guard), ref.target) or
-        index.touchesOtherOwner(slow, @intCast(slow_info.slow_end - slow), ref.target)) return null;
+        index.touchesOtherOwner(slow, @intCast(slow_info.slow_end - slow), ref.target))
+    {
+        setRejection(reason_out, .touches_other_owner);
+        return null;
+    }
     _ = allocator;
     _ = new_len;
 

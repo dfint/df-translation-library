@@ -108,9 +108,22 @@ const PePairStub = struct {
     stub_offset: usize,
 };
 
+pub const Rejection = struct {
+    original: []const u8,
+    source: u64,
+    stage: []const u8,
+    reason: []const u8,
+};
+
 pub const Coverage = struct {
     dictionary: *const Dictionary,
     keys: std.StringHashMapUnmanaged(void) = .empty,
+    rejections: std.ArrayList(Rejection) = .empty,
+
+    pub fn deinit(self: *Coverage, allocator: std.mem.Allocator) void {
+        self.keys.deinit(allocator);
+        self.rejections.deinit(allocator);
+    }
 };
 
 /// Removes leading and trailing spaces from legacy centered labels.
@@ -152,6 +165,24 @@ pub const Plan = struct {
         const coverage = self.coverage orelse return;
         const entry = coverage.dictionary.entries.getEntry(.{ .original_string = original }) orelse unreachable;
         try coverage.keys.put(self.allocator, entry.key_ptr.original_string, {});
+    }
+
+    /// Records a rejection reason for an uncovered dictionary original when coverage is enabled.
+    pub fn recordRejection(
+        self: *Plan,
+        original: []const u8,
+        source: u64,
+        stage: []const u8,
+        reason: []const u8,
+    ) !void {
+        const coverage = self.coverage orelse return;
+        const entry = coverage.dictionary.entries.getEntry(.{ .original_string = original }) orelse return;
+        try coverage.rejections.append(self.allocator, .{
+            .original = entry.key_ptr.original_string,
+            .source = source,
+            .stage = stage,
+            .reason = reason,
+        });
     }
 
     /// Releases the planned translations and their code edits.
