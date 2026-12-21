@@ -265,27 +265,36 @@ const GeneralMutation = struct {
 
     fn stubSetupLen(self: GeneralMutation) usize {
         const base = self.addr_base orelse return 0;
-        const index = self.addr_index orelse return 0;
-        return if (base == .rax or index == .rax) 3 else 6;
+        if (self.addr_index) |index| {
+            return if (base == .rax or index == .rax) 3 else 6;
+        }
+        return if (base == .rax) 0 else 3;
     }
 
     fn writeStubSetup(self: GeneralMutation, out: []u8) usize {
         const base = self.addr_base orelse return 0;
-        const index = self.addr_index orelse return 0;
-        if (base == .rax) {
-            writeAddRax(out, index);
-            return 3;
+        if (self.addr_index) |index| {
+            if (base == .rax) {
+                writeAddRax(out, index);
+                return 3;
+            }
+            if (index == .rax) {
+                writeAddRax(out, base);
+                return 3;
+            }
+            const enc = base.encoding();
+            out[0] = 0x48 | if (enc >= 8) @as(u8, 0x04) else 0;
+            out[1] = 0x89;
+            out[2] = 0xc0 | ((enc & 7) << 3);
+            writeAddRax(out[3..], index);
+            return 6;
         }
-        if (index == .rax) {
-            writeAddRax(out, base);
-            return 3;
-        }
+        if (base == .rax) return 0;
         const enc = base.encoding();
         out[0] = 0x48 | if (enc >= 8) @as(u8, 0x04) else 0;
         out[1] = 0x89;
         out[2] = 0xc0 | ((enc & 7) << 3);
-        writeAddRax(out[3..], index);
-        return 6;
+        return 3;
     }
 };
 
@@ -795,13 +804,35 @@ fn parseGeneralRejoin(
     const base_file_offset = @intFromPtr(code.ptr) - @intFromPtr(executable.ptr);
     var offset: usize = 0;
     var length_store_regs: u16 = 0;
+    var ptr_load_base: u8 = 0;
+    var ptr_load_disp: i64 = 0;
+    var ptr_load_dst: u8 = 0;
+    var saw_heap_len = false;
+    var saw_stack_len = false;
     for (0..8) |_| {
         if (offset >= code.len) return null;
         const step = decoder.decode(code[offset..], rejoin + offset) catch return null;
         if (step.flow != .next) return null;
         const e = step.effects;
-        if (e.writes_memory and e.memory_width == 8 and e.displacement == 8) {
-            length_store_regs |= e.registers_read & ~registers.registerBit(e.memory_base);
+        if (e.destination_register != 0) {
+            if (e.source_memory) |sm| {
+                if (sm.width == 8 and (sm.base == Gpr.rsp.slot() or sm.base == Gpr.rbp.slot())) {
+                    ptr_load_base = sm.base;
+                    ptr_load_disp = sm.displacement;
+                    ptr_load_dst = e.destination_register;
+                }
+            }
+        }
+        if (e.writes_memory and e.memory_width == 8) {
+            if (e.displacement == 8) {
+                saw_heap_len = true;
+                length_store_regs |= e.registers_read & ~registers.registerBit(e.memory_base);
+            } else if (ptr_load_base != 0 and e.memory_base == ptr_load_base and
+                e.displacement == ptr_load_disp + 8)
+            {
+                saw_stack_len = true;
+                length_store_regs |= e.registers_read & ~registers.registerBit(e.memory_base);
+            }
         }
         if (e.indexed_write) |iw| {
             const zero_imm = if (step.immediates[0]) |imm| imm.bit_size == 8 and imm.value == 0 else false;
@@ -810,6 +841,7 @@ fn parseGeneralRejoin(
                 code[offset + step.length - 2] == @as(u8, @intCast(old_len)))
             {
                 if (@popCount(length_store_regs) != 1) return null;
+                if (!saw_heap_len and (!saw_stack_len or iw.base != ptr_load_dst)) return null;
                 const old_size_reg = gprFromSlot(iw.index) orelse return null;
                 const new_len_reg = gprFromSlot(@as(u8, @intCast(@ctz(length_store_regs) + 1))) orelse return null;
                 return .{
@@ -975,7 +1007,7 @@ fn findGeneralMutation(
     var limit_pos: ?usize = null;
     var effective_guard_pos = guard_pos;
     if (original.len > 1 and guard_pos >= 10) {
-        const lim_start = if (guard_pos > 24) guard_pos - 24 else 0;
+        const lim_start = if (guard_pos > 48) guard_pos - 48 else 0;
         for (lim_start..guard_pos - 4) |pos| {
             if (window[pos] == 0x48 and window[pos + 1] == 0x83 and
                 (window[pos + 2] & 0xf8) == 0xf8 and window[pos + 3] == @as(u8, @intCast(original.len - 1)) and
@@ -1001,11 +1033,13 @@ fn findGeneralMutation(
         if ((step.effects.registers_written & rejoin_info.new_len_reg.mask()) != 0) return null;
         if (!saw_first_add and cur == fast_start_pos) {
             if (step.effects.alu) |alu| {
-                if (alu.kind == .add and step.effects.destination_register == Gpr.rax.slot() and
+                if (alu.kind == .add and step.effects.destination_register != 0 and
                     alu.source_register == rejoin_info.old_size_reg.slot())
                 {
                     copy_pos = cur + step.length;
                     saw_first_add = true;
+                    const dst = gprFromSlot(step.effects.destination_register);
+                    if (dst != null and dst.? != .rax) addr_base = dst;
                 }
             }
         }
