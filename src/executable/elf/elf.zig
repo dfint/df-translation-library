@@ -1,14 +1,14 @@
 //! ELF64 section lookup.
 
-const x86_constants = @import("../x86/x86_constants.zig");
-const branch_index = @import("../common/branch_index.zig");
 const std = @import("std");
+const Dictionary = @import("../../dictionary/Dictionary.zig");
+const assembled_strings = @import("../common/assembled_strings.zig");
+const branch_index = @import("../common/branch_index.zig");
 const executable_layout = @import("../common/executable_layout.zig");
+const x86_constants = @import("../x86/x86_constants.zig");
 const decoder = @import("../x86/x86_decoder.zig");
 const encoder = @import("../x86/x86_encoder.zig");
 const immediate_strings = @import("elf_immediate_strings.zig");
-const assembled_strings = @import("../common/assembled_strings.zig");
-const Dictionary = @import("../../dictionary/Dictionary.zig");
 pub const addTranslationSections = @import("elf_translation_section.zig").addWithCode;
 
 const spec = @import("elf_constants.zig");

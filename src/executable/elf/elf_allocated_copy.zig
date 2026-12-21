@@ -1,16 +1,16 @@
 //! Recognizes short translations of GCC heap-backed std::string assembly.
 
-const x86 = @import("../x86/x86_constants.zig");
-const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
-const elf = @import("elf.zig");
+const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
+const x86 = @import("../x86/x86_constants.zig");
 const decoder = @import("../x86/x86_decoder.zig");
-const registers = @import("../x86/x86_registers.zig");
 const encoder = @import("../x86/x86_encoder.zig");
+const registers = @import("../x86/x86_registers.zig");
+const elf = @import("elf.zig");
 const Gpr = registers.Gpr;
 const Xmm = registers.Xmm;
-const assembled = @import("../common/assembled_strings.zig");
 const Dictionary = @import("../../dictionary/Dictionary.zig");
+const assembled = @import("../common/assembled_strings.zig");
 const executable_layout = @import("../common/executable_layout.zig");
 
 pub const PAYLOAD_SIZE = 16;

@@ -1,8 +1,8 @@
 const std = @import("std");
-const x86_constants = @import("../x86/x86_constants.zig");
 const executable_layout = @import("../common/executable_layout.zig");
-const spec = @import("pe_constants.zig");
+const x86_constants = @import("../x86/x86_constants.zig");
 const pe = @import("pe.zig");
+const spec = @import("pe_constants.zig");
 
 const coff = std.coff;
 const OptionalHeader = coff.OptionalHeader.@"PE32+";

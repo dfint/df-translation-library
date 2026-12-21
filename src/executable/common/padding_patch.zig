@@ -1,11 +1,11 @@
 //! In-place resizing for recognized x86-64 string consumers.
 
-const x86_constants = @import("../x86/x86_constants.zig");
-const encoder = @import("../x86/x86_encoder.zig");
-const branch_index = @import("branch_index.zig");
 const std = @import("std");
+const x86_constants = @import("../x86/x86_constants.zig");
 const decoder = @import("../x86/x86_decoder.zig");
+const encoder = @import("../x86/x86_encoder.zig");
 const registers = @import("../x86/x86_registers.zig");
+const branch_index = @import("branch_index.zig");
 const Gpr = registers.Gpr;
 const elf = @import("../elf/elf.zig");
 const pe = @import("../pe/pe.zig");

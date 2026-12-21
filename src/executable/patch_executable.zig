@@ -3,10 +3,10 @@
 const std = @import("std");
 const BackupManager = @import("../common/BackupManager.zig");
 const load_csv_dictionary = @import("../dictionary/load_csv_dictionary.zig");
-const patch_planning = @import("patch_planning.zig");
 const executable_layout = @import("common/executable_layout.zig");
 const relocation = @import("common/relocation_patch.zig");
 const elf = @import("elf/elf.zig");
+const patch_planning = @import("patch_planning.zig");
 const pe = @import("pe/pe.zig");
 const pe_spec = @import("pe/pe_constants.zig");
 

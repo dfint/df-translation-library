@@ -1,10 +1,10 @@
 //! Rewrites Win64 branches that inherit a constant string length.
-const x86_constants = @import("../x86/x86_constants.zig");
 const std = @import("std");
-const pe = @import("pe.zig");
+const x86_constants = @import("../x86/x86_constants.zig");
 const decoder = @import("../x86/x86_decoder.zig");
-const registers = @import("../x86/x86_registers.zig");
 const encoder = @import("../x86/x86_encoder.zig");
+const registers = @import("../x86/x86_registers.zig");
+const pe = @import("pe.zig");
 const Gpr = registers.Gpr;
 const executable_layout = @import("../common/executable_layout.zig");
 const padding = @import("../common/padding_patch.zig");

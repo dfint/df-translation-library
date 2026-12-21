@@ -1,20 +1,20 @@
 const std = @import("std");
 const Dictionary = @import("../dictionary/Dictionary.zig");
 const load_csv_dictionary = @import("../dictionary/load_csv_dictionary.zig");
-const planning = @import("patch_planning.zig");
-const patch = @import("patch_executable.zig");
+const branch_index = @import("common/branch_index.zig");
+const intersections = @import("common/trace_intersections.zig");
 const elf = @import("elf/elf.zig");
+const patch = @import("patch_executable.zig");
+const planning = @import("patch_planning.zig");
 const pe = @import("pe/pe.zig");
 const tracer = @import("x86/x86_trace.zig");
-const intersections = @import("common/trace_intersections.zig");
-const branch_index = @import("common/branch_index.zig");
 const padding_patch = patch.padding_patch;
-const stack = @import("x86/x86_stack_values.zig");
+const Section = @import("common/executable_layout.zig").Section;
 const relocation = @import("common/relocation_patch.zig");
 const x86 = @import("x86/x86_constants.zig");
 const decoder = @import("x86/x86_decoder.zig");
 const encoder = @import("x86/x86_encoder.zig");
-const Section = @import("common/executable_layout.zig").Section;
+const stack = @import("x86/x86_stack_values.zig");
 
 const Status = enum {
     patchable,

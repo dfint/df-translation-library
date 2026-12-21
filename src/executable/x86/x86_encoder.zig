@@ -1,9 +1,9 @@
 //! Checked x86-64 instruction encoding for executable patches.
 
 const std = @import("std");
-const decoder = @import("x86_decoder.zig");
-const x86 = @import("x86_constants.zig");
 const executable_layout = @import("../common/executable_layout.zig");
+const x86 = @import("x86_constants.zig");
+const decoder = @import("x86_decoder.zig");
 
 const registers = @import("x86_registers.zig");
 const Gpr = registers.Gpr;

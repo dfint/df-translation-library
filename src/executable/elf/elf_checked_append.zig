@@ -1,18 +1,18 @@
 //! Recognizes an initialized C-string prefix followed by checked append branches.
 
-const x86_constants = @import("../x86/x86_constants.zig");
-const encoder = @import("../x86/x86_encoder.zig");
-const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
 const std = @import("std");
-const elf = @import("elf.zig");
+const BranchIndex = @import("../common/branch_index.zig").BranchIndex;
+const x86_constants = @import("../x86/x86_constants.zig");
 const decoder = @import("../x86/x86_decoder.zig");
+const encoder = @import("../x86/x86_encoder.zig");
 const registers = @import("../x86/x86_registers.zig");
+const elf = @import("elf.zig");
 const Gpr = registers.Gpr;
+const Dictionary = @import("../../dictionary/Dictionary.zig");
+const executable_layout = @import("../common/executable_layout.zig");
+const Plan = @import("../common/relocation_patch.zig").Plan;
 const trace = @import("../x86/x86_trace.zig");
 const inline_copy = @import("elf_inline_copy.zig");
-const executable_layout = @import("../common/executable_layout.zig");
-const Dictionary = @import("../../dictionary/Dictionary.zig");
-const Plan = @import("../common/relocation_patch.zig").Plan;
 
 const STORE_AX_AT_RBP_PLUS_12 = "\x66\x89\x45\x0c";
 const LOAD_RELATIVE_TABLE_ENTRY_AND_JUMP =

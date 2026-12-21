@@ -1,8 +1,8 @@
 //! x86-64 instruction decoding for executable patch analysis.
 
 const std = @import("std");
-const x86 = @import("x86_constants.zig");
 const c = @import("zydis_c");
+const x86 = @import("x86_constants.zig");
 const registers = @import("x86_registers.zig");
 const Gpr = registers.Gpr;
 const Xmm = registers.Xmm;

@@ -1,13 +1,13 @@
 const std = @import("std");
 
 const BackupManager = @import("../common/BackupManager.zig");
+const utils = @import("../common/utils.zig");
 const Dictionary = @import("../dictionary/Dictionary.zig");
 const parse_raws = @import("parse_raws.zig");
 const translate_language = @import("translate_language.zig");
 const translate_lua = @import("translate_lua.zig");
 const translate_raw = @import("translate_raw.zig");
 const translate_text_set = @import("translate_text_set.zig");
-const utils = @import("../common/utils.zig");
 
 pub const FileType = enum { raw, text_set, lua, language };
 const FileTypeDetection = union(enum) { needs_contents, unsupported, known: FileType };

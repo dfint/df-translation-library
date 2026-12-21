@@ -1,7 +1,7 @@
 //! Shared types and bounds-checked reads for executable formats.
 
-const builtin = @import("builtin");
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const TRANSLATION_SECTION_NAME = ".dftr";
 pub const COPY_CODE_SECTION_NAME = ".dfcp";

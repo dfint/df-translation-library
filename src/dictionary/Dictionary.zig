@@ -2,8 +2,8 @@
 
 const std = @import("std");
 
-const StringInterner = @import("StringInterner.zig");
 const utils = @import("../common/utils.zig");
+const StringInterner = @import("StringInterner.zig");
 
 /// Key of the Dictionary
 pub const DictionaryKey = struct {

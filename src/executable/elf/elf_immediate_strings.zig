@@ -1,8 +1,8 @@
 //! Recognizes a GCC stack-string construction with an inline buffer.
 
+const std = @import("std");
 const x86_constants = @import("../x86/x86_constants.zig");
 const encoder = @import("../x86/x86_encoder.zig");
-const std = @import("std");
 
 pub const Fragment = struct {
     file_offset: usize,
