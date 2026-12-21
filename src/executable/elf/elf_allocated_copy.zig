@@ -1265,35 +1265,67 @@ fn shortSsoFields(code: []const u8, address: u64, head: decoder.Instruction, ear
     return null;
 }
 
-/// Proves that the renderer receives the stack object and its pointer names the inline buffer.
-fn shortSsoSetup(code: []const u8, address: u64, buffer: i64, inline_reg: Gpr) bool {
+/// Proves that the renderer receives the stack object and its pointer names the inline buffer,
+/// returning the offset of the last instruction before `code.len` when valid.
+fn shortSsoSetup(code: []const u8, address: u64, buffer: i64, inline_reg: Gpr) ?usize {
     const object = buffer - 16;
     var pointer = false;
     var argument = false;
     var cursor: usize = 0;
+    var last: usize = 0;
     while (cursor < code.len) {
+        last = cursor;
         const tail = code[cursor..];
-        const instruction = decoder.decode(tail, address + cursor) catch return false;
+        const instruction = decoder.decode(tail, address + cursor) catch return null;
         const effects = instruction.effects;
         if ((instruction.flow != .next and instruction.flow != .conditional) or
-            effects.registers_written & (Gpr.rsp.mask() | inline_reg.mask()) != 0) return false;
+            effects.registers_written & (Gpr.rsp.mask() | inline_reg.mask()) != 0) return null;
         if (effects.registers_written & Gpr.rsi.mask() != 0) {
-            const lea = effects.base_address orelse return false;
+            const lea = effects.base_address orelse return null;
             if (effects.destination_register != Gpr.rsi.slot() or effects.move_width != 8 or
-                lea.register != Gpr.rsp.slot() or lea.displacement != object) return false;
+                lea.register != Gpr.rsp.slot() or lea.displacement != object) return null;
             argument = true;
         }
         if (effects.writes_memory and effects.memory_base == Gpr.rsp.slot() and
             effects.displacement < object + 16 and effects.displacement + effects.memory_width > object)
         {
             if (effects.displacement != object or effects.memory_width != 8 or
-                effects.source_register != inline_reg.slot()) return false;
+                effects.source_register != inline_reg.slot()) return null;
             pointer = true;
         } else if (effects.writes_memory and effects.memory_base != Gpr.rsp.slot() and
-            instruction.rip_relative_address == null) return false;
+            instruction.rip_relative_address == null) return null;
         cursor += instruction.length;
     }
-    return pointer and argument;
+    return if (pointer and argument) last else null;
+}
+
+const ShortSsoOrigin = struct { start: usize, end: usize, register: Gpr };
+
+/// Finds the nearest preceding `lea rbx/r13, [rsp+disp]` matching `displacement` within 96 bytes.
+fn findShortSsoOrigin(
+    code: []const u8,
+    start: usize,
+    displacement: i64,
+) ?ShortSsoOrigin {
+    const window_start = start -| (96 + 8);
+    var best: ?ShortSsoOrigin = null;
+    var pos = window_start;
+    while (pos < start) : (pos += 1) {
+        const tail = code[pos..start];
+        if (stackOperand(tail, x86.LEA_OPCODE, Gpr.rbx.encoding())) |field| {
+            const end = pos + field.size;
+            if (end <= start and start - end <= 96 and field.displacement == displacement) {
+                best = .{ .start = pos, .end = end, .register = .rbx };
+            }
+        }
+        if (stackOperandWithRex(tail, 0x4c, x86.LEA_OPCODE, Gpr.r13.encoding() & 7)) |field| {
+            const end = pos + field.size;
+            if (end <= start and start - end <= 96 and field.displacement == displacement) {
+                best = .{ .start = pos, .end = end, .register = .r13 };
+            }
+        }
+    }
+    return best;
 }
 
 /// Finds bounded inline text edits followed by a known renderer and matching string cleanup.
@@ -1308,26 +1340,11 @@ fn collectShortSso(
 ) !void {
     const code = executable[text.offset..][0..text.size];
     var cursor: usize = 0;
-    var previous: usize = 0;
-    var origin: ?struct { start: usize, end: usize, field: StackStore, register: Gpr } = null;
-    while (cursor < code.len) {
-        const start = cursor;
-        const address = text.address + start;
+    while (std.mem.indexOfScalarPos(u8, code, cursor, x86.MOV_IMM_TO_RM_OPCODE)) |start| {
+        cursor = start + 1;
         const tail = code[start..];
-        const scan = decoder.scanAddresses(tail, address) catch {
-            cursor += 1;
-            previous = cursor;
-            origin = null;
-            continue;
-        };
-        cursor += scan.length;
-        const before = previous;
-        previous = start;
-        if (stackOperand(tail, x86.LEA_OPCODE, Gpr.rbx.encoding())) |field|
-            origin = .{ .start = start, .end = cursor, .field = field, .register = .rbx };
-        if (stackOperandWithRex(tail, 0x4c, x86.LEA_OPCODE, Gpr.r13.encoding() & 7)) |field|
-            origin = .{ .start = start, .end = cursor, .field = field, .register = .r13 };
-        if (tail[0] != x86.MOV_IMM_TO_RM_OPCODE) continue;
+        if (tail.len < 8 or (tail[1] != 0x44 and tail[1] != 0x84) or tail[2] != 0x24) continue;
+        const address = text.address + start;
         const head = decoder.decode(tail, address) catch continue;
         const effects = head.effects;
         const immediate = head.immediates[0] orelse continue;
@@ -1337,10 +1354,14 @@ fn collectShortSso(
         if (std.mem.indexOfScalar(u8, original, 0) != null) continue;
         const entry = dictionary.entries.getEntry(.{ .original_string = original }) orelse continue;
         if (entry.value_ptr.len > original.len) continue;
-        const setup = origin orelse continue;
-        if (start - setup.end > 96 or setup.field.displacement != effects.displacement or
-            !shortSsoSetup(code[setup.end..start], text.address + setup.end, effects.displacement, setup.register))
-            continue;
+        const setup = findShortSsoOrigin(code, start, effects.displacement) orelse continue;
+        const before_rel = shortSsoSetup(
+            code[setup.end..start],
+            text.address + setup.end,
+            effects.displacement,
+            setup.register,
+        ) orelse continue;
+        const before = setup.end + before_rel;
         const early_nul = if (before < start) blk: {
             const prior = decoder.decode(code[before..start], text.address + before) catch break :blk false;
             break :blk shortSsoNul(prior, effects.displacement + 4);
@@ -3465,9 +3486,9 @@ test "elf_allocated_copy: short inline render updates the length and terminates 
         "\xc7\x44\x24\x40Okay" ++ // mov dword [rsp + 0x40], 0x79616b4f
         "\x48\xc7\x44\x24\x38\x04\x00\x00\x00"; // mov qword [rsp + 0x38], 4
     const call = "\xe8\x00\x00\x00\x00"; // call rel32
-    try std.testing.expect(shortSsoSetup(setup, 0, 0x40, .rbx));
-    try std.testing.expect(!shortSsoSetup(setup, 0, 0x40, .r13));
-    try std.testing.expect(!shortSsoSetup(setup, 0, 0x41, .rbx));
+    try std.testing.expect(shortSsoSetup(setup, 0, 0x40, .rbx) != null);
+    try std.testing.expect(shortSsoSetup(setup, 0, 0x40, .r13) == null);
+    try std.testing.expect(shortSsoSetup(setup, 0, 0x41, .rbx) == null);
 
     var code = (stores ++ early_nul ++ call).*;
     const head = try decoder.decode(&code, 0);
