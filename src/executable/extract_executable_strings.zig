@@ -11,7 +11,7 @@ const pe_heap = @import("pe/pe_heap_copy.zig");
 const pe_inline = @import("pe/pe_inline_copy.zig");
 const pe_menu = @import("pe/pe_menu_copy.zig");
 
-const Candidate = struct {
+pub const Candidate = struct {
     offset: usize,
     text: []const u8,
 
@@ -26,7 +26,7 @@ const Candidate = struct {
     }
 };
 
-const Candidates = struct {
+pub const Candidates = struct {
     allocator: std.mem.Allocator,
     executable: []const u8,
     section: executable_layout.Section,
@@ -173,35 +173,52 @@ fn collectCode(
     try pe_append.collectOriginals(allocator, branches, executable, section, candidates);
 }
 
-/// Extracts potential translation keys from an AMD64 PE32+ executable without a dictionary.
-pub fn extractExecutableStrings(allocator: std.mem.Allocator, executable: []const u8, writer: *std.Io.Writer) !void {
-    const section = try pe.stringSection(executable);
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const scratch = arena.allocator();
+pub const ScanResult = struct {
+    section: executable_layout.Section,
+    refs: []const padding_patch.Reference,
+    direct_branches: []const branch_index.DirectBranch,
+    candidates: Candidates,
+};
 
+/// Scans an AMD64 PE32+ executable and collects valid string candidates, references, and branches.
+pub fn scanExecutableStrings(allocator: std.mem.Allocator, executable: []const u8) !ScanResult {
+    const section = try pe.stringSection(executable);
     var direct_branches: std.ArrayList(branch_index.DirectBranch) = .empty;
     const refs = try padding_patch.collectReferencesAndBranches(
-        scratch,
+        allocator,
         executable,
         section,
         false,
         &direct_branches,
     );
     var branches: branch_index.BranchIndex = .{ .collect = pe.collectBranches };
-    if (section.size != 0) try branches.adopt(scratch, &direct_branches);
+    if (section.size != 0) try branches.adopt(allocator, &direct_branches);
 
-    const lua = try lua_protection.findProtected(scratch, executable, section, refs);
+    const lua = try allocator.create(lua_protection.Protected);
+    lua.* = try lua_protection.findProtected(allocator, executable, section, refs);
     var candidates: Candidates = .{
-        .allocator = scratch,
+        .allocator = allocator,
         .executable = executable,
         .section = section,
-        .lua = &lua,
+        .lua = lua,
         .refs = refs,
     };
     try collectData(&candidates, executable, section, refs);
     try collectCode(&candidates, &branches, executable, section);
-    try candidates.write(writer);
+    return .{
+        .section = section,
+        .refs = refs,
+        .direct_branches = branches.branches orelse &.{},
+        .candidates = candidates,
+    };
+}
+
+/// Extracts potential translation keys from an AMD64 PE32+ executable without a dictionary.
+pub fn extractExecutableStrings(allocator: std.mem.Allocator, executable: []const u8, writer: *std.Io.Writer) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var result = try scanExecutableStrings(arena.allocator(), executable);
+    try result.candidates.write(writer);
 }
 
 test "extract_executable_strings: keeps complete data and split inline text while skipping interior references" {

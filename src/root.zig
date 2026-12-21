@@ -4,6 +4,7 @@ pub const CsvRowWriter = @import("dictionary/CsvRowWriter.zig");
 pub const BackupManager = @import("common/BackupManager.zig");
 pub const analyzeExecutable = @import("executable/analyze_executable.zig").analyzeExecutable;
 pub const extractExecutableStrings = @import("executable/extract_executable_strings.zig").extractExecutableStrings;
+pub const extractContextStrings = @import("executable/extract_context_strings.zig").extractContextStrings;
 pub const patch_executable = @import("executable/patch_executable.zig");
 const batch = @import("external_files/translate_external_files.zig");
 const batch_command = @import("external_files/translate_external_files_command.zig");
