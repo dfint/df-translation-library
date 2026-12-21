@@ -119,8 +119,10 @@ fn patchImage(
     untranslated_writer: anytype,
 ) !PatchResult {
     const section = try stringSection(executable);
+    const dict_started = patch_planning.timestamp(timings);
     var dictionary = try load_csv_dictionary.loadFromBytes(allocator, csv, .context_free);
     defer dictionary.deinit();
+    if (timings) |profile| profile.dictionary = dict_started.durationTo(patch_planning.timestamp(timings));
     var coverage: relocation.Coverage = .{ .dictionary = &dictionary };
     defer coverage.keys.deinit(allocator);
     var prepared = try patch_planning.PreparedPlan.init(
@@ -150,6 +152,7 @@ fn patchImage(
             }
         }
     }
+    const apply_started = patch_planning.timestamp(timings);
     const expanded = try plan.apply(executable);
     errdefer if (expanded) |image| allocator.free(image);
     if (coverage_writer) |writer| try writeCoverage(writer, &coverage);
@@ -164,6 +167,7 @@ fn patchImage(
 
     const stats = prepared.stats();
     applyTranslations(destination, destination[section.offset..][0..section.size], &prepared.entries);
+    if (timings) |profile| profile.apply = apply_started.durationTo(patch_planning.timestamp(timings));
     return .{ .stats = stats, .expanded_image = expanded };
 }
 
