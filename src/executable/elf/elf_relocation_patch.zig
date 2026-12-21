@@ -624,6 +624,7 @@ fn measuresCStringStructurally(
     const input_mask: u16 = if (from_rdx) Gpr.rdx.mask() else Gpr.rsi.mask();
     var rdi_holds_input = false;
     var tested_input_null = false;
+    var saved_input_mask = input_mask;
     var offset: usize = 0;
     for (0..16) |_| {
         if (offset >= body.len) return false;
@@ -633,11 +634,14 @@ fn measuresCStringStructurally(
             if (!rdi_holds_input or step.length != 5) return false;
             const target = step.branch_target orelse return false;
             if (!try elf.isImportThunk(executable, target, slot)) return false;
+            const callee_saved_input = saved_input_mask & CALLEE_SAVED_GPRS;
+            if (callee_saved_input == 0) return false;
             return verifiesMeasuredStdString(
                 executable,
                 body[offset + step.length ..],
                 address + offset + step.length,
                 imports,
+                callee_saved_input,
             );
         }
         if (step.flow == .conditional) {
@@ -655,6 +659,16 @@ fn measuresCStringStructurally(
         else
             std.mem.eql(u8, bytes, x86.TEST_RSI_RSI) or std.mem.eql(u8, bytes, x86.TEST_ESI_ESI);
         tested_input_null = is_null_test;
+        if (step.effects.destination_register != 0 and
+            !step.effects.writes_memory and
+            step.effects.source_register != 0 and
+            (registers.registerBit(step.effects.source_register) & saved_input_mask != 0) and
+            step.effects.memory_base == 0)
+        {
+            saved_input_mask |= registers.registerBit(step.effects.destination_register);
+        } else if (step.effects.registers_written & saved_input_mask != 0) {
+            saved_input_mask &= ~step.effects.registers_written;
+        }
         if (step.effects.registers_written & Gpr.rdi.mask() != 0) {
             rdi_holds_input = step.effects.source_register == input_slot and
                 step.effects.destination_register == Gpr.rdi.slot() and
@@ -668,13 +682,29 @@ fn measuresCStringStructurally(
     return false;
 }
 
+const CALLEE_SAVED_GPRS: u16 = Gpr.maskOf(&.{ .rbx, .rbp, .r12, .r13, .r14, .r15 });
+
 const MeasuredBlock = struct {
     address: u64,
     code: []const u8,
     measured_mask: u16,
+    input_ptr_mask: u16,
     rax_read: bool,
     has_std_string_check: bool,
 };
+
+/// Updates a tracked register bitmask across a linear instruction.
+fn updateTrackedRegisterMask(mask: u16, effects: decoder.Effects) u16 {
+    if (effects.destination_register != 0 and
+        !effects.writes_memory and
+        effects.source_register != 0 and
+        (registers.registerBit(effects.source_register) & mask != 0) and
+        effects.memory_base == 0)
+    {
+        return mask | registers.registerBit(effects.destination_register);
+    }
+    return mask & ~effects.registers_written;
+}
 
 /// Verifies all bounded paths after `strlen` so conditional branches and copy counts match `std::string` invariants.
 fn verifiesMeasuredStdString(
@@ -682,6 +712,7 @@ fn verifiesMeasuredStdString(
     entry_code: []const u8,
     entry_address: u64,
     imports: CStringImports,
+    initial_input_ptr_mask: u16,
 ) !bool {
     const sso_cmp_rax_imm8 = "\x48\x83\xf8\x0f"; // cmp rax, 0xf
     const max_size_bytes = "\xff\xff\xff\xff\xff\xff\xff\x7f"; // 0x7fffffffffffffff
@@ -692,6 +723,7 @@ fn verifiesMeasuredStdString(
         .address = entry_address,
         .code = entry_code,
         .measured_mask = Gpr.rax.mask(),
+        .input_ptr_mask = initial_input_ptr_mask,
         .rax_read = false,
         .has_std_string_check = false,
     };
@@ -708,6 +740,7 @@ fn verifiesMeasuredStdString(
         var rax_read = block.rax_read;
         var has_std_string_check = block.has_std_string_check;
         var measured_mask = block.measured_mask;
+        var input_ptr_mask = block.input_ptr_mask;
         var offset: usize = 0;
         var ended = false;
         for (0..32) |_| {
@@ -721,16 +754,8 @@ fn verifiesMeasuredStdString(
                     return false;
                 }
             }
-            if (step.effects.destination_register != 0 and
-                !step.effects.writes_memory and
-                step.effects.source_register != 0 and
-                (registers.registerBit(step.effects.source_register) & measured_mask != 0) and
-                step.effects.memory_base == 0)
-            {
-                measured_mask |= registers.registerBit(step.effects.destination_register);
-            } else if (step.effects.registers_written & measured_mask != 0) {
-                measured_mask &= ~step.effects.registers_written;
-            }
+            measured_mask = updateTrackedRegisterMask(measured_mask, step.effects);
+            input_ptr_mask = updateTrackedRegisterMask(input_ptr_mask, step.effects);
             const is_sso_address = if (step.effects.base_address) |base|
                 base.displacement == 0x10
             else
@@ -755,6 +780,7 @@ fn verifiesMeasuredStdString(
                         .address = target,
                         .code = target_code,
                         .measured_mask = measured_mask,
+                        .input_ptr_mask = input_ptr_mask,
                         .rax_read = rax_read,
                         .has_std_string_check = has_std_string_check,
                     };
@@ -770,6 +796,7 @@ fn verifiesMeasuredStdString(
                         .address = target,
                         .code = target_code,
                         .measured_mask = measured_mask,
+                        .input_ptr_mask = input_ptr_mask,
                         .rax_read = rax_read,
                         .has_std_string_check = has_std_string_check,
                     };
@@ -777,6 +804,7 @@ fn verifiesMeasuredStdString(
                         .address = block.address + offset + step.length,
                         .code = block.code[offset + step.length ..],
                         .measured_mask = measured_mask,
+                        .input_ptr_mask = input_ptr_mask,
                         .rax_read = rax_read,
                         .has_std_string_check = has_std_string_check,
                     };
@@ -795,26 +823,36 @@ fn verifiesMeasuredStdString(
                     }
                     if (imports.allocate) |alloc_slot| {
                         if (try elf.isImportThunk(executable, target, alloc_slot)) {
+                            measured_mask &= CALLEE_SAVED_GPRS;
+                            input_ptr_mask &= CALLEE_SAVED_GPRS;
                             offset += step.length;
                             continue;
                         }
                     }
                     if (imports.delete_sized) |del_slot| {
                         if (try elf.isImportThunk(executable, target, del_slot)) {
+                            measured_mask &= CALLEE_SAVED_GPRS;
+                            input_ptr_mask &= CALLEE_SAVED_GPRS;
                             offset += step.length;
                             continue;
                         }
                     }
                     if (imports.memcpy) |memcpy_slot| {
                         if (try elf.isImportThunk(executable, target, memcpy_slot)) {
-                            if ((measured_mask & Gpr.rdx.mask()) == 0) return false;
+                            if ((input_ptr_mask & Gpr.rsi.mask()) != 0 and
+                                (measured_mask & Gpr.rdx.mask()) == 0) return false;
+                            measured_mask &= CALLEE_SAVED_GPRS;
+                            input_ptr_mask &= CALLEE_SAVED_GPRS;
                             offset += step.length;
                             continue;
                         }
                     }
                     if (imports.memmove) |memmove_slot| {
                         if (try elf.isImportThunk(executable, target, memmove_slot)) {
-                            if ((measured_mask & Gpr.rdx.mask()) == 0) return false;
+                            if ((input_ptr_mask & Gpr.rsi.mask()) != 0 and
+                                (measured_mask & Gpr.rdx.mask()) == 0) return false;
+                            measured_mask &= CALLEE_SAVED_GPRS;
+                            input_ptr_mask &= CALLEE_SAVED_GPRS;
                             offset += step.length;
                             continue;
                         }
@@ -824,6 +862,8 @@ fn verifiesMeasuredStdString(
                         std.mem.startsWith(u8, target_body, padding.ELF_REPLACE_PREFIX))
                     {
                         if ((measured_mask & Gpr.r8.mask()) == 0) return false;
+                        measured_mask &= CALLEE_SAVED_GPRS;
+                        input_ptr_mask &= CALLEE_SAVED_GPRS;
                         offset += step.length;
                         continue;
                     }
@@ -2338,6 +2378,7 @@ test "elf_relocation_patch: structurally recognizes strlen std::string wrappers 
         _ = call_strlen_disp;
         const wrapper_prefix =
             "\x41\x56" ++ // push r14
+            "\x49\x89\xf6" ++ // mov r14, rsi
             "\x49\x89\xfc" ++ // mov r12, rdi
             "\x48\x89\xf7" ++ // mov rdi, rsi
             "\xe8"; // call rel32
