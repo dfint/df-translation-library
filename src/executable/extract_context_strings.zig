@@ -22,10 +22,11 @@ const ContextIndex = struct {
     allocator: std.mem.Allocator,
     func_strings: std.AutoHashMapUnmanaged(FuncBounds, StringSet) = .empty,
     string_funcs: std.StringHashMapUnmanaged(FuncSet) = .empty,
+    anchor_funcs: std.StringHashMapUnmanaged(FuncSet) = .empty,
     direct_branches: []const branch_index.DirectBranch,
     executable: []const u8,
 
-    /// Records that `func` references `text`.
+    /// Records that `func` references `text` and updates both raw and trimmed-anchor frequency maps.
     fn addRelation(self: *ContextIndex, func: FuncBounds, text: []const u8) !void {
         const func_entry = try self.func_strings.getOrPut(self.allocator, func);
         if (!func_entry.found_existing) func_entry.value_ptr.* = .empty;
@@ -34,15 +35,20 @@ const ContextIndex = struct {
         const str_entry = try self.string_funcs.getOrPut(self.allocator, text);
         if (!str_entry.found_existing) str_entry.value_ptr.* = .empty;
         try str_entry.value_ptr.put(self.allocator, func, {});
+
+        const anchor = formatAnchor(text);
+        const anchor_entry = try self.anchor_funcs.getOrPut(self.allocator, anchor);
+        if (!anchor_entry.found_existing) anchor_entry.value_ptr.* = .empty;
+        try anchor_entry.value_ptr.put(self.allocator, func, {});
     }
 
-    /// Returns the number of distinct functions referencing `text`.
-    fn funcCount(self: *const ContextIndex, text: []const u8) usize {
-        const set = self.string_funcs.get(text) orelse return 0;
+    /// Returns the number of distinct functions referencing the formatted `anchor`.
+    fn anchorFuncCount(self: *const ContextIndex, anchor: []const u8) usize {
+        const set = self.anchor_funcs.get(anchor) orelse return 0;
         return set.count();
     }
 
-    /// Picks the best anchor string inside `func`, optionally excluding `excluded_text`.
+    /// Picks the best formatted anchor string inside `func`, optionally excluding `excluded_text`.
     fn bestAnchorInFunc(
         self: *const ContextIndex,
         func: FuncBounds,
@@ -57,9 +63,10 @@ const ContextIndex = struct {
             if (excluded_text) |excl| {
                 if (std.mem.eql(u8, candidate, excl)) continue;
             }
-            const freq = self.funcCount(candidate);
-            if (isBetterAnchor(candidate, freq, best, best_freq)) {
-                best = candidate;
+            const formatted = formatAnchor(candidate);
+            const freq = self.anchorFuncCount(formatted);
+            if (isBetterAnchor(formatted, freq, best, best_freq)) {
+                best = formatted;
                 best_freq = freq;
             }
         }
@@ -76,7 +83,7 @@ const ContextIndex = struct {
         const strings = self.func_strings.get(func);
         if (strings != null and strings.?.count() > 1) {
             if (self.bestAnchorInFunc(func, null)) |anchor| {
-                return formatAnchor(anchor);
+                return anchor;
             }
         }
 
@@ -95,14 +102,14 @@ const ContextIndex = struct {
             const caller = FuncBounds{ .begin = caller_bounds.begin, .end = caller_bounds.end };
             if (std.meta.eql(caller, func)) continue;
             const anchor = self.bestAnchorInFunc(caller, target_text) orelse continue;
-            const freq = self.funcCount(anchor);
+            const freq = self.anchorFuncCount(anchor);
             if (isBetterAnchor(anchor, freq, best_caller_anchor, best_caller_freq)) {
                 best_caller_anchor = anchor;
                 best_caller_freq = freq;
             }
         }
         if (best_caller_anchor) |anchor| {
-            return std.fmt.allocPrint(allocator, "caller: {s}", .{formatAnchor(anchor)});
+            return std.fmt.allocPrint(allocator, "caller: {s}", .{anchor});
         }
         return "";
     }
@@ -129,7 +136,7 @@ fn isBetterAnchor(
 ) bool {
     const existing = current orelse return true;
     if (freq != current_freq) return freq < current_freq;
-    if (candidate.len != existing.len) return candidate.len > existing.len;
+    if (candidate.len != existing.len) return candidate.len < existing.len;
     return std.mem.lessThan(u8, candidate, existing);
 }
 
