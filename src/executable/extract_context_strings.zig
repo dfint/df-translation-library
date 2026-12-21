@@ -48,7 +48,8 @@ const ContextIndex = struct {
         return set.count();
     }
 
-    /// Picks the best formatted anchor string inside `func`, optionally excluding `excluded_text`.
+    /// Picks the best formatted unique anchor string inside `func`, preferring anchors
+    /// of at least `MIN_ANCHOR_BYTES` and falling back to shorter unique anchors if none qualify.
     fn bestAnchorInFunc(
         self: *const ContextIndex,
         func: FuncBounds,
@@ -57,6 +58,8 @@ const ContextIndex = struct {
         const strings = self.func_strings.get(func) orelse return null;
         var best: ?[]const u8 = null;
         var best_freq: usize = std.math.maxInt(usize);
+        var best_short: ?[]const u8 = null;
+        var best_short_freq: usize = std.math.maxInt(usize);
         var it = strings.keyIterator();
         while (it.next()) |key_ptr| {
             const candidate = key_ptr.*;
@@ -64,15 +67,19 @@ const ContextIndex = struct {
                 if (std.mem.eql(u8, candidate, excl)) continue;
             }
             const formatted = formatAnchor(candidate);
-            if (formatted.len < MIN_ANCHOR_BYTES) continue;
             const freq = self.anchorFuncCount(formatted);
             if (freq != 1) continue;
-            if (isBetterAnchor(formatted, freq, best, best_freq)) {
-                best = formatted;
-                best_freq = freq;
+            if (formatted.len >= MIN_ANCHOR_BYTES) {
+                if (isBetterAnchor(formatted, freq, best, best_freq)) {
+                    best = formatted;
+                    best_freq = freq;
+                }
+            } else if (isBetterAnchor(formatted, freq, best_short, best_short_freq)) {
+                best_short = formatted;
+                best_short_freq = freq;
             }
         }
-        return best;
+        return best orelse best_short;
     }
 
     /// Picks a stable context label for `func` so all strings in the same function share one label.

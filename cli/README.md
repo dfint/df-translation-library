@@ -120,8 +120,10 @@ zig build run -Ddev=true -Doptimize=ReleaseFast -- extract_context_strings \
 
 The command reuses the candidate scan from `extract_executable_strings` and maps both `.rdata` references and
 code-reconstructed candidates to enclosing `.pdata` runtime functions. For each function, it selects the shortest
-trimmed unique anchor string (capped at 120 bytes, with uniqueness counted after whitespace trimming) as the
-context label, or falls back to `caller: <anchor>` for single-string functions when a direct caller has strings.
+trimmed unique anchor string (preferring anchors of at least 3 bytes and falling back to shorter unique anchors
+only when none qualify, capped at 120 bytes, with uniqueness counted after whitespace trimming) as the context label,
+escaping literal anchors starting with `caller: ` or `literal: ` with a `literal: ` prefix. For single-string
+functions, it falls back to `caller: <anchor>` when a direct caller has a unique anchor.
 
 - Strings referenced by `1..max_contexts` functions receive one row per function context.
 - Strings referenced by `2..max_contexts` functions also receive a context-free fallback row (`""`).
