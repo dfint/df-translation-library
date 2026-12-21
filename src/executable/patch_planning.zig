@@ -795,6 +795,25 @@ fn planLiteralEdit(
                 old_length,
                 entry.translation,
             );
+            if (!entry.relocated and !is_elf and plan.coverage != null) {
+                const original = executable[section.offset + entry.offset ..][0..old_length];
+                for (matching) |ref| {
+                    const assessment = try relocation.assessPeTargetCached(
+                        &plan.pe_cstring_cache,
+                        plan.allocator,
+                        executable,
+                        ref,
+                        index,
+                        address,
+                        address,
+                        old_length,
+                        plan.branches,
+                    );
+                    if (assessment != .supported) {
+                        try plan.recordRejection(original, ref.source, "pe_relocation", @tagName(assessment));
+                    }
+                }
+            }
         }
     }
 }
