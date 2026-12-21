@@ -198,6 +198,17 @@ fn rvaToOffset(image: Image, rva: u32, size: u32) executable_layout.FormatError!
     return error.InvalidExecutable;
 }
 
+/// Checks whether any instruction in `window` breaks a preceding `mov r8d, imm32` setup.
+fn breaksR8dSetup(window: []const u8, start_address: u64) bool {
+    var cursor: usize = 0;
+    while (cursor < window.len) {
+        const step = decoder.decode(window[cursor..], start_address + cursor) catch return true;
+        if (step.flow != .next or step.effects.registers_accessed & LENGTH_REGISTERS != 0) return true;
+        cursor += step.length;
+    }
+    return false;
+}
+
 /// Decodes an executable section in file order, advancing a byte after decode errors.
 fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: []const u8) !void {
     const code = try executable_layout.region(bytes, entry.pointer_to_raw_data, @min(
@@ -210,7 +221,7 @@ fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: 
         const source = std.math.cast(u32, @as(u64, entry.virtual_address) + offset) orelse
             return error.InvalidExecutable;
         const address = std.math.add(u64, search.image_base, source) catch return error.InvalidExecutable;
-        const instruction = decoder.decode(code[offset..], address) catch {
+        const instruction = decoder.scanAddresses(code[offset..], address) catch {
             offset += 1;
             preceding_r8d_load = null;
             continue;
@@ -218,8 +229,6 @@ fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: 
         defer {
             if (instruction.length == R8D_LOAD_SIZE and std.mem.startsWith(u8, code[offset..], R8D_LOAD_PREFIX)) {
                 preceding_r8d_load = offset;
-            } else if (instruction.flow != .next or instruction.effects.registers_accessed & LENGTH_REGISTERS != 0) {
-                preceding_r8d_load = null;
             }
             offset += instruction.length;
         }
@@ -236,6 +245,14 @@ fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: 
         const target = instruction.rip_relative_address orelse continue;
         if (target < search.image_base) continue;
         const target_rva = std.math.cast(u32, target - search.image_base) orelse continue;
+        if (target_rva < search.string_rva or target_rva - search.string_rva >= search.string_size) continue;
+        const r8d_distance: u8 = if (preceding_r8d_load) |load| blk: {
+            const distance = offset - load;
+            if (distance > LENGTH_SETUP_WINDOW) break :blk 0;
+            const load_end = load + R8D_LOAD_SIZE;
+            const window_addr = search.image_base + entry.virtual_address + load_end;
+            break :blk if (breaksR8dSetup(code[load_end..offset], window_addr)) 0 else @intCast(distance);
+        } else 0;
         try search.record(.{
             .kind = .rip_relative,
             .source_rva = source,
@@ -244,10 +261,7 @@ fn scanInstructions(search: *ReferenceSearch, entry: coff.SectionHeader, bytes: 
             .offset_in_string = 0,
             .code_bytes_remaining = code.len - offset,
             .instruction_length = instruction.length,
-            .preceding_r8d_distance = if (preceding_r8d_load) |load|
-                if (offset - load <= LENGTH_SETUP_WINDOW) @intCast(offset - load) else 0
-            else
-                0,
+            .preceding_r8d_distance = r8d_distance,
         });
     }
 }
