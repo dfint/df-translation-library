@@ -1045,7 +1045,7 @@ pub fn isMutatePrologue(code: []const u8, address: u64) bool {
     return saw_old_len and saw_sso_buf and saw_pos_plus_len1 and saw_new_len;
 }
 
-test "isMutatePrologue recognizes standard and reordered SysV _M_mutate prologues" {
+test "elf: isMutatePrologue recognizes standard and reordered SysV _M_mutate prologues" {
     const standard =
         x86_constants.ENDBR64 ++
         "\x41\x57\x41\x56\x4d\x89\xc6\x41\x55\x41\x54\x49\x89\xf4\x48\x01\xd6" ++
@@ -1071,4 +1071,15 @@ test "isMutatePrologue recognizes standard and reordered SysV _M_mutate prologue
         "\x4c\x01\xc0" ++ // add rax, r8
         "\x48\x29\xd0"; // sub rax, rdx
     try std.testing.expect(!isMutatePrologue(missing_sso, 0x3000));
+
+    // 32-bit add esi, edx must be rejected (Effects.alu requires 64-bit operands).
+    const narrow_alu =
+        "\x53" ++ // push rbx
+        "\x48\x89\xfb" ++ // mov rbx, rdi (this)
+        "\x48\x8b\x43\x08" ++ // mov rax, [rbx+0x8] (old_len)
+        "\x4c\x8d\x63\x10" ++ // lea r12, [rbx+0x10] (sso_buf)
+        "\x01\xd6" ++ // add esi, edx (32-bit pos + len1)
+        "\x4c\x01\xc0" ++ // add rax, r8 (old_len + len2)
+        "\x48\x29\xd0"; // sub rax, rdx (new_len)
+    try std.testing.expect(!isMutatePrologue(narrow_alu, 0x4000));
 }
