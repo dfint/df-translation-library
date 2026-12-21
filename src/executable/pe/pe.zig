@@ -959,7 +959,7 @@ const PRE_TRANSFER_STEP_LIMIT: u8 = 4;
 const CONSUMER_STEP_LIMIT: u8 = 12;
 
 const CStringPathState = struct {
-    offset: usize,
+    address: u64,
     ptr_slot: u8,
     alt_register: u16,
     seen_cmov: bool,
@@ -974,7 +974,7 @@ const CStringOutcome = union(enum) {
 };
 
 const CStringMemoEntry = struct {
-    offset: usize,
+    address: u64,
     ptr_slot: u8,
     alt_register: u16,
     seen_cmov: bool,
@@ -1006,8 +1006,6 @@ pub const CStringClassificationCache = struct {
 
 const CStringExplorer = struct {
     bytes: []const u8,
-    source: u64,
-    code: []const u8,
     cache: ?*CStringClassificationCache = null,
     cache_allocator: ?std.mem.Allocator = null,
     visited: usize = 0,
@@ -1016,7 +1014,7 @@ const CStringExplorer = struct {
 
     fn lookupMemo(self: *const CStringExplorer, state: CStringPathState) ?CStringOutcome {
         for (self.memo[0..self.memo_len]) |entry| {
-            if (entry.offset == state.offset and
+            if (entry.address == state.address and
                 entry.ptr_slot == state.ptr_slot and
                 entry.alt_register == state.alt_register and
                 entry.seen_cmov == state.seen_cmov and
@@ -1032,7 +1030,7 @@ const CStringExplorer = struct {
 
     fn storeMemo(self: *CStringExplorer, state: CStringPathState, outcome: CStringOutcome) void {
         for (self.memo[0..self.memo_len]) |*entry| {
-            if (entry.offset == state.offset and
+            if (entry.address == state.address and
                 entry.ptr_slot == state.ptr_slot and
                 entry.alt_register == state.alt_register and
                 entry.seen_cmov == state.seen_cmov and
@@ -1048,7 +1046,7 @@ const CStringExplorer = struct {
         }
         if (self.memo_len < self.memo.len) {
             self.memo[self.memo_len] = .{
-                .offset = state.offset,
+                .address = state.address,
                 .ptr_slot = state.ptr_slot,
                 .alt_register = state.alt_register,
                 .seen_cmov = state.seen_cmov,
@@ -1123,11 +1121,11 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
 
     var state = initial;
     while (state.steps_left > 0) {
-        if (state.offset >= explorer.code.len) {
+        const code = (try codeAt(explorer.bytes, state.address)) orelse {
             explorer.storeMemo(initial, .{ .terminal = .control_flow });
             return .{ .terminal = .control_flow };
-        }
-        const step = decoder.decode(explorer.code[state.offset..], explorer.source + state.offset) catch {
+        };
+        const step = decoder.decode(code, state.address) catch {
             explorer.storeMemo(initial, .{ .terminal = .control_flow });
             return .{ .terminal = .control_flow };
         };
@@ -1151,22 +1149,15 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
             }
 
             var fallthrough_state = state;
-            fallthrough_state.offset += step.length;
+            fallthrough_state.address += step.length;
             fallthrough_state.choices_left -= 1;
             const fallthrough_outcome = try exploreCStringPath(explorer, fallthrough_state);
 
             const taken_outcome: CStringOutcome = if (step.branch_target) |target| blk: {
-                const body = (try codeAt(explorer.bytes, target)) orelse
+                _ = (try codeAt(explorer.bytes, target)) orelse
                     break :blk .{ .terminal = .control_flow };
-                const taken_offset = forwardCodeOffset(
-                    explorer.source,
-                    explorer.code,
-                    state.offset,
-                    target,
-                    body,
-                ) orelse break :blk .{ .terminal = .control_flow };
                 var taken_state = state;
-                taken_state.offset = taken_offset;
+                taken_state.address = target;
                 taken_state.choices_left -= 1;
                 break :blk try exploreCStringPath(explorer, taken_state);
             } else .{ .terminal = .control_flow };
@@ -1181,13 +1172,7 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
             const body = (try codeAt(explorer.bytes, target)) orelse return .{ .terminal = .control_flow };
             if (state.pre_transfer) {
                 if (step.flow != .jump) return .{ .terminal = .unsupported_pointer };
-                state.offset = forwardCodeOffset(
-                    explorer.source,
-                    explorer.code,
-                    state.offset,
-                    target,
-                    body,
-                ) orelse return .{ .terminal = .unsupported_pointer };
+                state.address = target;
                 state.steps_left -= 1;
                 continue;
             }
@@ -1228,15 +1213,7 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
                 }
             }
             if (step.flow != .jump) return .{ .terminal = .unsupported_consumer };
-            state.offset = forwardCodeOffset(
-                explorer.source,
-                explorer.code,
-                state.offset,
-                target,
-                body,
-            ) orelse return .{
-                .terminal = if (state.ptr_slot == Gpr.r9.slot()) .unsupported_pointer else .unsupported_consumer,
-            };
+            state.address = target;
             state.steps_left -= 1;
             continue;
         }
@@ -1244,12 +1221,12 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
         if (step.flow != .next) return .{ .terminal = .control_flow };
 
         if (state.pre_transfer) {
-            if (step.length == 4 and isCmovRdxFrom(explorer.code[state.offset..], state.ptr_slot)) {
+            if (step.length == 4 and isCmovRdxFrom(code, state.ptr_slot)) {
                 state.alt_register = ptr_mask;
                 state.ptr_slot = Gpr.rdx.slot();
                 state.seen_cmov = true;
                 state.pre_transfer = false;
-                state.offset += step.length;
+                state.address += step.length;
                 state.steps_left = CONSUMER_STEP_LIMIT;
                 continue;
             }
@@ -1262,7 +1239,7 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
                 state.alt_register = ptr_mask;
                 state.ptr_slot = step.effects.destination_register;
                 state.pre_transfer = false;
-                state.offset += step.length;
+                state.address += step.length;
                 state.steps_left = CONSUMER_STEP_LIMIT;
                 continue;
             }
@@ -1274,7 +1251,7 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
                 }
                 return .{ .terminal = .unsupported_pointer };
             }
-            state.offset += step.length;
+            state.address += step.length;
             state.steps_left -= 1;
             continue;
         }
@@ -1288,7 +1265,7 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
             {
                 state.alt_register = ptr_mask;
                 state.ptr_slot = step.effects.destination_register;
-                state.offset += step.length;
+                state.address += step.length;
                 state.steps_left -= 1;
                 continue;
             }
@@ -1300,7 +1277,7 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
                 }
                 return .{ .terminal = .unsupported_pointer };
             }
-            state.offset += step.length;
+            state.address += step.length;
             state.steps_left -= 1;
             continue;
         }
@@ -1316,11 +1293,11 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
 
         if (step.effects.registers_accessed & ptr_mask != 0) {
             if (state.ptr_slot == Gpr.rdx.slot() and !state.seen_cmov and step.length == 4 and
-                (isCmovRdxFrom(explorer.code[state.offset..], Gpr.rax.slot()) or
-                    isCmovRdxFrom(explorer.code[state.offset..], Gpr.rcx.slot())))
+                (isCmovRdxFrom(code, Gpr.rax.slot()) or
+                    isCmovRdxFrom(code, Gpr.rcx.slot())))
             {
                 state.seen_cmov = true;
-                state.offset += step.length;
+                state.address += step.length;
                 state.steps_left -= 1;
                 continue;
             }
@@ -1333,7 +1310,7 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
             return .{ .terminal = pointerOverwriteFailure(state.ptr_slot) };
         }
 
-        state.offset += step.length;
+        state.address += step.length;
         state.steps_left -= 1;
     }
 
@@ -1412,15 +1389,13 @@ pub fn classifyCStringPathCached(
         ptr_slot != Gpr.r9.slot();
     var explorer: CStringExplorer = .{
         .bytes = bytes,
-        .source = source,
-        .code = code,
         .cache = cache,
         .cache_allocator = allocator,
         // SAFETY: Only entries in memo[0..memo_len] are read.
         .memo = undefined,
     };
     const outcome = try exploreCStringPath(&explorer, .{
-        .offset = lea_size,
+        .address = source + lea_size,
         .ptr_slot = ptr_slot,
         .alt_register = 0,
         .seen_cmov = false,
@@ -2874,7 +2849,7 @@ test "pe: protects literals passed to std::string::find via R9" {
     std.mem.writeInt(i32, &call_disp, @as(i32, 640) - @as(i32, 720 + 17), .little);
     const mixed_caller =
         encoder.leaRipPrefix(.r9) ++ lea_disp ++ // lea r9, [rip + disp32]
-        "\x74\x09" ++ // je +9 (to ret)
+        "\x74\x08" ++ // je +8 (to ret)
         "\x45\x33\xc0" ++ // xor r8d, r8d
         x86_constants.CALL_REL32_PREFIX ++ call_disp ++ // call find
         &[_]u8{x86_constants.RET_NEAR_OPCODE}; // ret
@@ -2886,4 +2861,31 @@ test "pe: protects literals passed to std::string::find via R9" {
     const mixed_stats = try patch_executable.patch(std.testing.allocator, &bytes, "Hello,Hi");
     try std.testing.expectEqual(@as(usize, 1), mixed_stats.protected_comparison);
     try std.testing.expectEqualSlices(u8, "Hello\x00", bytes[512..518]);
+}
+
+test "pe: follows backward jump to C-string consumer" {
+    const pe_fixture = @import("pe_fixture.zig");
+    var bytes: [896]u8 = undefined;
+    const padding: [160]u8 = @splat(0xcc);
+    _ = try pe_fixture.buildPaddingCandidate(&bytes, &padding, false);
+    @memset(bytes[640..], 0xcc);
+    @memcpy(bytes[640..][0..STRING_FIND_PREFIX.len], STRING_FIND_PREFIX);
+
+    // Place a backward jump from 0x1050 (file 720) to a call at 0x1046 (file 710).
+    var call_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &call_disp, @as(i32, 640) - @as(i32, 710 + 5), .little);
+    const tail = x86_constants.CALL_REL32_PREFIX ++ call_disp ++ &[_]u8{x86_constants.RET_NEAR_OPCODE};
+    @memcpy(bytes[710..][0..tail.len], tail);
+
+    var lea_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &lea_disp, @as(i32, 0x2000) - @as(i32, 0x1050 + 7), .little);
+    const caller =
+        encoder.leaRipPrefix(.r9) ++ lea_disp ++ // lea r9, [rip + disp32]
+        &[_]u8{x86_constants.JMP_REL8_OPCODE} ++ &[_]u8{@bitCast(@as(i8, 710 - 729))}; // jmp 0x1046
+    @memcpy(bytes[720..][0..caller.len], caller);
+
+    try std.testing.expectEqual(
+        CStringPath.comparison_lookup,
+        try classifyCStringPath(&bytes, 0x1050, bytes[720..][0..caller.len]),
+    );
 }
