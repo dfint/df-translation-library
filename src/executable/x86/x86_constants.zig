@@ -13,6 +13,7 @@ pub const NEAR_CONDITIONAL_OPCODE_BASE: u8 = 0x80;
 pub const JA_REL32_PREFIX = "\x0f\x87";
 pub const JMP_INDIRECT_RIP_PREFIX = "\xff\x25";
 pub const MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX = "\xc6\x40";
+pub const MOV_BYTE_AT_RAX_DISP32_IMM8_PREFIX = "\xc6\x80";
 
 pub const MOV_ECX_IMM32_OPCODE: u8 = 0xb9;
 pub const MOV_ECX_IMM32_PREFIX = &[_]u8{MOV_ECX_IMM32_OPCODE};
@@ -58,6 +59,9 @@ pub const MOV_RBX_DISP32_RAX_PREFIX = "\x48\x89\x83";
 pub const MOV_DWORD_RBP_PLUS_8_IMM32_PREFIX = "\xc7\x45\x08";
 pub const LEA_RBP_RBX_DISP32_PREFIX = "\x48\x8d\xab";
 pub const TEST_RDX_RDX = "\x48\x85\xd2";
+pub const TEST_EDX_EDX = "\x85\xd2";
+pub const TEST_RSI_RSI = "\x48\x85\xf6";
+pub const TEST_ESI_ESI = "\x85\xf6";
 pub const JNE_REL32_PREFIX = "\x0f\x85";
 pub const JE_REL32_PREFIX = "\x0f\x84";
 pub const BND_PREFIX = "\xf2";

@@ -82,6 +82,7 @@ pub const CrossReference = struct {
     target_address: u64,
     offset_in_string: u64,
     previous_instruction_length: u8 = 0,
+    preceding_r8d_distance: u8 = 0,
 };
 
 /// Finds RIP-relative candidates into a file-backed ELF string range.
@@ -121,15 +122,24 @@ pub fn findCrossReferencesAndBranches(
         const code = try codeBytes(bytes, entry);
         var offset: usize = 0;
         var previous_length: u8 = 0;
+        var last_r8d_offset: ?usize = null;
         while (offset < code.len) {
             const address = entry.addr + offset;
             const instruction = decoder.scanAddresses(code[offset..], address) catch {
                 previous_length = 0;
+                last_r8d_offset = null;
                 offset += 1;
                 continue;
             };
             defer {
                 previous_length = instruction.length;
+                if (instruction.length == 6 and
+                    std.mem.startsWith(u8, code[offset..], encoder.movImm32Prefix(.r8)))
+                {
+                    last_r8d_offset = offset;
+                } else if (last_r8d_offset) |r8d| {
+                    if (offset + instruction.length - r8d > 32) last_r8d_offset = null;
+                }
                 offset += instruction.length;
             }
             if (branches) |edges| {
@@ -138,12 +148,17 @@ pub fn findCrossReferencesAndBranches(
             }
             const target = instruction.rip_relative_address orelse continue;
             if (target < string_address or target - string_address >= string_size) continue;
+            const r8d_distance: u8 = if (last_r8d_offset) |r8d|
+                if (offset > r8d and offset - r8d <= 32) @intCast(offset - r8d) else 0
+            else
+                0;
             try refs.append(allocator, .{
                 .source_address = address,
                 .source_file_offset = @as(usize, @intCast(entry.offset)) + offset,
                 .code_bytes_remaining = code.len - offset,
                 .instruction_length = instruction.length,
                 .previous_instruction_length = previous_length,
+                .preceding_r8d_distance = r8d_distance,
                 .target_address = target,
                 .offset_in_string = target - string_address,
             });

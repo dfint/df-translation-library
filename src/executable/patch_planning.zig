@@ -536,9 +536,13 @@ fn planLiteralEdits(
         plan.elf_relocation_imports = .{
             .strlen = imports.strlen,
             .allocate = imports.allocate,
+            .delete_sized = imports.delete_sized,
             .memcpy = imports.memcpy,
+            .memmove = imports.memmove,
             .ostream_insert = imports.ostream_insert,
             .counted_ostream_insert = imports.counted_ostream_insert,
+            .errorlog_string = imports.errorlog_string,
+            .throw_length_error = imports.throw_length_error,
         };
     }
     const analysis: LiteralAnalysis = .{
@@ -779,7 +783,7 @@ fn planLiteralEdit(
             old_length,
             entry.translation,
         );
-        if (!entry.relocated and plan.pe_layout != null) {
+        if (!entry.relocated) {
             // Some references are unverified: redirect the verified ones and keep the source bytes for the rest.
             cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
             const full = padding_patch.referencesFor(refs, &cursor, address, 1);
