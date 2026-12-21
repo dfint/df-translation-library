@@ -13,6 +13,7 @@ pub const NEAR_CONDITIONAL_OPCODE_BASE: u8 = 0x80;
 pub const JA_REL32_PREFIX = "\x0f\x87";
 pub const JMP_INDIRECT_RIP_PREFIX = "\xff\x25";
 pub const MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX = "\xc6\x40";
+pub const MOV_BYTE_AT_RAX_DISP32_IMM8_PREFIX = "\xc6\x80";
 
 pub const MOV_ECX_IMM32_OPCODE: u8 = 0xb9;
 pub const MOV_ECX_IMM32_PREFIX = &[_]u8{MOV_ECX_IMM32_OPCODE};
