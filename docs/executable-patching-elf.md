@@ -81,6 +81,42 @@ and destination registers rather than adding more fixed byte templates. A probe 
 `_M_mutate` sites showed 710 have a `ja rel32` fast-path guard jumping to the slow call with at least 5 bytes
 of fast-copy room before `rejoin`.
 
+### Generalized `_M_mutate` recognition and DF 53.18 findings
+
+To cover these variations without hardcoded byte prefixes:
+
+- **`elf.isMutatePrologue`** tracks SysV ABI arguments (`rdi = this`, `rsi = pos`, `rdx = len1`, `r8 = len2`)
+  through the entry basic block and verifies `[this+0x8]`, `[this+0x10]`, `pos + len1`, and
+  `old_len + len2 - len1` independently of `endbr64`, register choice, or instruction order.
+- **`findGeneralMutation`** in [`elf_branch_mutation.zig`](../src/executable/elf/elf_branch_mutation.zig)
+  acts as a structural fallback after the fixed templates, supporting arbitrary register allocation,
+  `[rbp-disp]` / `[rsp+disp]` stack objects, `[obj+offset]` member fields, delayed `add <dst>, <old_size>`
+  in `fast_copy`, `cmovne` SSO capacity checks, and spilled `new_len` across guard and `rejoin`.
+- **`stackMutation`** in [`elf_relocation_patch.zig`](../src/executable/elf/elf_relocation_patch.zig) also
+  accepts straight-line stack `_M_mutate` initializations without a trailing `xor rXXd, rXXd`.
+
+On DF 53.18 Linux (`dwarfort` with `Russian/dfint_dictionary.csv`, 25,427 keys), this increased
+`Out-of-line string copies` from 539 to 941, patched executable strings from 22,607 to 22,972, and
+dictionary key coverage from `22,357 / 25,427` (87.93%) to `22,721 / 25,427` (89.36%, +364 keys).
+
+#### Remaining blockers and dead ends
+
+- **Post-LEA `r8d`/`rdx` scheduling and wider `ja` offset**: relaxing `parseGeneralSlowPath` to accept
+  `mov r8d, old_len` or `xor edx, edx` after `lea rcx, [rip+...]` and widening `ref.source - target` from 32
+  to 64 bytes yielded +0 matches on DF 53.18 Linux; the remaining `ja_not_found` sites are mostly
+  intermediate jumps before `slow` or non-branching calls rather than post-LEA scheduling.
+- **Non-`jmp` post-call `_M_mutate` sites (~62 callers)**: inspection (e.g., `0xb694b4`, `0xb7e924`,
+  `0xda6f53`) showed these are straight-line stack initializations/assignments without `jmp rejoin`, not
+  branch-append mutations.
+- **`analyze_executable` vs `patch_executable` for `rep movsd`**: `analyze_executable` reports ~102
+  `curses_text_boxst::add_paragraph` strings as `too_long` because it does not run `elf_allocated_copy`,
+  whereas `patch_executable` already covers them via `matchRepCopy`.
+- **Remaining `elf_branch_mutation` rejections on DF 53.18 Linux** (reported via `patch_executable --coverage`
+  `"rejection"` records): 268 `ja_not_found`, 88 `guard_not_found`, 70 `touches_other_owner` (earlier string
+  traces in the same function overlapping `guard`/`slow`), 57 `interior_entry` (shared `rejoin` or external
+  entry), 36 `rejoin_mismatch` (deferred length/`NUL` stores past `rejoin`, e.g., `0x759335`, `0x7645a0`),
+  9 `fast_copy_not_linear`, and 1 `fast_copy_no_address`.
+
 ### Other `too_long` and `protected_interior` literal blockers
 
 In the same DF 53.17 Linux analysis (`hardcoded.csv`), 2,072 literals were skipped as `too_long` and 728 as
@@ -109,6 +145,10 @@ work=$(mktemp -d)
 "$cli" analyze_executable --source "$original" --dictionary dfint_dictionary.csv \
   > "$work/analysis.jsonl"
 ```
+
+In dev builds (`-Ddev=true`), `coverage.jsonl` also emits `{"kind":"rejection",...}` records for uncovered
+references rejected by `elf_branch_mutation`, making it possible to inspect rejection counts and source
+addresses without adding ad-hoc debug prints.
 
 The scripts in `scripts/` can compare analysis reports and inspect assembled-string patterns. Some analysis
 scripts require GNU `objdump` and `nm`.
