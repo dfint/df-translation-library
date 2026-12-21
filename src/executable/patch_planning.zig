@@ -539,6 +539,7 @@ fn planLiteralEdits(
             .memcpy = imports.memcpy,
             .ostream_insert = imports.ostream_insert,
             .counted_ostream_insert = imports.counted_ostream_insert,
+            .errorlog_string = imports.errorlog_string,
         };
     }
     const analysis: LiteralAnalysis = .{
