@@ -203,6 +203,7 @@ pub const CStringImports = struct {
     lua_setglobal: ?u64 = null,
     strcmp: ?u64 = null,
     memcmp: ?u64 = null,
+    errorlog_string: ?u64 = null,
 };
 
 /// Resolves the C-string consumers used by the executable's PLT.
@@ -223,6 +224,7 @@ pub fn findCStringImports(executable: []const u8) !CStringImports {
         .lua_setglobal = try elf.findImportSlot(executable, "lua_setglobal"),
         .strcmp = try elf.findImportSlot(executable, "strcmp"),
         .memcmp = try elf.findImportSlot(executable, "memcmp"),
+        .errorlog_string = try elf.findImportSlot(executable, "_Z15errorlog_stringPKc"),
     };
 }
 
@@ -598,7 +600,88 @@ fn measuresCString(
             return elf.isImportThunk(executable, call.branch_target orelse return false, slot);
         }
     }
+    return measuresCStringStructurally(executable, address, body, slot, from_rdx);
+}
+
+/// Checks whether a routine forwards the literal pointer to `strlen` and uses the measured length for a `std::string`.
+fn measuresCStringStructurally(
+    executable: []const u8,
+    address: u64,
+    body: []const u8,
+    slot: u64,
+    from_rdx: bool,
+) !bool {
+    if (std.mem.startsWith(u8, body, orders_append_setup)) return false;
+    const input_slot: u8 = if (from_rdx) Gpr.rdx.slot() else Gpr.rsi.slot();
+    const input_mask: u16 = if (from_rdx) Gpr.rdx.mask() else Gpr.rsi.mask();
+    var rdi_holds_input = false;
+    var offset: usize = 0;
+    for (0..16) |_| {
+        if (offset >= body.len) return false;
+        const step = decoder.decode(body[offset..], address + offset) catch return false;
+        if (step.flow == .call) {
+            if (!rdi_holds_input or step.length != 5) return false;
+            const target = step.branch_target orelse return false;
+            if (!try elf.isImportThunk(executable, target, slot)) return false;
+            return verifiesMeasuredStdString(body[offset + step.length ..], address + offset + step.length);
+        }
+        if (step.flow == .conditional) {
+            if (step.effects.registers_written & (Gpr.rdi.mask() | input_mask) != 0) return false;
+            offset += step.length;
+            continue;
+        }
+        if (step.flow != .next) return false;
+        if (step.effects.registers_written & Gpr.rdi.mask() != 0) {
+            rdi_holds_input = step.effects.source_register == input_slot and
+                step.effects.destination_register == Gpr.rdi.slot() and
+                step.effects.memory_base == 0 and
+                !step.effects.writes_memory;
+        } else if (step.effects.registers_written & input_mask != 0 and !rdi_holds_input) {
+            return false;
+        }
+        offset += step.length;
+    }
     return false;
+}
+
+/// Verifies that the post-`strlen` body consumes `RAX` and performs a `std::string` SSO, capacity, or limit check.
+fn verifiesMeasuredStdString(code: []const u8, address: u64) bool {
+    const sso_cmp_rax_imm8 = "\x48\x83\xf8\x0f"; // cmp rax, 0xf
+    const max_size_bytes = "\xff\xff\xff\xff\xff\xff\xff\x7f"; // 0x7fffffffffffffff
+    var rax_read = false;
+    var has_std_string_check = false;
+    var saw_imm_rdx = false;
+    var offset: usize = 0;
+    for (0..16) |_| {
+        if (offset >= code.len) break;
+        const step = decoder.decode(code[offset..], address + offset) catch break;
+        const bytes = code[offset..][0..step.length];
+        if (!rax_read) {
+            if (step.effects.registers_read & Gpr.rax.mask() != 0) {
+                rax_read = true;
+            } else if (step.effects.registers_written & Gpr.rax.mask() != 0) {
+                return false;
+            }
+        }
+        if (step.effects.destination_register == Gpr.rdx.slot()) {
+            saw_imm_rdx = step.effects.source_register == 0 and
+                step.effects.source_memory == null and
+                step.effects.base_address == null and
+                !step.effects.writes_memory;
+        }
+        const is_sso_address = if (step.effects.base_address) |base|
+            base.displacement == 0x10
+        else
+            false;
+        const is_sso_cmp = std.mem.eql(u8, bytes, sso_cmp_rax_imm8);
+        const is_max_size = bytes.len >= max_size_bytes.len and
+            std.mem.indexOf(u8, bytes, max_size_bytes) != null;
+        if (is_sso_address or is_sso_cmp or is_max_size) has_std_string_check = true;
+        if (step.flow == .call) return !saw_imm_rdx and rax_read and has_std_string_check;
+        if (step.flow != .next and step.flow != .conditional) break;
+        offset += step.length;
+    }
+    return rax_read and has_std_string_check;
 }
 
 // Constructs a heap-owned string for the widget from a NUL-terminated RSI argument.
@@ -1114,14 +1197,28 @@ pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Refere
     if (ref.kind != .rip_relative or ref.instruction_length != 7 or ref.code_remaining < 7) return false;
     const code = executable[ref.file_offset..][0..ref.code_remaining];
     const from_rdx = std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx));
-    if (!from_rdx and !std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rsi))) return false;
-    const literal_register: u16 = if (from_rdx) Gpr.rdx.mask() else Gpr.rsi.mask();
+    const from_rdi = !from_rdx and std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdi));
+    if (!from_rdx and !from_rdi and !std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rsi))) return false;
+    const literal_register: u16 = if (from_rdx)
+        Gpr.rdx.mask()
+    else if (from_rdi)
+        Gpr.rdi.mask()
+    else
+        Gpr.rsi.mask();
     var offset: usize = 7;
     for (0..12) |_| {
         if (offset >= code.len) return false;
         const step = decoder.decode(code[offset..], ref.source + offset) catch return false;
         if (step.flow == .call or step.flow == .jump) {
             const target = step.branch_target orelse return false;
+            if (from_rdi) {
+                if (imports.errorlog_string) |slot| {
+                    if (try elf.isImportThunk(executable, target, slot)) return true;
+                }
+                if (step.flow != .jump or target <= ref.source + offset or target - ref.source >= code.len) return false;
+                offset = @intCast(target - ref.source);
+                continue;
+            }
             const body = (try elf.codeAt(executable, target)) orelse return false;
             if (!from_rdx) {
                 if (try isHealthDescriptionConsumer(executable, target, body, imports) or
@@ -2069,5 +2166,101 @@ test "elf_relocation_patch: isComparisonLookup matches strcmp and memcmp" {
         const imports: CStringImports = .{ .strcmp = strcmp_slot, .memcmp = memcmp_slot };
         try std.testing.expect(try isComparisonLookup(&bytes, ref, imports));
         try std.testing.expect(!try isComparisonLookup(&bytes, ref, .{}));
+    }
+}
+
+test "elf_relocation_patch: structurally recognizes strlen std::string wrappers and errorlog_string" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const thunk = x86.ENDBR64 ++ x86.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00";
+    const thunk_offset: usize = 564;
+    const thunk_address: u64 = 0x1014;
+    const strlen_slot: u64 = 0x4020;
+    const errorlog_slot: u64 = 0x4028;
+
+    // 1. Structural strlen wrapper with SSO address check ([r12+0x10]) after strlen.
+    {
+        const call_strlen_disp: i32 = @intCast(13);
+        _ = call_strlen_disp;
+        const wrapper_prefix =
+            "\x41\x56" ++ // push r14
+            "\x49\x89\xfc" ++ // mov r12, rdi
+            "\x48\x89\xf7" ++ // mov rdi, rsi
+            "\xe8"; // call rel32
+        const wrapper_suffix =
+            "\x48\x89\xc3" ++ // mov rbx, rax
+            "\x49\x8d\x44\x24\x10" ++ // lea rax, [r12+0x10]
+            "\xc3"; // ret
+        const wrapper_len = wrapper_prefix.len + 4 + wrapper_suffix.len;
+        var body: [wrapper_len + thunk.len]u8 = undefined;
+        @memcpy(body[0..wrapper_prefix.len], wrapper_prefix);
+        std.mem.writeInt(
+            i32,
+            body[wrapper_prefix.len..][0..4],
+            @intCast(@as(i64, @intCast(wrapper_len)) - @as(i64, @intCast(wrapper_prefix.len + 4))),
+            .little,
+        );
+        @memcpy(body[wrapper_prefix.len + 4 ..][0..wrapper_suffix.len], wrapper_suffix);
+        @memcpy(body[wrapper_len..][0..thunk.len], thunk);
+        const stub_address = thunk_address + wrapper_len;
+        std.mem.writeInt(
+            i32,
+            body[wrapper_len + 6 ..][0..4],
+            @intCast(strlen_slot - stub_address - thunk.len),
+            .little,
+        );
+
+        var bytes: [1024]u8 = undefined;
+        try elf_fixture.buildCStringCandidate(&bytes, &body, false, false);
+
+        const call_wrapper_disp: i32 = @intCast(@as(i64, thunk_address) - @as(i64, 0x1000 + 12));
+        var wrapper_disp_bytes: [4]u8 = undefined;
+        std.mem.writeInt(i32, &wrapper_disp_bytes, call_wrapper_disp, .little);
+        const caller = encoder.leaRipPrefix(.rsi) ++ "\x00\x00\x00\x00" ++ "\xe8" ++ wrapper_disp_bytes;
+        @memcpy(bytes[544..][0..caller.len], caller);
+
+        const ref: padding.Reference = .{
+            .kind = .rip_relative,
+            .source = 0x1000,
+            .file_offset = 544,
+            .target = 0,
+            .instruction_length = 7,
+            .code_remaining = caller.len,
+        };
+        try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot }));
+        try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{}));
+    }
+
+    // 2. Direct lea rdi -> errorlog_string@plt consumer.
+    {
+        var bytes: [1024]u8 = undefined;
+        try elf_fixture.buildCStringCandidate(&bytes, "\xc3", false, false);
+        @memcpy(bytes[thunk_offset..][0..thunk.len], thunk);
+        std.mem.writeInt(
+            i32,
+            bytes[thunk_offset + 6 ..][0..4],
+            @intCast(errorlog_slot - thunk_address - thunk.len),
+            .little,
+        );
+
+        const call_disp: i32 = @intCast(@as(i64, thunk_address) - @as(i64, 0x1000 + 12));
+        var disp_bytes: [4]u8 = undefined;
+        std.mem.writeInt(i32, &disp_bytes, call_disp, .little);
+        const caller = encoder.leaRipPrefix(.rdi) ++ "\x00\x00\x00\x00" ++ "\xe8" ++ disp_bytes;
+        @memcpy(bytes[544..][0..caller.len], caller);
+
+        const ref: padding.Reference = .{
+            .kind = .rip_relative,
+            .source = 0x1000,
+            .file_offset = 544,
+            .target = 0,
+            .instruction_length = 7,
+            .code_remaining = caller.len,
+        };
+        try std.testing.expect(try usesNullTerminatorWithImports(
+            &bytes,
+            ref,
+            .{ .errorlog_string = errorlog_slot },
+        ));
+        try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{}));
     }
 }
