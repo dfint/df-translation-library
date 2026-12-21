@@ -973,9 +973,10 @@ fn findGeneralMutation(
     const window_addr = rejoin - ENCODING_WINDOW;
     const window_file_offset = @intFromPtr(window.ptr) - @intFromPtr(executable.ptr);
 
-    // Locate `ja slow` in the window before `rejoin`.
+    // Locate `ja slow` in the window before `rejoin` whose target is a valid slow path.
     var branch_pos: ?usize = null;
     var branch_instr: ?decoder.Instruction = null;
+    var matched_slow: ?SlowPathInfo = null;
     for (0..ENCODING_WINDOW - 2) |pos| {
         if (window[pos] != 0x77 and !(window[pos] == 0x0f and pos + 6 <= ENCODING_WINDOW and window[pos + 1] == 0x87))
             continue;
@@ -983,15 +984,17 @@ fn findGeneralMutation(
         if (step.flow != .conditional) continue;
         const target = step.branch_target orelse continue;
         if (target <= ref.source and ref.source - target <= 32) {
+            const slow_candidate = (try parseGeneralSlowPath(executable, target, ref.source, original.len)) orelse continue;
+            if (slow_candidate.rejoin != rejoin) continue;
             branch_pos = pos;
             branch_instr = step;
+            matched_slow = slow_candidate;
         }
     }
     const ja_pos = branch_pos orelse return null;
     const ja = branch_instr orelse return null;
     const slow = ja.branch_target.?;
-    const slow_info = (try parseGeneralSlowPath(executable, slow, ref.source, original.len)) orelse return null;
-    if (slow_info.rejoin != rejoin) return null;
+    const slow_info = matched_slow orelse return null;
     const rejoin_info = (try parseGeneralRejoin(executable, rejoin, original.len)) orelse return null;
 
     // Locate `lea new_len_reg, [old_size_reg + old_len]` before `ja slow`.
