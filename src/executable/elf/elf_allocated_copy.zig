@@ -1301,9 +1301,11 @@ fn shortSsoSetup(code: []const u8, address: u64, buffer: i64, inline_reg: Gpr) ?
 
 const ShortSsoOrigin = struct { start: usize, end: usize, register: Gpr };
 
-/// Finds the nearest preceding `lea rbx/r13, [rsp+disp]` matching `displacement` within 96 bytes.
+/// Finds the nearest preceding `lea rbx/r13, [rsp+disp]` matching `displacement` within 96 bytes
+/// at a decoded instruction boundary in `starts`.
 fn findShortSsoOrigin(
     code: []const u8,
+    starts: std.DynamicBitSetUnmanaged,
     start: usize,
     displacement: i64,
 ) ?ShortSsoOrigin {
@@ -1311,6 +1313,7 @@ fn findShortSsoOrigin(
     var best: ?ShortSsoOrigin = null;
     var pos = window_start;
     while (pos < start) : (pos += 1) {
+        if (!starts.isSet(pos)) continue;
         const tail = code[pos..start];
         if (stackOperand(tail, x86.LEA_OPCODE, Gpr.rbx.encoding())) |field| {
             const end = pos + field.size;
@@ -1333,6 +1336,7 @@ fn collectShortSso(
     allocator: std.mem.Allocator,
     executable: []const u8,
     text: executable_layout.Section,
+    starts: std.DynamicBitSetUnmanaged,
     dictionary: *const Dictionary,
     render_slots: []const ?u64,
     delete_slot: u64,
@@ -1342,6 +1346,7 @@ fn collectShortSso(
     var cursor: usize = 0;
     while (std.mem.indexOfScalarPos(u8, code, cursor, x86.MOV_IMM_TO_RM_OPCODE)) |start| {
         cursor = start + 1;
+        if (!starts.isSet(start)) continue;
         const tail = code[start..];
         if (tail.len < 8 or (tail[1] != 0x44 and tail[1] != 0x84) or tail[2] != 0x24) continue;
         const address = text.address + start;
@@ -1354,7 +1359,7 @@ fn collectShortSso(
         if (std.mem.indexOfScalar(u8, original, 0) != null) continue;
         const entry = dictionary.entries.getEntry(.{ .original_string = original }) orelse continue;
         if (entry.value_ptr.len > original.len) continue;
-        const setup = findShortSsoOrigin(code, start, effects.displacement) orelse continue;
+        const setup = findShortSsoOrigin(code, starts, start, effects.displacement) orelse continue;
         const before_rel = shortSsoSetup(
             code[setup.end..start],
             text.address + setup.end,
@@ -2273,6 +2278,8 @@ pub fn find(
             &candidates,
         );
 
+    var starts = try instructionStarts(allocator, code, code_section.address);
+    defer starts.deinit(allocator);
     if (delete_import) |delete_slot| {
         const top_render = try elf.findImportSlot(
             executable,
@@ -2283,6 +2290,7 @@ pub fn find(
             allocator,
             executable,
             code_section,
+            starts,
             dictionary,
             &render_slots,
             delete_slot,
@@ -2302,8 +2310,6 @@ pub fn find(
         );
     }
 
-    var starts = try instructionStarts(allocator, code, code_section.address);
-    defer starts.deinit(allocator);
     const split_render_slots = [_]?u64{
         slots[1],
         slots[2],
@@ -3489,6 +3495,14 @@ test "elf_allocated_copy: short inline render updates the length and terminates 
     try std.testing.expect(shortSsoSetup(setup, 0, 0x40, .rbx) != null);
     try std.testing.expect(shortSsoSetup(setup, 0, 0x40, .r13) == null);
     try std.testing.expect(shortSsoSetup(setup, 0, 0x41, .rbx) == null);
+
+    const embedded_lea =
+        "\x48\xb8\x90\x90\x90\x48\x8d\x5c\x24\x40" ++ // movabs rax, 0x40245c8d48909090
+        setup ++
+        stores;
+    var embedded_starts = try instructionStarts(std.testing.allocator, embedded_lea, 0x1000);
+    defer embedded_starts.deinit(std.testing.allocator);
+    try std.testing.expect(findShortSsoOrigin(embedded_lea, embedded_starts, 10 + setup.len, 0x40) == null);
 
     var code = (stores ++ early_nul ++ call).*;
     const head = try decoder.decode(&code, 0);
