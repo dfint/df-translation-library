@@ -706,6 +706,8 @@ fn isCStringAssign(
     var input_mask: u16 = prologue.input_mask;
     var saw_sso_lea = false;
     var saw_grow_check = false;
+    var saw_input_cmp = false;
+    var saw_len_cmp = false;
     var offset: usize = 0;
 
     for (0..24) |_| {
@@ -717,27 +719,36 @@ fn isCStringAssign(
             if (base.displacement == 0x10) saw_sso_lea = true;
         }
         switch (step.flow) {
-            .next => offset += step.length,
+            .next => {
+                saw_input_cmp = (step.effects.registers_read & input_mask) != 0;
+                saw_len_cmp = (step.effects.registers_read & len_mask) != 0;
+                offset += step.length;
+            },
             .conditional => {
                 const target = step.branch_target orelse return false;
                 const bytes = code[offset..][0..step.length];
                 const is_je = bytes[0] == x86.JE_REL8_OPCODE or std.mem.startsWith(u8, bytes, x86.JE_REL32_PREFIX);
                 if (saw_sso_lea and !saw_grow_check and is_je) {
-                    // SSO capacity branch (`cmp ptr, sso; je sso_cap`), fall through to capacity compare.
+                    const sso_code = (try elf.codeAt(executable, target)) orelse return false;
+                    if (!verifiesAssignSsoBranch(target, sso_code, pc + offset + step.length)) return false;
                     offset += step.length;
                     continue;
                 }
                 if (saw_sso_lea and !saw_grow_check) {
-                    // Capacity growth branch (`cmp len, cap; ja grow`).
                     const grow_code = (try elf.codeAt(executable, target)) orelse return false;
-                    if (!try verifiesAssignGrow(executable, target, grow_code, len_mask)) return false;
+                    if (!try verifiesAssignGrow(executable, target, grow_code, len_mask, input_mask)) return false;
                     saw_grow_check = true;
                     offset += step.length;
                     continue;
                 }
-                if (saw_grow_check) {
-                    // Overlap check (`cmp ptr, input; jbe overlap`), zero check (`test len, len; je`),
-                    // or single-byte check (`cmp len, 1; je`). Follow fallthrough to memcpy.
+                if (saw_grow_check and saw_input_cmp and !is_je) {
+                    // Unreachable `.rodata` self-overlap branch (`cmp ptr, input; jbe overlap`).
+                    offset += step.length;
+                    continue;
+                }
+                if (saw_grow_check and saw_len_cmp and is_je) {
+                    const tail_code = (try elf.codeAt(executable, target)) orelse return false;
+                    if (!try verifiesAssignTailReturn(executable, target, tail_code)) return false;
                     offset += step.length;
                     continue;
                 }
@@ -755,20 +766,91 @@ fn isCStringAssign(
     return false;
 }
 
-/// Verifies that the `assign` growth path calls `_M_mutate` with the measured length in `R8`.
-fn verifiesAssignGrow(executable: []const u8, address: u64, code: []const u8, initial_len_mask: u16) !bool {
-    var len_mask = initial_len_mask;
+/// Verifies that the SSO capacity block loads `0xf` and jumps back to the capacity compare.
+fn verifiesAssignSsoBranch(address: u64, code: []const u8, fallthrough_addr: u64) bool {
+    var saw_sso_cap = false;
     var offset: usize = 0;
-    for (0..8) |_| {
+    for (0..4) |_| {
+        if (offset >= code.len) return false;
+        const step = decoder.decode(code[offset..], address + offset) catch return false;
+        if (step.flow == .jump) {
+            const target = step.branch_target orelse return false;
+            return saw_sso_cap and target >= fallthrough_addr and target - fallthrough_addr <= 16;
+        }
+        if (step.flow != .next) return false;
+        if (step.immediates[0]) |imm| {
+            if (imm.value == 0xf) saw_sso_cap = true;
+        }
+        offset += step.length;
+    }
+    return false;
+}
+
+/// Verifies that an inline `assign` tail branch returns without an unverified call.
+fn verifiesAssignTailReturn(executable: []const u8, entry_addr: u64, entry_code: []const u8) !bool {
+    var code = entry_code;
+    var addr = entry_addr;
+    for (0..2) |_| {
+        var offset: usize = 0;
+        var jumped = false;
+        for (0..16) |_| {
+            if (offset >= code.len) return false;
+            const step = decoder.decode(code[offset..], addr + offset) catch return false;
+            switch (step.flow) {
+                .next => offset += step.length,
+                .ret => return true,
+                .jump => {
+                    const target = step.branch_target orelse return false;
+                    code = (try elf.codeAt(executable, target)) orelse return false;
+                    addr = target;
+                    jumped = true;
+                    break;
+                },
+                else => return false,
+            }
+        }
+        if (!jumped) return false;
+    }
+    return false;
+}
+
+/// Verifies that the `assign` growth path calls `_M_mutate` with the measured length in `R8` and input in `RCX`.
+fn verifiesAssignGrow(
+    executable: []const u8,
+    address: u64,
+    code: []const u8,
+    initial_len_mask: u16,
+    initial_input_mask: u16,
+) !bool {
+    var len_mask = initial_len_mask;
+    var input_mask = initial_input_mask;
+    var saw_mutate = false;
+    var offset: usize = 0;
+    for (0..12) |_| {
         if (offset >= code.len) return false;
         const step = decoder.decode(code[offset..], address + offset) catch return false;
         len_mask = updateTrackedRegisterMask(len_mask, step.effects);
-        if (step.flow == .call) {
-            const target = step.branch_target orelse return false;
-            const body = (try elf.codeAt(executable, target)) orelse return false;
-            return std.mem.startsWith(u8, body, padding.ELF_CONSUMER) and (len_mask & Gpr.r8.mask()) != 0;
+        input_mask = updateTrackedRegisterMask(input_mask, step.effects);
+        switch (step.flow) {
+            .next => {},
+            .call => {
+                if (saw_mutate) return false;
+                const target = step.branch_target orelse return false;
+                const body = (try elf.codeAt(executable, target)) orelse return false;
+                if (!std.mem.startsWith(u8, body, padding.ELF_CONSUMER) or
+                    (len_mask & Gpr.r8.mask()) == 0 or
+                    (input_mask & Gpr.rcx.mask()) == 0) return false;
+                saw_mutate = true;
+            },
+            .ret => return saw_mutate,
+            .jump => {
+                if (!saw_mutate) return false;
+                const target = step.branch_target orelse return false;
+                const tail_code = (try elf.codeAt(executable, target)) orelse return false;
+                return verifiesAssignTailReturn(executable, target, tail_code);
+            },
+            else => return false,
         }
-        if (step.flow != .next) return false;
         offset += step.length;
     }
     return false;
@@ -798,6 +880,27 @@ fn updateTrackedRegisterMask(mask: u16, effects: decoder.Effects) u16 {
     return mask & ~effects.registers_written;
 }
 
+const VisitedState = struct {
+    address: u64,
+    measured_mask: u16,
+    input_ptr_mask: u16,
+    rax_read: bool,
+    has_std_string_check: bool,
+};
+
+/// Returns whether the block has already been verified under the exact incoming state.
+fn hasVisitedState(visited: []const VisitedState, block: MeasuredBlock) bool {
+    for (visited) |entry| {
+        if (entry.address == block.address and
+            entry.measured_mask == block.measured_mask and
+            entry.input_ptr_mask == block.input_ptr_mask and
+            entry.rax_read == block.rax_read and
+            entry.has_std_string_check == block.has_std_string_check)
+            return true;
+    }
+    return false;
+}
+
 /// Verifies all bounded paths after `strlen` so conditional branches and copy counts match `std::string` invariants.
 fn verifiesMeasuredStdString(
     executable: []const u8,
@@ -819,14 +922,20 @@ fn verifiesMeasuredStdString(
         .rax_read = false,
         .has_std_string_check = false,
     };
-    var visited: [64]u64 = undefined;
+    var visited: [64]VisitedState = undefined;
     var visited_len: usize = 0;
 
     while (head < tail) : (head += 1) {
         const block = queue[head];
-        if (std.mem.indexOfScalar(u64, visited[0..visited_len], block.address) != null) continue;
+        if (hasVisitedState(visited[0..visited_len], block)) continue;
         if (visited_len >= visited.len) return false;
-        visited[visited_len] = block.address;
+        visited[visited_len] = .{
+            .address = block.address,
+            .measured_mask = block.measured_mask,
+            .input_ptr_mask = block.input_ptr_mask,
+            .rax_read = block.rax_read,
+            .has_std_string_check = block.has_std_string_check,
+        };
         visited_len += 1;
 
         var rax_read = block.rax_read;
