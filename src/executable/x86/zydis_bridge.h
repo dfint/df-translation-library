@@ -47,6 +47,7 @@ typedef struct {
     uint8_t vector_slot;
     uint8_t memory_base;
     uint8_t memory_index;
+    uint8_t memory_scale;
     bool writes;
     bool reads;
     bool unconditional_write;

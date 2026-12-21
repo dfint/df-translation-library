@@ -613,11 +613,15 @@ pub const RejectionReason = enum {
     ja_not_found,
     rejoin_mismatch,
     guard_not_found,
+    capacity_check_not_found,
     fast_copy_not_linear,
     fast_copy_too_short,
     fast_copy_no_address,
+    fast_copy_invalid,
+    fast_copy_text_mismatch,
     interior_entry,
     touches_other_owner,
+    live_scratch_register,
 };
 
 pub fn find(
@@ -692,9 +696,11 @@ pub fn findDiagnosed(
     return findGeneralMutationDiagnosed(
         allocator,
         executable,
+        strings,
         ref,
         original,
         translation.len,
+        dictionary,
         index,
         branches,
         reason_out,
@@ -1008,21 +1014,36 @@ fn setRejection(reason_out: ?*?RejectionReason, reason: RejectionReason) void {
 fn findGeneralMutation(
     allocator: std.mem.Allocator,
     executable: []const u8,
+    strings: executable_layout.Section,
     ref: padding.Reference,
     original: []const u8,
     new_len: usize,
+    dictionary: *const Dictionary,
     index: *const intersections.Index,
     branches: []const branch_index.DirectBranch,
 ) !?Candidate {
-    return findGeneralMutationDiagnosed(allocator, executable, ref, original, new_len, index, branches, null);
+    return findGeneralMutationDiagnosed(
+        allocator,
+        executable,
+        strings,
+        ref,
+        original,
+        new_len,
+        dictionary,
+        index,
+        branches,
+        null,
+    );
 }
 
 fn findGeneralMutationDiagnosed(
     allocator: std.mem.Allocator,
     executable: []const u8,
+    strings: executable_layout.Section,
     ref: padding.Reference,
     original: []const u8,
     new_len: usize,
+    dictionary: *const Dictionary,
     index: *const intersections.Index,
     branches: []const branch_index.DirectBranch,
     reason_out: ?*?RejectionReason,
@@ -1098,6 +1119,7 @@ fn findGeneralMutationDiagnosed(
 
     // Locate `lea new_len_reg, [old_size_reg + old_len]` (or spilled temp) before `ja slow`.
     var lea_pos: ?usize = null;
+    var new_len_guard_reg: u8 = rejoin_info.new_len_reg.slot();
     const search_start = if (ja_pos > 64) ja_pos - 64 else 0;
     for (search_start..ja_pos) |pos| {
         const step = decoder.decode(window[pos..ja_pos], window_addr + pos) catch continue;
@@ -1107,6 +1129,7 @@ fn findGeneralMutationDiagnosed(
             window[pos + step.length - 1] != @as(u8, @intCast(original.len))) continue;
         if (step.effects.destination_register == rejoin_info.new_len_reg.slot()) {
             lea_pos = pos;
+            new_len_guard_reg = step.effects.destination_register;
         } else if (rejoin_info.new_len_spill_base != 0 and step.effects.destination_register != 0) {
             const tmp_bit = registers.registerBit(step.effects.destination_register);
             var sp = pos + step.length;
@@ -1120,6 +1143,7 @@ fn findGeneralMutationDiagnosed(
                     (se.registers_read & tmp_bit) != 0)
                 {
                     lea_pos = pos;
+                    new_len_guard_reg = step.effects.destination_register;
                     break;
                 }
                 if ((se.registers_written & tmp_bit) != 0) break;
@@ -1219,6 +1243,8 @@ fn findGeneralMutationDiagnosed(
     var sso_block: u64 = 0;
     var sso_block_end: u64 = 0;
     var sso_jmp_addr: u64 = 0;
+    var last_cmp_pos: ?usize = null;
+    var last_cmp_step: ?decoder.Instruction = null;
     var scan_pos = guard_pos;
     while (scan_pos < ja_pos) {
         const step = decoder.decode(window[scan_pos..ja_pos], window_addr + scan_pos) catch break;
@@ -1248,7 +1274,35 @@ fn findGeneralMutationDiagnosed(
                 }
             }
         }
+        last_cmp_pos = scan_pos;
+        last_cmp_step = step;
         scan_pos += step.length;
+    }
+    const cmp_pos = last_cmp_pos orelse {
+        setRejection(reason_out, .capacity_check_not_found);
+        return null;
+    };
+    const cmp_step = last_cmp_step orelse {
+        setRejection(reason_out, .capacity_check_not_found);
+        return null;
+    };
+    const is_cmp_opcode = (window[cmp_pos] & 0xfc == 0x38) or
+        (cmp_step.length >= 2 and window[cmp_pos] & 0xf0 == 0x40 and window[cmp_pos + 1] & 0xfc == 0x38);
+    const cmp_reads_new_len = (cmp_step.effects.registers_read & registers.registerBit(new_len_guard_reg)) != 0 or
+        (rejoin_info.new_len_spill_base != 0 and cmp_step.effects.reads_memory and
+            cmp_step.effects.displacement == rejoin_info.new_len_spill_disp);
+    if (scan_pos != ja_pos or !is_cmp_opcode or cmp_step.effects.writes_memory or
+        cmp_step.effects.registers_written != 0 or !cmp_reads_new_len)
+    {
+        setRejection(reason_out, .capacity_check_not_found);
+        return null;
+    }
+
+    const fast_copy_slice = window[copy_pos..ENCODING_WINDOW];
+    const copy_base_reg: Gpr = if (saw_first_add) (addr_base orelse .rax) else addr_base.?;
+    if (!validGeneralFastCopy(fast_copy_slice, fast_copy, original.len, copy_base_reg, addr_index)) {
+        setRejection(reason_out, .fast_copy_invalid);
+        return null;
     }
 
     if (hasUnexpectedInteriorEntry(
@@ -1269,8 +1323,36 @@ fn findGeneralMutationDiagnosed(
         setRejection(reason_out, .touches_other_owner);
         return null;
     }
-    _ = allocator;
-    _ = new_len;
+    if (!try generalStubWritesAreDead(allocator, executable, rejoin, ref, new_len)) {
+        setRejection(reason_out, .live_scratch_register);
+        return null;
+    }
+    if (addr_index == null) {
+        var matches: std.ArrayList(assembled.Match) = .empty;
+        defer matches.deinit(allocator);
+        try assembled.scanCode(
+            allocator,
+            window[fast_start_pos..ENCODING_WINDOW],
+            window_addr + fast_start_pos,
+            executable[strings.offset..][0..strings.size],
+            strings.address,
+            dictionary,
+            &matches,
+        );
+        var matched_text = false;
+        for (matches.items) |match| {
+            if (match.base_register_slot == copy_base_reg.slot() and match.displacement == 0 and
+                std.mem.eql(u8, match.text, original))
+            {
+                matched_text = true;
+                break;
+            }
+        }
+        if (!matched_text) {
+            setRejection(reason_out, .fast_copy_text_mismatch);
+            return null;
+        }
+    }
 
     return .{
         .ref = ref,
@@ -1297,6 +1379,97 @@ fn findGeneralMutationDiagnosed(
             .addr_index = addr_index,
         },
     };
+}
+
+fn validGeneralFastCopy(
+    code: []const u8,
+    address: u64,
+    length: usize,
+    base_register: Gpr,
+    index_register: ?Gpr,
+) bool {
+    const allowed_written = (FAST_COPY_SCRATCH_MASK | Gpr.rax.mask()) & ~base_register.mask() &
+        ~(if (index_register) |ir| ir.mask() else @as(u16, 0));
+    var cursor: usize = 0;
+    while (cursor < code.len) {
+        const instruction = decoder.decode(code[cursor..], address + cursor) catch return false;
+        if (isFastCopyPadding(code[cursor..][0..instruction.length])) {
+            cursor += instruction.length;
+            continue;
+        }
+        const effects = instruction.effects;
+        if (instruction.flow != .next or (effects.registers_written & ~allowed_written) != 0)
+            return false;
+        if (effects.writes_memory) {
+            const valid_dest = if (index_register) |ir|
+                if (effects.indexed_write) |iw|
+                    iw.base == base_register.slot() and iw.index == ir.slot() and
+                        iw.displacement >= 0 and iw.displacement + iw.width <= length
+                else
+                    false
+            else
+                effects.memory_base == base_register.slot() and effects.displacement >= 0 and
+                    effects.displacement + effects.memory_width <= length;
+            if (!valid_dest or !(effects.immediate_source or effects.source_register != 0 or
+                instruction.vector.store_register != 0)) return false;
+        } else if (instruction.vector.load_register == 0 and !(effects.destination_register != 0 and
+            effects.immediate_source)) return false;
+        cursor += instruction.length;
+    }
+    return cursor == code.len;
+}
+
+fn generalStubWritesAreDead(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    rejoin: u64,
+    ref: padding.Reference,
+    translation_len: usize,
+) !bool {
+    const scalar = translation_len + 1 < copied.PAYLOAD_SIZE;
+    const general: u16 = Gpr.rax.mask() | if (scalar) Gpr.rcx.mask() else 0;
+    const vector: u32 = if (scalar) 0 else registers.Xmm.xmm0.mask();
+    const section = (try elf.codeSectionAt(executable, rejoin)) orelse return false;
+    if (ref.source < section.address or ref.source - section.address >= section.size) return false;
+    const code = executable[section.offset..][0..section.size];
+    const trace = tracer.trace(
+        allocator,
+        code,
+        section.address,
+        rejoin,
+        .{ .max_paths = 8, .max_instructions_per_path = 64 },
+    ) catch |err| switch (err) {
+        error.PathLimitExceeded => {
+            // Check the linear prefix at `rejoin`: `call _M_mutate; jmp rejoin` already guarantees
+            // `xmm0` is dead at `rejoin`, and `rax`/`rcx` are normally reloaded before any branch.
+            var pending = general;
+            var off: usize = @intCast(rejoin - section.address);
+            for (0..16) |_| {
+                if (off >= code.len) return false;
+                const step = decoder.decode(code[off..], section.address + off) catch return false;
+                if ((step.effects.registers_read & pending) != 0 or
+                    (step.vector.read & vector) != 0) return false;
+                pending &= ~step.effects.registers_fully_written;
+                if (pending == 0) return true;
+                if (step.flow != .next) return false;
+                off += step.length;
+            }
+            return false;
+        },
+        else => return err,
+    };
+    defer trace.deinit(allocator);
+    for (trace.paths) |path| {
+        if (!discardsCopyWrites(path, general, 0)) return false;
+        var pending_vec = vector;
+        for (path.steps) |step| {
+            if (pending_vec == 0) break;
+            if ((step.instruction.vector.read & pending_vec) != 0) return false;
+            if (step.instruction.vector.load_register != 0 and step.instruction.vector.width == 16)
+                pending_vec &= ~step.instruction.vector.written;
+        }
+    }
+    return true;
 }
 
 fn hasUnexpectedInteriorEntry(
@@ -2136,7 +2309,8 @@ test "elf_branch_mutation: general mutation matches [rbp-disp32] append with _M_
         "\x4c\x01\xe8" ++ // add rax, r13
         "\x48\xbe" ++ "12345678" ++ // movabs rsi, ...
         "\x48\x89\x30" ++ // mov [rax], rsi
-        "\x48\x89\x70\x08"; // mov [rax+8], rsi
+        "\x48\x89\x70\x08" ++ // mov [rax+8], rsi
+        "\x48\x89\x70\x10"; // mov [rax+16], rsi
     const rejoin_code =
         "\x48\x8b\x8d\x58\xfe\xff\xff" ++ // mov rcx, [rbp-0x1a8]
         "\x48\x8b\x01" ++ // mov rax, [rcx]
@@ -2195,13 +2369,23 @@ test "elf_branch_mutation: general mutation matches [rbp-disp32] append with _M_
     };
     var index: intersections.Index = .{};
     defer index.deinit(std.testing.allocator);
+    const original_text = "123456781234567812345678";
+    var dictionary = try @import("../../dictionary/load_csv_dictionary.zig").loadFromBytes(
+        std.testing.allocator,
+        "\"" ++ original_text ++ "\",\"1234567890123456789012345678901234567890\"\n",
+        .context_free,
+    );
+    defer dictionary.deinit();
+    const strings_sec: executable_layout.Section = .{ .offset = 0, .address = 0x2000, .size = 64 };
 
     const candidate = (try findGeneralMutation(
         std.testing.allocator,
         &bytes,
+        strings_sec,
         ref,
-        "123456789012345678901234",
+        original_text,
         40,
+        &dictionary,
         &index,
         &branches,
     )).?;

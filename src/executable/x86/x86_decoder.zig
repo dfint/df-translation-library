@@ -213,7 +213,7 @@ fn decodeEffects(decoded: *const c.DfDecodedInstruction) Effects {
                     effects.memory_base = 0;
                     if (!effects.writes_memory and operand.has_index and operand.flat_segment and
                         decoded.address_width == 64 and operand.bit_size > 0 and operand.bit_size % 8 == 0 and
-                        operand.memory_base != 0 and operand.memory_index != 0)
+                        operand.memory_base != 0 and operand.memory_index != 0 and operand.memory_scale == 1)
                     {
                         effects.indexed_write = .{
                             .base = operand.memory_base,
