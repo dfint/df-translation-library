@@ -1272,12 +1272,18 @@ test "padding_patch: recognizes ELF _M_replace with reordered arguments" {
     };
     try std.testing.expect((try elfReplaceLengthOperand(&bytes, unaligned_ref, 5, &.{})) == null);
 
-    // Reject an independent read of r8d before or after lea rcx.
+    // Reject an independent read of r8d before or after lea rcx, while accepting harmless instructions.
+    const consumer_offset: usize = 576;
+    const consumer_address: u64 = 0x1020;
+    @memcpy(bytes[consumer_offset..][0..ELF_REPLACE_PREFIX.len], ELF_REPLACE_PREFIX);
+    const r8_call_disp: i32 = @intCast(@as(i64, @intCast(consumer_address)) - @as(i64, 0x1000 + 21));
+    var r8_disp_bytes: [4]u8 = undefined;
+    std.mem.writeInt(i32, &r8_disp_bytes, r8_call_disp, .little);
     const r8_read_caller =
         encoder.movImm32Prefix(.r8) ++ "\x05\x00\x00\x00" ++ // mov r8d, 5
         encoder.leaRipPrefix(.rcx) ++ "\x00\x00\x00\x00" ++ // lea rcx, [rip+0]
         "\x44\x89\xc3" ++ // mov ebx, r8d
-        "\xe8\x00\x00\x00\x00"; // call _M_replace
+        "\xe8" ++ r8_disp_bytes; // call _M_replace
     @memcpy(bytes[544..][0..r8_read_caller.len], r8_read_caller);
     const r8_read_ref: Reference = .{
         .kind = .rip_relative,
@@ -1289,4 +1295,9 @@ test "padding_patch: recognizes ELF _M_replace with reordered arguments" {
         .code_remaining = r8_read_caller.len - 6,
     };
     try std.testing.expect((try elfReplaceLengthOperand(&bytes, r8_read_ref, 5, &.{})) == null);
+
+    // Replace `mov ebx, r8d` with `xor esi, esi; nop` and verify the same fixture is accepted.
+    @memcpy(bytes[544 + 13 ..][0..3], x86_constants.XOR_ESI_ESI ++ x86_constants.NOP_1_BYTE);
+    const valid_edit = (try elfReplaceLengthOperand(&bytes, r8_read_ref, 5, &.{})).?;
+    try std.testing.expectEqual(@as(usize, 544 + 2), valid_edit.file_offset);
 }

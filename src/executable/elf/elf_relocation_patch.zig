@@ -195,7 +195,9 @@ pub const CStringImports = struct {
     ostream_insert: ?u64 = null,
     checked_append: ?u64 = null,
     memcpy: ?u64 = null,
+    memmove: ?u64 = null,
     allocate: ?u64 = null,
+    delete_sized: ?u64 = null,
     counted_ostream_insert: ?u64 = null,
     lua_getfield: ?u64 = null,
     lua_setfield: ?u64 = null,
@@ -204,13 +206,16 @@ pub const CStringImports = struct {
     strcmp: ?u64 = null,
     memcmp: ?u64 = null,
     errorlog_string: ?u64 = null,
+    throw_length_error: ?u64 = null,
 };
 
 /// Resolves the C-string consumers used by the executable's PLT.
 pub fn findCStringImports(executable: []const u8) !CStringImports {
     return .{
         .memcpy = try elf.findImportSlot(executable, "memcpy"),
+        .memmove = try elf.findImportSlot(executable, "memmove"),
         .allocate = try elf.findImportSlot(executable, "_Znwm"),
+        .delete_sized = try elf.findImportSlot(executable, "_ZdlPvm"),
         .strlen = try elf.findImportSlot(executable, "strlen"),
         .checked_append = try elf.findImportSlot(executable, "__strcat_chk"),
         .counted_ostream_insert = try elf.findImportSlot(
@@ -225,6 +230,7 @@ pub fn findCStringImports(executable: []const u8) !CStringImports {
         .strcmp = try elf.findImportSlot(executable, "strcmp"),
         .memcmp = try elf.findImportSlot(executable, "memcmp"),
         .errorlog_string = try elf.findImportSlot(executable, "_Z15errorlog_stringPKc"),
+        .throw_length_error = try elf.findImportSlot(executable, "_ZSt20__throw_length_errorPKc"),
     };
 }
 
@@ -573,9 +579,10 @@ fn measuresCString(
     executable: []const u8,
     address: u64,
     body: []const u8,
-    slot: u64,
+    imports: CStringImports,
     from_rdx: bool,
 ) !bool {
+    const slot = imports.strlen orelse return false;
     const patterns = [_]CStringMeasurePattern{
         .{
             .before_call = append_prefix[x86.ENDBR64.len .. append_prefix.len - x86.CALL_REL32_PREFIX.len],
@@ -600,7 +607,7 @@ fn measuresCString(
             return elf.isImportThunk(executable, call.branch_target orelse return false, slot);
         }
     }
-    return measuresCStringStructurally(executable, address, body, slot, from_rdx);
+    return measuresCStringStructurally(executable, address, body, imports, from_rdx);
 }
 
 /// Checks whether a routine forwards the literal pointer to `strlen` and uses the measured length for a `std::string`.
@@ -608,9 +615,10 @@ fn measuresCStringStructurally(
     executable: []const u8,
     address: u64,
     body: []const u8,
-    slot: u64,
+    imports: CStringImports,
     from_rdx: bool,
 ) !bool {
+    const slot = imports.strlen orelse return false;
     if (std.mem.startsWith(u8, body, orders_append_setup)) return false;
     const input_slot: u8 = if (from_rdx) Gpr.rdx.slot() else Gpr.rsi.slot();
     const input_mask: u16 = if (from_rdx) Gpr.rdx.mask() else Gpr.rsi.mask();
@@ -625,10 +633,15 @@ fn measuresCStringStructurally(
             if (!rdi_holds_input or step.length != 5) return false;
             const target = step.branch_target orelse return false;
             if (!try elf.isImportThunk(executable, target, slot)) return false;
-            return verifiesMeasuredStdString(body[offset + step.length ..], address + offset + step.length);
+            return verifiesMeasuredStdString(
+                executable,
+                body[offset + step.length ..],
+                address + offset + step.length,
+                imports,
+            );
         }
         if (step.flow == .conditional) {
-            const is_je = bytes[0] == 0x74 or (bytes.len >= 2 and bytes[0] == 0x0f and bytes[1] == 0x84);
+            const is_je = bytes[0] == x86.JE_REL8_OPCODE or std.mem.startsWith(u8, bytes, x86.JE_REL32_PREFIX);
             if (!tested_input_null or !is_je or
                 step.effects.registers_written & (Gpr.rdi.mask() | input_mask) != 0)
                 return false;
@@ -638,14 +651,10 @@ fn measuresCStringStructurally(
         }
         if (step.flow != .next) return false;
         const is_null_test = if (from_rdx)
-            std.mem.eql(u8, bytes, "\x48\x85\xd2") or std.mem.eql(u8, bytes, "\x85\xd2")
+            std.mem.eql(u8, bytes, x86.TEST_RDX_RDX) or std.mem.eql(u8, bytes, x86.TEST_EDX_EDX)
         else
-            std.mem.eql(u8, bytes, "\x48\x85\xf6") or std.mem.eql(u8, bytes, "\x85\xf6");
-        if (is_null_test) {
-            tested_input_null = true;
-        } else {
-            tested_input_null = false;
-        }
+            std.mem.eql(u8, bytes, x86.TEST_RSI_RSI) or std.mem.eql(u8, bytes, x86.TEST_ESI_ESI);
+        tested_input_null = is_null_test;
         if (step.effects.registers_written & Gpr.rdi.mask() != 0) {
             rdi_holds_input = step.effects.source_register == input_slot and
                 step.effects.destination_register == Gpr.rdi.slot() and
@@ -659,50 +668,174 @@ fn measuresCStringStructurally(
     return false;
 }
 
-/// Verifies that the post-`strlen` body consumes `RAX` and performs a `std::string` SSO, capacity, or limit check.
-fn verifiesMeasuredStdString(code: []const u8, address: u64) bool {
+const MeasuredBlock = struct {
+    address: u64,
+    code: []const u8,
+    measured_mask: u16,
+    rax_read: bool,
+    has_std_string_check: bool,
+};
+
+/// Verifies all bounded paths after `strlen` so conditional branches and copy counts match `std::string` invariants.
+fn verifiesMeasuredStdString(
+    executable: []const u8,
+    entry_code: []const u8,
+    entry_address: u64,
+    imports: CStringImports,
+) !bool {
     const sso_cmp_rax_imm8 = "\x48\x83\xf8\x0f"; // cmp rax, 0xf
     const max_size_bytes = "\xff\xff\xff\xff\xff\xff\xff\x7f"; // 0x7fffffffffffffff
-    var rax_read = false;
-    var has_std_string_check = false;
-    var measured_mask: u16 = Gpr.rax.mask();
-    var offset: usize = 0;
-    for (0..16) |_| {
-        if (offset >= code.len) break;
-        const step = decoder.decode(code[offset..], address + offset) catch break;
-        const bytes = code[offset..][0..step.length];
-        if (!rax_read) {
-            if (step.effects.registers_read & Gpr.rax.mask() != 0) {
-                rax_read = true;
-            } else if (step.effects.registers_written & Gpr.rax.mask() != 0) {
-                return false;
+    var queue: [128]MeasuredBlock = undefined;
+    var head: usize = 0;
+    var tail: usize = 1;
+    queue[0] = .{
+        .address = entry_address,
+        .code = entry_code,
+        .measured_mask = Gpr.rax.mask(),
+        .rax_read = false,
+        .has_std_string_check = false,
+    };
+    var visited: [64]u64 = undefined;
+    var visited_len: usize = 0;
+
+    while (head < tail) : (head += 1) {
+        const block = queue[head];
+        if (std.mem.indexOfScalar(u64, visited[0..visited_len], block.address) != null) continue;
+        if (visited_len >= visited.len) return false;
+        visited[visited_len] = block.address;
+        visited_len += 1;
+
+        var rax_read = block.rax_read;
+        var has_std_string_check = block.has_std_string_check;
+        var measured_mask = block.measured_mask;
+        var offset: usize = 0;
+        var ended = false;
+        for (0..32) |_| {
+            if (offset >= block.code.len) return false;
+            const step = decoder.decode(block.code[offset..], block.address + offset) catch return false;
+            const bytes = block.code[offset..][0..step.length];
+            if (!rax_read) {
+                if (step.effects.registers_read & Gpr.rax.mask() != 0) {
+                    rax_read = true;
+                } else if (step.effects.registers_written & Gpr.rax.mask() != 0) {
+                    return false;
+                }
             }
+            if (step.effects.destination_register != 0 and
+                !step.effects.writes_memory and
+                step.effects.source_register != 0 and
+                (registers.registerBit(step.effects.source_register) & measured_mask != 0) and
+                step.effects.memory_base == 0)
+            {
+                measured_mask |= registers.registerBit(step.effects.destination_register);
+            } else if (step.effects.registers_written & measured_mask != 0) {
+                measured_mask &= ~step.effects.registers_written;
+            }
+            const is_sso_address = if (step.effects.base_address) |base|
+                base.displacement == 0x10
+            else
+                false;
+            const is_sso_cmp = std.mem.eql(u8, bytes, sso_cmp_rax_imm8);
+            const is_max_size = bytes.len >= max_size_bytes.len and
+                std.mem.indexOf(u8, bytes, max_size_bytes) != null;
+            if (is_sso_address or is_sso_cmp or is_max_size) has_std_string_check = true;
+
+            switch (step.flow) {
+                .next => {},
+                .ret => {
+                    if (!rax_read or !has_std_string_check) return false;
+                    ended = true;
+                    break;
+                },
+                .jump => {
+                    const target = step.branch_target orelse return false;
+                    const target_code = (try elf.codeAt(executable, target)) orelse return false;
+                    if (tail >= queue.len) return false;
+                    queue[tail] = .{
+                        .address = target,
+                        .code = target_code,
+                        .measured_mask = measured_mask,
+                        .rax_read = rax_read,
+                        .has_std_string_check = has_std_string_check,
+                    };
+                    tail += 1;
+                    ended = true;
+                    break;
+                },
+                .conditional => {
+                    const target = step.branch_target orelse return false;
+                    const target_code = (try elf.codeAt(executable, target)) orelse return false;
+                    if (tail + 2 > queue.len) return false;
+                    queue[tail] = .{
+                        .address = target,
+                        .code = target_code,
+                        .measured_mask = measured_mask,
+                        .rax_read = rax_read,
+                        .has_std_string_check = has_std_string_check,
+                    };
+                    queue[tail + 1] = .{
+                        .address = block.address + offset + step.length,
+                        .code = block.code[offset + step.length ..],
+                        .measured_mask = measured_mask,
+                        .rax_read = rax_read,
+                        .has_std_string_check = has_std_string_check,
+                    };
+                    tail += 2;
+                    ended = true;
+                    break;
+                },
+                .call => {
+                    const target = step.branch_target orelse return false;
+                    if (imports.throw_length_error) |throw_slot| {
+                        if (try elf.isImportThunk(executable, target, throw_slot)) {
+                            if (!rax_read or !has_std_string_check) return false;
+                            ended = true;
+                            break;
+                        }
+                    }
+                    if (imports.allocate) |alloc_slot| {
+                        if (try elf.isImportThunk(executable, target, alloc_slot)) {
+                            offset += step.length;
+                            continue;
+                        }
+                    }
+                    if (imports.delete_sized) |del_slot| {
+                        if (try elf.isImportThunk(executable, target, del_slot)) {
+                            offset += step.length;
+                            continue;
+                        }
+                    }
+                    if (imports.memcpy) |memcpy_slot| {
+                        if (try elf.isImportThunk(executable, target, memcpy_slot)) {
+                            if ((measured_mask & Gpr.rdx.mask()) == 0) return false;
+                            offset += step.length;
+                            continue;
+                        }
+                    }
+                    if (imports.memmove) |memmove_slot| {
+                        if (try elf.isImportThunk(executable, target, memmove_slot)) {
+                            if ((measured_mask & Gpr.rdx.mask()) == 0) return false;
+                            offset += step.length;
+                            continue;
+                        }
+                    }
+                    const target_body = (try elf.codeAt(executable, target)) orelse return false;
+                    if (std.mem.startsWith(u8, target_body, padding.ELF_CONSUMER) or
+                        std.mem.startsWith(u8, target_body, padding.ELF_REPLACE_PREFIX))
+                    {
+                        if ((measured_mask & Gpr.r8.mask()) == 0) return false;
+                        offset += step.length;
+                        continue;
+                    }
+                    return false;
+                },
+                .stop => return false,
+            }
+            offset += step.length;
         }
-        if (step.effects.destination_register != 0 and
-            !step.effects.writes_memory and
-            step.effects.source_register != 0 and
-            (registers.registerBit(step.effects.source_register) & measured_mask != 0) and
-            step.effects.memory_base == 0)
-        {
-            measured_mask |= registers.registerBit(step.effects.destination_register);
-        } else if (step.effects.registers_written & measured_mask != 0) {
-            measured_mask &= ~step.effects.registers_written;
-        }
-        const is_sso_address = if (step.effects.base_address) |base|
-            base.displacement == 0x10
-        else
-            false;
-        const is_sso_cmp = std.mem.eql(u8, bytes, sso_cmp_rax_imm8);
-        const is_max_size = bytes.len >= max_size_bytes.len and
-            std.mem.indexOf(u8, bytes, max_size_bytes) != null;
-        if (is_sso_address or is_sso_cmp or is_max_size) has_std_string_check = true;
-        if (step.flow == .call) {
-            return (measured_mask & (Gpr.rdx.mask() | Gpr.r8.mask())) != 0 and rax_read and has_std_string_check;
-        }
-        if (step.flow != .next) break;
-        offset += step.length;
+        if (!ended) return false;
     }
-    return rax_read and has_std_string_check;
+    return true;
 }
 
 // Constructs a heap-owned string for the widget from a NUL-terminated RSI argument.
@@ -1251,12 +1384,12 @@ pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Refere
                         if (try elf.isImportThunk(executable, target, slot)) return true;
                     }
                 }
-                if (imports.strlen) |slot| {
+                if (imports.strlen != null) {
                     if (try measuresCString(
                         executable,
                         target,
                         body,
-                        slot,
+                        imports,
                         from_rdx,
                     )) return true;
                 }

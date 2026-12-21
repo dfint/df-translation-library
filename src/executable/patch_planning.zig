@@ -536,10 +536,13 @@ fn planLiteralEdits(
         plan.elf_relocation_imports = .{
             .strlen = imports.strlen,
             .allocate = imports.allocate,
+            .delete_sized = imports.delete_sized,
             .memcpy = imports.memcpy,
+            .memmove = imports.memmove,
             .ostream_insert = imports.ostream_insert,
             .counted_ostream_insert = imports.counted_ostream_insert,
             .errorlog_string = imports.errorlog_string,
+            .throw_length_error = imports.throw_length_error,
         };
     }
     const analysis: LiteralAnalysis = .{
