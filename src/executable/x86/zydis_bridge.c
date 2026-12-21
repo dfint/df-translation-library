@@ -8,12 +8,12 @@ static uint8_t register_slot(ZydisRegister reg)
     return reg >= ZYDIS_REGISTER_RAX && reg <= ZYDIS_REGISTER_R15 ? reg - ZYDIS_REGISTER_RAX + 1 : 0;
 }
 
-_Static_assert(DF_MAX_OPERANDS >= ZYDIS_MAX_OPERAND_COUNT, "bridge operand array is too small");
+_Static_assert(ZB_MAX_OPERANDS >= ZYDIS_MAX_OPERAND_COUNT, "bridge operand array is too small");
 
 /* Copies operand metadata without inferring the instruction's effects. */
-static DfOperand copy_operand(const ZydisDecodedOperand *operand)
+static ZbOperand copy_operand(const ZydisDecodedOperand *operand)
 {
-    DfOperand result = {
+    ZbOperand result = {
         .bit_size = operand->size,
         .writes = (operand->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0,
         .reads = (operand->actions & ZYDIS_OPERAND_ACTION_MASK_READ) != 0,
@@ -21,7 +21,7 @@ static DfOperand copy_operand(const ZydisDecodedOperand *operand)
     };
     switch (operand->type) {
     case ZYDIS_OPERAND_TYPE_REGISTER:
-        result.kind = DF_OPERAND_REGISTER;
+        result.kind = ZB_OPERAND_REGISTER;
         result.register_id = operand->reg.value;
         result.register_slot = register_slot(operand->reg.value);
         switch (ZydisRegisterGetClass(operand->reg.value)) {
@@ -36,7 +36,7 @@ static DfOperand copy_operand(const ZydisDecodedOperand *operand)
                            operand->reg.value <= ZYDIS_REGISTER_BH;
         break;
     case ZYDIS_OPERAND_TYPE_MEMORY:
-        result.kind = DF_OPERAND_MEMORY;
+        result.kind = ZB_OPERAND_MEMORY;
         result.displacement = operand->mem.disp.value;
         result.memory_base = register_slot(operand->mem.base);
         result.memory_index = register_slot(operand->mem.index);
@@ -46,7 +46,7 @@ static DfOperand copy_operand(const ZydisDecodedOperand *operand)
                               operand->mem.segment == ZYDIS_REGISTER_DS;
         break;
     case ZYDIS_OPERAND_TYPE_IMMEDIATE:
-        result.kind = DF_OPERAND_IMMEDIATE;
+        result.kind = ZB_OPERAND_IMMEDIATE;
         break;
     default:
         break;
@@ -57,7 +57,7 @@ static DfOperand copy_operand(const ZydisDecodedOperand *operand)
 /* Resolves direct branches and RIP-relative memory operands. */
 static bool copy_addresses(const ZydisDecodedInstruction *instruction,
                            const ZydisDecodedOperand *operands, uint64_t address,
-                           DfInstructionAddresses *result)
+                           ZbInstructionAddresses *result)
 {
     for (uint8_t i = 0; i < instruction->operand_count_visible; ++i) {
         const ZydisDecodedOperand *operand = &operands[i];
@@ -82,8 +82,8 @@ static bool copy_addresses(const ZydisDecodedInstruction *instruction,
     return true;
 }
 
-bool df_scan_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
-                    DfInstructionAddresses *result)
+bool zb_scan_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
+                    ZbInstructionAddresses *result)
 {
     ZydisDecoder decoder;
     ZydisDecoderContext context;
@@ -93,7 +93,7 @@ bool df_scan_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
         !ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&decoder, &context, bytes, size, &instruction))) {
         return false;
     }
-    *result = (DfInstructionAddresses){ .length = instruction.length };
+    *result = (ZbInstructionAddresses){ .length = instruction.length };
     if (!(instruction.attributes & ZYDIS_ATTRIB_IS_RELATIVE)) return true;
 
     ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
@@ -104,8 +104,8 @@ bool df_scan_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
     return copy_addresses(&instruction, operands, address, result);
 }
 
-bool df_decode_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
-                      DfDecodedInstruction *result)
+bool zb_decode_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
+                      ZbDecodedInstruction *result)
 {
     ZydisDecoder decoder;
     ZydisDecodedInstruction instruction;
@@ -116,45 +116,45 @@ bool df_decode_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
         return false;
     }
 
-    *result = (DfDecodedInstruction){
+    *result = (ZbDecodedInstruction){
         .length = instruction.length,
         .address_width = instruction.address_width,
         .operand_count = instruction.operand_count,
         .visible_operand_count = instruction.operand_count_visible,
     };
     switch (instruction.mnemonic) {
-    case ZYDIS_MNEMONIC_MOV: result->opcode = DF_OPCODE_MOV; break;
-    case ZYDIS_MNEMONIC_LEA: result->opcode = DF_OPCODE_LEA; break;
+    case ZYDIS_MNEMONIC_MOV: result->opcode = ZB_OPCODE_MOV; break;
+    case ZYDIS_MNEMONIC_LEA: result->opcode = ZB_OPCODE_LEA; break;
     case ZYDIS_MNEMONIC_MOVAPS:
     case ZYDIS_MNEMONIC_MOVUPS:
     case ZYDIS_MNEMONIC_MOVDQA:
     case ZYDIS_MNEMONIC_MOVDQU:
     case ZYDIS_MNEMONIC_MOVD:
     case ZYDIS_MNEMONIC_MOVQ:
-        result->opcode = DF_OPCODE_VECTOR_MOV; break;
-    case ZYDIS_MNEMONIC_XOR: result->opcode = DF_OPCODE_XOR; break;
-    case ZYDIS_MNEMONIC_ADD: result->opcode = DF_OPCODE_ADD; break;
-    case ZYDIS_MNEMONIC_SUB: result->opcode = DF_OPCODE_SUB; break;
+        result->opcode = ZB_OPCODE_VECTOR_MOV; break;
+    case ZYDIS_MNEMONIC_XOR: result->opcode = ZB_OPCODE_XOR; break;
+    case ZYDIS_MNEMONIC_ADD: result->opcode = ZB_OPCODE_ADD; break;
+    case ZYDIS_MNEMONIC_SUB: result->opcode = ZB_OPCODE_SUB; break;
     default: break;
     }
     for (uint8_t i = 0; i < instruction.operand_count; ++i) {
         result->operands[i] = copy_operand(&operands[i]);
     }
     switch (instruction.meta.category) {
-    case ZYDIS_CATEGORY_CALL: result->flow = DF_FLOW_CALL; break;
-    case ZYDIS_CATEGORY_RET: result->flow = DF_FLOW_RETURN; break;
-    case ZYDIS_CATEGORY_UNCOND_BR: result->flow = DF_FLOW_JUMP; break;
-    case ZYDIS_CATEGORY_COND_BR: result->flow = DF_FLOW_CONDITIONAL; break;
+    case ZYDIS_CATEGORY_CALL: result->flow = ZB_FLOW_CALL; break;
+    case ZYDIS_CATEGORY_RET: result->flow = ZB_FLOW_RETURN; break;
+    case ZYDIS_CATEGORY_UNCOND_BR: result->flow = ZB_FLOW_JUMP; break;
+    case ZYDIS_CATEGORY_COND_BR: result->flow = ZB_FLOW_CONDITIONAL; break;
     case ZYDIS_CATEGORY_INTERRUPT:
     case ZYDIS_CATEGORY_SYSCALL:
-    case ZYDIS_CATEGORY_SYSRET: result->flow = DF_FLOW_STOP; break;
+    case ZYDIS_CATEGORY_SYSRET: result->flow = ZB_FLOW_STOP; break;
     default:
         if (instruction.mnemonic == ZYDIS_MNEMONIC_UD2 || instruction.mnemonic == ZYDIS_MNEMONIC_HLT) {
-            result->flow = DF_FLOW_STOP;
+            result->flow = ZB_FLOW_STOP;
         }
         break;
     }
-    DfInstructionAddresses addresses = {0};
+    ZbInstructionAddresses addresses = {0};
     if (!copy_addresses(&instruction, operands, address, &addresses)) return false;
     result->branch_target = addresses.branch_target;
     result->rip_relative_address = addresses.rip_relative_address;
@@ -163,7 +163,7 @@ bool df_decode_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
 
     for (size_t i = 0; i < sizeof(result->immediates) / sizeof(result->immediates[0]); ++i) {
         if (instruction.raw.imm[i].size != 0) {
-            result->immediates[i] = (DfDecodedImmediate){
+            result->immediates[i] = (ZbDecodedImmediate){
                 .value = instruction.raw.imm[i].value.u,
                 .byte_offset = instruction.raw.imm[i].offset,
                 .bit_size = instruction.raw.imm[i].size,

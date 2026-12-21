@@ -74,7 +74,7 @@ pub const VectorEffects = struct {
 };
 
 /// Identifies fixed-address vector loads and scalar or vector stores from XMM registers.
-fn decodeVectorEffects(decoded: *const c.DfDecodedInstruction) VectorEffects {
+fn decodeVectorEffects(decoded: *const c.ZbDecodedInstruction) VectorEffects {
     var result: VectorEffects = .{};
     for (decoded.operands[0..decoded.operand_count]) |operand| {
         if (operand.vector_slot == 0) continue;
@@ -83,14 +83,14 @@ fn decodeVectorEffects(decoded: *const c.DfDecodedInstruction) VectorEffects {
         if (operand.reads) result.read |= bit;
         if (operand.writes) result.written |= bit;
     }
-    if (decoded.opcode != c.DF_OPCODE_VECTOR_MOV or decoded.visible_operand_count != 2)
+    if (decoded.opcode != c.ZB_OPCODE_VECTOR_MOV or decoded.visible_operand_count != 2)
         return result;
     const dest = decoded.operands[0];
     const source = decoded.operands[1];
-    if (dest.vector_slot != 0 and source.kind == c.DF_OPERAND_MEMORY and decoded.has_rip_relative_address) {
+    if (dest.vector_slot != 0 and source.kind == c.ZB_OPERAND_MEMORY and decoded.has_rip_relative_address) {
         result.load_register = dest.vector_slot;
         result.width = @intCast(source.bit_size / 8);
-    } else if (dest.kind == c.DF_OPERAND_MEMORY and source.vector_slot != 0) {
+    } else if (dest.kind == c.ZB_OPERAND_MEMORY and source.vector_slot != 0) {
         result.store_register = source.vector_slot;
         result.width = @intCast(dest.bit_size / 8);
     }
@@ -106,8 +106,8 @@ pub const InstructionAddresses = struct {
 /// Decodes instruction length and destinations without computing operand effects.
 pub fn scanAddresses(bytes: []const u8, address: u64) error{InvalidInstruction}!InstructionAddresses {
     // SAFETY: The bridge initializes the result before returning success.
-    var decoded: c.DfInstructionAddresses = undefined;
-    if (!c.df_scan_x86_64(bytes.ptr, bytes.len, address, &decoded)) return error.InvalidInstruction;
+    var decoded: c.ZbInstructionAddresses = undefined;
+    if (!c.zb_scan_x86_64(bytes.ptr, bytes.len, address, &decoded)) return error.InvalidInstruction;
     return .{
         .length = decoded.length,
         .branch_target = if (decoded.has_branch_target) decoded.branch_target else null,
@@ -149,8 +149,8 @@ test "x86_decoder: address scan agrees with full decoding" {
 /// Decodes one 64-bit x86 instruction at the given virtual address.
 pub fn decode(bytes: []const u8, address: u64) error{InvalidInstruction}!Instruction {
     // SAFETY: The bridge initializes the result before returning success.
-    var decoded: c.DfDecodedInstruction = undefined;
-    if (!c.df_decode_x86_64(bytes.ptr, bytes.len, address, &decoded))
+    var decoded: c.ZbDecodedInstruction = undefined;
+    if (!c.zb_decode_x86_64(bytes.ptr, bytes.len, address, &decoded))
         return error.InvalidInstruction;
 
     var result: Instruction = .{
@@ -158,11 +158,11 @@ pub fn decode(bytes: []const u8, address: u64) error{InvalidInstruction}!Instruc
         .effects = decodeEffects(&decoded),
         .vector = decodeVectorEffects(&decoded),
         .flow = switch (decoded.flow) {
-            c.DF_FLOW_NEXT => .next,
-            c.DF_FLOW_CALL => .call,
-            c.DF_FLOW_RETURN => .ret,
-            c.DF_FLOW_JUMP => .jump,
-            c.DF_FLOW_CONDITIONAL => .conditional,
+            c.ZB_FLOW_NEXT => .next,
+            c.ZB_FLOW_CALL => .call,
+            c.ZB_FLOW_RETURN => .ret,
+            c.ZB_FLOW_JUMP => .jump,
+            c.ZB_FLOW_CONDITIONAL => .conditional,
             else => .stop,
         },
         .branch_target = if (decoded.has_branch_target) decoded.branch_target else null,
@@ -179,7 +179,7 @@ pub fn decode(bytes: []const u8, address: u64) error{InvalidInstruction}!Instruc
 }
 
 /// Interprets explicit and hidden operands for the stack-value tracer.
-fn decodeEffects(decoded: *const c.DfDecodedInstruction) Effects {
+fn decodeEffects(decoded: *const c.ZbDecodedInstruction) Effects {
     var effects: Effects = .{};
     for (decoded.operands[0..decoded.operand_count], 0..) |operand, index| {
         const address_registers =
@@ -188,21 +188,21 @@ fn decodeEffects(decoded: *const c.DfDecodedInstruction) Effects {
         effects.registers_read |= address_registers;
         if (index < decoded.visible_operand_count) {
             effects.registers_used_as_values |= registers.registerBit(operand.register_slot);
-            if (decoded.opcode == c.DF_OPCODE_LEA) effects.registers_used_as_values |= address_registers;
+            if (decoded.opcode == c.ZB_OPCODE_LEA) effects.registers_used_as_values |= address_registers;
         }
         if (operand.reads) {
             effects.registers_read |= registers.registerBit(operand.register_slot);
-            if (operand.kind == c.DF_OPERAND_MEMORY and decoded.opcode != c.DF_OPCODE_LEA)
+            if (operand.kind == c.ZB_OPERAND_MEMORY and decoded.opcode != c.ZB_OPCODE_LEA)
                 effects.reads_memory = true;
         }
         if (!operand.writes) continue;
         switch (operand.kind) {
-            c.DF_OPERAND_REGISTER => {
+            c.ZB_OPERAND_REGISTER => {
                 effects.registers_written |= registers.registerBit(operand.register_slot);
                 if (operand.unconditional_write and operand.bit_size >= 32)
                     effects.registers_fully_written |= registers.registerBit(operand.register_slot);
             },
-            c.DF_OPERAND_MEMORY => {
+            c.ZB_OPERAND_MEMORY => {
                 if (!effects.writes_memory and !operand.has_index and operand.flat_segment and
                     decoded.address_width == 64 and operand.bit_size > 0 and operand.bit_size % 8 == 0)
                 {
@@ -233,15 +233,15 @@ fn decodeEffects(decoded: *const c.DfDecodedInstruction) Effects {
     const source = decoded.operands[1];
     if (destination.bit_size == 0 or destination.bit_size > 64 or destination.bit_size % 8 != 0)
         return effects;
-    if (destination.kind == c.DF_OPERAND_REGISTER and !destination.high_byte) {
+    if (destination.kind == c.ZB_OPERAND_REGISTER and !destination.high_byte) {
         effects.destination_register = destination.register_slot;
-    } else if (destination.kind != c.DF_OPERAND_MEMORY or effects.memory_base == 0) {
+    } else if (destination.kind != c.ZB_OPERAND_MEMORY or effects.memory_base == 0) {
         return effects;
     }
     switch (decoded.opcode) {
-        c.DF_OPCODE_MOV => switch (source.kind) {
-            c.DF_OPERAND_IMMEDIATE => effects.immediate_source = true,
-            c.DF_OPERAND_MEMORY => if (!source.has_index and source.flat_segment and
+        c.ZB_OPCODE_MOV => switch (source.kind) {
+            c.ZB_OPERAND_IMMEDIATE => effects.immediate_source = true,
+            c.ZB_OPERAND_MEMORY => if (!source.has_index and source.flat_segment and
                 decoded.address_width == 64 and source.bit_size > 0 and source.bit_size % 8 == 0 and
                 source.memory_base != 0)
             {
@@ -251,28 +251,28 @@ fn decodeEffects(decoded: *const c.DfDecodedInstruction) Effects {
                     .width = @intCast(source.bit_size / 8),
                 };
             },
-            c.DF_OPERAND_REGISTER => if (!source.high_byte) {
+            c.ZB_OPERAND_REGISTER => if (!source.high_byte) {
                 effects.source_register = source.register_slot;
                 effects.source_size = @truncate(source.bit_size / 8);
             },
             else => {},
         },
-        c.DF_OPCODE_LEA => {
+        c.ZB_OPCODE_LEA => {
             if (effects.destination_register != 0 and destination.bit_size == 64 and decoded.address_width == 64 and
-                source.kind == c.DF_OPERAND_MEMORY and source.memory_base != 0 and !source.has_index)
+                source.kind == c.ZB_OPERAND_MEMORY and source.memory_base != 0 and !source.has_index)
             {
                 effects.base_address = .{ .register = source.memory_base, .displacement = source.displacement };
             }
         },
-        c.DF_OPCODE_XOR => effects.zero_source = effects.destination_register != 0 and
-            source.kind == c.DF_OPERAND_REGISTER and source.register_id == destination.register_id,
-        c.DF_OPCODE_ADD, c.DF_OPCODE_SUB => {
+        c.ZB_OPCODE_XOR => effects.zero_source = effects.destination_register != 0 and
+            source.kind == c.ZB_OPERAND_REGISTER and source.register_id == destination.register_id,
+        c.ZB_OPCODE_ADD, c.ZB_OPCODE_SUB => {
             if (effects.destination_register != 0 and destination.bit_size == 64 and
-                source.kind == c.DF_OPERAND_REGISTER and !source.high_byte and source.bit_size == 64 and
+                source.kind == c.ZB_OPERAND_REGISTER and !source.high_byte and source.bit_size == 64 and
                 source.register_slot != 0)
             {
                 effects.alu = .{
-                    .kind = if (decoded.opcode == c.DF_OPCODE_ADD) .add else .sub,
+                    .kind = if (decoded.opcode == c.ZB_OPCODE_ADD) .add else .sub,
                     .source_register = source.register_slot,
                 };
             }

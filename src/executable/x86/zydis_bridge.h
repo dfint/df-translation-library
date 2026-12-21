@@ -1,5 +1,5 @@
-#ifndef DF_ZYDIS_BRIDGE_H
-#define DF_ZYDIS_BRIDGE_H
+#ifndef ZB_ZYDIS_BRIDGE_H
+#define ZB_ZYDIS_BRIDGE_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -9,35 +9,35 @@ typedef struct {
     uint64_t value;
     uint8_t byte_offset;
     uint8_t bit_size;
-} DfDecodedImmediate;
+} ZbDecodedImmediate;
 
 typedef enum {
-    DF_FLOW_NEXT,
-    DF_FLOW_CALL,
-    DF_FLOW_RETURN,
-    DF_FLOW_JUMP,
-    DF_FLOW_CONDITIONAL,
-    DF_FLOW_STOP,
-} DfFlow;
+    ZB_FLOW_NEXT,
+    ZB_FLOW_CALL,
+    ZB_FLOW_RETURN,
+    ZB_FLOW_JUMP,
+    ZB_FLOW_CONDITIONAL,
+    ZB_FLOW_STOP,
+} ZbFlow;
 
 typedef enum {
-    DF_OPERAND_OTHER,
-    DF_OPERAND_REGISTER,
-    DF_OPERAND_MEMORY,
-    DF_OPERAND_IMMEDIATE,
-} DfOperandKind;
+    ZB_OPERAND_OTHER,
+    ZB_OPERAND_REGISTER,
+    ZB_OPERAND_MEMORY,
+    ZB_OPERAND_IMMEDIATE,
+} ZbOperandKind;
 
 typedef enum {
-    DF_OPCODE_OTHER,
-    DF_OPCODE_MOV,
-    DF_OPCODE_LEA,
-    DF_OPCODE_VECTOR_MOV,
-    DF_OPCODE_XOR,
-    DF_OPCODE_ADD,
-    DF_OPCODE_SUB,
-} DfOpcode;
+    ZB_OPCODE_OTHER,
+    ZB_OPCODE_MOV,
+    ZB_OPCODE_LEA,
+    ZB_OPCODE_VECTOR_MOV,
+    ZB_OPCODE_XOR,
+    ZB_OPCODE_ADD,
+    ZB_OPCODE_SUB,
+} ZbOpcode;
 
-enum { DF_MAX_OPERANDS = 10 };
+enum { ZB_MAX_OPERANDS = 10 };
 
 typedef struct {
     int64_t displacement;
@@ -54,27 +54,27 @@ typedef struct {
     bool high_byte;
     bool has_index;
     bool flat_segment;
-    DfOperandKind kind;
-} DfOperand;
+    ZbOperandKind kind;
+} ZbOperand;
 
 typedef struct {
     uint64_t branch_target;
     uint64_t rip_relative_address;
-    DfDecodedImmediate immediates[2];
+    ZbDecodedImmediate immediates[2];
     uint8_t length;
     bool has_rip_relative_address;
     bool has_branch_target;
-    DfFlow flow;
-    DfOpcode opcode;
+    ZbFlow flow;
+    ZbOpcode opcode;
     uint8_t address_width;
     uint8_t operand_count;
     uint8_t visible_operand_count;
-    DfOperand operands[DF_MAX_OPERANDS];
-} DfDecodedInstruction;
+    ZbOperand operands[ZB_MAX_OPERANDS];
+} ZbDecodedInstruction;
 
 /* Decodes one instruction and populates the result on success. */
-bool df_decode_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
-                      DfDecodedInstruction *result);
+bool zb_decode_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
+                      ZbDecodedInstruction *result);
 
 typedef struct {
     uint64_t branch_target;
@@ -82,10 +82,10 @@ typedef struct {
     uint8_t length;
     bool has_branch_target;
     bool has_rip_relative_address;
-} DfInstructionAddresses;
+} ZbInstructionAddresses;
 
 /* Decodes instruction boundaries and relative destinations for linear scans. */
-bool df_scan_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
-                    DfInstructionAddresses *result);
+bool zb_scan_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
+                    ZbInstructionAddresses *result);
 
 #endif
