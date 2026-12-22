@@ -989,6 +989,10 @@ fn parseGeneralSlowPath(
         offset += step.length;
     }
     if (slow + offset != ref_source or argument_file_offset == null or !saw_zero_rdx) return null;
+    if (offset + x86.RIP_LEA_SIZE > code.len) return null;
+    const ref_step = decoder.decode(code[offset..], slow + offset) catch return null;
+    if (ref_step.length != x86.RIP_LEA_SIZE or ref_step.effects.destination_register != Gpr.rcx.slot() or
+        ref_step.rip_relative_address == null) return null;
     offset += x86.RIP_LEA_SIZE;
     // Allow up to 2 setup instructions after `lea rcx, [rip+...]` before `call _M_mutate`.
     var call_step: ?decoder.Instruction = null;
@@ -1308,12 +1312,17 @@ fn findGeneralMutationDiagnosed(
             if (step.branch_target) |target| {
                 if (try elf.codeAt(executable, target)) |sso_code| {
                     var sso_off: usize = 0;
+                    var sso_clobbered = false;
                     for (0..3) |_| {
                         if (sso_off >= sso_code.len) break;
                         const sso_step = decoder.decode(sso_code[sso_off..], target + sso_off) catch break;
                         if (sso_step.flow == .jump) {
                             if (sso_step.branch_target) |ret_target| {
                                 if (ret_target > window_addr + scan_pos and ret_target <= window_addr + ja_pos) {
+                                    if (sso_clobbered) {
+                                        setRejection(reason_out, .capacity_check_not_found);
+                                        return null;
+                                    }
                                     sso_je_addr = window_addr + scan_pos;
                                     sso_block = target;
                                     sso_jmp_addr = target + sso_off;
@@ -1324,6 +1333,15 @@ fn findGeneralMutationDiagnosed(
                             break;
                         }
                         if (sso_step.flow != .next) break;
+                        const sso_writes_new_len = (sso_step.effects.registers_written &
+                            registers.registerBit(new_len_guard_reg)) != 0;
+                        const sso_writes_spill = rejoin_info.new_len_spill_base != 0 and
+                            sso_step.effects.writes_memory and
+                            sso_step.effects.memory_base == rejoin_info.new_len_spill_base and
+                            sso_step.effects.displacement == rejoin_info.new_len_spill_disp;
+                        if ((rejoin_info.new_len_spill_base == 0 and sso_writes_new_len) or sso_writes_spill) {
+                            sso_clobbered = true;
+                        }
                         sso_off += sso_step.length;
                     }
                 }
@@ -1594,15 +1612,18 @@ fn indexedGeneralFastCopyMatchesText(
             const iw = step.effects.indexed_write orelse return false;
             const off: usize = @intCast(iw.displacement);
             const width: usize = iw.width;
-            if (off + width > original.len) return false;
             var val_bytes: [16]u8 = @splat(0);
+            if (width == 0 or width > val_bytes.len or off + width > original.len) return false;
             if (step.effects.immediate_source) {
+                if (width > 8) return false;
                 const imm = step.immediates[0] orelse return false;
                 std.mem.writeInt(u64, val_bytes[0..8], imm.value, .little);
             } else if (step.effects.source_register != 0) {
+                if (width > 8) return false;
                 const imm = gpr_imm[step.effects.source_register] orelse return false;
                 std.mem.writeInt(u64, val_bytes[0..8], imm, .little);
             } else if (step.vector.store_register != 0) {
+                if (step.vector.width != width) return false;
                 val_bytes = xmm_bytes[step.vector.store_register] orelse return false;
             } else {
                 return false;
