@@ -95,9 +95,12 @@ To cover these variations without hardcoded byte prefixes:
 - **`stackMutation`** in [`elf_relocation_patch.zig`](../src/executable/elf/elf_relocation_patch.zig) also
   accepts straight-line stack `_M_mutate` initializations without a trailing `xor rXXd, rXXd`.
 
-On DF 53.18 Linux (`dwarfort` with `Russian/dfint_dictionary.csv`, 25,427 keys), this increased
-`Out-of-line string copies` from 539 to 941, patched executable strings from 22,607 to 22,972, and
-dictionary key coverage from `22,357 / 25,427` (87.93%) to `22,721 / 25,427` (89.36%, +364 keys).
+On DF 53.18 Linux (`dwarfort` with `Russian/dfint_dictionary.csv`, 25,427 keys), after hardening liveness
+checks (including discarded fast-copy registers and `xmm0` across all continuations) and structural
+verification (`memory_scale == 1`, `cmp` operand order and width, indexed fast-copy text verification, and
+`sso_block` entry checks), this yields `Out-of-line string copies` = 571 (up from 539), 22,635 patched
+executable strings (up from 22,607), and dictionary key coverage of `22,384 / 25,427` (88.03%, up from
+`22,357 / 25,427` / 87.93%, +27 keys).
 
 #### Remaining blockers and dead ends
 
@@ -109,10 +112,11 @@ dictionary key coverage from `22,357 / 25,427` (87.93%) to `22,721 / 25,427` (89
   `0xda6f53`) showed these are straight-line stack initializations/assignments without `jmp rejoin`, not
   branch-append mutations.
 - **Remaining `elf_branch_mutation` rejections on DF 53.18 Linux** (reported via `patch_executable --coverage`
-  `"rejection"` records): 268 `ja_not_found`, 88 `guard_not_found`, 70 `touches_other_owner` (earlier string
-  traces in the same function overlapping `guard`/`slow`), 57 `interior_entry` (shared `rejoin` or external
-  entry), 36 `rejoin_mismatch` (deferred length/`NUL` stores past `rejoin`, e.g., `0x759335`, `0x7645a0`),
-  9 `fast_copy_not_linear`, and 1 `fast_copy_no_address`.
+  `"rejection"` records): 337 `live_scratch_register` (main blocker after requiring full fast-copy and `xmm0`
+  liveness), 268 `ja_not_found`, 90 `guard_not_found`, 67 `touches_other_owner` (earlier string traces in the
+  same function overlapping `guard`/`slow`), 52 `interior_entry` (shared `rejoin` or external entry), 30
+  `rejoin_mismatch` (deferred length/`NUL` stores past `rejoin`, e.g., `0x759335`, `0x7645a0`), 23
+  `fast_copy_invalid`, 9 `fast_copy_not_linear`, 9 `capacity_check_not_found`, and 1 `fast_copy_no_address`.
 
 ### Other `too_long` and `protected_interior` literal blockers
 
