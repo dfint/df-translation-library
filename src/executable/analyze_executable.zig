@@ -83,7 +83,7 @@ const LiteralContext = struct {
     elf_plan: ?*const relocation.Plan,
     branches: []const branch_index.DirectBranch,
     redirects: *const std.AutoHashMap(u64, void),
-    allocated_originals: *const std.StringHashMap(void),
+    allocated_originals: *const std.AutoHashMap(u64, void),
 };
 const Totals = struct {
     statuses: std.EnumArray(Status, usize) = .initFill(0),
@@ -181,18 +181,25 @@ pub fn analyzeExecutable(
     for (relocation_plan.mutation_copies.items) |copy| {
         try redirects.put(copy.candidate.ref.source, {});
     }
-    var allocated_originals = std.StringHashMap(void).init(allocator);
+    var allocated_originals = std.AutoHashMap(u64, void).init(allocator);
     defer allocated_originals.deinit();
     for (relocation_plan.allocated_copies.items) |copy| {
-        if (copy.candidate.rep_copy or copy.candidate.load_file_offset != 0) {
-            try allocated_originals.put(copy.candidate.original, {});
-        }
         if (copy.candidate.load_file_offset != 0) {
             if (try elf.codeSectionAt(executable, copy.candidate.address)) |code_sec| {
                 if (copy.candidate.load_file_offset >= code_sec.offset and
                     copy.candidate.load_file_offset - code_sec.offset < code_sec.size)
                 {
-                    try redirects.put(code_sec.address + (copy.candidate.load_file_offset - code_sec.offset), {});
+                    const source_addr = code_sec.address + (copy.candidate.load_file_offset - code_sec.offset);
+                    try redirects.put(source_addr, {});
+                    if (copy.candidate.rep_copy or
+                        (copy.candidate.inline_paragraph == null and copy.candidate.inline_object == null))
+                    {
+                        if (decoder.decode(executable[copy.candidate.load_file_offset..], source_addr)) |step| {
+                            if (step.rip_relative_address) |target| {
+                                try allocated_originals.put(target, {});
+                            }
+                        } else |_| {}
+                    }
                 }
             }
         }
@@ -603,7 +610,7 @@ fn reportLiteral(
             .resized => if (planned.translation.len > text.len) .patchable_with_padding else .patchable,
             .relocated => .relocated,
             .ambiguous => .ambiguous,
-            .too_long => if (context.allocated_originals.contains(text)) .relocated else .too_long,
+            .too_long => if (context.allocated_originals.contains(address)) .relocated else .too_long,
             .pointer_table => .pointer_table,
             .protected_interior => .protected_interior,
             .protected_lua => .protected_lua,
