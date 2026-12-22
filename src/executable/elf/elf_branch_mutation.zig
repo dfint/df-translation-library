@@ -1120,6 +1120,7 @@ fn findGeneralMutationDiagnosed(
     // Locate `lea new_len_reg, [old_size_reg + old_len]` (or spilled temp) before `ja slow`.
     var lea_pos: ?usize = null;
     var new_len_guard_reg: u8 = rejoin_info.new_len_reg.slot();
+    var spill_store_pos: ?usize = null;
     const search_start = if (ja_pos > 64) ja_pos - 64 else 0;
     for (search_start..ja_pos) |pos| {
         const step = decoder.decode(window[pos..ja_pos], window_addr + pos) catch continue;
@@ -1130,6 +1131,7 @@ fn findGeneralMutationDiagnosed(
         if (step.effects.destination_register == rejoin_info.new_len_reg.slot()) {
             lea_pos = pos;
             new_len_guard_reg = step.effects.destination_register;
+            spill_store_pos = null;
         } else if (rejoin_info.new_len_spill_base != 0 and step.effects.destination_register != 0) {
             const tmp_bit = registers.registerBit(step.effects.destination_register);
             var sp = pos + step.length;
@@ -1144,6 +1146,7 @@ fn findGeneralMutationDiagnosed(
                 {
                     lea_pos = pos;
                     new_len_guard_reg = step.effects.destination_register;
+                    spill_store_pos = sp;
                     break;
                 }
                 if ((se.registers_written & tmp_bit) != 0) break;
@@ -1166,6 +1169,28 @@ fn findGeneralMutationDiagnosed(
                 (window[pos + 2] & 0xf8) == 0xf8 and window[pos + 3] == @as(u8, @intCast(original.len - 1)) and
                 (window[pos + 4] == 0x76 or (pos + 6 <= guard_pos and window[pos + 4] == 0x0f and window[pos + 5] == 0x86)))
             {
+                const lim_step = decoder.decode(window[pos..guard_pos], window_addr + pos) catch continue;
+                if (lim_step.length != 4 or (lim_step.effects.registers_read & rejoin_info.old_size_reg.mask()) == 0)
+                    continue;
+                const jbe_pos = pos + lim_step.length;
+                const jbe_step = decoder.decode(window[jbe_pos..guard_pos], window_addr + jbe_pos) catch continue;
+                if (jbe_step.flow != .conditional) continue;
+                var check_pos = jbe_pos + jbe_step.length;
+                var reaches_guard = true;
+                while (check_pos < guard_pos) {
+                    const mid_step = decoder.decode(window[check_pos..guard_pos], window_addr + check_pos) catch {
+                        reaches_guard = false;
+                        break;
+                    };
+                    if (mid_step.flow != .next or
+                        (mid_step.effects.registers_written & rejoin_info.old_size_reg.mask()) != 0)
+                    {
+                        reaches_guard = false;
+                        break;
+                    }
+                    check_pos += mid_step.length;
+                }
+                if (!reaches_guard or check_pos != guard_pos) continue;
                 limit_pos = pos + 3;
                 if (pos < effective_guard_pos) effective_guard_pos = pos;
                 break;
@@ -1245,9 +1270,22 @@ fn findGeneralMutationDiagnosed(
     var sso_jmp_addr: u64 = 0;
     var last_cmp_pos: ?usize = null;
     var last_cmp_step: ?decoder.Instruction = null;
+    var reg_clobbered = false;
+    var spill_clobbered = false;
     var scan_pos = guard_pos;
     while (scan_pos < ja_pos) {
         const step = decoder.decode(window[scan_pos..ja_pos], window_addr + scan_pos) catch break;
+        if (scan_pos > guard_pos) {
+            if ((step.effects.registers_written & registers.registerBit(new_len_guard_reg)) != 0) {
+                reg_clobbered = true;
+            }
+            if (rejoin_info.new_len_spill_base != 0 and scan_pos > (spill_store_pos orelse guard_pos) and
+                step.effects.writes_memory and step.effects.memory_base == rejoin_info.new_len_spill_base and
+                step.effects.displacement == rejoin_info.new_len_spill_disp)
+            {
+                spill_clobbered = true;
+            }
+        }
         if (step.flow == .conditional and (window[scan_pos] == 0x74 or
             (step.length >= 2 and window[scan_pos] == 0x0f and window[scan_pos + 1] == 0x84)))
         {
@@ -1288,9 +1326,15 @@ fn findGeneralMutationDiagnosed(
     };
     const is_cmp_opcode = (window[cmp_pos] & 0xfc == 0x38) or
         (cmp_step.length >= 2 and window[cmp_pos] & 0xf0 == 0x40 and window[cmp_pos + 1] & 0xfc == 0x38);
-    const cmp_reads_new_len = (cmp_step.effects.registers_read & registers.registerBit(new_len_guard_reg)) != 0 or
-        (rejoin_info.new_len_spill_base != 0 and cmp_step.effects.reads_memory and
-            cmp_step.effects.displacement == rejoin_info.new_len_spill_disp);
+    const cmp_reads_new_len = (!reg_clobbered and
+        (cmp_step.effects.registers_read & registers.registerBit(new_len_guard_reg)) != 0) or
+        (!spill_clobbered and rejoin_info.new_len_spill_base != 0 and
+            if (cmp_step.effects.memory_read) |mem|
+                mem.base == rejoin_info.new_len_spill_base and
+                    mem.displacement == rejoin_info.new_len_spill_disp and
+                    mem.width == 8
+            else
+                false);
     if (scan_pos != ja_pos or !is_cmp_opcode or cmp_step.effects.writes_memory or
         cmp_step.effects.registers_written != 0 or !cmp_reads_new_len)
     {
