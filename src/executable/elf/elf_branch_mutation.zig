@@ -258,6 +258,7 @@ const GeneralMutation = struct {
     limit_imm_file_offset: ?usize = null,
     rejoin_end: u64,
     sso_return: u64 = 0,
+    sso_je_addr: u64 = 0,
     sso_block: u64 = 0,
     sso_block_end: u64 = 0,
     addr_base: ?Gpr = null,
@@ -266,7 +267,7 @@ const GeneralMutation = struct {
     fn stubSetupLen(self: GeneralMutation) usize {
         const base = self.addr_base orelse return 0;
         if (self.addr_index) |index| {
-            return if (base == .rax or index == .rax) 3 else 6;
+            return leaRaxLen(base, index);
         }
         return if (base == .rax) 0 else 3;
     }
@@ -274,20 +275,7 @@ const GeneralMutation = struct {
     fn writeStubSetup(self: GeneralMutation, out: []u8) usize {
         const base = self.addr_base orelse return 0;
         if (self.addr_index) |index| {
-            if (base == .rax) {
-                writeAddRax(out, index);
-                return 3;
-            }
-            if (index == .rax) {
-                writeAddRax(out, base);
-                return 3;
-            }
-            const enc = base.encoding();
-            out[0] = 0x48 | if (enc >= 8) @as(u8, 0x04) else 0;
-            out[1] = 0x89;
-            out[2] = 0xc0 | ((enc & 7) << 3);
-            writeAddRax(out[3..], index);
-            return 6;
+            return writeLeaRax(out, base, index);
         }
         if (base == .rax) return 0;
         const enc = base.encoding();
@@ -298,11 +286,30 @@ const GeneralMutation = struct {
     }
 };
 
-fn writeAddRax(out: []u8, src: Gpr) void {
-    const enc = src.encoding();
-    out[0] = 0x48 | if (enc >= 8) @as(u8, 0x04) else 0;
-    out[1] = 0x01;
-    out[2] = 0xc0 | ((enc & 7) << 3);
+fn leaRaxLen(base: Gpr, index: Gpr) usize {
+    const effective_base = if ((base.encoding() & 7) == 5 or index == .rsp) index else base;
+    return if ((effective_base.encoding() & 7) == 5) 5 else 4;
+}
+
+fn writeLeaRax(out: []u8, base: Gpr, index: Gpr) usize {
+    var b = base;
+    var idx = index;
+    if (idx == .rsp or ((b.encoding() & 7) == 5 and (idx.encoding() & 7) != 5)) {
+        b = index;
+        idx = base;
+    }
+    const b_enc = b.encoding();
+    const i_enc = idx.encoding();
+    const disp0 = (b_enc & 7) == 5;
+    out[0] = 0x48 | (if (b_enc >= 8) @as(u8, 0x01) else 0) | (if (i_enc >= 8) @as(u8, 0x02) else 0);
+    out[1] = 0x8d;
+    out[2] = if (disp0) 0x44 else 0x04;
+    out[3] = ((i_enc & 7) << 3) | (b_enc & 7);
+    if (disp0) {
+        out[4] = 0x00;
+        return 5;
+    }
+    return 4;
 }
 
 fn gprFromSlot(slot: u8) ?Gpr {
@@ -330,9 +337,15 @@ pub const Candidate = struct {
     /// Returns the half-open `[start, end)` target range checked by `blocksBranch`.
     pub fn branchTargetRange(self: Candidate) struct { start: u64, end: u64 } {
         if (self.general) |general| {
+            var start = @min(self.guard, self.slow);
+            var end = @max(general.rejoin_end, self.slow_end);
+            if (general.sso_block != 0) {
+                start = @min(start, general.sso_block);
+                end = @max(end, general.sso_block_end);
+            }
             return .{
-                .start = @min(self.guard, self.slow),
-                .end = @max(general.rejoin_end, self.slow_end),
+                .start = start,
+                .end = end,
             };
         }
         if (self.mirror != null) {
@@ -365,6 +378,8 @@ pub const Candidate = struct {
             }
             if (target >= self.slow and target < self.slow_end)
                 return target != self.slow or source != self.branch;
+            if (general.sso_block != 0 and target >= general.sso_block and target < general.sso_block_end)
+                return target != general.sso_block or source != general.sso_je_addr;
             return false;
         }
         if (self.mirror != null) {
@@ -1265,6 +1280,7 @@ fn findGeneralMutationDiagnosed(
     const fast_copy = window_addr + copy_pos;
     const guard = window_addr + effective_guard_pos;
     var sso_return: u64 = 0;
+    var sso_je_addr: u64 = 0;
     var sso_block: u64 = 0;
     var sso_block_end: u64 = 0;
     var sso_jmp_addr: u64 = 0;
@@ -1298,6 +1314,7 @@ fn findGeneralMutationDiagnosed(
                         if (sso_step.flow == .jump) {
                             if (sso_step.branch_target) |ret_target| {
                                 if (ret_target > window_addr + scan_pos and ret_target <= window_addr + ja_pos) {
+                                    sso_je_addr = window_addr + scan_pos;
                                     sso_block = target;
                                     sso_jmp_addr = target + sso_off;
                                     sso_block_end = target + sso_off + sso_step.length;
@@ -1357,7 +1374,17 @@ fn findGeneralMutationDiagnosed(
         rejoin,
         sso_jmp_addr,
         sso_return,
-    ) or branch_index.hasInteriorEntry(branches, slow + 1, slow_info.slow_end)) {
+    ) or branch_index.hasInteriorEntry(branches, slow + 1, slow_info.slow_end) or
+        (sso_block != 0 and hasUnexpectedInteriorEntry(
+            branches,
+            sso_block,
+            sso_block_end,
+            sso_je_addr,
+            sso_block,
+            0,
+            0,
+        )))
+    {
         setRejection(reason_out, .interior_entry);
         return null;
     }
@@ -1437,6 +1464,7 @@ fn findGeneralMutationDiagnosed(
             .limit_imm_file_offset = if (limit_pos) |lp| window_file_offset + lp else null,
             .rejoin_end = rejoin_info.rejoin_end,
             .sso_return = sso_return,
+            .sso_je_addr = sso_je_addr,
             .sso_block = sso_block,
             .sso_block_end = sso_block_end,
             .addr_base = addr_base,
@@ -2569,4 +2597,60 @@ test "elf_branch_mutation: general mutation matches [rbp-disp32] append with _M_
     )).?;
     try std.testing.expectEqual(base + fast_off + 3, candidate.fast_copy);
     try std.testing.expectEqual(base + rejoin_off, candidate.rejoin);
+    try std.testing.expect(candidate.blocksBranch(base + 4, base + sso_off));
+    try std.testing.expect(!candidate.blocksBranch(base + je_off, base + sso_off));
+
+    const alt_branches = [_]branch_index.DirectBranch{
+        .{ .source = base + 4, .target = base + sso_off },
+        .{ .source = base + je_off, .target = base + sso_off },
+        .{ .source = base + ja_off, .target = base + slow_off },
+        .{ .source = base + exit_off, .target = base + rejoin_off },
+        .{ .source = base + sso_off + 5, .target = base + sso_ret_off },
+    };
+    var rejection: ?RejectionReason = null;
+    try std.testing.expect(try findGeneralMutationDiagnosed(
+        std.testing.allocator,
+        &bytes,
+        strings_sec,
+        ref,
+        original_text,
+        40,
+        &dictionary,
+        &index,
+        &alt_branches,
+        &rejection,
+    ) == null);
+    try std.testing.expectEqual(@as(?RejectionReason, .interior_entry), rejection);
+}
+
+test "elf_branch_mutation: general indexed stub setup uses LEA to preserve flags" {
+    const cases = [_]struct { base: Gpr, index: Gpr, expected_len: usize }{
+        .{ .base = .rax, .index = .r13, .expected_len = 4 },
+        .{ .base = .rbp, .index = .r13, .expected_len = 5 },
+        .{ .base = .r12, .index = .rsp, .expected_len = 4 },
+    };
+    for (cases) |tc| {
+        const gm: GeneralMutation = .{
+            .argument_file_offset = 0,
+            .new_len_disp_file_offset = 0,
+            .rejoin_nul_disp_file_offset = 0,
+            .rejoin_end = 0,
+            .addr_base = tc.base,
+            .addr_index = tc.index,
+        };
+        try std.testing.expectEqual(tc.expected_len, gm.stubSetupLen());
+        var buf: [8]u8 = @splat(0);
+        const written = gm.writeStubSetup(&buf);
+        try std.testing.expectEqual(tc.expected_len, written);
+        const inst = try decoder.decode(buf[0..written], 0x1000);
+        try std.testing.expectEqual(@as(u8, @intCast(written)), inst.length);
+        try std.testing.expectEqual(Gpr.rax.slot(), inst.effects.destination_register);
+        try std.testing.expectEqual(Gpr.rax.mask(), inst.effects.registers_written);
+        try std.testing.expect(!inst.effects.reads_memory);
+        try std.testing.expect(!inst.effects.writes_memory);
+        try std.testing.expectEqual(
+            tc.base.mask() | tc.index.mask(),
+            inst.effects.registers_used_as_values & (tc.base.mask() | tc.index.mask()),
+        );
+    }
 }
