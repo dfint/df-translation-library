@@ -56,15 +56,35 @@ pub fn collectReferencesAndBranches(
     is_elf: bool,
     branches: ?*std.ArrayList(branch_index.DirectBranch),
 ) ![]Reference {
+    return collectReferencesBranchesAndStarts(
+        allocator,
+        executable,
+        section,
+        is_elf,
+        branches,
+        null,
+    );
+}
+
+/// Collects string references, direct branches, and optionally ELF `.text` instruction starts.
+pub fn collectReferencesBranchesAndStarts(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    section: executable_layout.Section,
+    is_elf: bool,
+    branches: ?*std.ArrayList(branch_index.DirectBranch),
+    text_starts: ?*?std.DynamicBitSetUnmanaged,
+) ![]Reference {
     var refs: std.ArrayList(Reference) = .empty;
     errdefer refs.deinit(allocator);
     if (is_elf) {
-        const found = try elf.findCrossReferencesAndBranches(
+        const found = try elf.findCrossReferencesBranchesAndStarts(
             allocator,
             executable,
             section.address,
             section.size,
             branches,
+            text_starts,
         );
         defer allocator.free(found);
         for (found) |ref| try refs.append(allocator, .{

@@ -25,8 +25,10 @@ const StackMutation = struct {
 const MUTATION_PREFIX_SIZE = 18;
 const MUTATION_SUFFIX_SIZE = 39;
 
-/// Finds the length fields for a recognized ELF consumer and checks shared code.
-pub fn relocationLengths(
+/// Finds the length fields for a recognized ELF consumer and checks shared code, using `cache` when provided.
+pub fn relocationLengthsCached(
+    cache: ?*CStringCache,
+    allocator: ?std.mem.Allocator,
     executable: []const u8,
     ref: padding.Reference,
     index: *const intersections.Index,
@@ -54,7 +56,40 @@ pub fn relocationLengths(
         )) |lengths|
             return lengths;
     }
-    return if (try usesNullTerminatorWithImports(executable, ref, imports)) .{} else null;
+    return if (try usesNullTerminatorWithImportsCached(
+        cache,
+        allocator,
+        executable,
+        ref,
+        imports,
+    )) .{} else null;
+}
+
+/// Finds the length fields for a recognized ELF consumer and checks shared code.
+pub fn relocationLengths(
+    executable: []const u8,
+    ref: padding.Reference,
+    index: *const intersections.Index,
+    owner: u64,
+    old_length: usize,
+    new_length: usize,
+    branches: []const branch_index.DirectBranch,
+    allow_mutation: bool,
+    imports: CStringImports,
+) !?padding.RelocationLengths {
+    return relocationLengthsCached(
+        null,
+        null,
+        executable,
+        ref,
+        index,
+        owner,
+        old_length,
+        new_length,
+        branches,
+        allow_mutation,
+        imports,
+    );
 }
 
 /// Finds the allocation, size and terminator edits for one verified stack mutation.
@@ -81,13 +116,14 @@ fn stackMutation(bytes: []const u8, ref: padding.Reference, old_length: usize, n
         ref.source < MUTATION_PREFIX_SIZE or ref.file_offset < MUTATION_PREFIX_SIZE or
         ref.code_remaining < MUTATION_SUFFIX_SIZE - 3) return null;
     const start = ref.file_offset - MUTATION_PREFIX_SIZE;
+    const raw = bytes[start..];
+    if (raw.len < MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE - 3 or
+        !std.mem.startsWith(u8, raw, x86.LEA_RDI_RSP_DISP32_PREFIX) or
+        !std.mem.eql(u8, raw[8..10], encoder.movImm32Prefix(.r8)) or
+        !std.mem.eql(u8, raw[14..21], MUTATION_ARGUMENT_SETUP_PREFIX) or
+        std.mem.readInt(u32, raw[10..14], .little) != old_length) return null;
     const code = (try elf.codeAt(bytes, ref.source - MUTATION_PREFIX_SIZE)) orelse return null;
-    if (code.ptr != bytes[start..].ptr or code.len < MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE - 3) return null;
-
-    if (!std.mem.startsWith(u8, code, x86.LEA_RDI_RSP_DISP32_PREFIX) or
-        !std.mem.eql(u8, code[8..10], encoder.movImm32Prefix(.r8)) or
-        !std.mem.eql(u8, code[14..21], MUTATION_ARGUMENT_SETUP_PREFIX)) return null;
-    if (std.mem.readInt(u32, code[10..14], .little) != old_length) return null;
+    if (code.ptr != raw.ptr or code.len < MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE - 3) return null;
     const call = decoder.decode(code[25..], ref.source + 7) catch return null;
     if (call.flow != .call or call.length != 5) return null;
     const mutate_target = call.branch_target orelse return null;
@@ -145,9 +181,9 @@ pub fn heapMutationLengths(
     const prefix_size = if (early_pointer) before_size else later_size;
     const start = ref.source - prefix_size;
     const offset = ref.file_offset - prefix_size;
-    const code = (try elf.codeAt(executable, start)) orelse return null;
-    if (code.len < prefix_size or code.ptr != executable[offset..].ptr) return null;
-    const prefix = code[0..prefix_size];
+    const raw = executable[offset..];
+    if (raw.len < prefix_size) return null;
+    const prefix = raw[0..prefix_size];
     const length_load = if (early_pointer) HEAP_OBJECT_SETUP.len else x86.XOR_ESI_ESI.len;
     if (!std.mem.startsWith(u8, prefix[length_load..], encoder.movImm32Prefix(.r8))) return null;
     const argument = length_load + encoder.movImm32Prefix(.r8).len;
@@ -159,6 +195,8 @@ pub fn heapMutationLengths(
         x86.XOR_EDX_EDX ++ HEAP_OBJECT_SETUP;
     if ((!early_pointer and !std.mem.startsWith(u8, prefix, x86.XOR_ESI_ESI)) or
         !std.mem.eql(u8, tail, expected_tail)) return null;
+    const code = (try elf.codeAt(executable, start)) orelse return null;
+    if (code.len < prefix_size or code.ptr != raw.ptr) return null;
 
     const setup = if (early_pointer) x86.XOR_ESI_ESI else STORE_HEAP_OBJECT_POINTER;
     const setup_start = prefix_size + x86.RIP_LEA_SIZE;
@@ -1609,9 +1647,69 @@ pub fn usesNullTerminator(executable: []const u8, ref: padding.Reference) !bool 
     return usesNullTerminatorWithImports(executable, ref, .{});
 }
 
+const CStringCacheKey = struct {
+    address: u64,
+    imports: CStringImports,
+};
+
+/// Caches ELF C-string consumer checks across references and import sets in one executable.
+pub const CStringCache = struct {
+    paths: std.AutoHashMapUnmanaged(CStringCacheKey, bool) = .empty,
+    rdx_callees: std.AutoHashMapUnmanaged(CStringCacheKey, bool) = .empty,
+    other_callees: std.AutoHashMapUnmanaged(CStringCacheKey, bool) = .empty,
+
+    /// Releases cached classification entries.
+    pub fn deinit(self: *CStringCache, allocator: std.mem.Allocator) void {
+        self.paths.deinit(allocator);
+        self.rdx_callees.deinit(allocator);
+        self.other_callees.deinit(allocator);
+    }
+};
+
+/// Checks whether the literal register reaches a C-string consumer, using `cache` when provided.
+pub fn usesNullTerminatorWithImportsCached(
+    cache: ?*CStringCache,
+    allocator: ?std.mem.Allocator,
+    executable: []const u8,
+    ref: padding.Reference,
+    imports: CStringImports,
+) !bool {
+    if (ref.kind != .rip_relative or ref.instruction_length != 7 or ref.code_remaining < 7) return false;
+    const key: CStringCacheKey = .{ .address = ref.source, .imports = imports };
+    if (cache) |c| {
+        if (c.paths.get(key)) |cached| return cached;
+    }
+    const result = try usesNullTerminatorWithImportsUncached(
+        cache,
+        allocator,
+        executable,
+        ref,
+        imports,
+    );
+    if (cache) |c| {
+        if (allocator) |alloc| try c.paths.put(alloc, key, result);
+    }
+    return result;
+}
+
 /// Checks that the literal register reaches a C-string consumer without any intervening reads or writes.
 pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Reference, imports: CStringImports) !bool {
-    if (ref.kind != .rip_relative or ref.instruction_length != 7 or ref.code_remaining < 7) return false;
+    return usesNullTerminatorWithImportsCached(
+        null,
+        null,
+        executable,
+        ref,
+        imports,
+    );
+}
+
+fn usesNullTerminatorWithImportsUncached(
+    cache: ?*CStringCache,
+    allocator: ?std.mem.Allocator,
+    executable: []const u8,
+    ref: padding.Reference,
+    imports: CStringImports,
+) !bool {
     const code = executable[ref.file_offset..][0..ref.code_remaining];
     const from_rdx = std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx));
     const from_rdi = !from_rdx and std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdi));
@@ -1634,29 +1732,58 @@ pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Refere
                     if (try elf.isImportThunk(executable, target, slot)) return true;
                 }
             } else {
+                const callee_map = if (step.flow == .call)
+                    if (cache) |c|
+                        if (from_rdx) &c.rdx_callees else &c.other_callees
+                    else
+                        null
+                else
+                    null;
+                const callee_key: CStringCacheKey = .{ .address = target, .imports = imports };
+                if (callee_map) |map| {
+                    if (map.get(callee_key)) |cached| {
+                        if (cached) return true;
+                        if (step.flow != .jump or target == current_address) return false;
+                        current_code = (try elf.codeAt(executable, target)) orelse return false;
+                        current_address = target;
+                        continue;
+                    }
+                }
                 const body = (try elf.codeAt(executable, target)) orelse return false;
+                var recognized = false;
                 if (!from_rdx) {
                     if (try isHealthDescriptionConsumer(executable, target, body, imports) or
                         try isOrdersAppend(executable, target, body, imports) or
-                        try isCStringAssign(executable, target, body, imports)) return true;
-                    if (step.flow == .call and std.mem.startsWith(u8, body, elf_constants.C_STRING_CONSTRUCTOR_PREFIX))
-                        return true;
-                    if (imports.checked_append) |slot| {
-                        if (try elf.isImportThunk(executable, target, slot)) return true;
+                        try isCStringAssign(executable, target, body, imports) or
+                        (step.flow == .call and std.mem.startsWith(
+                            u8,
+                            body,
+                            elf_constants.C_STRING_CONSTRUCTOR_PREFIX,
+                        )))
+                    {
+                        recognized = true;
+                    } else if (imports.checked_append) |slot| {
+                        if (try elf.isImportThunk(executable, target, slot)) recognized = true;
                     }
-                    if (imports.ostream_insert) |slot| {
-                        if (try elf.isImportThunk(executable, target, slot)) return true;
+                    if (!recognized) {
+                        if (imports.ostream_insert) |slot| {
+                            if (try elf.isImportThunk(executable, target, slot)) recognized = true;
+                        }
                     }
                 }
-                if (imports.strlen != null) {
+                if (!recognized and imports.strlen != null) {
                     if (try measuresCString(
                         executable,
                         target,
                         body,
                         imports,
                         from_rdx,
-                    )) return true;
+                    )) recognized = true;
                 }
+                if (callee_map) |map| {
+                    if (allocator) |alloc| try map.put(alloc, callee_key, recognized);
+                }
+                if (recognized) return true;
             }
             if (step.flow != .jump or target == current_address) return false;
             current_code = (try elf.codeAt(executable, target)) orelse return false;
@@ -2772,4 +2899,39 @@ test "elf_relocation_patch: structurally recognizes strlen std::string wrappers 
         };
         try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot }));
     }
+}
+
+test "elf_relocation_patch: CStringCache distinguishes different CStringImports sets" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const slot_address: u64 = 0x3000;
+    const thunk_address: u64 = 0x1014;
+    var thunk = (x86.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00").*;
+    std.mem.writeInt(i32, thunk[2..6], @intCast(slot_address - thunk_address - thunk.len), .little);
+    var bytes: [1024]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, &thunk, false, false);
+    const ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 544,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = 12,
+    };
+
+    var cache: CStringCache = .{};
+    defer cache.deinit(std.testing.allocator);
+    try std.testing.expect(try usesNullTerminatorWithImportsCached(
+        &cache,
+        std.testing.allocator,
+        &bytes,
+        ref,
+        .{ .checked_append = slot_address },
+    ));
+    try std.testing.expect(!try usesNullTerminatorWithImportsCached(
+        &cache,
+        std.testing.allocator,
+        &bytes,
+        ref,
+        .{},
+    ));
 }

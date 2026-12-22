@@ -113,15 +113,44 @@ pub fn findCrossReferencesAndBranches(
     string_size: u64,
     branches: ?*std.ArrayList(branch_index.DirectBranch),
 ) ![]CrossReference {
+    return findCrossReferencesBranchesAndStarts(
+        allocator,
+        bytes,
+        string_address,
+        string_size,
+        branches,
+        null,
+    );
+}
+
+/// Collects string references, direct branches, and optionally `.text` instruction-start bits.
+pub fn findCrossReferencesBranchesAndStarts(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    string_address: u64,
+    string_size: u64,
+    branches: ?*std.ArrayList(branch_index.DirectBranch),
+    text_starts: ?*?std.DynamicBitSetUnmanaged,
+) ![]CrossReference {
     const image = try readImage(bytes);
     var refs: std.ArrayList(CrossReference) = .empty;
     defer refs.deinit(allocator);
+    const text_section = if (text_starts != null) try namedCodeSection(bytes, ".text") else null;
+    var local_starts: ?std.DynamicBitSetUnmanaged = null;
+    errdefer if (local_starts) |*starts| starts.deinit(allocator);
 
     const stride = @sizeOf(SectionHeader);
     for (0..image.sections.len / stride) |index| {
         const entry = try executable_layout.read(SectionHeader, image.sections, index * stride);
         if (!isCode(entry)) continue;
         const code = try codeBytes(bytes, entry);
+        const record_starts = if (text_section) |text|
+            entry.offset == text.offset and entry.size == text.size and local_starts == null
+        else
+            false;
+        if (record_starts) {
+            local_starts = try std.DynamicBitSetUnmanaged.initEmpty(allocator, code.len);
+        }
         var offset: usize = 0;
         var previous_length: u8 = 0;
         var last_r8d_offset: ?usize = null;
@@ -133,6 +162,7 @@ pub fn findCrossReferencesAndBranches(
                 offset += 1;
                 continue;
             };
+            if (record_starts) local_starts.?.set(offset);
             defer {
                 previous_length = instruction.length;
                 if (instruction.length == 6 and
@@ -166,7 +196,9 @@ pub fn findCrossReferencesAndBranches(
             });
         }
     }
-    return refs.toOwnedSlice(allocator);
+    const slice = try refs.toOwnedSlice(allocator);
+    if (text_starts) |out| out.* = local_starts;
+    return slice;
 }
 
 pub const ImmediateString = immediate_strings.Match;

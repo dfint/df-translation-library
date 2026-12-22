@@ -666,7 +666,64 @@ pub fn find(
     );
 }
 
+/// Caches `_M_mutate` prologue recognition results by target virtual address.
+pub const MutatePrologueCache = std.AutoHashMapUnmanaged(u64, bool);
+
+/// Checks `elf.isMutatePrologue` at `target`, memoizing in `cache` when provided.
+fn isMutateTargetCached(
+    cache: ?*MutatePrologueCache,
+    allocator: ?std.mem.Allocator,
+    executable: []const u8,
+    target: u64,
+) !bool {
+    if (cache) |c| {
+        if (c.get(target)) |cached| return cached;
+    }
+    const body = (try elf.codeAt(executable, target)) orelse {
+        if (cache) |c| {
+            if (allocator) |alloc| try c.put(alloc, target, false);
+        }
+        return false;
+    };
+    const matched = elf.isMutatePrologue(body, target);
+    if (cache) |c| {
+        if (allocator) |alloc| try c.put(alloc, target, matched);
+    }
+    return matched;
+}
+
 pub fn findDiagnosed(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    strings: executable_layout.Section,
+    ref: padding.Reference,
+    original: []const u8,
+    translation: []const u8,
+    dictionary: *const Dictionary,
+    index: *const intersections.Index,
+    unique: bool,
+    branches: []const branch_index.DirectBranch,
+    reason_out: ?*?RejectionReason,
+) !?Candidate {
+    return findDiagnosedCached(
+        null,
+        allocator,
+        executable,
+        strings,
+        ref,
+        original,
+        translation,
+        dictionary,
+        index,
+        unique,
+        branches,
+        reason_out,
+    );
+}
+
+/// Locates and validates a `_M_mutate` branch candidate, using `mutate_cache` when provided.
+pub fn findDiagnosedCached(
+    mutate_cache: ?*MutatePrologueCache,
     allocator: std.mem.Allocator,
     executable: []const u8,
     strings: executable_layout.Section,
@@ -685,6 +742,7 @@ pub fn findDiagnosed(
         return null;
 
     if (try findFrameMutation(
+        mutate_cache,
         allocator,
         executable,
         strings,
@@ -696,6 +754,7 @@ pub fn findDiagnosed(
     )) |candidate| return candidate;
 
     if (try findFixedMutation(
+        mutate_cache,
         allocator,
         executable,
         strings,
@@ -709,6 +768,7 @@ pub fn findDiagnosed(
     )) |candidate| return candidate;
 
     return findGeneralMutationDiagnosed(
+        mutate_cache,
         allocator,
         executable,
         strings,
@@ -723,6 +783,7 @@ pub fn findDiagnosed(
 }
 
 fn findFixedMutation(
+    mutate_cache: ?*MutatePrologueCache,
     allocator: std.mem.Allocator,
     executable: []const u8,
     strings: executable_layout.Section,
@@ -749,19 +810,20 @@ fn findFixedMutation(
         RSI_INDEXED_SLOW_SETUP ++ encoder.leaRipPrefix(.rcx)
     else
         MUTATE_ARGUMENT_SETUP ++ encoder.leaRipPrefix(.rcx);
+    const slow_offset = ref.file_offset - slow_size;
+    const raw_tail = executable[slow_offset..];
+    if (raw_tail.len < slow_size + x86.RIP_LEA_SIZE + CALL_SIZE + 2 or
+        !std.mem.startsWith(u8, raw_tail, encoder.movImm32Prefix(.r8)) or
+        std.mem.readInt(u32, raw_tail[encoder.movImm32Prefix(.r8).len..][0..4], .little) != original.len or
+        !std.mem.startsWith(u8, raw_tail[encoder.movImm32Prefix(.r8).len + 4 ..], arguments)) return null;
     const slow = ref.source - slow_size;
     const code = (try elf.codeAt(executable, slow)) orelse return null;
-    if (code.ptr != executable[ref.file_offset - slow_size ..].ptr or code.len < slow_size +
-        x86.RIP_LEA_SIZE + CALL_SIZE + 2 or
-        !std.mem.startsWith(u8, code, encoder.movImm32Prefix(.r8)) or
-        std.mem.readInt(u32, code[encoder.movImm32Prefix(.r8).len..][0..4], .little) != original.len or
-        !std.mem.startsWith(u8, code[encoder.movImm32Prefix(.r8).len + 4 ..], arguments)) return null;
+    if (code.ptr != raw_tail.ptr or code.len < slow_size + x86.RIP_LEA_SIZE + CALL_SIZE + 2) return null;
     const call_offset = slow_size + x86.RIP_LEA_SIZE;
     const call = decoder.decode(code[call_offset..], slow + call_offset) catch return null;
     if (call.flow != .call or call.length != CALL_SIZE) return null;
     const mutate_target = call.branch_target orelse return null;
-    const body = (try elf.codeAt(executable, mutate_target)) orelse return null;
-    if (!elf.isMutatePrologue(body, mutate_target)) return null;
+    if (!try isMutateTargetCached(mutate_cache, allocator, executable, mutate_target)) return null;
     const after_call = call_offset + CALL_SIZE;
     if (rbx and !std.mem.startsWith(u8, code[after_call..], RBX_RESTORE_POSITION)) return null;
     const exit_offset = after_call + if (rbx) @as(usize, RBX_RESTORE_POSITION.len) else 0;
@@ -1053,6 +1115,7 @@ fn findGeneralMutation(
     branches: []const branch_index.DirectBranch,
 ) !?Candidate {
     return findGeneralMutationDiagnosed(
+        null,
         allocator,
         executable,
         strings,
@@ -1067,6 +1130,7 @@ fn findGeneralMutation(
 }
 
 fn findGeneralMutationDiagnosed(
+    mutate_cache: ?*MutatePrologueCache,
     allocator: std.mem.Allocator,
     executable: []const u8,
     strings: executable_layout.Section,
@@ -1079,7 +1143,8 @@ fn findGeneralMutationDiagnosed(
     reason_out: ?*?RejectionReason,
 ) !?Candidate {
     // Check right after `lea rcx, [rip+...]` to reject non-_M_mutate references quickly.
-    const after_ref = (try elf.codeAt(executable, ref.source + x86.RIP_LEA_SIZE)) orelse return null;
+    if (ref.code_remaining <= x86.RIP_LEA_SIZE) return null;
+    const after_ref = executable[ref.file_offset + x86.RIP_LEA_SIZE ..][0 .. ref.code_remaining - x86.RIP_LEA_SIZE];
     var probe_off: usize = 0;
     var rejoin_opt: ?u64 = null;
     for (0..3) |_| {
@@ -1088,8 +1153,7 @@ fn findGeneralMutationDiagnosed(
         if (step.flow == .call) {
             if (step.length != CALL_SIZE) return null;
             const mutate_target = step.branch_target orelse return null;
-            const mutate_body = (try elf.codeAt(executable, mutate_target)) orelse return null;
-            if (!elf.isMutatePrologue(mutate_body, mutate_target)) return null;
+            if (!try isMutateTargetCached(mutate_cache, allocator, executable, mutate_target)) return null;
             probe_off += step.length;
             if (probe_off >= after_ref.len) return null;
             const exit = decoder.decode(after_ref[probe_off..], ref.source + x86.RIP_LEA_SIZE + probe_off) catch return null;
@@ -1871,6 +1935,7 @@ fn frameGuard(code: []const u8, slot: u8, length: usize) bool {
 
 /// Finds the frame-based variant with a conditional capacity load and a copy through RDX.
 fn findFrameMutation(
+    mutate_cache: ?*MutatePrologueCache,
     allocator: std.mem.Allocator,
     executable: []const u8,
     strings: executable_layout.Section,
@@ -1897,8 +1962,7 @@ fn findFrameMutation(
     const call = decoder.decode(code[call_offset..], slow + call_offset) catch return null;
     if (call.flow != .call or call.length != CALL_SIZE) return null;
     const mutate_target = call.branch_target orelse return null;
-    const consumer = (try elf.codeAt(executable, mutate_target)) orelse return null;
-    if (!elf.isMutatePrologue(consumer, mutate_target)) return null;
+    if (!try isMutateTargetCached(mutate_cache, allocator, executable, mutate_target)) return null;
     const exit = decoder.decode(code[exit_offset..], slow + exit_offset) catch return null;
     if (exit.flow != .jump) return null;
     const rejoin = exit.branch_target orelse return null;
@@ -2671,6 +2735,7 @@ test "elf_branch_mutation: general mutation matches [rbp-disp32] append with _M_
     };
     var rejection: ?RejectionReason = null;
     try std.testing.expect(try findGeneralMutationDiagnosed(
+        null,
         std.testing.allocator,
         &bytes,
         strings_sec,
@@ -2688,6 +2753,7 @@ test "elf_branch_mutation: general mutation matches [rbp-disp32] append with _M_
     @memcpy(code[ja_off - 3 ..][0..3], "\x4c\x39\xf2");
     rejection = null;
     try std.testing.expect(try findGeneralMutationDiagnosed(
+        null,
         std.testing.allocator,
         &bytes,
         strings_sec,
@@ -2731,5 +2797,41 @@ test "elf_branch_mutation: general indexed stub setup uses LEA to preserve flags
             tc.base.mask() | tc.index.mask(),
             inst.effects.registers_used_as_values & (tc.base.mask() | tc.index.mask()),
         );
+    }
+}
+
+test "elf_branch_mutation: isMutateTargetCached matches uncached checks for recognized, rejected, and unavailable targets" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const allocator = std.testing.allocator;
+    const prologue =
+        "\x53" ++ // push rbx
+        "\x48\x89\xfb" ++ // mov rbx, rdi
+        "\x48\x8b\x43\x08" ++ // mov rax, [rbx+0x8]
+        "\x4c\x8d\x63\x10" ++ // lea r12, [rbx+0x10]
+        "\x48\x01\xd6" ++ // add rsi, rdx
+        "\x4c\x01\xc0" ++ // add rax, r8
+        "\x48\x29\xd0" ++ // sub rax, rdx
+        "\xc3"; // ret
+    const rejected = "\xc3"; // ret
+    var bytes: [1024]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, prologue ++ rejected, false, false);
+
+    const recognized_target: u64 = 0x1014;
+    const rejected_target: u64 = recognized_target + prologue.len;
+    const unavailable_target: u64 = 0x9000;
+
+    var cache: MutatePrologueCache = .empty;
+    defer cache.deinit(allocator);
+
+    const cases = [_]struct { target: u64, expected: bool }{
+        .{ .target = recognized_target, .expected = true },
+        .{ .target = rejected_target, .expected = false },
+        .{ .target = unavailable_target, .expected = false },
+    };
+    for (cases) |tc| {
+        try std.testing.expectEqual(tc.expected, try isMutateTargetCached(null, null, &bytes, tc.target));
+        try std.testing.expectEqual(tc.expected, try isMutateTargetCached(&cache, allocator, &bytes, tc.target));
+        try std.testing.expectEqual(@as(?bool, tc.expected), cache.get(tc.target));
+        try std.testing.expectEqual(tc.expected, try isMutateTargetCached(&cache, allocator, &bytes, tc.target));
     }
 }

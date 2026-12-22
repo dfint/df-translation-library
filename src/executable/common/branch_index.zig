@@ -100,11 +100,16 @@ test "branch_index: scanForwardFunctionBounds decodes reachable zeros and intra-
 
 pub const BranchIndex = struct {
     branches: ?[]DirectBranch = null,
+    text_instruction_starts: ?std.DynamicBitSetUnmanaged = null,
     collect: *const fn (std.mem.Allocator, []const u8, *std.ArrayList(DirectBranch)) anyerror!void,
 
     /// Releases the lazily constructed branch index.
     pub fn deinit(self: BranchIndex, allocator: std.mem.Allocator) void {
         if (self.branches) |branches| allocator.free(branches);
+        if (self.text_instruction_starts) |starts| {
+            var owned = starts;
+            owned.deinit(allocator);
+        }
     }
 
     /// Decodes the original executable sections once and sorts direct branches.

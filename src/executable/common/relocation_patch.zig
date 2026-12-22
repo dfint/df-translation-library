@@ -159,6 +159,7 @@ pub const Plan = struct {
     stub_count: usize = 0,
     checked_appends: std.AutoHashMapUnmanaged(u64, usize) = .empty,
     pe_cstring_cache: pe.CStringClassificationCache = .{},
+    elf_cstring_cache: elf_consumer.CStringCache = .{},
 
     /// Records an accepted dictionary original using the dictionary's stable storage.
     pub fn recordKey(self: *Plan, original: []const u8) !void {
@@ -201,6 +202,7 @@ pub const Plan = struct {
         self.pe_pair_stubs.deinit(self.allocator);
         self.checked_appends.deinit(self.allocator);
         self.pe_cstring_cache.deinit(self.allocator);
+        self.elf_cstring_cache.deinit(self.allocator);
     }
 
     /// Records a move only when every reference uses a recognized consumer.
@@ -566,12 +568,16 @@ pub const Plan = struct {
             )) |fields| return fields;
         }
         if (selection == .independent) {
-            if (try elf_consumer.usesNullTerminatorWithImports(
+            if (try elf_consumer.usesNullTerminatorWithImportsCached(
+                &self.elf_cstring_cache,
+                self.allocator,
                 executable,
                 ref,
                 selection.independent.imports,
             )) return .{};
-        } else if (try elf_consumer.relocationLengths(
+        } else if (try elf_consumer.relocationLengthsCached(
+            &self.elf_cstring_cache,
+            self.allocator,
             executable,
             ref,
             index,
