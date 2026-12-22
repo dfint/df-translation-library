@@ -1647,11 +1647,16 @@ pub fn usesNullTerminator(executable: []const u8, ref: padding.Reference) !bool 
     return usesNullTerminatorWithImports(executable, ref, .{});
 }
 
-/// Caches ELF C-string consumer checks across references in one executable.
+const CStringCacheKey = struct {
+    address: u64,
+    imports: CStringImports,
+};
+
+/// Caches ELF C-string consumer checks across references and import sets in one executable.
 pub const CStringCache = struct {
-    paths: std.AutoHashMapUnmanaged(u64, bool) = .empty,
-    rdx_callees: std.AutoHashMapUnmanaged(u64, bool) = .empty,
-    other_callees: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    paths: std.AutoHashMapUnmanaged(CStringCacheKey, bool) = .empty,
+    rdx_callees: std.AutoHashMapUnmanaged(CStringCacheKey, bool) = .empty,
+    other_callees: std.AutoHashMapUnmanaged(CStringCacheKey, bool) = .empty,
 
     /// Releases cached classification entries.
     pub fn deinit(self: *CStringCache, allocator: std.mem.Allocator) void {
@@ -1670,8 +1675,9 @@ pub fn usesNullTerminatorWithImportsCached(
     imports: CStringImports,
 ) !bool {
     if (ref.kind != .rip_relative or ref.instruction_length != 7 or ref.code_remaining < 7) return false;
+    const key: CStringCacheKey = .{ .address = ref.source, .imports = imports };
     if (cache) |c| {
-        if (c.paths.get(ref.source)) |cached| return cached;
+        if (c.paths.get(key)) |cached| return cached;
     }
     const result = try usesNullTerminatorWithImportsUncached(
         cache,
@@ -1681,7 +1687,7 @@ pub fn usesNullTerminatorWithImportsCached(
         imports,
     );
     if (cache) |c| {
-        if (allocator) |alloc| try c.paths.put(alloc, ref.source, result);
+        if (allocator) |alloc| try c.paths.put(alloc, key, result);
     }
     return result;
 }
@@ -1733,8 +1739,9 @@ fn usesNullTerminatorWithImportsUncached(
                         null
                 else
                     null;
+                const callee_key: CStringCacheKey = .{ .address = target, .imports = imports };
                 if (callee_map) |map| {
-                    if (map.get(target)) |cached| {
+                    if (map.get(callee_key)) |cached| {
                         if (cached) return true;
                         if (step.flow != .jump or target == current_address) return false;
                         current_code = (try elf.codeAt(executable, target)) orelse return false;
@@ -1774,7 +1781,7 @@ fn usesNullTerminatorWithImportsUncached(
                     )) recognized = true;
                 }
                 if (callee_map) |map| {
-                    if (allocator) |alloc| try map.put(alloc, target, recognized);
+                    if (allocator) |alloc| try map.put(alloc, callee_key, recognized);
                 }
                 if (recognized) return true;
             }
@@ -2892,4 +2899,39 @@ test "elf_relocation_patch: structurally recognizes strlen std::string wrappers 
         };
         try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{ .strlen = strlen_slot }));
     }
+}
+
+test "elf_relocation_patch: CStringCache distinguishes different CStringImports sets" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const slot_address: u64 = 0x3000;
+    const thunk_address: u64 = 0x1014;
+    var thunk = (x86.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00").*;
+    std.mem.writeInt(i32, thunk[2..6], @intCast(slot_address - thunk_address - thunk.len), .little);
+    var bytes: [1024]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, &thunk, false, false);
+    const ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 544,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = 12,
+    };
+
+    var cache: CStringCache = .{};
+    defer cache.deinit(std.testing.allocator);
+    try std.testing.expect(try usesNullTerminatorWithImportsCached(
+        &cache,
+        std.testing.allocator,
+        &bytes,
+        ref,
+        .{ .checked_append = slot_address },
+    ));
+    try std.testing.expect(!try usesNullTerminatorWithImportsCached(
+        &cache,
+        std.testing.allocator,
+        &bytes,
+        ref,
+        .{},
+    ));
 }
