@@ -795,6 +795,25 @@ fn planLiteralEdit(
                 old_length,
                 entry.translation,
             );
+            if (!entry.relocated and !is_elf and plan.coverage != null) {
+                const original = executable[section.offset + entry.offset ..][0..old_length];
+                for (matching) |ref| {
+                    const assessment = try relocation.assessPeTargetCached(
+                        &plan.pe_cstring_cache,
+                        plan.allocator,
+                        executable,
+                        ref,
+                        index,
+                        address,
+                        address,
+                        old_length,
+                        plan.branches,
+                    );
+                    if (assessment != .supported) {
+                        try plan.recordRejection(original, ref.source, "pe_relocation", @tagName(assessment));
+                    }
+                }
+            }
         }
     }
 }
@@ -1147,6 +1166,7 @@ fn planBranchMutations(
         if (mirror and matching.len != 1) continue;
         for (matching) |ref| {
             if (ref.target != address) continue;
+            var rejection_reason: ?mutation_copy.RejectionReason = null;
             const candidate = if (mirror)
                 try mutation_copy.findStackMirror(
                     allocator,
@@ -1159,7 +1179,7 @@ fn planBranchMutations(
                     branches.branches orelse &.{},
                 )
             else
-                try mutation_copy.find(
+                try mutation_copy.findDiagnosed(
                     allocator,
                     executable,
                     section,
@@ -1170,16 +1190,24 @@ fn planBranchMutations(
                     index,
                     matching.len == 1,
                     branches.branches orelse &.{},
+                    if (plan.coverage != null) &rejection_reason else null,
                 );
-            if (candidate) |matched| try candidates.append(allocator, matched);
+            if (candidate) |matched| {
+                try candidates.append(allocator, matched);
+            } else if (rejection_reason) |reason| {
+                try plan.recordRejection(original, ref.source, "elf_branch_mutation", @tagName(reason));
+            }
         }
     }
     if (candidates.items.len == 0) return;
     try branches.markInlineBranchEntries(allocator, executable, mutation_copy.Candidate, candidates.items);
     for (candidates.items) |candidate| {
-        if (candidate.blocked) continue;
         const offset: usize = @intCast(candidate.ref.target - section.address);
         const original = std.mem.sliceTo(executable[section.offset + offset ..][0 .. section.size - offset], 0);
+        if (candidate.blocked) {
+            try plan.recordRejection(original, candidate.ref.source, "elf_branch_mutation", "blocked_by_branch");
+            continue;
+        }
         const entry = entries.getPtr(original) orelse continue;
         try plan.recordMutationCopy(candidate, entry.translation);
         entry.relocated = true;

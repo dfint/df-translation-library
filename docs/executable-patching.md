@@ -40,7 +40,9 @@ See the [CLI documentation](../cli/README.md#patch_executable) for in-place patc
 and report options. Use `--output` to patch a separate copy without replacing the source.
 
 In developer builds, `analyze_executable` emits JSON Lines describing literals, references, traces, and patch
-decisions. It uses the same planning logic and counters as the patcher, and opens the executable read-only.
+decisions. It uses the same planning logic and counters as the patcher (including ELF `allocated_copies`
+such as `rep movsd` sites, which are reported as `status: "relocated"` and `elf_relocation: "redirected"`),
+and opens the executable read-only.
 Use the original executable or its backup as input when comparing against the source dictionary:
 
 ```sh
@@ -49,9 +51,11 @@ cd cli && zig build run -Ddev=true -- analyze_executable \
   --dictionary ../path/to/dictionary.csv > executable-analysis.jsonl
 ```
 
-In developer builds, `patch_executable --coverage` reports dictionary-key coverage, while `--timings` reports
-the time spent in analysis and planning. The detailed report fields and interpretation are documented in the
-CLI guide.
+In developer builds, `patch_executable --coverage` reports dictionary-key coverage (`"summary"` and
+`"uncovered_key"` records) as well as `"rejection"` JSONL records (`original`, `source` virtual address,
+`stage` such as `"elf_branch_mutation"` or `"pe_relocation"`, and `reason`) for uncovered references.
+`--timings` reports the time spent in analysis and planning. The detailed report fields and interpretation
+are documented in the CLI guide.
 
 ## Untranslated CSV report
 

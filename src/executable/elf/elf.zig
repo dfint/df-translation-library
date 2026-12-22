@@ -8,6 +8,8 @@ const executable_layout = @import("../common/executable_layout.zig");
 const x86_constants = @import("../x86/x86_constants.zig");
 const decoder = @import("../x86/x86_decoder.zig");
 const encoder = @import("../x86/x86_encoder.zig");
+const registers = @import("../x86/x86_registers.zig");
+const Gpr = registers.Gpr;
 const immediate_strings = @import("elf_immediate_strings.zig");
 pub const addTranslationSections = @import("elf_translation_section.zig").addWithCode;
 
@@ -944,4 +946,140 @@ test "elf: functionBoundsAt resolves stripped function bounds from .eh_frame_hdr
     try std.testing.expectEqual(@as(?u64, 0x2010), readEhValue(&sample_rel, &eh_cursor, 0x1b, 0x2000));
     eh_cursor = 0;
     try std.testing.expectEqual(@as(?u64, null), readEhValue(&sample_rel, &eh_cursor, 0x9b, 0x2000));
+}
+
+const MutateValue = enum {
+    unknown,
+    this_ptr,
+    pos,
+    len1,
+    len2,
+    old_len,
+    sso_buf,
+    pos_plus_len1,
+    len2_minus_len1,
+    len2_plus_old_len,
+    old_len_minus_len1,
+    new_len,
+};
+
+fn evalMutateAdd(lhs: MutateValue, rhs: MutateValue) MutateValue {
+    if ((lhs == .pos and rhs == .len1) or (lhs == .len1 and rhs == .pos)) return .pos_plus_len1;
+    if ((lhs == .len2 and rhs == .old_len) or (lhs == .old_len and rhs == .len2)) return .len2_plus_old_len;
+    if ((lhs == .len2_minus_len1 and rhs == .old_len) or (lhs == .old_len and rhs == .len2_minus_len1)) return .new_len;
+    if ((lhs == .old_len_minus_len1 and rhs == .len2) or (lhs == .len2 and rhs == .old_len_minus_len1)) return .new_len;
+    return .unknown;
+}
+
+fn evalMutateSub(lhs: MutateValue, rhs: MutateValue) MutateValue {
+    if (lhs == .len2 and rhs == .len1) return .len2_minus_len1;
+    if (lhs == .old_len and rhs == .len1) return .old_len_minus_len1;
+    if (lhs == .len2_plus_old_len and rhs == .len1) return .new_len;
+    return .unknown;
+}
+
+/// Recognizes SysV `std::__cxx11::basic_string<char>::_M_mutate(pos, len1, s, len2)` prologues
+/// by tracking `this`, `[this+0x8]`, `[this+0x10]`, `pos + len1`, and `old_len + len2 - len1`.
+pub fn isMutatePrologue(code: []const u8, address: u64) bool {
+    var regs: [17]MutateValue = @splat(.unknown);
+    regs[Gpr.rdi.slot()] = .this_ptr;
+    regs[Gpr.rsi.slot()] = .pos;
+    regs[Gpr.rdx.slot()] = .len1;
+    regs[Gpr.r8.slot()] = .len2;
+
+    var saw_old_len = false;
+    var saw_sso_buf = false;
+    var saw_pos_plus_len1 = false;
+    var saw_new_len = false;
+
+    var offset: usize = 0;
+    for (0..32) |_| {
+        if (offset >= code.len) break;
+        const step = decoder.decode(code[offset..], address + offset) catch break;
+        if (step.flow != .next) break;
+        const effects = step.effects;
+
+        var next_tag: MutateValue = .unknown;
+        const dst = effects.destination_register;
+        if (dst != 0 and !effects.writes_memory) {
+            if (effects.source_register != 0 and effects.source_size == 8 and effects.memory_base == 0) {
+                next_tag = regs[effects.source_register];
+            } else if (effects.base_address) |base| {
+                if (base.displacement == 0) {
+                    next_tag = regs[base.register];
+                } else if (base.displacement == 0x10 and regs[base.register] == .this_ptr) {
+                    next_tag = .sso_buf;
+                    saw_sso_buf = true;
+                }
+            } else if (effects.source_memory) |mem| {
+                if (mem.width == 8 and mem.displacement == 8 and regs[mem.base] == .this_ptr) {
+                    next_tag = .old_len;
+                    saw_old_len = true;
+                }
+            } else if (effects.alu) |alu| {
+                const lhs = regs[dst];
+                const rhs = regs[alu.source_register];
+                next_tag = switch (alu.kind) {
+                    .add => evalMutateAdd(lhs, rhs),
+                    .sub => evalMutateSub(lhs, rhs),
+                };
+                if (next_tag == .pos_plus_len1) saw_pos_plus_len1 = true;
+                if (next_tag == .new_len) saw_new_len = true;
+            }
+        }
+
+        var written = effects.registers_written;
+        while (written != 0) {
+            const bit = @ctz(written);
+            regs[bit + 1] = .unknown;
+            written &= written - 1;
+        }
+        if (dst != 0 and next_tag != .unknown) {
+            regs[dst] = next_tag;
+        }
+
+        if (saw_old_len and saw_sso_buf and saw_pos_plus_len1 and saw_new_len) return true;
+        offset += step.length;
+    }
+
+    return saw_old_len and saw_sso_buf and saw_pos_plus_len1 and saw_new_len;
+}
+
+test "elf: isMutatePrologue recognizes standard and reordered SysV _M_mutate prologues" {
+    const standard =
+        x86_constants.ENDBR64 ++
+        "\x41\x57\x41\x56\x4d\x89\xc6\x41\x55\x41\x54\x49\x89\xf4\x48\x01\xd6" ++
+        "\x55\x4c\x89\xc5\x53\x48\x89\xfb\x48\x29\xd5\x4c\x8d\x6b\x10\x48\x83\xec\x28" ++
+        "\x48\x8b\x47\x08\x48\x89\x74\x24\x18\x48\x89\xc7\x48\x01\xc5";
+    try std.testing.expect(isMutatePrologue(standard, 0x1000));
+
+    // Different registers, no endbr64, and alternative arithmetic order (old_len + len2 - len1).
+    const variant =
+        "\x53" ++ // push rbx
+        "\x48\x89\xfb" ++ // mov rbx, rdi (this)
+        "\x48\x8b\x43\x08" ++ // mov rax, [rbx+0x8] (old_len)
+        "\x4c\x8d\x63\x10" ++ // lea r12, [rbx+0x10] (sso_buf)
+        "\x48\x01\xd6" ++ // add rsi, rdx (pos + len1)
+        "\x4c\x01\xc0" ++ // add rax, r8 (old_len + len2)
+        "\x48\x29\xd0"; // sub rax, rdx (new_len)
+    try std.testing.expect(isMutatePrologue(variant, 0x2000));
+
+    // Missing SSO buffer address computation [this+0x10] must be rejected.
+    const missing_sso =
+        "\x48\x8b\x47\x08" ++ // mov rax, [rdi+0x8]
+        "\x48\x01\xd6" ++ // add rsi, rdx
+        "\x4c\x01\xc0" ++ // add rax, r8
+        "\x48\x29\xd0"; // sub rax, rdx
+    try std.testing.expect(!isMutatePrologue(missing_sso, 0x3000));
+
+    // 32-bit add esi, edx must be rejected (Effects.alu requires 64-bit operands).
+    const narrow_alu =
+        "\x53" ++ // push rbx
+        "\x48\x89\xfb" ++ // mov rbx, rdi (this)
+        "\x48\x8b\x43\x08" ++ // mov rax, [rbx+0x8] (old_len)
+        "\x4c\x8d\x63\x10" ++ // lea r12, [rbx+0x10] (sso_buf)
+        "\x01\xd6" ++ // add esi, edx (32-bit pos + len1)
+        "\x4c\x01\xc0" ++ // add rax, r8 (old_len + len2)
+        "\x48\x29\xd0"; // sub rax, rdx (new_len)
+    try std.testing.expect(!isMutatePrologue(narrow_alu, 0x4000));
 }
