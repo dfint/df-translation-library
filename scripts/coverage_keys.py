@@ -12,6 +12,8 @@ def load_uncovered_keys(path):
         keys = set()
         for line in stream:
             row = json.loads(line)
+            if row["kind"] == "rejection":
+                continue
             if row["kind"] != "uncovered_key":
                 raise ValueError(f"{path}: expected an uncovered key")
             original = row["original"]
