@@ -34,6 +34,7 @@ pub const AluOp = struct { kind: AluKind, source_register: u8 };
 pub const Effects = struct {
     base_address: ?BaseAddress = null,
     source_memory: ?MemoryRead = null,
+    memory_read: ?MemoryRead = null,
     indexed_write: ?IndexedMemoryWrite = null,
     alu: ?AluOp = null,
     displacement: i64 = 0,
@@ -192,8 +193,19 @@ fn decodeEffects(decoded: *const c.ZbDecodedInstruction) Effects {
         }
         if (operand.reads) {
             effects.registers_read |= registers.registerBit(operand.register_slot);
-            if (operand.kind == c.ZB_OPERAND_MEMORY and decoded.opcode != c.ZB_OPCODE_LEA)
+            if (operand.kind == c.ZB_OPERAND_MEMORY and decoded.opcode != c.ZB_OPCODE_LEA) {
                 effects.reads_memory = true;
+                if (effects.memory_read == null and !operand.has_index and operand.flat_segment and
+                    decoded.address_width == 64 and operand.bit_size > 0 and operand.bit_size % 8 == 0 and
+                    operand.memory_base != 0)
+                {
+                    effects.memory_read = .{
+                        .base = operand.memory_base,
+                        .displacement = operand.displacement,
+                        .width = @intCast(operand.bit_size / 8),
+                    };
+                }
+            }
         }
         if (!operand.writes) continue;
         switch (operand.kind) {
@@ -235,7 +247,9 @@ fn decodeEffects(decoded: *const c.ZbDecodedInstruction) Effects {
         return effects;
     if (destination.kind == c.ZB_OPERAND_REGISTER and !destination.high_byte) {
         effects.destination_register = destination.register_slot;
-    } else if (destination.kind != c.ZB_OPERAND_MEMORY or effects.memory_base == 0) {
+    } else if (destination.kind != c.ZB_OPERAND_MEMORY or
+        (effects.memory_base == 0 and effects.indexed_write == null))
+    {
         return effects;
     }
     switch (decoded.opcode) {
@@ -291,7 +305,14 @@ test "x86_decoder: tracks hidden stack effects and rejects indexed writes as fix
     const indexed = try decode("\xc6\x04\x04A", 0);
     try std.testing.expect(indexed.effects.writes_memory);
     try std.testing.expectEqual(@as(u8, 0), indexed.effects.memory_base);
-    try std.testing.expect(!indexed.effects.immediate_source);
+    try std.testing.expect(indexed.effects.indexed_write != null);
+    try std.testing.expect(indexed.effects.immediate_source);
+
+    const indexed_reg = try decode("\x4a\x89\x34\x28", 0); // mov [rax+r13], rsi
+    try std.testing.expect(indexed_reg.effects.writes_memory);
+    try std.testing.expectEqual(@as(u8, 0), indexed_reg.effects.memory_base);
+    try std.testing.expect(indexed_reg.effects.indexed_write != null);
+    try std.testing.expectEqual(Gpr.rsi.slot(), indexed_reg.effects.source_register);
 }
 
 test "x86_decoder: decodes the PE Activity reference and length" {
