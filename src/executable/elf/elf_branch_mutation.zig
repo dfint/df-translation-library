@@ -881,9 +881,10 @@ fn parseGeneralRejoin(
     var length_store_regs: u16 = 0;
     var ptr_load_base: u8 = 0;
     var ptr_load_disp: i64 = 0;
-    var ptr_load_dst: u8 = 0;
     var len_store_base: u8 = 0;
     var len_store_disp: i64 = 0;
+    var heap_len_obj: u8 = 0;
+    var heap_len_count: usize = 0;
     var saw_heap_len = false;
     var saw_stack_len = false;
     var stack_loads: [17]StackLoad = @splat(.{});
@@ -897,12 +898,7 @@ fn parseGeneralRejoin(
                 if (sm.width == 8 and sm.base != 0) {
                     ptr_load_base = sm.base;
                     ptr_load_disp = sm.displacement;
-                    ptr_load_dst = e.destination_register;
-                    if (sm.base == Gpr.rsp.slot() or sm.base == Gpr.rbp.slot()) {
-                        stack_loads[e.destination_register] = .{ .base = sm.base, .disp = sm.displacement };
-                    } else {
-                        stack_loads[e.destination_register] = .{};
-                    }
+                    stack_loads[e.destination_register] = .{ .base = sm.base, .disp = sm.displacement };
                     if (len_store_base == sm.base and len_store_disp == sm.displacement + 8) {
                         saw_stack_len = true;
                     }
@@ -914,8 +910,10 @@ fn parseGeneralRejoin(
             }
         }
         if (e.writes_memory and e.memory_width == 8) {
-            if (e.displacement == 8) {
+            if (e.displacement == 8 and e.memory_base != 0) {
                 saw_heap_len = true;
+                heap_len_count += 1;
+                heap_len_obj = e.memory_base;
                 length_store_regs |= e.registers_read & ~registers.registerBit(e.memory_base);
             } else if (e.memory_base != 0) {
                 len_store_base = e.memory_base;
@@ -933,10 +931,23 @@ fn parseGeneralRejoin(
                 code[offset + step.length - 2] == @as(u8, @intCast(old_len)))
             {
                 if (@popCount(length_store_regs) != 1) return null;
-                if (!saw_heap_len and (!saw_stack_len or iw.base != ptr_load_dst)) return null;
+                const nul_ptr_src = stack_loads[iw.base];
+                if (saw_heap_len) {
+                    if (heap_len_count != 1 or nul_ptr_src.base != heap_len_obj or nul_ptr_src.disp != 0)
+                        return null;
+                } else if (!saw_stack_len or nul_ptr_src.base != len_store_base or
+                    len_store_disp != nul_ptr_src.disp + 8)
+                {
+                    return null;
+                }
                 const old_size_reg = gprFromSlot(iw.index) orelse return null;
                 const new_len_reg = gprFromSlot(@as(u8, @intCast(@ctz(length_store_regs) + 1))) orelse return null;
-                const spill = stack_loads[new_len_reg.slot()];
+                const spill = if (nul_ptr_src.base == Gpr.rsp.slot() or nul_ptr_src.base == Gpr.rbp.slot())
+                    stack_loads[new_len_reg.slot()]
+                else blk: {
+                    const s = stack_loads[new_len_reg.slot()];
+                    break :blk if (s.base == Gpr.rsp.slot() or s.base == Gpr.rbp.slot()) s else StackLoad{};
+                };
                 return .{
                     .nul_disp_file_offset = base_file_offset + offset + step.length - 2,
                     .rejoin_end = rejoin + offset + step.length,
@@ -1359,18 +1370,29 @@ fn findGeneralMutationDiagnosed(
         setRejection(reason_out, .capacity_check_not_found);
         return null;
     };
-    const is_cmp_opcode = (window[cmp_pos] & 0xfc == 0x38) or
-        (cmp_step.length >= 2 and window[cmp_pos] & 0xf0 == 0x40 and window[cmp_pos + 1] & 0xfc == 0x38);
-    const cmp_reads_new_len = (!reg_clobbered and
-        (cmp_step.effects.registers_read & registers.registerBit(new_len_guard_reg)) != 0) or
-        (!spill_clobbered and rejoin_info.new_len_spill_base != 0 and
+    const is_cmp64 = cmp_step.length >= 3 and (window[cmp_pos] & 0xf8) == 0x48 and
+        (window[cmp_pos + 1] == 0x39 or window[cmp_pos + 1] == 0x3b);
+    const cmp_reads_new_len = if (is_cmp64) blk: {
+        const rex = window[cmp_pos];
+        const cmp_op = window[cmp_pos + 1];
+        const modrm = window[cmp_pos + 2];
+        const reg_enc = (((rex >> 2) & 1) << 3) | ((modrm >> 3) & 7);
+        const rm_enc = ((rex & 1) << 3) | (modrm & 7);
+        const new_len_enc = (gprFromSlot(new_len_guard_reg) orelse break :blk false).encoding();
+        const left_is_reg = !reg_clobbered and
+            ((cmp_op == 0x3b and reg_enc == new_len_enc) or
+                (cmp_op == 0x39 and (modrm >> 6) == 3 and rm_enc == new_len_enc));
+        const left_is_spill = !spill_clobbered and rejoin_info.new_len_spill_base != 0 and
+            cmp_op == 0x39 and (modrm >> 6) != 3 and
             if (cmp_step.effects.memory_read) |mem|
                 mem.base == rejoin_info.new_len_spill_base and
                     mem.displacement == rejoin_info.new_len_spill_disp and
                     mem.width == 8
             else
-                false);
-    if (scan_pos != ja_pos or !is_cmp_opcode or cmp_step.effects.writes_memory or
+                false;
+        break :blk left_is_reg or left_is_spill;
+    } else false;
+    if (scan_pos != ja_pos or !is_cmp64 or cmp_step.effects.writes_memory or
         cmp_step.effects.registers_written != 0 or !cmp_reads_new_len)
     {
         setRejection(reason_out, .capacity_check_not_found);
@@ -2642,6 +2664,23 @@ test "elf_branch_mutation: general mutation matches [rbp-disp32] append with _M_
         &rejection,
     ) == null);
     try std.testing.expectEqual(@as(?RejectionReason, .interior_entry), rejection);
+
+    // Reversed `cmp capacity, new_len` (`cmp rdx, r14`) before `ja slow` must be rejected.
+    @memcpy(code[ja_off - 3 ..][0..3], "\x4c\x39\xf2");
+    rejection = null;
+    try std.testing.expect(try findGeneralMutationDiagnosed(
+        std.testing.allocator,
+        &bytes,
+        strings_sec,
+        ref,
+        original_text,
+        40,
+        &dictionary,
+        &index,
+        &branches,
+        &rejection,
+    ) == null);
+    try std.testing.expectEqual(@as(?RejectionReason, .capacity_check_not_found), rejection);
 }
 
 test "elf_branch_mutation: general indexed stub setup uses LEA to preserve flags" {
