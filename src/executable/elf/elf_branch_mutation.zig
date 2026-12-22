@@ -1162,6 +1162,25 @@ fn findGeneralMutationDiagnosed(
             lea_pos = pos;
             new_len_guard_reg = step.effects.destination_register;
             spill_store_pos = null;
+            if (rejoin_info.new_len_spill_base != 0) {
+                const reg_bit = registers.registerBit(new_len_guard_reg);
+                var sp = pos + step.length;
+                for (0..4) |_| {
+                    if (sp >= ja_pos) break;
+                    const sstep = decoder.decode(window[sp..ja_pos], window_addr + sp) catch break;
+                    const se = sstep.effects;
+                    if (se.writes_memory and se.memory_width == 8 and
+                        se.memory_base == rejoin_info.new_len_spill_base and
+                        se.displacement == rejoin_info.new_len_spill_disp and
+                        (se.registers_read & reg_bit) != 0)
+                    {
+                        spill_store_pos = sp;
+                        break;
+                    }
+                    if ((se.registers_written & reg_bit) != 0) break;
+                    sp += sstep.length;
+                }
+            }
         } else if (rejoin_info.new_len_spill_base != 0 and step.effects.destination_register != 0) {
             const tmp_bit = registers.registerBit(step.effects.destination_register);
             var sp = pos + step.length;

@@ -21,7 +21,12 @@ def summarize(output, list_uncovered):
     with report.open(encoding="utf-8") as stream:
         summary = json.loads(stream.readline())
         if list_uncovered:
-            summary["uncovered_originals"] = [json.loads(line)["original"] for line in stream]
+            summary["uncovered_originals"] = [
+                row["original"]
+                for line in stream
+                for row in (json.loads(line),)
+                if row["kind"] == "uncovered_key"
+            ]
     with (output / "skipped.csv").open(encoding="utf-8", errors="surrogateescape", newline="") as stream:
         skipped = {original.encode("utf-8", "surrogateescape") for original, _ in csv.reader(stream)}
 
