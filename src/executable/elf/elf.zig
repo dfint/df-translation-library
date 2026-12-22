@@ -196,8 +196,9 @@ pub fn findCrossReferencesBranchesAndStarts(
             });
         }
     }
+    const slice = try refs.toOwnedSlice(allocator);
     if (text_starts) |out| out.* = local_starts;
-    return refs.toOwnedSlice(allocator);
+    return slice;
 }
 
 pub const ImmediateString = immediate_strings.Match;

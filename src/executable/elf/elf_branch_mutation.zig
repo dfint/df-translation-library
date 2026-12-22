@@ -2799,3 +2799,39 @@ test "elf_branch_mutation: general indexed stub setup uses LEA to preserve flags
         );
     }
 }
+
+test "elf_branch_mutation: isMutateTargetCached matches uncached checks for recognized, rejected, and unavailable targets" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const allocator = std.testing.allocator;
+    const prologue =
+        "\x53" ++ // push rbx
+        "\x48\x89\xfb" ++ // mov rbx, rdi
+        "\x48\x8b\x43\x08" ++ // mov rax, [rbx+0x8]
+        "\x4c\x8d\x63\x10" ++ // lea r12, [rbx+0x10]
+        "\x48\x01\xd6" ++ // add rsi, rdx
+        "\x4c\x01\xc0" ++ // add rax, r8
+        "\x48\x29\xd0" ++ // sub rax, rdx
+        "\xc3"; // ret
+    const rejected = "\xc3"; // ret
+    var bytes: [1024]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, prologue ++ rejected, false, false);
+
+    const recognized_target: u64 = 0x1014;
+    const rejected_target: u64 = recognized_target + prologue.len;
+    const unavailable_target: u64 = 0x9000;
+
+    var cache: MutatePrologueCache = .empty;
+    defer cache.deinit(allocator);
+
+    const cases = [_]struct { target: u64, expected: bool }{
+        .{ .target = recognized_target, .expected = true },
+        .{ .target = rejected_target, .expected = false },
+        .{ .target = unavailable_target, .expected = false },
+    };
+    for (cases) |tc| {
+        try std.testing.expectEqual(tc.expected, try isMutateTargetCached(null, null, &bytes, tc.target));
+        try std.testing.expectEqual(tc.expected, try isMutateTargetCached(&cache, allocator, &bytes, tc.target));
+        try std.testing.expectEqual(@as(?bool, tc.expected), cache.get(tc.target));
+        try std.testing.expectEqual(tc.expected, try isMutateTargetCached(&cache, allocator, &bytes, tc.target));
+    }
+}
