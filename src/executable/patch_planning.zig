@@ -463,12 +463,13 @@ fn planLiteralEdits(
     var started = timestamp(timings);
     var direct_branches: std.ArrayList(branch_index.DirectBranch) = .empty;
     defer direct_branches.deinit(allocator);
-    const refs = try padding_patch.collectReferencesAndBranches(
+    const refs = try padding_patch.collectReferencesBranchesAndStarts(
         allocator,
         executable,
         section,
         is_elf,
         if (is_elf or relocation_plan != null) &direct_branches else null,
+        if (is_elf) &branches.text_instruction_starts else null,
     );
     defer allocator.free(refs);
     if (timings) |profile| profile.references = started.durationTo(timestamp(timings));

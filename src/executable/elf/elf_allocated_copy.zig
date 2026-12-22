@@ -2292,8 +2292,12 @@ pub fn find(
             &candidates,
         );
 
-    var starts = try instructionStarts(allocator, code, code_section.address);
-    defer starts.deinit(allocator);
+    var owned_starts: ?std.DynamicBitSetUnmanaged = if (branches.text_instruction_starts) |existing|
+        if (existing.bit_length == code.len) null else try instructionStarts(allocator, code, code_section.address)
+    else
+        try instructionStarts(allocator, code, code_section.address);
+    defer if (owned_starts) |*s| s.deinit(allocator);
+    const starts = owned_starts orelse branches.text_instruction_starts.?;
     if (delete_import) |delete_slot| {
         const top_render = try elf.findImportSlot(
             executable,
