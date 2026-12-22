@@ -163,6 +163,7 @@ fn planEdits(
         entries,
         relocation_plan,
         &plan.pe_cstring_cache,
+        &plan.elf_cstring_cache,
         allow_relocation and !is_elf,
         &lua_protected,
         timings,
@@ -445,6 +446,7 @@ fn planLiteralEdits(
     entries: *Entries,
     relocation_plan: ?*relocation.Plan,
     pe_cache: ?*pe.CStringClassificationCache,
+    elf_cache: ?*elf_relocation.CStringCache,
     needs_lua_protection: bool,
     lua_protected: *lua_protection.Protected,
     timings: ?*Timings,
@@ -553,6 +555,7 @@ fn planLiteralEdits(
         .is_elf = is_elf,
         .lua_protected = lua_protected,
         .pe_cache = pe_cache,
+        .elf_cache = elf_cache,
     };
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
@@ -639,6 +642,7 @@ const LiteralAnalysis = struct {
     is_elf: bool,
     lua_protected: *const lua_protection.Protected,
     pe_cache: ?*pe.CStringClassificationCache = null,
+    elf_cache: ?*elf_relocation.CStringCache = null,
 };
 
 /// Plans shortening or relocation for one literal and records the outcome on its entry.
@@ -730,6 +734,7 @@ fn planLiteralEdit(
             context.branches.branches orelse &.{},
             short_edits,
             analysis.pe_cache,
+            analysis.elf_cache,
         )) {
             entry.shorten_at_nul = true;
         } else {
@@ -1151,6 +1156,8 @@ fn planBranchMutations(
     const dictionary = context.dictionary;
     var candidates: std.ArrayList(mutation_copy.Candidate) = .empty;
     defer candidates.deinit(allocator);
+    var mutate_cache: mutation_copy.MutatePrologueCache = .empty;
+    defer mutate_cache.deinit(allocator);
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
@@ -1179,7 +1186,8 @@ fn planBranchMutations(
                     branches.branches orelse &.{},
                 )
             else
-                try mutation_copy.findDiagnosed(
+                try mutation_copy.findDiagnosedCached(
+                    &mutate_cache,
                     allocator,
                     executable,
                     section,
@@ -1302,6 +1310,7 @@ fn planShortening(
     branches: []const branch_index.DirectBranch,
     edits: *std.ArrayList(ShorteningEdit),
     pe_cache: ?*pe.CStringClassificationCache,
+    elf_cache: ?*elf_relocation.CStringCache,
 ) !bool {
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     if (refs.len == 0) return false;
@@ -1331,6 +1340,7 @@ fn planShortening(
             try edits.append(allocator, .{ .fields = .{ .argument = edit.file_offset }, .length = new_length });
         } else if (!try usesNullTerminatorCached(
             pe_cache,
+            elf_cache,
             allocator,
             executable,
             is_elf,
@@ -1503,6 +1513,7 @@ fn isFullLiteralReference(ref: padding_patch.Reference, address: u64) bool {
 /// Checks the platform's calling convention and known null-terminated consumers, using `pe_cache` when provided.
 fn usesNullTerminatorCached(
     pe_cache: ?*pe.CStringClassificationCache,
+    elf_cache: ?*elf_relocation.CStringCache,
     allocator: ?std.mem.Allocator,
     executable: []const u8,
     is_elf: bool,
@@ -1510,7 +1521,13 @@ fn usesNullTerminatorCached(
     imports: elf_relocation.CStringImports,
 ) !bool {
     return if (is_elf)
-        elf_relocation.usesNullTerminatorWithImports(executable, ref, imports)
+        elf_relocation.usesNullTerminatorWithImportsCached(
+            elf_cache,
+            allocator,
+            executable,
+            ref,
+            imports,
+        )
     else
         pe.usesNullTerminatorCached(
             pe_cache,
@@ -1529,6 +1546,7 @@ fn usesNullTerminator(
     imports: elf_relocation.CStringImports,
 ) !bool {
     return usesNullTerminatorCached(
+        null,
         null,
         null,
         executable,
