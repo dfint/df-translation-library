@@ -23,6 +23,7 @@ pub const Reference = struct {
     pointer_table: bool = false,
     technical_table: bool = false,
     preceding_r8d_distance: u8 = 0,
+    preceding_edx_distance: u8 = 0,
     previous_instruction_length: u8 = 0,
     next_entry_distance: u8 = std.math.maxInt(u8),
 
@@ -92,6 +93,7 @@ pub fn collectReferencesBranchesAndStarts(
             .source = ref.source_address,
             .previous_instruction_length = ref.previous_instruction_length,
             .preceding_r8d_distance = ref.preceding_r8d_distance,
+            .preceding_edx_distance = ref.preceding_edx_distance,
             .file_offset = ref.source_file_offset,
             .target = ref.target_address,
             .instruction_length = ref.instruction_length,

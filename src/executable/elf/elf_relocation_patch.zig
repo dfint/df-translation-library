@@ -347,7 +347,22 @@ fn countedLengthOperand(
 
     var start = ref.source;
     var length: ?padding.Edit = null;
-    if (ref.previous_instruction_length == MOV_EDX_IMM32_SIZE and ref.file_offset >= MOV_EDX_IMM32_SIZE and
+    if (ref.preceding_edx_distance >= MOV_EDX_IMM32_SIZE and ref.file_offset >= ref.preceding_edx_distance and
+        ref.source >= ref.preceding_edx_distance)
+    {
+        const back: usize = ref.preceding_edx_distance;
+        const off = ref.file_offset - back;
+        const addr = ref.source - back;
+        if (try elf.codeAt(bytes, addr)) |window| {
+            if (window.len >= back and window.ptr == bytes[off..].ptr and
+                matchesStreamLength(window[0..MOV_EDX_IMM32_SIZE], old_length) and
+                reachesCountedLeaWithoutClobber(window[MOV_EDX_IMM32_SIZE..back], addr + MOV_EDX_IMM32_SIZE))
+            {
+                start = addr;
+                length = .{ .file_offset = off + 1, .address = addr + 1 };
+            }
+        }
+    } else if (ref.previous_instruction_length == MOV_EDX_IMM32_SIZE and ref.file_offset >= MOV_EDX_IMM32_SIZE and
         ref.source >= MOV_EDX_IMM32_SIZE)
     {
         const previous = ref.file_offset - MOV_EDX_IMM32_SIZE;
@@ -396,6 +411,17 @@ fn countedLengthOperand(
         offset += step.length;
     }
     return null;
+}
+
+fn reachesCountedLeaWithoutClobber(between: []const u8, start_address: u64) bool {
+    var cursor: usize = 0;
+    while (cursor < between.len) {
+        const step = decoder.decode(between[cursor..], start_address + cursor) catch return false;
+        if (step.flow != .next) return false;
+        if (step.effects.registers_accessed & STREAM_TEXT_AND_LENGTH_REGISTERS != 0) return false;
+        cursor += step.length;
+    }
+    return cursor == between.len;
 }
 
 const counted_append_setup =
@@ -3025,4 +3051,45 @@ test "elf_relocation_patch: tracks C-string literal loaded into callee-saved reg
     // When r12 is read after the call before being overwritten, the surviving alias is rejected.
     @memcpy(bytes[544 + 15 ..][0..3], "\x4c\x89\xe6"); // mov rsi, r12
     try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{ .checked_append = slot_address }));
+}
+
+test "elf_relocation_patch: ostreamLengthOperand accepts mov edx separated from lea rsi by unrelated instructions" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const slot_address: u64 = 0x3000;
+    const thunk_address: u64 = 0x1014;
+    var thunk = (x86.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00").*;
+    std.mem.writeInt(i32, thunk[2..6], @intCast(slot_address - thunk_address - thunk.len), .little);
+    var bytes: [1024]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, &thunk, false, false);
+
+    // mov edx, 5 (5) + mov rdi, rbx (3) + lea rsi, [rip+0] (7) + call thunk (5) + ret (1) = 21 bytes
+    const caller_addr: u64 = 0x1020;
+    const caller_off: usize = 544 + 32;
+    const call_disp: i32 = @intCast(@as(i64, @intCast(thunk_address)) - @as(i64, @intCast(caller_addr + 20)));
+    var disp_bytes: [4]u8 = undefined;
+    std.mem.writeInt(i32, &disp_bytes, call_disp, .little);
+    const caller =
+        x86.MOV_EDX_IMM32_PREFIX ++ "\x05\x00\x00\x00" ++ // mov edx, 5
+        "\x48\x89\xdf" ++ // mov rdi, rbx
+        "\x48\x8d\x35\x00\x00\x00\x00" ++ // lea rsi, [rip+0]
+        "\xe8" ++ disp_bytes ++ // call thunk
+        "\xc3"; // ret
+    @memcpy(bytes[caller_off..][0..caller.len], caller);
+
+    const ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = caller_addr + 8,
+        .file_offset = caller_off + 8,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = caller.len - 8,
+        .preceding_edx_distance = 8,
+    };
+    const edit = (try ostreamLengthOperand(&bytes, ref, 5, slot_address, &.{})).?;
+    try std.testing.expectEqual(@as(usize, caller_off + 1), edit.file_offset);
+    try std.testing.expectEqual(caller_addr + 1, edit.address);
+
+    // A branch entering between mov edx and lea rsi must still be rejected.
+    const branch = [_]branch_index.DirectBranch{.{ .source = 0x1050, .target = caller_addr + 5 }};
+    try std.testing.expect((try ostreamLengthOperand(&bytes, ref, 5, slot_address, &branch)) == null);
 }

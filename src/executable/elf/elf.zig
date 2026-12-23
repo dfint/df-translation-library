@@ -85,6 +85,7 @@ pub const CrossReference = struct {
     offset_in_string: u64,
     previous_instruction_length: u8 = 0,
     preceding_r8d_distance: u8 = 0,
+    preceding_edx_distance: u8 = 0,
 };
 
 /// Finds RIP-relative candidates into a file-backed ELF string range.
@@ -154,11 +155,13 @@ pub fn findCrossReferencesBranchesAndStarts(
         var offset: usize = 0;
         var previous_length: u8 = 0;
         var last_r8d_offset: ?usize = null;
+        var last_edx_offset: ?usize = null;
         while (offset < code.len) {
             const address = entry.addr + offset;
             const instruction = decoder.scanAddresses(code[offset..], address) catch {
                 previous_length = 0;
                 last_r8d_offset = null;
+                last_edx_offset = null;
                 offset += 1;
                 continue;
             };
@@ -172,6 +175,11 @@ pub fn findCrossReferencesBranchesAndStarts(
                 } else if (last_r8d_offset) |r8d| {
                     if (offset + instruction.length - r8d > 32) last_r8d_offset = null;
                 }
+                if (instruction.length == 5 and code[offset] == x86_constants.MOV_EDX_IMM32_OPCODE) {
+                    last_edx_offset = offset;
+                } else if (last_edx_offset) |edx| {
+                    if (offset + instruction.length - edx > 32) last_edx_offset = null;
+                }
                 offset += instruction.length;
             }
             if (branches) |edges| {
@@ -184,6 +192,10 @@ pub fn findCrossReferencesBranchesAndStarts(
                 if (offset > r8d and offset - r8d <= 32) @intCast(offset - r8d) else 0
             else
                 0;
+            const edx_distance: u8 = if (last_edx_offset) |edx|
+                if (offset > edx and offset - edx <= 32) @intCast(offset - edx) else 0
+            else
+                0;
             try refs.append(allocator, .{
                 .source_address = address,
                 .source_file_offset = @as(usize, @intCast(entry.offset)) + offset,
@@ -191,6 +203,7 @@ pub fn findCrossReferencesBranchesAndStarts(
                 .instruction_length = instruction.length,
                 .previous_instruction_length = previous_length,
                 .preceding_r8d_distance = r8d_distance,
+                .preceding_edx_distance = edx_distance,
                 .target_address = target,
                 .offset_in_string = target - string_address,
             });
