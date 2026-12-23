@@ -3,6 +3,7 @@
 const std = @import("std");
 const BackupManager = @import("../common/BackupManager.zig");
 const load_csv_dictionary = @import("../dictionary/load_csv_dictionary.zig");
+const analyze_executable = @import("analyze_executable.zig");
 const executable_layout = @import("common/executable_layout.zig");
 const relocation = @import("common/relocation_patch.zig");
 const elf = @import("elf/elf.zig");
@@ -42,8 +43,7 @@ pub fn patch(allocator: std.mem.Allocator, executable: []u8, csv: []const u8) !S
         csv,
         false,
         null,
-        null,
-        null,
+        .{},
     )).stats;
 }
 
@@ -60,10 +60,18 @@ pub fn patchWithRelocation(allocator: std.mem.Allocator, executable: []u8, csv: 
         csv,
         true,
         null,
-        null,
-        null,
+        .{},
     );
 }
+
+/// Options for patching an executable with optional diagnostic reports and dry-run mode.
+pub const ReportOptions = struct {
+    timings: ?*Timings = null,
+    coverage_writer: ?*std.Io.Writer = null,
+    analysis_writer: ?*std.Io.Writer = null,
+    skip_untranslated: bool = false,
+    apply_edits: bool = true,
+};
 
 /// Applies relocations and writes the requested reports from the final plan.
 pub fn patchWithReports(
@@ -74,15 +82,28 @@ pub fn patchWithReports(
     coverage_writer: ?*std.Io.Writer,
     untranslated_writer: anytype,
 ) !PatchResult {
-    if (timings) |profile| profile.* = .{ .io = profile.io };
+    return patchWithOptions(allocator, executable, csv, untranslated_writer, .{
+        .timings = timings,
+        .coverage_writer = coverage_writer,
+    });
+}
+
+/// Plans (and optionally applies) relocations and writes all requested reports in one pass.
+pub fn patchWithOptions(
+    allocator: std.mem.Allocator,
+    executable: []u8,
+    csv: []const u8,
+    untranslated_writer: anytype,
+    options: ReportOptions,
+) !PatchResult {
+    if (options.timings) |profile| profile.* = .{ .io = profile.io };
     return patchImage(
         allocator,
         executable,
         csv,
         true,
-        timings,
-        coverage_writer,
         untranslated_writer,
+        options,
     );
 }
 
@@ -125,10 +146,11 @@ fn patchImage(
     executable: []u8,
     csv: []const u8,
     allow_relocation: bool,
-    timings: ?*Timings,
-    coverage_writer: ?*std.Io.Writer,
     untranslated_writer: anytype,
+    options: ReportOptions,
 ) !PatchResult {
+    const timings = options.timings;
+    const coverage_writer = options.coverage_writer;
     const section = try stringSection(executable);
     const dict_started = patch_planning.timestamp(timings);
     var dictionary = try load_csv_dictionary.loadFromBytes(allocator, csv, .context_free);
@@ -136,7 +158,9 @@ fn patchImage(
     if (timings) |profile| profile.dictionary = dict_started.durationTo(patch_planning.timestamp(timings));
     var coverage: relocation.Coverage = .{ .dictionary = &dictionary };
     defer coverage.deinit(allocator);
-    var prepared = try patch_planning.PreparedPlan.init(
+    var analysis_data: patch_planning.AnalysisData = .{};
+    defer analysis_data.deinit(allocator);
+    var prepared = try patch_planning.PreparedPlan.initWithAnalysis(
         allocator,
         executable,
         section,
@@ -144,6 +168,7 @@ fn patchImage(
         allow_relocation,
         timings,
         if (coverage_writer != null) &coverage else null,
+        if (options.analysis_writer != null) &analysis_data else null,
     );
     defer prepared.deinit();
     const plan = &prepared.relocation_plan;
@@ -164,6 +189,18 @@ fn patchImage(
         }
     }
     if (coverage_writer) |writer| try writeCoverage(writer, &coverage);
+    if (options.analysis_writer) |writer| try analyze_executable.writeReport(
+        allocator,
+        executable,
+        section,
+        &dictionary,
+        &prepared,
+        &analysis_data,
+        options.skip_untranslated,
+        writer,
+    );
+    const stats = prepared.stats();
+    if (!options.apply_edits) return .{ .stats = stats, .expanded_image = null };
     const apply_started = patch_planning.timestamp(timings);
     const expanded = try plan.apply(executable);
     errdefer if (expanded) |image| allocator.free(image);
@@ -176,7 +213,6 @@ fn patchImage(
     for (prepared.short_edits.items) |edit|
         edit.fields.apply(destination, edit.length);
 
-    const stats = prepared.stats();
     applyTranslations(destination, destination[section.offset..][0..section.size], &prepared.entries);
     if (timings) |profile| profile.apply = apply_started.durationTo(patch_planning.timestamp(timings));
     return .{ .stats = stats, .expanded_image = expanded };
@@ -330,8 +366,7 @@ test "patch_executable: coverage counts original keys with identical translation
         "One,Uno\nTwo,Uno\nDup,Yes\nMissing,Lost",
         false,
         null,
-        &report,
-        null,
+        .{ .coverage_writer = &report },
     );
     defer if (result.expanded_image) |image| allocator.free(image);
     try std.testing.expectEqual(@as(usize, 2), result.stats.patched);

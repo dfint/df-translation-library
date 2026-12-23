@@ -5,6 +5,19 @@ const error_log = @import("../common/error_log.zig");
 const CsvRowWriter = @import("../dictionary/CsvRowWriter.zig");
 const patch_executable = @import("patch_executable.zig");
 
+pub const Options = struct {
+    source_path: []const u8,
+    dictionary_path: []const u8,
+    output_path: ?[]const u8 = null,
+    untranslated_path: ?[]const u8 = null,
+    show_timings: bool = false,
+    coverage_path: ?[]const u8 = null,
+    analysis_path: ?[]const u8 = null,
+    skip_untranslated: bool = false,
+    dry_run: bool = false,
+    print_summary: bool = true,
+};
+
 /// Patches an executable in place with a backup, or writes a separate copy.
 pub fn patchExecutable(
     io: std.Io,
@@ -17,18 +30,44 @@ pub fn patchExecutable(
     coverage_path: ?[]const u8,
     print_summary: bool,
 ) !void {
+    return patchExecutableWithOptions(io, allocator, .{
+        .source_path = source_path,
+        .dictionary_path = dictionary_path,
+        .output_path = output_path,
+        .untranslated_path = untranslated_path,
+        .show_timings = show_timings,
+        .coverage_path = coverage_path,
+        .print_summary = print_summary,
+    });
+}
+
+/// Plans or applies executable patches and writes any requested diagnostic reports.
+pub fn patchExecutableWithOptions(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    options: Options,
+) !void {
     const cwd = std.Io.Dir.cwd();
+    const source_path = options.source_path;
+    const dictionary_path = options.dictionary_path;
+    const output_path = options.output_path;
+    const untranslated_path = options.untranslated_path;
+    const coverage_path = options.coverage_path;
+    const analysis_path = options.analysis_path;
+    if (options.dry_run and output_path != null) return error.ConflictingOutputPath;
     if (untranslated_path) |path| {
         try checkUntranslatedPath(
             io,
             allocator,
             path,
             source_path,
-            output_path,
+            if (options.dry_run) null else output_path,
             coverage_path,
+            analysis_path,
+            options.dry_run,
         );
     }
-    const in_place = output_path == null;
+    const in_place = !options.dry_run and output_path == null;
     var backup = try BackupManager.initKeepingExtension(io, allocator, cwd, source_path);
     defer backup.deinit();
     const lock = if (in_place) try backup.lock() else null;
@@ -58,27 +97,34 @@ pub fn patchExecutable(
     var csv_buffer: [4096]u8 = undefined;
     var csv_report = if (untranslated) |*file| file.file.writer(io, &csv_buffer) else null;
     const csv_writer: ?CsvRowWriter = if (csv_report) |*writer| .{ .output = &writer.interface } else null;
-    const result = try patch_executable.patchWithReports(
-        allocator,
-        executable,
-        csv,
-        if (show_timings) &timings else null,
-        if (report) |*writer| &writer.interface else null,
-        csv_writer,
-    );
+    var analysis = if (analysis_path) |path| try cwd.createFileAtomic(io, path, .{}) else null;
+    defer if (analysis) |*file| file.deinit(io);
+    var analysis_buffer: [4096]u8 = undefined;
+    var analysis_report = if (analysis) |*file| file.file.writer(io, &analysis_buffer) else null;
+    const result = try patch_executable.patchWithOptions(allocator, executable, csv, csv_writer, .{
+        .timings = if (options.show_timings) &timings else null,
+        .coverage_writer = if (report) |*writer| &writer.interface else null,
+        .analysis_writer = if (analysis_report) |*writer| &writer.interface else null,
+        .skip_untranslated = options.skip_untranslated,
+        .apply_edits = !options.dry_run,
+    });
     defer if (result.expanded_image) |image| allocator.free(image);
     const stats = result.stats;
-    var output = try cwd.createFileAtomic(io, output_path orelse source_path, .{ .permissions = stat.permissions });
-    defer output.deinit(io);
-    const patched = result.expanded_image orelse executable;
-    try output.file.writeStreamingAll(io, patched);
-    try output.file.setPermissions(io, stat.permissions);
     if (report) |*writer| try writer.interface.flush();
     if (csv_report) |*writer| try writer.interface.flush();
-    if (identity) |before| try backup.publish(before, patched, &output) else try output.link(io);
+    if (analysis_report) |*writer| try writer.interface.flush();
+    if (!options.dry_run) {
+        var output = try cwd.createFileAtomic(io, output_path orelse source_path, .{ .permissions = stat.permissions });
+        defer output.deinit(io);
+        const patched = result.expanded_image orelse executable;
+        try output.file.writeStreamingAll(io, patched);
+        try output.file.setPermissions(io, stat.permissions);
+        if (identity) |before| try backup.publish(before, patched, &output) else try output.link(io);
+    }
     const reports = .{
         .{ .file = &coverage, .path = coverage_path },
         .{ .file = &untranslated, .path = untranslated_path },
+        .{ .file = &analysis, .path = analysis_path },
     };
     inline for (reports) |entry| {
         if (entry.file.*) |*atomic| {
@@ -86,21 +132,33 @@ pub fn patchExecutable(
                 var detail_buf: [512]u8 = undefined;
                 const detail = std.fmt.bufPrint(
                     &detail_buf,
-                    "Executable written, report publish failed: {s}",
-                    .{entry.path.?},
+                    "{s}: {s}",
+                    .{
+                        if (options.dry_run)
+                            "Dry run completed, report publish failed"
+                        else
+                            "Executable written, report publish failed",
+                        entry.path.?,
+                    },
                 ) catch entry.path.?;
                 error_log.logError(io, "patch_executable", @errorName(err), detail);
 
                 var stderr = std.Io.File.stderr().writer(io, &.{});
-                try stderr.interface.print("Executable written to {s}, but report {s} could not be published: {s}\n", .{
-                    output_path orelse source_path, entry.path.?, @errorName(err),
-                });
+                if (options.dry_run) {
+                    try stderr.interface.print("Dry run completed, but report {s} could not be published: {s}\n", .{
+                        entry.path.?, @errorName(err),
+                    });
+                } else {
+                    try stderr.interface.print("Executable written to {s}, but report {s} could not be published: {s}\n", .{
+                        output_path orelse source_path, entry.path.?, @errorName(err),
+                    });
+                }
                 return err;
             };
         }
     }
 
-    if (print_summary) {
+    if (options.print_summary) {
         var stdout = std.Io.File.stdout().writer(io, &.{});
         try stdout.interface.print(
             "Processed executable strings: total {d}, patched {d} (using padding {d}, " ++
@@ -129,7 +187,7 @@ pub fn patchExecutable(
             "Out-of-line string copies: {d}\n",
             .{stats.out_of_line_copies},
         );
-        if (show_timings) try stdout.interface.print(
+        if (options.show_timings) try stdout.interface.print(
             "Patch timings (ms): dictionary {d}, literals {d}, references {d}, protection {d}, " ++
                 "branches {d}, checked_append {d}, traces {d}, intersections {d}, planning {d}, " ++
                 "extra_copies {d}, apply {d}\n",
@@ -158,6 +216,8 @@ fn checkUntranslatedPath(
     source_path: []const u8,
     output_path: ?[]const u8,
     coverage_path: ?[]const u8,
+    analysis_path: ?[]const u8,
+    dry_run: bool,
 ) !void {
     const cwd = std.Io.Dir.cwd();
     if (cwd.statFile(io, path, .{ .follow_symlinks = false })) |_| {
@@ -168,7 +228,7 @@ fn checkUntranslatedPath(
     }
     const parent = try cwd.realPathFileAlloc(io, std.fs.path.dirname(path) orelse ".", allocator);
     defer allocator.free(parent);
-    for ([_]?[]const u8{ output_path, coverage_path }) |other_path| {
+    for ([_]?[]const u8{ output_path, coverage_path, analysis_path }) |other_path| {
         const other = other_path orelse continue;
         if (!std.mem.eql(u8, std.fs.path.basename(path), std.fs.path.basename(other))) continue;
         const other_parent = try cwd.realPathFileAlloc(io, std.fs.path.dirname(other) orelse ".", allocator);
@@ -176,7 +236,7 @@ fn checkUntranslatedPath(
         if (std.mem.eql(u8, parent, other_parent)) return error.ConflictingReportPath;
     }
 
-    if (output_path == null) {
+    if (!dry_run and output_path == null) {
         const basename = std.fs.path.basename(path);
         const source_name = std.fs.path.basename(source_path);
         if (std.mem.startsWith(u8, basename, source_name)) {
@@ -281,4 +341,58 @@ test "patch_executable: clean restores the original after the first patch fails"
     try std.testing.expectEqualStrings(original, restored);
     try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, "game.bak", .{}));
     try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, "game.bak.patch-id", .{}));
+}
+
+test "patch_executable: dry run writes reports without modifying source or creating a backup" {
+    const elf_fixture = @import("elf/elf_fixture.zig");
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+
+    var image: [768]u8 = undefined;
+    try elf_fixture.buildReferenceImage(&image, 0x2000);
+    try temp.dir.writeFile(io, .{ .sub_path = "dwarfort", .data = &image });
+    try temp.dir.writeFile(io, .{ .sub_path = "dict.csv", .data = "Hello,Hi\n" });
+
+    const source = try temp.dir.realPathFileAlloc(io, "dwarfort", allocator);
+    defer allocator.free(source);
+    const dictionary = try temp.dir.realPathFileAlloc(io, "dict.csv", allocator);
+    defer allocator.free(dictionary);
+    const parent = std.fs.path.dirname(source).?;
+    const coverage = try std.fs.path.join(allocator, &.{ parent, "coverage.jsonl" });
+    defer allocator.free(coverage);
+    const analysis = try std.fs.path.join(allocator, &.{ parent, "analysis.jsonl" });
+    defer allocator.free(analysis);
+
+    try std.testing.expectError(error.ConflictingOutputPath, patchExecutableWithOptions(io, allocator, .{
+        .source_path = source,
+        .dictionary_path = dictionary,
+        .output_path = coverage,
+        .dry_run = true,
+        .print_summary = false,
+    }));
+
+    try patchExecutableWithOptions(io, allocator, .{
+        .source_path = source,
+        .dictionary_path = dictionary,
+        .coverage_path = coverage,
+        .analysis_path = analysis,
+        .dry_run = true,
+        .print_summary = false,
+    });
+
+    const after = try temp.dir.readFileAlloc(io, "dwarfort", allocator, .unlimited);
+    defer allocator.free(after);
+    try std.testing.expectEqualSlices(u8, &image, after);
+    try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, "dwarfort.bak", .{}));
+
+    const cov_bytes = try temp.dir.readFileAlloc(io, "coverage.jsonl", allocator, .unlimited);
+    defer allocator.free(cov_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, cov_bytes, "\"kind\":\"summary\"") != null);
+
+    const ana_bytes = try temp.dir.readFileAlloc(io, "analysis.jsonl", allocator, .unlimited);
+    defer allocator.free(ana_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, ana_bytes, "\"kind\":\"header\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ana_bytes, "\"kind\":\"summary\"") != null);
 }

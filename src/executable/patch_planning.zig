@@ -139,6 +139,19 @@ const PlannedEdits = struct {
     append_edits: []const pe_append.Edit,
 };
 
+/// Retains references, traces, and imports from a planning pass for analysis reporting.
+pub const AnalysisData = struct {
+    refs: []const padding_patch.Reference = &.{},
+    trace_index: trace_intersections.Index = .{},
+    imports: CStringImports = .{},
+
+    /// Releases retained analysis buffers.
+    pub fn deinit(self: *AnalysisData, allocator: std.mem.Allocator) void {
+        allocator.free(self.refs);
+        self.trace_index.deinit(allocator);
+    }
+};
+
 /// Plans edits before the image is mutated and returns the owned PE append edits.
 fn planEdits(
     allocator: std.mem.Allocator,
@@ -148,6 +161,7 @@ fn planEdits(
     allow_relocation: bool,
     timings: ?*Timings,
     short_edits: *std.ArrayList(ShorteningEdit),
+    analysis_data: ?*AnalysisData,
 ) !PlannedEdits {
     const is_elf = std.mem.startsWith(u8, context.executable, std.elf.MAGIC);
     const can_relocate = if (is_elf)
@@ -168,6 +182,7 @@ fn planEdits(
         &lua_protected,
         timings,
         short_edits,
+        analysis_data,
     );
     const extra_started = timestamp(timings);
     if (is_elf and relocation_plan != null) {
@@ -302,6 +317,29 @@ pub const PreparedPlan = struct {
         timings: ?*Timings,
         coverage: ?*relocation.Coverage,
     ) !PreparedPlan {
+        return initWithAnalysis(
+            allocator,
+            executable,
+            section,
+            dictionary,
+            allow_relocation,
+            timings,
+            coverage,
+            null,
+        );
+    }
+
+    /// Plans against the original image and optionally retains analysis data for reporting.
+    pub fn initWithAnalysis(
+        allocator: std.mem.Allocator,
+        executable: []const u8,
+        section: executable_layout.Section,
+        dictionary: *const Dictionary,
+        allow_relocation: bool,
+        timings: ?*Timings,
+        coverage: ?*relocation.Coverage,
+        analysis_data: ?*AnalysisData,
+    ) !PreparedPlan {
         const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
         var result: PreparedPlan = .{
             .entries = Entries.init(allocator),
@@ -329,6 +367,7 @@ pub const PreparedPlan = struct {
             allow_relocation,
             timings,
             &result.short_edits,
+            analysis_data,
         );
         return result;
     }
@@ -451,6 +490,7 @@ fn planLiteralEdits(
     lua_protected: *lua_protection.Protected,
     timings: ?*Timings,
     short_edits: *std.ArrayList(ShorteningEdit),
+    analysis_data: ?*AnalysisData,
 ) !usize {
     const branches = context.branches;
     const executable = context.executable;
@@ -471,7 +511,8 @@ fn planLiteralEdits(
         if (is_elf or relocation_plan != null) &direct_branches else null,
         if (is_elf) &branches.text_instruction_starts else null,
     );
-    defer allocator.free(refs);
+    var keep_refs = false;
+    defer if (!keep_refs) allocator.free(refs);
     if (timings) |profile| profile.references = started.durationTo(timestamp(timings));
     started = timestamp(timings);
     lua_protected.* = try lua_protection.findProtected(allocator, executable, section, refs);
@@ -497,7 +538,14 @@ fn planLiteralEdits(
         entries,
     );
     if (timings) |profile| profile.protection = started.durationTo(timestamp(timings));
-    if (!needs_resize) return 0;
+    if (!needs_resize) {
+        if (analysis_data) |out| {
+            out.refs = refs;
+            out.imports = imports;
+            keep_refs = true;
+        }
+        return 0;
+    }
     started = timestamp(timings);
     if (is_elf or (relocation_plan != null and section.size != 0)) try branches.adopt(allocator, &direct_branches);
     if (timings) |profile| profile.branches = started.durationTo(timestamp(timings));
@@ -514,7 +562,8 @@ fn planLiteralEdits(
         if (timings) |profile| profile.checked_append = started.durationTo(timestamp(timings));
     }
     var index: trace_intersections.Index = .{};
-    defer index.deinit(allocator);
+    var keep_index = false;
+    defer if (!keep_index) index.deinit(allocator);
     started = timestamp(timings);
     try collectPaddingTraces(
         allocator,
@@ -570,6 +619,7 @@ fn planLiteralEdits(
             short_edits,
         );
     }
+    var extra_relocations: usize = 0;
     if (is_elf) {
         if (relocation_plan) |plan| {
             if (plan.allowsElfCode()) try planBranchMutations(
@@ -586,7 +636,7 @@ fn planLiteralEdits(
                 entries,
                 plan,
             );
-            return planSuffixes(
+            extra_relocations = try planSuffixes(
                 context,
                 refs,
                 &index,
@@ -621,7 +671,7 @@ fn planLiteralEdits(
             plan,
         );
         const selected = try planPeSetccPairs(allocator, context, refs, plan, lua_protected);
-        return selected + try planSuffixes(
+        extra_relocations = selected + try planSuffixes(
             context,
             refs,
             &index,
@@ -632,7 +682,14 @@ fn planLiteralEdits(
             lua_protected,
         );
     }
-    return 0;
+    if (analysis_data) |out| {
+        out.refs = refs;
+        out.trace_index = index;
+        out.imports = imports;
+        keep_refs = true;
+        keep_index = true;
+    }
+    return extra_relocations;
 }
 
 const LiteralAnalysis = struct {
