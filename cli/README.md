@@ -68,7 +68,7 @@ zig build run -- patch_executable --source "path/to/Dwarf Fortress.exe" \
   --dictionary ../dfint_dictionary.csv
 ```
 
-Pass `--output path/to/copy` to write a separate copy. The copy mode requires a new output path and leaves the source untouched.
+Pass `--output path/to/copy` to write a separate copy. The copy mode requires a new output path and leaves the source untouched. Pass `--dry_run` to plan patches and write any requested reports without modifying `--source`, creating a backup, or writing an output executable (cannot be combined with `--output`).
 
 Pass `--untranslated skipped.csv` to write a two-column dictionary (original, translation) without a header.
 Each original with a skipped literal appears once, even if another copy was patched. Keys absent from the executable
@@ -80,6 +80,8 @@ In a developer build, pass `--coverage path/to/coverage.jsonl` to write a dictio
 contains the total number of distinct dictionary keys, the number with at least one applied replacement,
 and the percentage. Each following record gives an original without an applied replacement. Originals
 with non-UTF-8 bytes are encoded as JSON byte arrays. Use a new report path for each run.
+
+In a developer build, pass `--analysis path/to/analysis.jsonl` (optionally with `--skip_untranslated`) to write the full JSON Lines analysis report in the same planning pass without re-scanning the executable.
 
 ## restore_executable
 
@@ -137,7 +139,7 @@ Planned:
 
 ## analyze_executable
 
-This developer-only command inspects a PE32+ or ELF64 executable and writes a JSON Lines report to standard output. Pass the exact file to inspect with `--source`. Use the original or its `.bak` to compare against the original strings in the dictionary.
+This developer-only command inspects a PE32+ or ELF64 executable and writes a JSON Lines report to standard output. Pass the exact file to inspect with `--source`. Use the original or its `.bak` to compare against the original strings in the dictionary. You can also generate the same report in a single pass via `patch_executable --dry_run --analysis path/to/analysis.jsonl` alongside `--coverage` or `--untranslated`.
 
 ```shell
 zig build run -Ddev=true -Doptimize=ReleaseFast -- analyze_executable \
@@ -152,7 +154,7 @@ replacements. `patchable` means the current patcher would accept the literal. In
 `length_analysis_required` means the translation could fit in the observed zero bytes if reference and length
 checks succeed. Other reasons include `too_long`, `unaligned`, `ambiguous` and `no_translation`.
 
-Addresses are RVAs for PE and virtual addresses for ELF. Length candidates are immediate values found by a bounded forward trace. A match does not establish that the instruction controls copying. PE `DIR64` references have a `pointer_table` flag for runs of at least three adjacent aligned cells targeting string data. The patcher skips their target literals, and the report classifies eligible dictionary matches as `pointer_table`. ELF stack traces cover the currently recognized immediate-string pattern. The command opens the executable read-only.
+Addresses are RVAs for PE and virtual addresses for ELF. Length candidates are immediate values found by a bounded forward trace. A match does not establish that the instruction controls copying. `DIR64` data-pointer references (PE relocations and ELF 64-bit data pointers) have a `pointer_table` flag for runs of at least three adjacent aligned cells targeting string data. The patcher skips their target literals, and the report classifies eligible dictionary matches as `pointer_table`. ELF stack traces cover the currently recognized immediate-string pattern. The command opens the executable read-only.
 
 Pass `--skip_untranslated` to omit strings that have no translation in the dictionary, along with their references and traces. Trace records include the original text.
 

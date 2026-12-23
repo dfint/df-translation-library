@@ -134,17 +134,15 @@ In the same DF 53.17 Linux analysis (`hardcoded.csv`), 2,072 literals were skipp
 
 ## Analysis
 
-Use the original executable for analysis and a separate output path for the patched copy:
+Use the original executable for analysis and either `--dry_run` or a separate `--output` path:
 
 ```sh
 cli=cli/zig-out/bin/df_translation_cli
 original="path/to/dwarfort.bak"
 work=$(mktemp -d)
 
-"$cli" patch_executable --source "$original" --dictionary dfint_dictionary.csv \
-  --output "$work/dwarfort" --coverage "$work/coverage.jsonl"
-"$cli" analyze_executable --source "$original" --dictionary dfint_dictionary.csv \
-  > "$work/analysis.jsonl"
+"$cli" patch_executable --dry_run --source "$original" --dictionary dfint_dictionary.csv \
+  --coverage "$work/coverage.jsonl" --analysis "$work/analysis.jsonl"
 ```
 
 In dev builds (`-Ddev=true`), `coverage.jsonl` also emits `{"kind":"rejection",...}` records for uncovered
