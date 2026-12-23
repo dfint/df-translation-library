@@ -154,6 +154,12 @@ pub fn writeReport(
 
     const immediate_matches = if (is_elf) try elf.findImmediateStrings(allocator, executable) else &.{};
     defer if (is_elf) allocator.free(immediate_matches);
+    const initial_spans_len = analysis_data.trace_index.spans.items.len;
+    const initial_max_span = analysis_data.trace_index.max_span_length;
+    defer {
+        analysis_data.trace_index.spans.shrinkRetainingCapacity(initial_spans_len);
+        analysis_data.trace_index.max_span_length = initial_max_span;
+    }
     const input: Input = .{
         .executable = executable,
         .section = section,

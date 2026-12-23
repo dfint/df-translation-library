@@ -1756,19 +1756,15 @@ fn generalStubWritesAreDead(
     fast_copy_address: u64,
 ) !bool {
     const scalar = translation_len + 1 < copied.PAYLOAD_SIZE;
-    const stub_general: u16 = Gpr.rax.mask() | if (scalar) Gpr.rcx.mask() else 0;
-    const stub_vector: u32 = if (scalar) 0 else registers.Xmm.xmm0.mask();
-    var orig_general: u16 = 0;
-    var orig_vector: u32 = 0;
+    var general: u16 = Gpr.rax.mask() | if (scalar) Gpr.rcx.mask() else 0;
+    var vector: u32 = if (scalar) 0 else registers.Xmm.xmm0.mask();
     var copy_cursor: usize = 0;
     while (copy_cursor < fast_copy_code.len) {
         const step = decoder.decode(fast_copy_code[copy_cursor..], fast_copy_address + copy_cursor) catch return false;
-        orig_general |= step.effects.registers_written;
-        orig_vector |= step.vector.written;
+        general |= step.effects.registers_written;
+        vector |= step.vector.written;
         copy_cursor += step.length;
     }
-    const general = stub_general | orig_general;
-    const vector = stub_vector | orig_vector;
     const section = (try elf.codeSectionAt(executable, rejoin)) orelse return false;
     if (ref.source < section.address or ref.source - section.address >= section.size) return false;
     const code = executable[section.offset..][0..section.size];
@@ -1801,13 +1797,7 @@ fn generalStubWritesAreDead(
     };
     defer trace.deinit(allocator);
     for (trace.paths) |path| {
-        if (!discardsCopyWritesWithOriginal(
-            path,
-            general,
-            vector,
-            orig_general,
-            orig_vector,
-        )) return false;
+        if (!discardsCopyWrites(path, general, vector)) return false;
     }
     return true;
 }
@@ -2227,18 +2217,6 @@ fn fastCopyWritesAreDead(
 
 /// Rejects a continuation that reads a changed register before fully overwriting it.
 fn discardsCopyWrites(path: tracer.Path, general: u16, vector: u32) bool {
-    return discardsCopyWritesWithOriginal(path, general, vector, 0, 0);
-}
-
-/// Rejects a continuation that reads a changed register before overwriting it,
-/// treating registers already clobbered by the original fast copy as dead at `call` and `ret`.
-fn discardsCopyWritesWithOriginal(
-    path: tracer.Path,
-    general: u16,
-    vector: u32,
-    orig_general: u16,
-    orig_vector: u32,
-) bool {
     var pending = general;
     var pending_vector = vector;
     for (path.steps) |step| {
@@ -2246,16 +2224,10 @@ fn discardsCopyWritesWithOriginal(
         const instruction = step.instruction;
         if (instruction.effects.registers_read & pending != 0 or
             instruction.vector.read & pending_vector != 0) return false;
-        if (instruction.flow == .ret) {
-            return (pending & ~DEAD_GPRS_AT_RETURN & ~orig_general) == 0 and
-                (pending_vector & ~orig_vector) == 0;
-        }
+        if (instruction.flow == .ret) return pending & ~DEAD_GPRS_AT_RETURN == 0 and pending_vector == 0;
         pending &= ~instruction.effects.registers_fully_written;
         if (instruction.vector.load_register != 0 and instruction.vector.width == 16)
             pending_vector &= ~instruction.vector.written;
-    }
-    if (path.end == .call) {
-        return (pending & ~orig_general) == 0 and (pending_vector & ~orig_vector) == 0;
     }
     return pending == 0 and pending_vector == 0;
 }
@@ -2862,36 +2834,4 @@ test "elf_branch_mutation: isMutateTargetCached matches uncached checks for reco
         try std.testing.expectEqual(@as(?bool, tc.expected), cache.get(tc.target));
         try std.testing.expectEqual(tc.expected, try isMutateTargetCached(&cache, allocator, &bytes, tc.target));
     }
-}
-
-test "elf_branch_mutation: discardsCopyWritesWithOriginal accepts original fast-copy clobbers at call" {
-    const allocator = std.testing.allocator;
-    const code =
-        "\xb8\x01\x00\x00\x00" ++ // mov eax, 1 (overwrites RAX without reading it)
-        "\xe8\x00\x00\x00\x00"; // call rel32 (leaves XMM0 and RCX untouched)
-    const trace = try tracer.trace(allocator, code, 0x1000, 0x1000, .{});
-    defer trace.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 1), trace.paths.len);
-
-    const xmm0_mask = registers.Xmm.xmm0.mask();
-    const rax_rcx_mask = Gpr.rax.mask() | Gpr.rcx.mask();
-
-    // Without original clobbers, untouched RCX and XMM0 at call are rejected.
-    try std.testing.expect(!discardsCopyWritesWithOriginal(trace.paths[0], rax_rcx_mask, xmm0_mask, 0, 0));
-    // When original fast-copy already wrote RCX and XMM0, they are dead at call.
-    try std.testing.expect(discardsCopyWritesWithOriginal(
-        trace.paths[0],
-        rax_rcx_mask,
-        xmm0_mask,
-        Gpr.rcx.mask(),
-        xmm0_mask,
-    ));
-    // A newly clobbered XMM0 (not written by original fast-copy) is still rejected at call.
-    try std.testing.expect(!discardsCopyWritesWithOriginal(
-        trace.paths[0],
-        rax_rcx_mask,
-        xmm0_mask,
-        Gpr.rcx.mask(),
-        0,
-    ));
 }

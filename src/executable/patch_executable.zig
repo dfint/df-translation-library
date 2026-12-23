@@ -82,10 +82,16 @@ pub fn patchWithReports(
     coverage_writer: ?*std.Io.Writer,
     untranslated_writer: anytype,
 ) !PatchResult {
-    return patchWithOptions(allocator, executable, csv, untranslated_writer, .{
-        .timings = timings,
-        .coverage_writer = coverage_writer,
-    });
+    return patchWithOptions(
+        allocator,
+        executable,
+        csv,
+        untranslated_writer,
+        .{
+            .timings = timings,
+            .coverage_writer = coverage_writer,
+        },
+    );
 }
 
 /// Plans (and optionally applies) relocations and writes all requested reports in one pass.

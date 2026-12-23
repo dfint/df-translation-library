@@ -80,7 +80,10 @@ pub fn patchExecutableWithOptions(
     const executable = if (in_place) original: {
         try backup.createTranslationBackup();
         break :original try backup.readBackup();
-    } else try cwd.readFileAlloc(io, source_path, allocator, .unlimited);
+    } else if (options.dry_run and output_path == null and try backup.isBackupCurrent())
+        try backup.readBackup()
+    else
+        try cwd.readFileAlloc(io, source_path, allocator, .unlimited);
     defer allocator.free(executable);
     const identity = if (in_place) try backup.identify(executable) else null;
 
@@ -101,13 +104,19 @@ pub fn patchExecutableWithOptions(
     defer if (analysis) |*file| file.deinit(io);
     var analysis_buffer: [4096]u8 = undefined;
     var analysis_report = if (analysis) |*file| file.file.writer(io, &analysis_buffer) else null;
-    const result = try patch_executable.patchWithOptions(allocator, executable, csv, csv_writer, .{
-        .timings = if (options.show_timings) &timings else null,
-        .coverage_writer = if (report) |*writer| &writer.interface else null,
-        .analysis_writer = if (analysis_report) |*writer| &writer.interface else null,
-        .skip_untranslated = options.skip_untranslated,
-        .apply_edits = !options.dry_run,
-    });
+    const result = try patch_executable.patchWithOptions(
+        allocator,
+        executable,
+        csv,
+        csv_writer,
+        .{
+            .timings = if (options.show_timings) &timings else null,
+            .coverage_writer = if (report) |*writer| &writer.interface else null,
+            .analysis_writer = if (analysis_report) |*writer| &writer.interface else null,
+            .skip_untranslated = options.skip_untranslated,
+            .apply_edits = !options.dry_run,
+        },
+    );
     defer if (result.expanded_image) |image| allocator.free(image);
     const stats = result.stats;
     if (report) |*writer| try writer.interface.flush();
@@ -343,7 +352,7 @@ test "patch_executable: clean restores the original after the first patch fails"
     try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, "game.bak.patch-id", .{}));
 }
 
-test "patch_executable: dry run writes reports without modifying source or creating a backup" {
+test "patch_executable_command: dry run writes reports without modifying source or creating a backup" {
     const elf_fixture = @import("elf/elf_fixture.zig");
     const io = std.testing.io;
     const allocator = std.testing.allocator;

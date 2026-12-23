@@ -1796,7 +1796,22 @@ fn usesNullTerminatorWithImportsUncached(
                 if (callee_map) |map| {
                     if (allocator) |alloc| try map.put(alloc, callee_key, recognized);
                 }
-                if (recognized) return true;
+                if (recognized) {
+                    const arg_mask = if (from_rsi)
+                        Gpr.rsi.mask()
+                    else if (from_rdx)
+                        Gpr.rdx.mask()
+                    else
+                        Gpr.rdi.mask();
+                    const surviving_callee_saved = (tracked_mask & ~arg_mask) & CALLEE_SAVED_GPRS;
+                    if (surviving_callee_saved == 0) return true;
+                    return step.flow == .call and
+                        calleeSavedAliasDiesAfterCall(
+                            current_code[step.length..],
+                            current_address + step.length,
+                            surviving_callee_saved,
+                        );
+                }
             }
             if (step.flow != .jump or target == current_address) return false;
             current_code = (try elf.codeAt(executable, target)) orelse return false;
@@ -1817,6 +1832,22 @@ fn usesNullTerminatorWithImportsUncached(
         }
         current_code = current_code[step.length..];
         current_address += step.length;
+    }
+    return false;
+}
+
+/// Verifies that any surviving callee-saved copy of the literal pointer is overwritten before being read.
+fn calleeSavedAliasDiesAfterCall(code: []const u8, address: u64, initial_mask: u16) bool {
+    var pending = initial_mask;
+    var offset: usize = 0;
+    for (0..8) |_| {
+        if (offset >= code.len) return false;
+        const step = decoder.decode(code[offset..], address + offset) catch return false;
+        if (step.effects.registers_read & pending != 0) return false;
+        pending &= ~step.effects.registers_fully_written;
+        if (pending == 0 or step.flow == .ret) return true;
+        if (step.flow != .next) return false;
+        offset += step.length;
     }
     return false;
 }
@@ -2969,14 +3000,16 @@ test "elf_relocation_patch: tracks C-string literal loaded into callee-saved reg
     var bytes: [1024]u8 = undefined;
     try elf_fixture.buildCStringCandidate(&bytes, &thunk, false, false);
 
-    // lea r12, [rip+0] (7) + mov rsi, r12 (3) + call 0x1014 (5) = 15 bytes at 544..559
+    // lea r12, [rip+0] (7) + mov rsi, r12 (3) + call 0x1014 (5) + pop r12 (2) + ret (1) = 18 bytes
     const call_disp: i32 = @intCast(@as(i64, @intCast(thunk_address)) - @as(i64, 0x1000 + 15));
     var disp_bytes: [4]u8 = undefined;
     std.mem.writeInt(i32, &disp_bytes, call_disp, .little);
     const caller =
         "\x4c\x8d\x25\x00\x00\x00\x00" ++ // lea r12, [rip+0]
         "\x4c\x89\xe6" ++ // mov rsi, r12
-        "\xe8" ++ disp_bytes; // call thunk
+        "\xe8" ++ disp_bytes ++ // call thunk
+        "\x41\x5c" ++ // pop r12
+        "\xc3"; // ret
     @memcpy(bytes[544..][0..caller.len], caller);
 
     const ref: padding.Reference = .{
@@ -2988,4 +3021,8 @@ test "elf_relocation_patch: tracks C-string literal loaded into callee-saved reg
         .code_remaining = caller.len,
     };
     try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, .{ .checked_append = slot_address }));
+
+    // When r12 is read after the call before being overwritten, the surviving alias is rejected.
+    @memcpy(bytes[544 + 15 ..][0..3], "\x4c\x89\xe6"); // mov rsi, r12
+    try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{ .checked_append = slot_address }));
 }
