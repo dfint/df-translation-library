@@ -1725,15 +1725,10 @@ fn usesNullTerminatorWithImportsUncached(
     imports: CStringImports,
 ) !bool {
     const code = executable[ref.file_offset..][0..ref.code_remaining];
-    const from_rdx = std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx));
-    const from_rdi = !from_rdx and std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdi));
-    if (!from_rdx and !from_rdi and !std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rsi))) return false;
-    const literal_register: u16 = if (from_rdx)
-        Gpr.rdx.mask()
-    else if (from_rdi)
-        Gpr.rdi.mask()
-    else
-        Gpr.rsi.mask();
+    if (!decoder.isRipLea(code)) return false;
+    const lea = decoder.decode(code, ref.source) catch return false;
+    if (lea.effects.destination_register == 0) return false;
+    var tracked_mask: u16 = registers.registerBit(lea.effects.destination_register);
     var current_code = code[7..];
     var current_address = ref.source + 7;
     for (0..12) |_| {
@@ -1741,6 +1736,10 @@ fn usesNullTerminatorWithImportsUncached(
         const step = decoder.decode(current_code, current_address) catch return false;
         if (step.flow == .call or step.flow == .jump) {
             const target = step.branch_target orelse return false;
+            const from_rsi = (tracked_mask & Gpr.rsi.mask()) != 0;
+            const from_rdx = !from_rsi and (tracked_mask & Gpr.rdx.mask()) != 0;
+            const from_rdi = !from_rsi and !from_rdx and (tracked_mask & Gpr.rdi.mask()) != 0;
+            if (!from_rsi and !from_rdx and !from_rdi) return false;
             if (from_rdi) {
                 if (imports.errorlog_string) |slot| {
                     if (try elf.isImportThunk(executable, target, slot)) return true;
@@ -1804,7 +1803,18 @@ fn usesNullTerminatorWithImportsUncached(
             current_address = target;
             continue;
         }
-        if (step.flow != .next or step.effects.registers_accessed & literal_register != 0) return false;
+        if (step.flow != .next) return false;
+        const is_reg_copy = step.effects.destination_register != 0 and
+            !step.effects.writes_memory and
+            !step.effects.reads_memory and
+            step.effects.source_register != 0 and
+            step.effects.memory_base == 0 and
+            (registers.registerBit(step.effects.source_register) & tracked_mask) != 0;
+        if (is_reg_copy) {
+            tracked_mask = updateTrackedRegisterMask(tracked_mask, step.effects);
+        } else if (step.effects.registers_accessed & tracked_mask != 0) {
+            return false;
+        }
         current_code = current_code[step.length..];
         current_address += step.length;
     }
@@ -2948,4 +2958,34 @@ test "elf_relocation_patch: CStringCache distinguishes different CStringImports 
         ref,
         .{},
     ));
+}
+
+test "elf_relocation_patch: tracks C-string literal loaded into callee-saved register before mov rsi" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const slot_address: u64 = 0x3000;
+    const thunk_address: u64 = 0x1014;
+    var thunk = (x86.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00").*;
+    std.mem.writeInt(i32, thunk[2..6], @intCast(slot_address - thunk_address - thunk.len), .little);
+    var bytes: [1024]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, &thunk, false, false);
+
+    // lea r12, [rip+0] (7) + mov rsi, r12 (3) + call 0x1014 (5) = 15 bytes at 544..559
+    const call_disp: i32 = @intCast(@as(i64, @intCast(thunk_address)) - @as(i64, 0x1000 + 15));
+    var disp_bytes: [4]u8 = undefined;
+    std.mem.writeInt(i32, &disp_bytes, call_disp, .little);
+    const caller =
+        "\x4c\x8d\x25\x00\x00\x00\x00" ++ // lea r12, [rip+0]
+        "\x4c\x89\xe6" ++ // mov rsi, r12
+        "\xe8" ++ disp_bytes; // call thunk
+    @memcpy(bytes[544..][0..caller.len], caller);
+
+    const ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 544,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = caller.len,
+    };
+    try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, .{ .checked_append = slot_address }));
 }
