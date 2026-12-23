@@ -488,7 +488,7 @@ fn planLiteralEdits(
         entries,
         pe_cache,
     );
-    if (is_elf) markInteriorReferences(section, refs, entries) else markTableEntries(section, refs, entries);
+    markTableEntries(section, is_elf, refs, entries);
     markAmbiguousExternalRefs(
         executable[section.offset..][0..section.size],
         section,
@@ -683,19 +683,17 @@ fn planLiteralEdit(
     if (entry.pointer_table) {
         if (entry.technical_table or entry.translation.len > old_length) {
             if (relocation_plan) |plan| {
-                if (plan.pe_layout != null) {
-                    var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
-                    const full = padding_patch.referencesFor(refs, &cursor, address, 1);
-                    entry.relocated = try plan.recordIndependentCodeReferences(
-                        executable,
-                        full,
-                        index,
-                        address,
-                        old_length,
-                        entry.translation,
-                        analysis.lua_protected,
-                    );
-                }
+                var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+                const full = padding_patch.referencesFor(refs, &cursor, address, 1);
+                entry.relocated = try plan.recordIndependentCodeReferences(
+                    executable,
+                    full,
+                    index,
+                    address,
+                    old_length,
+                    entry.translation,
+                    analysis.lua_protected,
+                );
             }
         }
         return;
@@ -1241,8 +1239,13 @@ fn markLuaProtectedEntries(
     }
 }
 
-/// Protects full literals even when a table points at one of their interior bytes.
-fn markTableEntries(section: executable_layout.Section, refs: []const padding_patch.Reference, entries: *Entries) void {
+/// Marks pointer-table entries and protects ELF or table-backed interior bytes.
+fn markTableEntries(
+    section: executable_layout.Section,
+    is_elf: bool,
+    refs: []const padding_patch.Reference,
+    entries: *Entries,
+) void {
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
@@ -1253,7 +1256,8 @@ fn markTableEntries(section: executable_layout.Section, refs: []const padding_pa
         entry.technical_table = padding_patch.hasTechnicalTableReference(matching);
         entry.technical_table_external_ref = entry.technical_table and
             padding_patch.hasNonTechnicalReference(matching);
-        entry.protected_interior = entry.pointer_table and
+        entry.protected_interior = (is_elf or entry.pointer_table) and
+            item.key_ptr.len >= 2 and
             padding_patch.hasInteriorReference(matching, address, item.key_ptr.len);
     }
 }
@@ -1722,21 +1726,6 @@ fn planSharedElfReferences(
     return count;
 }
 
-/// Protects source bytes that are still addressable through an ELF interior reference.
-fn markInteriorReferences(
-    section: executable_layout.Section,
-    refs: []const padding_patch.Reference,
-    entries: *Entries,
-) void {
-    var iterator = entries.iterator();
-    while (iterator.next()) |item| {
-        if (item.key_ptr.len < 2) continue;
-        const entry = item.value_ptr;
-        const address = section.address + entry.offset;
-        entry.protected_interior = padding_patch.hasInteriorReference(refs, address, item.key_ptr.len);
-    }
-}
-
 /// Checks whether any unique literal can shrink or grow in place with a verified length operand.
 fn hasResizeCandidates(data: []const u8, entries: *const Entries) bool {
     var iterator = entries.iterator();
@@ -2056,4 +2045,62 @@ test "patch_planning: relocates a shortened switch arm without space padding" {
         );
         try std.testing.expect(std.mem.indexOf(u8, output[1024..1536], translation) != null);
     }
+}
+
+test "patch_planning: marks ELF pointer tables and technical runs" {
+    const elf_fixture = @import("elf/elf_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [1024]u8 = undefined;
+    elf_fixture.build(&bytes, 512, "a_b\x00c_d\x00e_f\x00");
+
+    // Add a .data section header right after .rodata (index 3) with 3 contiguous 64-bit pointers.
+    const Header = std.elf.Elf64.Ehdr;
+    const SectionHeader = std.elf.Elf64.Shdr;
+    var header = try executable_layout.read(Header, &bytes, 0);
+    header.shnum += 1;
+    executable_layout.writeFixture(Header, &bytes, 0, header);
+
+    const names_offset = @sizeOf(Header) + @sizeOf(SectionHeader);
+    var names = try executable_layout.read(SectionHeader, &bytes, names_offset);
+    const data_name = ".data\x00";
+    const name_offset = names.size;
+    names.size += data_name.len;
+    names.offset = 400;
+    executable_layout.writeFixture(SectionHeader, &bytes, names_offset, names);
+    @memcpy(bytes[400..][0..names.size], "\x00.shstrtab\x00.rodata\x00" ++ data_name);
+
+    const strings_offset = @sizeOf(Header) + 2 * @sizeOf(SectionHeader);
+    var rodata_sec = try executable_layout.read(SectionHeader, &bytes, strings_offset);
+    rodata_sec.addr = 0x2000;
+    executable_layout.writeFixture(SectionHeader, &bytes, strings_offset, rodata_sec);
+    const rodata = try elf.stringSection(&bytes);
+    var data_sec = std.mem.zeroes(SectionHeader);
+    data_sec.name = @intCast(name_offset);
+    data_sec.type = .PROGBITS;
+    data_sec.flags.shf = .{ .ALLOC = true, .WRITE = true };
+    data_sec.addr = 0x3000;
+    data_sec.offset = 640;
+    data_sec.size = 24;
+    executable_layout.writeFixture(SectionHeader, &bytes, @sizeOf(Header) + 3 * @sizeOf(SectionHeader), data_sec);
+    std.mem.writeInt(u64, bytes[640..][0..8], rodata.address, .little);
+    std.mem.writeInt(u64, bytes[648..][0..8], rodata.address + 4, .little);
+    std.mem.writeInt(u64, bytes[656..][0..8], rodata.address + 8, .little);
+
+    const refs = try padding_patch.collectReferencesBranchesAndStarts(
+        allocator,
+        &bytes,
+        rodata,
+        true,
+        null,
+        null,
+    );
+    defer allocator.free(refs);
+    var entries: Entries = .init(allocator);
+    defer entries.deinit();
+    try entries.put("a_b", .{ .translation = "x_y", .offset = 0 });
+    markTableEntries(rodata, true, refs, &entries);
+    const entry = entries.get("a_b").?;
+    try std.testing.expect(entry.pointer_table);
+    try std.testing.expect(entry.technical_table);
+    try std.testing.expect(!entry.technical_table_external_ref);
 }
