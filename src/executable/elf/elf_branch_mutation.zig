@@ -263,6 +263,7 @@ const GeneralMutation = struct {
     sso_block_end: u64 = 0,
     addr_base: ?Gpr = null,
     addr_index: ?Gpr = null,
+    preserve_registers: bool = false,
 
     fn stubSetupLen(self: GeneralMutation) usize {
         const base = self.addr_base orelse return 0;
@@ -418,7 +419,13 @@ pub const Candidate = struct {
 
     /// Returns the size of the fast-path copy including optional register setup.
     pub fn stubSize(self: Candidate, length: usize) usize {
-        if (self.general) |general| return copied.copyStubSize(length) + general.stubSetupLen();
+        if (self.general) |general| {
+            const body_size = if (general.preserve_registers)
+                copied.PRESERVED_COPY_SIZE
+            else
+                copied.copyStubSize(length);
+            return body_size + general.stubSetupLen();
+        }
         if (self.mirror) |mirror| return mirror.span + mirror.overwriteSize() + JUMP_SIZE;
         const body_size = if (self.shape == .rsi_indexed)
             length * BYTE_STORE_SIZE + INDEXED_FINAL_SIZE + JUMP_SIZE
@@ -1517,6 +1524,7 @@ fn findGeneralMutationDiagnosed(
         setRejection(reason_out, .touches_other_owner);
         return null;
     }
+    var preserve_registers = false;
     if (!try generalStubWritesAreDead(
         allocator,
         executable,
@@ -1526,8 +1534,20 @@ fn findGeneralMutationDiagnosed(
         fast_copy_slice,
         fast_copy,
     )) {
-        setRejection(reason_out, .live_scratch_register);
-        return null;
+        if (addr_base == .rsp or addr_index == .rsp or
+            !try fastCopyWritesNotRead(
+                allocator,
+                executable,
+                rejoin,
+                ref,
+                fast_copy_slice,
+                fast_copy,
+            ))
+        {
+            setRejection(reason_out, .live_scratch_register);
+            return null;
+        }
+        preserve_registers = true;
     }
     if (addr_index == null) {
         var matches: std.ArrayList(assembled.Match) = .empty;
@@ -1592,6 +1612,7 @@ fn findGeneralMutationDiagnosed(
             .sso_block_end = sso_block_end,
             .addr_base = addr_base,
             .addr_index = addr_index,
+            .preserve_registers = preserve_registers,
         },
     };
 }
@@ -1798,6 +1819,77 @@ fn generalStubWritesAreDead(
     defer trace.deinit(allocator);
     for (trace.paths) |path| {
         if (!discardsCopyWrites(path, general, vector)) return false;
+    }
+    return true;
+}
+
+/// Checks that rejoin never reads any register written by the replaced fast-copy sequence.
+fn fastCopyWritesNotRead(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    rejoin: u64,
+    ref: padding.Reference,
+    fast_copy_code: []const u8,
+    fast_copy_address: u64,
+) !bool {
+    var general: u16 = 0;
+    var vector: u32 = 0;
+    var copy_cursor: usize = 0;
+    while (copy_cursor < fast_copy_code.len) {
+        const step = decoder.decode(fast_copy_code[copy_cursor..], fast_copy_address + copy_cursor) catch return false;
+        general |= step.effects.registers_written;
+        vector |= step.vector.written;
+        copy_cursor += step.length;
+    }
+    if (general == 0 and vector == 0) return true;
+    const section = (try elf.codeSectionAt(executable, rejoin)) orelse return false;
+    if (ref.source < section.address or ref.source - section.address >= section.size) return false;
+    const code = executable[section.offset..][0..section.size];
+    const trace = tracer.trace(
+        allocator,
+        code,
+        section.address,
+        rejoin,
+        .{ .max_paths = 32, .max_instructions_per_path = 64 },
+    ) catch |err| switch (err) {
+        error.PathLimitExceeded => {
+            var pending = general;
+            var pending_vector = vector;
+            var off: usize = @intCast(rejoin - section.address);
+            for (0..16) |_| {
+                if (off >= code.len) return false;
+                const step = decoder.decode(code[off..], section.address + off) catch return false;
+                if ((step.effects.registers_read & pending) != 0 or
+                    (step.vector.read & pending_vector) != 0) return false;
+                pending &= ~step.effects.registers_fully_written;
+                if (step.vector.load_register != 0 and step.vector.width == 16)
+                    pending_vector &= ~step.vector.written;
+                if (pending == 0 and pending_vector == 0) return true;
+                if (step.flow != .next) return false;
+                off += step.length;
+            }
+            return false;
+        },
+        else => return err,
+    };
+    defer trace.deinit(allocator);
+    for (trace.paths) |path| {
+        if (!pathDoesNotRead(path, general, vector)) return false;
+    }
+    return true;
+}
+
+fn pathDoesNotRead(path: tracer.Path, general: u16, vector: u32) bool {
+    var pending = general;
+    var pending_vector = vector;
+    for (path.steps) |step| {
+        if (pending == 0 and pending_vector == 0) return true;
+        const instruction = step.instruction;
+        if (instruction.effects.registers_read & pending != 0 or
+            instruction.vector.read & pending_vector != 0) return false;
+        pending &= ~instruction.effects.registers_fully_written;
+        if (instruction.vector.load_register != 0 and instruction.vector.width == 16)
+            pending_vector &= ~instruction.vector.written;
     }
     return true;
 }
@@ -2336,9 +2428,23 @@ pub fn write(
         const copy_offset = offset + @as(usize, @intCast(candidate.fast_copy - candidate.guard));
         const rejoin_offset = offset + @as(usize, @intCast(candidate.rejoin - candidate.guard));
         const copy = executable[copy_offset..rejoin_offset];
-        const setup_len = general.writeStubSetup(executable[stub.offset..][0..stub.size]);
-        const stub_body = executable[stub.offset + setup_len ..][0 .. stub.size - setup_len];
-        try copied.writePayloadCopy(stub_body, stub.address + setup_len, target, length, candidate.rejoin);
+        if (general.preserve_registers) {
+            copied.writePreservedPush(executable[stub.offset..][0..copied.PRESERVED_PUSH_LEN]);
+            const setup_len = general.writeStubSetup(executable[stub.offset + copied.PRESERVED_PUSH_LEN ..][0 .. stub.size - copied.PRESERVED_PUSH_LEN]);
+            const body_offset = stub.offset + copied.PRESERVED_PUSH_LEN + setup_len;
+            const stub_body = executable[body_offset..][0 .. stub.size - copied.PRESERVED_PUSH_LEN - setup_len];
+            try copied.writePreservedPayloadCopy(
+                stub_body,
+                stub.address + copied.PRESERVED_PUSH_LEN + setup_len,
+                target,
+                length,
+                candidate.rejoin,
+            );
+        } else {
+            const setup_len = general.writeStubSetup(executable[stub.offset..][0..stub.size]);
+            const stub_body = executable[stub.offset + setup_len ..][0 .. stub.size - setup_len];
+            try copied.writePayloadCopy(stub_body, stub.address + setup_len, target, length, candidate.rejoin);
+        }
         try copied.writeJump(copy[0..JUMP_SIZE], candidate.fast_copy, stub.address);
         @memset(copy[JUMP_SIZE..], x86.NOP_OPCODE);
         executable[general.new_len_disp_file_offset] = @intCast(length);
@@ -2834,4 +2940,57 @@ test "elf_branch_mutation: isMutateTargetCached matches uncached checks for reco
         try std.testing.expectEqual(@as(?bool, tc.expected), cache.get(tc.target));
         try std.testing.expectEqual(tc.expected, try isMutateTargetCached(&cache, allocator, &bytes, tc.target));
     }
+}
+
+test "elf_branch_mutation: preserved general stub decodes cleanly and restores saved registers" {
+    const gm: GeneralMutation = .{
+        .argument_file_offset = 0,
+        .new_len_disp_file_offset = 0,
+        .rejoin_nul_disp_file_offset = 0,
+        .rejoin_end = 0,
+        .addr_base = .rbp,
+        .addr_index = .r13,
+        .preserve_registers = true,
+    };
+    const cand: Candidate = .{
+        .ref = .{
+            .source = 0x1000,
+            .target = 0x2000,
+            .file_offset = 0,
+            .instruction_length = 7,
+            .code_remaining = 0,
+            .kind = .rip_relative,
+        },
+        .slow = 0x1020,
+        .slow_end = 0x1030,
+        .guard = 0x1008,
+        .guard_file_offset = 0,
+        .branch = 0x1010,
+        .sso_exit = 0,
+        .slow_exit = 0x1040,
+        .fast_copy = 0x1012,
+        .rejoin = 0x1040,
+        .general = gm,
+    };
+    const stub_len = cand.stubSize(20);
+    try std.testing.expectEqual(copied.PRESERVED_COPY_SIZE + 5, stub_len);
+    var buf: [64]u8 = @splat(0);
+    copied.writePreservedPush(buf[0..copied.PRESERVED_PUSH_LEN]);
+    const setup_len = gm.writeStubSetup(buf[copied.PRESERVED_PUSH_LEN..stub_len]);
+    try std.testing.expectEqual(@as(usize, 5), setup_len);
+    try copied.writePreservedPayloadCopy(
+        buf[copied.PRESERVED_PUSH_LEN + setup_len .. stub_len],
+        0x3000 + copied.PRESERVED_PUSH_LEN + setup_len,
+        0x2000,
+        20,
+        0x1040,
+    );
+    var cursor: usize = 0;
+    var count: usize = 0;
+    while (cursor < stub_len) : (count += 1) {
+        const inst = try decoder.decode(buf[cursor..stub_len], 0x3000 + cursor);
+        cursor += inst.length;
+    }
+    try std.testing.expectEqual(stub_len, cursor);
+    try std.testing.expectEqual(@as(usize, 14), count);
 }

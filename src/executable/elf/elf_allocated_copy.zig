@@ -2941,6 +2941,48 @@ fn writeScalarCopy(
     try writeJump(code[cursor..][0..JUMP_SIZE], address + cursor, continuation);
 }
 
+pub const PRESERVED_PUSH_LEN: usize = 4;
+pub const PRESERVED_COPY_SIZE: usize = PRESERVED_PUSH_LEN + 3 + 7 + 5 + x86.REP_MOVSB.len + 4 + JUMP_SIZE;
+
+/// Emits the register-saving prologue for a preserved payload copy.
+pub fn writePreservedPush(code: []u8) void {
+    // push rax; push rcx; push rsi; push rdi
+    @memcpy(code[0..PRESERVED_PUSH_LEN], &[_]u8{ 0x50, 0x51, 0x56, 0x57 });
+}
+
+/// Copies through RDI without clobbering RAX, RCX, RSI, RDI, XMM0, or flags, then jumps to continuation.
+pub fn writePreservedPayloadCopy(
+    code: []u8,
+    address: u64,
+    target: u64,
+    length: u32,
+    continuation: u64,
+) !void {
+    const count: u32 = length + 1;
+    var cursor: usize = 0;
+    // mov rdi, rax
+    @memcpy(code[cursor..][0..3], &[_]u8{ 0x48, 0x89, 0xc7 });
+    cursor += 3;
+    // lea rsi, [rip + disp32]
+    @memcpy(code[cursor..][0..3], &[_]u8{ 0x48, 0x8d, 0x35 });
+    const lea_end = cursor + 7;
+    const relative = std.math.cast(i32, @as(i128, target) - address - lea_end) orelse
+        return error.InvalidStringReference;
+    std.mem.writeInt(i32, code[cursor + 3 ..][0..FIELD_SIZE], relative, .little);
+    cursor = lea_end;
+    // mov ecx, imm32
+    code[cursor] = x86.MOV_ECX_IMM32_OPCODE;
+    std.mem.writeInt(u32, code[cursor + 1 ..][0..FIELD_SIZE], count, .little);
+    cursor += 5;
+    // rep movsb
+    @memcpy(code[cursor..][0..x86.REP_MOVSB.len], x86.REP_MOVSB);
+    cursor += x86.REP_MOVSB.len;
+    // pop rdi; pop rsi; pop rcx; pop rax
+    @memcpy(code[cursor..][0..4], &[_]u8{ 0x5f, 0x5e, 0x59, 0x58 });
+    cursor += 4;
+    try writeJump(code[cursor..][0..JUMP_SIZE], address + cursor, continuation);
+}
+
 /// Writes a direct near jump without changing registers or flags.
 pub fn writeJump(code: []u8, address: u64, target: u64) !void {
     return encoder.writeNearJump(code[0..JUMP_SIZE], address, target);
