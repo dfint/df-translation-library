@@ -342,7 +342,7 @@ fn countedLengthOperand(
     consumer: CountedConsumer,
     branches: []const branch_index.DirectBranch,
 ) !?padding.Edit {
-    const code = bytes[ref.file_offset..][0..ref.code_remaining];
+    var code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rsi))) return null;
 
     var start = ref.source;
@@ -357,27 +357,41 @@ fn countedLengthOperand(
         }
     }
 
-    var offset: usize = x86.RIP_LEA_SIZE;
-    for (0..12) |_| {
+    var pc = ref.source + x86.RIP_LEA_SIZE;
+    const file_base = ref.file_offset + x86.RIP_LEA_SIZE;
+    code = code[x86.RIP_LEA_SIZE..];
+    var offset: usize = 0;
+    var hops: usize = 0;
+    var first_block_end: ?u64 = null;
+    for (0..16) |_| {
         if (offset >= code.len) return null;
-        const address = ref.source + offset;
+        const address = pc + offset;
         const step = decoder.decode(code[offset..], address) catch return null;
         if (step.flow == .call or step.flow == .jump) {
+            if (first_block_end == null) first_block_end = address + step.length;
             const operand = length orelse return null;
             const target = step.branch_target orelse return null;
-            if (branch_index.hasInteriorEntry(branches, start, address + step.length)) return null;
             const matched = switch (consumer) {
                 .ostream => |slot| try elf.isImportThunk(bytes, target, slot),
                 .append => |slots| (try isCountedAppend(bytes, target, slots.memcpy)) or
                     (try isFragmentAppend(bytes, target, slots.memcpy, slots.allocate)),
             };
-            return if (matched) operand else null;
+            if (matched) {
+                if (branch_index.hasInteriorEntry(branches, start, first_block_end.?)) return null;
+                return operand;
+            }
+            if (step.flow != .jump or hops >= 2 or target == address) return null;
+            code = (try elf.codeAt(bytes, target)) orelse return null;
+            pc = target;
+            offset = 0;
+            hops += 1;
+            continue;
         }
         if (step.flow != .next) return null;
-        if (length == null and step.length == MOV_EDX_IMM32_SIZE and
+        if (length == null and hops == 0 and step.length == MOV_EDX_IMM32_SIZE and
             matchesStreamLength(code[offset..][0..step.length], old_length))
         {
-            length = .{ .file_offset = ref.file_offset + offset + 1, .address = address + 1 };
+            length = .{ .file_offset = file_base + offset + 1, .address = address + 1 };
         } else if (step.effects.registers_accessed & STREAM_TEXT_AND_LENGTH_REGISTERS != 0) return null;
         offset += step.length;
     }
