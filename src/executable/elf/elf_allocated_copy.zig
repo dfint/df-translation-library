@@ -91,6 +91,7 @@ pub const Candidate = struct {
     rep_copy: bool = false,
     menu: ?MenuShape = null,
     sso_allocator: ?u64 = null,
+    general_sso_allocator: ?u64 = null,
     inline_paragraph: ?InlineParagraph = null,
     sso_immediate: bool = false,
     sso_dword_store: ?u64 = null,
@@ -1507,33 +1508,79 @@ const R11Chunk = struct {
 const R11_CHUNKS = [_]R11Chunk{
     .{
         .width = 8,
-        .load = "\x4c\x8b\x1d", // mov r11, QWORD PTR [rip + disp32]
-        .rbp_store = "\x4c\x89\x9d", // mov QWORD PTR [rbp + disp32], r11
-        .rsp_store = "\x4c\x89\x9c\x24", // mov QWORD PTR [rsp + disp32], r11
+        .load = x86.MOV_R11_RIP_PREFIX, // mov r11, QWORD PTR [rip + disp32]
+        .rbp_store = x86.MOV_RBP_DISP32_R11_PREFIX, // mov QWORD PTR [rbp + disp32], r11
+        .rsp_store = x86.MOV_RSP_DISP32_R11_PREFIX, // mov QWORD PTR [rsp + disp32], r11
     },
     .{
         .width = 4,
-        .load = "\x44\x8b\x1d", // mov r11d, DWORD PTR [rip + disp32]
-        .rbp_store = "\x44\x89\x9d", // mov DWORD PTR [rbp + disp32], r11d
-        .rsp_store = "\x44\x89\x9c\x24", // mov DWORD PTR [rsp + disp32], r11d
+        .load = x86.MOV_R11D_RIP_PREFIX, // mov r11d, DWORD PTR [rip + disp32]
+        .rbp_store = x86.MOV_RBP_DISP32_R11D_PREFIX, // mov DWORD PTR [rbp + disp32], r11d
+        .rsp_store = x86.MOV_RSP_DISP32_R11D_PREFIX, // mov DWORD PTR [rsp + disp32], r11d
     },
     .{
         .width = 2,
-        .load = "\x66\x44\x8b\x1d", // mov r11w, WORD PTR [rip + disp32]
-        .rbp_store = "\x66\x44\x89\x9d", // mov WORD PTR [rbp + disp32], r11w
-        .rsp_store = "\x66\x44\x89\x9c\x24", // mov WORD PTR [rsp + disp32], r11w
+        .load = x86.MOV_R11W_RIP_PREFIX, // mov r11w, WORD PTR [rip + disp32]
+        .rbp_store = x86.MOV_RBP_DISP32_R11W_PREFIX, // mov WORD PTR [rbp + disp32], r11w
+        .rsp_store = x86.MOV_RSP_DISP32_R11W_PREFIX, // mov WORD PTR [rsp + disp32], r11w
     },
     .{
         .width = 1,
-        .load = "\x44\x8a\x1d", // mov r11b, BYTE PTR [rip + disp32]
-        .rbp_store = "\x44\x88\x9d", // mov BYTE PTR [rbp + disp32], r11b
-        .rsp_store = "\x44\x88\x9c\x24", // mov BYTE PTR [rsp + disp32], r11b
+        .load = x86.MOV_R11B_RIP_PREFIX, // mov r11b, BYTE PTR [rip + disp32]
+        .rbp_store = x86.MOV_RBP_DISP32_R11B_PREFIX, // mov BYTE PTR [rbp + disp32], r11b
+        .rsp_store = x86.MOV_RSP_DISP32_R11B_PREFIX, // mov BYTE PTR [rsp + disp32], r11b
     },
 };
+
+const MOV_RDI_RAX = "\x48\x89\xc7"; // mov rdi, rax
+const LEA_RSI_RIP_PREFIX = "\x48\x8d\x35"; // lea rsi, [rip + disp32]
+const MOV_R11_RAX = "\x49\x89\xc3"; // mov r11, rax
+
+const PRESERVED_PUSH =
+    "\x50" ++ // push rax
+    "\x51" ++ // push rcx
+    "\x56" ++ // push rsi
+    "\x57"; // push rdi
+
+const PRESERVED_POP =
+    "\x5f" ++ // pop rdi
+    "\x5e" ++ // pop rsi
+    "\x59" ++ // pop rcx
+    "\x58"; // pop rax
+
+const SAVE_CALLER_GPRS =
+    "\x50" ++ // push rax
+    "\x51" ++ // push rcx
+    "\x52" ++ // push rdx
+    "\x56" ++ // push rsi
+    "\x57" ++ // push rdi
+    "\x41\x50" ++ // push r8
+    "\x41\x51" ++ // push r9
+    "\x41\x52"; // push r10
+
+const RESTORE_CALLER_GPRS =
+    "\x41\x5a" ++ // pop r10
+    "\x41\x59" ++ // pop r9
+    "\x41\x58" ++ // pop r8
+    "\x5f" ++ // pop rdi
+    "\x5e" ++ // pop rsi
+    "\x5a" ++ // pop rdx
+    "\x59" ++ // pop rcx
+    "\x58"; // pop rax
+
+const SUB_RSP_128 = "\x48\x81\xec\x80\x00\x00\x00"; // sub rsp, 128
+const ADD_RSP_128 = "\x48\x81\xc4\x80\x00\x00\x00"; // add rsp, 128
+const XMM_ARG_COUNT: usize = 8;
+const XMM_STACK_STRIDE: usize = 5; // movups [rsp + disp8], xmmN / movups xmmN, [rsp + disp8]
 
 /// Returns the `r11`-only copy code size for `length + 1` bytes into `[base + buffer]`.
 fn generalSsoCopySize(frame: bool, length: usize) usize {
     const count = length + 1;
+    if (count == PAYLOAD_SIZE) {
+        const chunk = R11_CHUNKS[0];
+        const store = if (frame) chunk.rbp_store else chunk.rsp_store;
+        return 2 * (chunk.load.len + FIELD_SIZE + store.len + FIELD_SIZE);
+    }
     var size: usize = 0;
     for (R11_CHUNKS) |chunk| {
         if (count & chunk.width != 0) {
@@ -1551,13 +1598,18 @@ fn generalSsoFallback(frame: bool, length_size: usize, length: usize) usize {
 }
 
 fn inlineStoreR11Prefix(frame: bool) []const u8 {
-    return if (frame) &[_]u8{ 0x4c, 0x89, 0x9d } else &[_]u8{ 0x4c, 0x89, 0x9c, 0x24 };
+    return if (frame) x86.MOV_RBP_DISP32_R11_PREFIX else x86.MOV_RSP_DISP32_R11_PREFIX;
 }
 
 /// Returns the fallback offset for a heap-allocating general SSO stub.
 fn generalSsoHeapFallback(frame: bool, length_size: usize) usize {
-    const alloc_and_copy = 11 + 5 + CALL_SIZE + 3 + 7 + 5 + x86.REP_MOVSB.len + 3 + 11;
-    return inlineAddressPrefix(frame).len + inlineComparePrefix(frame).len + 2 * FIELD_SIZE + 2 +
+    const save_xmm = SUB_RSP_128.len + XMM_ARG_COUNT * XMM_STACK_STRIDE;
+    const restore_xmm = XMM_ARG_COUNT * XMM_STACK_STRIDE + ADD_RSP_128.len;
+    const alloc_and_copy = SAVE_CALLER_GPRS.len + save_xmm + 1 + FIELD_SIZE + CALL_SIZE +
+        MOV_RDI_RAX.len + LEA_RSI_RIP_PREFIX.len + FIELD_SIZE + 1 + FIELD_SIZE +
+        x86.REP_MOVSB.len + MOV_R11_RAX.len + restore_xmm + RESTORE_CALLER_GPRS.len;
+    return inlineAddressPrefix(frame).len + inlineComparePrefix(frame).len + 2 * FIELD_SIZE +
+        x86.JNZ_REL32_PREFIX.len + FIELD_SIZE +
         alloc_and_copy + inlineStoreR11Prefix(frame).len + FIELD_SIZE +
         inlineLengthPrefix(frame).len + 2 * FIELD_SIZE + length_size + JUMP_SIZE;
 }
@@ -1598,7 +1650,13 @@ fn isSafeSplitSsoTailInstruction(inst: decoder.Instruction, bytes: []const u8) b
 }
 
 /// Locates adjacent stack stores of a short string's length and terminator.
-fn inlineSsoFields(code: []const u8, address: u64, frame: bool, dialogue: bool, general: bool) ?InlineSso {
+fn inlineSsoFields(
+    code: []const u8,
+    address: u64,
+    frame: bool,
+    dialogue: bool,
+    general: bool,
+) ?InlineSso {
     const base: Gpr = if (frame) .rbp else .rsp;
     const length_inst = decoder.decode(code, address) catch return null;
     const le = length_inst.effects;
@@ -1950,7 +2008,13 @@ fn collectSplitSso(
     while (std.mem.indexOfPos(u8, code, cursor, "\x48\xc7")) |field| {
         cursor = field + 1;
         if (!starts.isSet(field)) continue;
-        const fields = inlineSsoFields(code[field..], text.address + field, frame, dialogue, !dialogue) orelse continue;
+        const fields = inlineSsoFields(
+            code[field..],
+            text.address + field,
+            frame,
+            dialogue,
+            !dialogue,
+        ) orelse continue;
         const address = text.address + field;
         const call = decoder.decode(code[field + fields.call_offset ..], address + fields.call_offset) catch continue;
         const target = call.branch_target orelse continue;
@@ -1959,7 +2023,13 @@ fn collectSplitSso(
             const body = (try elf.codeAt(executable, target)) orelse continue;
             if (!isDialogueConsumer(body)) continue;
         } else if (try isConsumer(executable, target, render_slots)) {
-            if (inlineSsoFields(code[field..], text.address + field, frame, false, false) == null) continue;
+            if (inlineSsoFields(
+                code[field..],
+                text.address + field,
+                frame,
+                false,
+                false,
+            ) == null) continue;
         } else {
             general_sso = true;
         }
@@ -1998,7 +2068,8 @@ fn collectSplitSso(
                 .length_file_offset = text.offset + field + fields.length_operand_offset,
                 .original = match.original,
                 .growable = general_sso and allow_heap,
-                .sso_allocator = if (general_sso and allow_heap) allocator_thunk else null,
+                .sso_allocator = null,
+                .general_sso_allocator = if (general_sso and allow_heap) allocator_thunk else null,
                 .inline_object = fields.object,
                 .inline_frame = frame,
                 .inline_dialogue = dialogue,
@@ -2895,7 +2966,14 @@ fn writeGeneralSso(
     object: i32,
 ) !void {
     if (length >= PAYLOAD_SIZE) {
-        return writeGeneralSsoHeap(executable, candidate, target, length, stub, object);
+        return writeGeneralSsoHeap(
+            executable,
+            candidate,
+            target,
+            length,
+            stub,
+            object,
+        );
     }
     if (object > std.math.maxInt(i32) - PAYLOAD_SIZE)
         return error.InvalidStringReference;
@@ -2919,17 +2997,32 @@ fn writeGeneralSso(
     // Copy `length + 1` bytes using r11 chunks so xmm0 is never clobbered.
     const count = length + 1;
     var copied_offset: usize = 0;
-    for (R11_CHUNKS) |chunk| {
-        if (count & chunk.width == 0) continue;
-        const load_end = stub.address + cursor + chunk.load.len + FIELD_SIZE;
-        const rip_disp = std.math.cast(i32, @as(i128, target) + copied_offset - load_end) orelse
-            return error.InvalidStringReference;
-        cursor += writeDisplacement(code[cursor..], chunk.load, rip_disp);
+    if (count == PAYLOAD_SIZE) {
+        const chunk = R11_CHUNKS[0];
         const store = if (frame) chunk.rbp_store else chunk.rsp_store;
-        const stack_disp = std.math.cast(i32, @as(i64, buffer) + @as(i64, @intCast(copied_offset))) orelse
-            return error.InvalidStringReference;
-        cursor += writeDisplacement(code[cursor..], store, stack_disp);
-        copied_offset += chunk.width;
+        for (0..2) |_| {
+            const load_end = stub.address + cursor + chunk.load.len + FIELD_SIZE;
+            const rip_disp = std.math.cast(i32, @as(i128, target) + copied_offset - load_end) orelse
+                return error.InvalidStringReference;
+            cursor += writeDisplacement(code[cursor..], chunk.load, rip_disp);
+            const stack_disp = std.math.cast(i32, @as(i64, buffer) + @as(i64, @intCast(copied_offset))) orelse
+                return error.InvalidStringReference;
+            cursor += writeDisplacement(code[cursor..], store, stack_disp);
+            copied_offset += chunk.width;
+        }
+    } else {
+        for (R11_CHUNKS) |chunk| {
+            if (count & chunk.width == 0) continue;
+            const load_end = stub.address + cursor + chunk.load.len + FIELD_SIZE;
+            const rip_disp = std.math.cast(i32, @as(i128, target) + copied_offset - load_end) orelse
+                return error.InvalidStringReference;
+            cursor += writeDisplacement(code[cursor..], chunk.load, rip_disp);
+            const store = if (frame) chunk.rbp_store else chunk.rsp_store;
+            const stack_disp = std.math.cast(i32, @as(i64, buffer) + @as(i64, @intCast(copied_offset))) orelse
+                return error.InvalidStringReference;
+            cursor += writeDisplacement(code[cursor..], store, stack_disp);
+            copied_offset += chunk.width;
+        }
     }
     // mov QWORD PTR [base + object + 8], length; jmp continuation
     @memcpy(code[cursor..][0..length_size], original[0..length_size]);
@@ -2950,7 +3043,7 @@ fn writeGeneralSsoHeap(
     stub: executable_layout.Section,
     object: i32,
 ) !void {
-    const allocator_thunk = candidate.sso_allocator orelse return error.InvalidStringReference;
+    const allocator_thunk = candidate.general_sso_allocator orelse return error.InvalidStringReference;
     if (object > std.math.maxInt(i32) - PAYLOAD_SIZE) return error.InvalidStringReference;
     const frame = candidate.inline_frame;
     const span = candidate.span;
@@ -2963,40 +3056,54 @@ fn writeGeneralSsoHeap(
     const code = executable[stub.offset..][0..stubSize(candidate, length)];
     const buffer = object + PAYLOAD_SIZE;
     const continuation = candidate.address + span;
-    // lea r11, [base + buffer]; cmp [base + object], r11; jne fallback
+    // lea r11, [base + buffer]; cmp [base + object], r11; jne rel32 fallback
     var cursor = writeDisplacement(code, inlineAddressPrefix(frame), buffer);
     cursor += writeDisplacement(code[cursor..], inlineComparePrefix(frame), object);
-    code[cursor] = x86.JNZ_REL8_OPCODE;
-    code[cursor + 1] = @intCast(fallback - cursor - 2);
-    cursor += 2;
-    // Save 8 caller-saved GPRs (64 bytes, keeps rsp 16-byte aligned for call _Znwm).
-    @memcpy(code[cursor..][0..11], &[_]u8{ 0x50, 0x51, 0x52, 0x56, 0x57, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52 });
-    cursor += 11;
+    const jnz_rel = std.math.cast(i32, @as(i64, @intCast(fallback)) - @as(i64, @intCast(cursor + x86.JNZ_REL32_PREFIX.len + FIELD_SIZE))) orelse
+        return error.InvalidStringReference;
+    cursor += writeDisplacement(code[cursor..], x86.JNZ_REL32_PREFIX, jnz_rel);
+    // Save 8 caller-saved GPRs (64 bytes, keeps rsp 16-byte aligned) and xmm0..xmm7 (128 bytes).
+    @memcpy(code[cursor..][0..SAVE_CALLER_GPRS.len], SAVE_CALLER_GPRS);
+    cursor += SAVE_CALLER_GPRS.len;
+    @memcpy(code[cursor..][0..SUB_RSP_128.len], SUB_RSP_128);
+    cursor += SUB_RSP_128.len;
+    for (0..XMM_ARG_COUNT) |xmm_idx| {
+        const modrm: u8 = 0x44 | (@as(u8, @intCast(xmm_idx)) << 3);
+        const disp: u8 = @intCast(xmm_idx * 16);
+        @memcpy(code[cursor..][0..XMM_STACK_STRIDE], &[_]u8{ 0x0f, 0x11, modrm, 0x24, disp });
+        cursor += XMM_STACK_STRIDE;
+    }
     // mov edi, length + 1; call _Znwm@plt
     code[cursor] = x86.MOV_EDI_IMM32_OPCODE;
     std.mem.writeInt(u32, code[cursor + 1 ..][0..FIELD_SIZE], length + 1, .little);
-    cursor += 5;
+    cursor += 1 + FIELD_SIZE;
     try encoder.writeNearCall(code[cursor..][0..CALL_SIZE], stub.address + cursor, allocator_thunk);
     cursor += CALL_SIZE;
     // mov rdi, rax; lea rsi, [rip + target]; mov ecx, length + 1; rep movsb; mov r11, rax
-    @memcpy(code[cursor..][0..3], &[_]u8{ 0x48, 0x89, 0xc7 });
-    cursor += 3;
-    @memcpy(code[cursor..][0..3], &[_]u8{ 0x48, 0x8d, 0x35 });
-    const lea_end = cursor + 7;
+    @memcpy(code[cursor..][0..MOV_RDI_RAX.len], MOV_RDI_RAX);
+    cursor += MOV_RDI_RAX.len;
+    const lea_end = cursor + LEA_RSI_RIP_PREFIX.len + FIELD_SIZE;
     const rip_disp = std.math.cast(i32, @as(i128, target) - stub.address - lea_end) orelse
         return error.InvalidStringReference;
-    std.mem.writeInt(i32, code[cursor + 3 ..][0..FIELD_SIZE], rip_disp, .little);
-    cursor = lea_end;
+    cursor += writeDisplacement(code[cursor..], LEA_RSI_RIP_PREFIX, rip_disp);
     code[cursor] = x86.MOV_ECX_IMM32_OPCODE;
     std.mem.writeInt(u32, code[cursor + 1 ..][0..FIELD_SIZE], length + 1, .little);
-    cursor += 5;
+    cursor += 1 + FIELD_SIZE;
     @memcpy(code[cursor..][0..x86.REP_MOVSB.len], x86.REP_MOVSB);
     cursor += x86.REP_MOVSB.len;
-    @memcpy(code[cursor..][0..3], &[_]u8{ 0x49, 0x89, 0xc3 });
-    cursor += 3;
-    // Restore caller-saved GPRs.
-    @memcpy(code[cursor..][0..11], &[_]u8{ 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5f, 0x5e, 0x5a, 0x59, 0x58 });
-    cursor += 11;
+    @memcpy(code[cursor..][0..MOV_R11_RAX.len], MOV_R11_RAX);
+    cursor += MOV_R11_RAX.len;
+    // Restore xmm0..xmm7 and caller-saved GPRs.
+    for (0..XMM_ARG_COUNT) |xmm_idx| {
+        const modrm: u8 = 0x44 | (@as(u8, @intCast(xmm_idx)) << 3);
+        const disp: u8 = @intCast(xmm_idx * 16);
+        @memcpy(code[cursor..][0..XMM_STACK_STRIDE], &[_]u8{ 0x0f, 0x10, modrm, 0x24, disp });
+        cursor += XMM_STACK_STRIDE;
+    }
+    @memcpy(code[cursor..][0..ADD_RSP_128.len], ADD_RSP_128);
+    cursor += ADD_RSP_128.len;
+    @memcpy(code[cursor..][0..RESTORE_CALLER_GPRS.len], RESTORE_CALLER_GPRS);
+    cursor += RESTORE_CALLER_GPRS.len;
     // mov [base + object], r11; mov qword ptr [base + buffer], length; mov qword ptr [base + object + 8], length
     cursor += writeDisplacement(code[cursor..], inlineStoreR11Prefix(frame), object);
     const cap_prefix = inlineLengthPrefix(frame);
@@ -3145,13 +3252,14 @@ fn writeScalarCopy(
     try writeJump(code[cursor..][0..JUMP_SIZE], address + cursor, continuation);
 }
 
-pub const PRESERVED_PUSH_LEN: usize = 4;
-pub const PRESERVED_COPY_SIZE: usize = PRESERVED_PUSH_LEN + 3 + 7 + 5 + x86.REP_MOVSB.len + 4 + JUMP_SIZE;
+pub const PRESERVED_PUSH_LEN: usize = PRESERVED_PUSH.len;
+pub const PRESERVED_COPY_SIZE: usize = PRESERVED_PUSH_LEN + MOV_RDI_RAX.len +
+    LEA_RSI_RIP_PREFIX.len + FIELD_SIZE + 1 + FIELD_SIZE + x86.REP_MOVSB.len +
+    PRESERVED_POP.len + JUMP_SIZE;
 
 /// Emits the register-saving prologue for a preserved payload copy.
 pub fn writePreservedPush(code: []u8) void {
-    // push rax; push rcx; push rsi; push rdi
-    @memcpy(code[0..PRESERVED_PUSH_LEN], &[_]u8{ 0x50, 0x51, 0x56, 0x57 });
+    @memcpy(code[0..PRESERVED_PUSH_LEN], PRESERVED_PUSH);
 }
 
 /// Copies through RDI without clobbering RAX, RCX, RSI, RDI, XMM0, or flags, then jumps to continuation.
@@ -3164,26 +3272,19 @@ pub fn writePreservedPayloadCopy(
 ) !void {
     const count: u32 = length + 1;
     var cursor: usize = 0;
-    // mov rdi, rax
-    @memcpy(code[cursor..][0..3], &[_]u8{ 0x48, 0x89, 0xc7 });
-    cursor += 3;
-    // lea rsi, [rip + disp32]
-    @memcpy(code[cursor..][0..3], &[_]u8{ 0x48, 0x8d, 0x35 });
-    const lea_end = cursor + 7;
+    @memcpy(code[cursor..][0..MOV_RDI_RAX.len], MOV_RDI_RAX);
+    cursor += MOV_RDI_RAX.len;
+    const lea_end = cursor + LEA_RSI_RIP_PREFIX.len + FIELD_SIZE;
     const relative = std.math.cast(i32, @as(i128, target) - address - lea_end) orelse
         return error.InvalidStringReference;
-    std.mem.writeInt(i32, code[cursor + 3 ..][0..FIELD_SIZE], relative, .little);
-    cursor = lea_end;
-    // mov ecx, imm32
+    cursor += writeDisplacement(code[cursor..], LEA_RSI_RIP_PREFIX, relative);
     code[cursor] = x86.MOV_ECX_IMM32_OPCODE;
     std.mem.writeInt(u32, code[cursor + 1 ..][0..FIELD_SIZE], count, .little);
-    cursor += 5;
-    // rep movsb
+    cursor += 1 + FIELD_SIZE;
     @memcpy(code[cursor..][0..x86.REP_MOVSB.len], x86.REP_MOVSB);
     cursor += x86.REP_MOVSB.len;
-    // pop rdi; pop rsi; pop rcx; pop rax
-    @memcpy(code[cursor..][0..4], &[_]u8{ 0x5f, 0x5e, 0x59, 0x58 });
-    cursor += 4;
+    @memcpy(code[cursor..][0..PRESERVED_POP.len], PRESERVED_POP);
+    cursor += PRESERVED_POP.len;
     try writeJump(code[cursor..][0..JUMP_SIZE], address + cursor, continuation);
 }
 
@@ -4215,12 +4316,13 @@ test "elf_allocated_copy: general_sso emits r11-only copy stub without clobberin
     };
     var bytes: [256]u8 = @splat(0);
     @memcpy(bytes[0 .. length.len + nul.len + call.len], length ++ nul ++ call);
-    const stub: executable_layout.Section = .{ .offset = 64, .address = 0x2000, .size = stubSize(candidate, 14) };
-    try writeStub(&bytes, candidate, 0x3000, 14, stub);
+    const stub: executable_layout.Section = .{ .offset = 64, .address = 0x2000, .size = stubSize(candidate, 15) };
+    try writeStub(&bytes, candidate, 0x3000, 15, stub);
     const stub_code = bytes[stub.offset..][0..stub.size];
     try std.testing.expect(std.mem.indexOf(u8, stub_code, x86.MOVDQU_XMM0_RIP_PREFIX) == null);
-    try std.testing.expect(std.mem.indexOf(u8, stub_code, "\x4c\x8b\x1d") != null); // mov r11, [rip+disp32]
-    try std.testing.expect(std.mem.indexOf(u8, stub_code, "\x44\x8b\x1d") != null); // mov r11d, [rip+disp32]
+    try std.testing.expect(std.mem.indexOf(u8, stub_code, x86.MOV_R11_RIP_PREFIX) != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, stub_code, x86.MOV_R11_RIP_PREFIX));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, stub_code, x86.MOV_RBP_DISP32_R11_PREFIX));
 }
 
 test "elf_allocated_copy: general_sso allocates on heap for translations over 15 bytes" {
@@ -4235,7 +4337,7 @@ test "elf_allocated_copy: general_sso allocates on heap for translations over 15
         .length_file_offset = 4,
         .original = "bar graphics",
         .growable = true,
-        .sso_allocator = 0x1800,
+        .general_sso_allocator = 0x1800,
         .inline_object = -0x80,
         .inline_frame = true,
         .general_sso = true,

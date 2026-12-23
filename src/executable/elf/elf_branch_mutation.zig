@@ -1921,11 +1921,12 @@ fn pathDoesNotRead(path: tracer.Path, general: u16, vector: u32) bool {
         const instruction = step.instruction;
         if (instruction.effects.registers_read & pending != 0 or
             instruction.vector.read & pending_vector != 0) return false;
+        if (instruction.flow == .ret) return pending & ~DEAD_GPRS_AT_RETURN == 0 and pending_vector == 0;
         pending &= ~instruction.effects.registers_fully_written;
         if (instruction.vector.load_register != 0 and instruction.vector.width == 16)
             pending_vector &= ~instruction.vector.written;
     }
-    return true;
+    return pending == 0 and pending_vector == 0;
 }
 
 fn hasUnexpectedInteriorEntry(
@@ -2483,7 +2484,13 @@ pub fn write(
         } else {
             const setup_len = general.writeStubSetup(executable[stub.offset..][0..body_end]);
             const stub_body = executable[stub.offset + setup_len ..][0 .. body_end - setup_len];
-            try copied.writePayloadCopy(stub_body, stub.address + setup_len, target, length, copy_target);
+            try copied.writePayloadCopy(
+                stub_body,
+                stub.address + setup_len,
+                target,
+                length,
+                copy_target,
+            );
         }
         try copied.writeJump(copy[0..JUMP_SIZE], candidate.fast_copy, stub.address);
         @memset(copy[JUMP_SIZE..], x86.NOP_OPCODE);
@@ -3068,8 +3075,8 @@ test "elf_branch_mutation: private rejoin stub leaves shared rejoin untouched an
     const stub_addr: u64 = 0x1200;
     const stub_off: usize = 1056;
 
-    // mov qword ptr [rbx+8], r12 (4) + mov byte ptr [rax+rdx], 0 (4)
-    @memcpy(bytes[rejoin_off..][0..4], "\xc6\x04\x10\x00");
+    // mov byte ptr [rax+rdx+5], 0 (5 bytes: c6 44 10 05 00) -> rejoin_end = 0x1045
+    @memcpy(bytes[rejoin_off..][0..5], "\xc6\x44\x10\x05\x00");
     try copied.writeJump(bytes[slow_exit_off..][0..JUMP_SIZE], slow_exit_addr, rejoin_addr);
     // guard: cmp rax, 5 (4) + nop (4) + fast_copy (24)
     bytes[guard_off + 2] = 5;
@@ -3083,10 +3090,10 @@ test "elf_branch_mutation: private rejoin stub leaves shared rejoin untouched an
     const gm: GeneralMutation = .{
         .argument_file_offset = 636,
         .new_len_disp_file_offset = guard_off + 2,
-        .rejoin_nul_disp_file_offset = rejoin_off + 2,
+        .rejoin_nul_disp_file_offset = rejoin_off + 3,
         .rejoin_file_offset = rejoin_off,
-        .private_rejoin_len = 4,
-        .rejoin_end = rejoin_end,
+        .private_rejoin_len = 5,
+        .rejoin_end = rejoin_end + 1,
         .addr_base = .rax,
     };
     const cand: Candidate = .{
@@ -3110,15 +3117,19 @@ test "elf_branch_mutation: private rejoin stub leaves shared rejoin untouched an
         .general = gm,
     };
     const stub_len = cand.stubSize(12);
-    try std.testing.expectEqual(copied.copyStubSize(12) + 4 + JUMP_SIZE, stub_len);
+    try std.testing.expectEqual(copied.copyStubSize(12) + 5 + JUMP_SIZE, stub_len);
     const stub: executable_layout.Section = .{ .address = stub_addr, .offset = stub_off, .size = stub_len };
     try write(&bytes, cand, 0x2020, "twelve bytes", stub);
 
-    // Original rejoin NUL displacement (0x10) must remain untouched; stub copy has 12 (0x0c).
-    try std.testing.expectEqual(@as(u8, 0x10), bytes[rejoin_off + 2]);
-    const finish_off = stub_off + stub_len - 4 - JUMP_SIZE;
-    const finish_addr = stub_addr + stub_len - 4 - JUMP_SIZE;
-    try std.testing.expectEqual(@as(u8, 12), bytes[finish_off + 2]);
+    // Original rejoin NUL displacement (5) must remain untouched; stub copy has 12.
+    try std.testing.expectEqual(@as(u8, 5), bytes[rejoin_off + 3]);
+    const finish_off = stub_off + stub_len - 5 - JUMP_SIZE;
+    const finish_addr = stub_addr + stub_len - 5 - JUMP_SIZE;
+    const copied_store = try decoder.decode(bytes[finish_off..][0..5], finish_addr);
+    const iw = copied_store.effects.indexed_write.?;
+    try std.testing.expectEqual(@as(i64, 12), iw.displacement);
+    try std.testing.expectEqual(Gpr.rax.slot(), iw.base);
+    try std.testing.expectEqual(Gpr.rdx.slot(), iw.index);
     const slow_step = try decoder.decode(bytes[slow_exit_off..], slow_exit_addr);
     try std.testing.expectEqual(finish_addr, slow_step.branch_target.?);
 }

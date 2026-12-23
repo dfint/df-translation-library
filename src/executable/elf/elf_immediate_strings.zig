@@ -176,8 +176,10 @@ pub fn matchSsoTail(
         } else if (step.effects.writes_memory and step.effects.memory_base == le.memory_base) {
             const rel = step.effects.displacement - buffer_disp;
             const width = step.effects.memory_width;
-            if (rel >= 0 and width > 0 and rel + width <= length) {
+            if (rel + width > 0 and rel < length) {
+                if (rel < 0 or width == 0 or rel + width > length) return null;
                 const start_idx: usize = @intCast(rel);
+                var recorded = false;
                 if (step.effects.immediate_source) {
                     if (step.immediates[0]) |frag_imm| {
                         if (frag_imm.byte_offset + width <= step.length and
@@ -192,6 +194,7 @@ pub fn matchSsoTail(
                                 .size = @intCast(width),
                             };
                             result.fragment_count += 1;
+                            recorded = true;
                         }
                     }
                 } else if (width == 8 and step.effects.source_register == Gpr.rax.slot()) {
@@ -205,9 +208,11 @@ pub fn matchSsoTail(
                                 .size = 8,
                             };
                             result.fragment_count += 1;
+                            recorded = true;
                         }
                     }
                 }
+                if (!recorded) return null;
             }
         }
         if (step.effects.registers_written & Gpr.rax.mask() != 0 and

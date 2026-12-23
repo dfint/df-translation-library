@@ -1766,11 +1766,15 @@ fn usesNullTerminatorWithImportsUncached(
             const from_rdx = !from_rsi and (tracked_mask & Gpr.rdx.mask()) != 0;
             const from_rdi = !from_rsi and !from_rdx and (tracked_mask & Gpr.rdi.mask()) != 0;
             if (!from_rsi and !from_rdx and !from_rdi) return false;
+            var recognized = false;
+            var arg_mask: u16 = 0;
             if (from_rdi) {
+                arg_mask = Gpr.rdi.mask();
                 if (imports.errorlog_string) |slot| {
-                    if (try elf.isImportThunk(executable, target, slot)) return true;
+                    if (try elf.isImportThunk(executable, target, slot)) recognized = true;
                 }
             } else {
+                arg_mask = if (from_rsi) Gpr.rsi.mask() else Gpr.rdx.mask();
                 const callee_map = if (step.flow == .call)
                     if (cache) |c|
                         if (from_rdx) &c.rdx_callees else &c.other_callees
@@ -1779,65 +1783,65 @@ fn usesNullTerminatorWithImportsUncached(
                 else
                     null;
                 const callee_key: CStringCacheKey = .{ .address = target, .imports = imports };
+                var resolved_from_cache = false;
                 if (callee_map) |map| {
                     if (map.get(callee_key)) |cached| {
-                        if (cached) return true;
-                        if (step.flow != .jump or target == current_address) return false;
-                        current_code = (try elf.codeAt(executable, target)) orelse return false;
-                        current_address = target;
-                        continue;
-                    }
-                }
-                const body = (try elf.codeAt(executable, target)) orelse return false;
-                var recognized = false;
-                if (!from_rdx) {
-                    if (try isHealthDescriptionConsumer(executable, target, body, imports) or
-                        try isOrdersAppend(executable, target, body, imports) or
-                        try isCStringAssign(executable, target, body, imports) or
-                        (step.flow == .call and std.mem.startsWith(
-                            u8,
-                            body,
-                            elf_constants.C_STRING_CONSTRUCTOR_PREFIX,
-                        )))
-                    {
-                        recognized = true;
-                    } else if (imports.checked_append) |slot| {
-                        if (try elf.isImportThunk(executable, target, slot)) recognized = true;
-                    }
-                    if (!recognized) {
-                        if (imports.ostream_insert) |slot| {
-                            if (try elf.isImportThunk(executable, target, slot)) recognized = true;
+                        if (cached) {
+                            recognized = true;
+                            resolved_from_cache = true;
+                        } else {
+                            if (step.flow != .jump or target == current_address) return false;
+                            current_code = (try elf.codeAt(executable, target)) orelse return false;
+                            current_address = target;
+                            continue;
                         }
                     }
                 }
-                if (!recognized and imports.strlen != null) {
-                    if (try measuresCString(
-                        executable,
-                        target,
-                        body,
-                        imports,
-                        from_rdx,
-                    )) recognized = true;
+                if (!resolved_from_cache) {
+                    const body = (try elf.codeAt(executable, target)) orelse return false;
+                    if (!from_rdx) {
+                        if (try isHealthDescriptionConsumer(executable, target, body, imports) or
+                            try isOrdersAppend(executable, target, body, imports) or
+                            try isCStringAssign(executable, target, body, imports) or
+                            (step.flow == .call and std.mem.startsWith(
+                                u8,
+                                body,
+                                elf_constants.C_STRING_CONSTRUCTOR_PREFIX,
+                            )))
+                        {
+                            recognized = true;
+                        } else if (imports.checked_append) |slot| {
+                            if (try elf.isImportThunk(executable, target, slot)) recognized = true;
+                        }
+                        if (!recognized) {
+                            if (imports.ostream_insert) |slot| {
+                                if (try elf.isImportThunk(executable, target, slot)) recognized = true;
+                            }
+                        }
+                    }
+                    if (!recognized and imports.strlen != null) {
+                        if (try measuresCString(
+                            executable,
+                            target,
+                            body,
+                            imports,
+                            from_rdx,
+                        )) recognized = true;
+                    }
+                    if (callee_map) |map| {
+                        if (allocator) |alloc| try map.put(alloc, callee_key, recognized);
+                    }
                 }
-                if (callee_map) |map| {
-                    if (allocator) |alloc| try map.put(alloc, callee_key, recognized);
-                }
-                if (recognized) {
-                    const arg_mask = if (from_rsi)
-                        Gpr.rsi.mask()
-                    else if (from_rdx)
-                        Gpr.rdx.mask()
-                    else
-                        Gpr.rdi.mask();
-                    const surviving_callee_saved = (tracked_mask & ~arg_mask) & CALLEE_SAVED_GPRS;
-                    if (surviving_callee_saved == 0) return true;
-                    return step.flow == .call and
-                        calleeSavedAliasDiesAfterCall(
-                            current_code[step.length..],
-                            current_address + step.length,
-                            surviving_callee_saved,
-                        );
-                }
+            }
+            if (recognized) {
+                const surviving_callee_saved = (tracked_mask & ~arg_mask) & CALLEE_SAVED_GPRS;
+                if (surviving_callee_saved == 0) return true;
+                return step.flow == .call and
+                    calleeSavedAliasDiesAfterCall(
+                        current_code[step.length..],
+                        current_address + step.length,
+                        surviving_callee_saved,
+                    );
             }
             if (step.flow != .jump or target == current_address) return false;
             current_code = (try elf.codeAt(executable, target)) orelse return false;
@@ -3048,9 +3052,45 @@ test "elf_relocation_patch: tracks C-string literal loaded into callee-saved reg
     };
     try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, .{ .checked_append = slot_address }));
 
-    // When r12 is read after the call before being overwritten, the surviving alias is rejected.
-    @memcpy(bytes[544 + 15 ..][0..3], "\x4c\x89\xe6"); // mov rsi, r12
-    try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{ .checked_append = slot_address }));
+    // When r12 is read after the call before being overwritten, the surviving alias is rejected
+    // even when a shared callee cache already marked the target as recognized.
+    var cache: CStringCache = .{};
+    defer cache.deinit(std.testing.allocator);
+    try std.testing.expect(try usesNullTerminatorWithImportsCached(
+        &cache,
+        std.testing.allocator,
+        &bytes,
+        ref,
+        .{ .checked_append = slot_address },
+    ));
+    const unsafe_addr: u64 = 0x1020;
+    const unsafe_off: usize = 544 + 32;
+    const unsafe_disp: i32 = @intCast(@as(i64, @intCast(thunk_address)) - @as(i64, @intCast(unsafe_addr + 15)));
+    var unsafe_disp_bytes: [4]u8 = undefined;
+    std.mem.writeInt(i32, &unsafe_disp_bytes, unsafe_disp, .little);
+    const unsafe_caller =
+        "\x4c\x8d\x25\x00\x00\x00\x00" ++ // lea r12, [rip+0]
+        "\x4c\x89\xe6" ++ // mov rsi, r12
+        "\xe8" ++ unsafe_disp_bytes ++ // call thunk
+        "\x4c\x89\xe6" ++ // mov rsi, r12 (reads surviving alias)
+        "\xc3"; // ret
+    @memcpy(bytes[unsafe_off..][0..unsafe_caller.len], unsafe_caller);
+    const unsafe_ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = unsafe_addr,
+        .file_offset = unsafe_off,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = unsafe_caller.len,
+    };
+    try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, unsafe_ref, .{ .checked_append = slot_address }));
+    try std.testing.expect(!try usesNullTerminatorWithImportsCached(
+        &cache,
+        std.testing.allocator,
+        &bytes,
+        unsafe_ref,
+        .{ .checked_append = slot_address },
+    ));
 }
 
 test "elf_relocation_patch: ostreamLengthOperand accepts mov edx separated from lea rsi by unrelated instructions" {

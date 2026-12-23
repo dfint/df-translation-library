@@ -268,7 +268,7 @@ pub fn findImmediateStrings(allocator: std.mem.Allocator, bytes: []const u8) ![]
             try matches.append(allocator, match);
         }
         start = 0;
-        while (std.mem.indexOfPos(u8, code, start, "\x48\xc7")) |offset| {
+        while (std.mem.indexOfPos(u8, code, start, x86_constants.MOV_QWORD_IMM32_OPCODE_PREFIX)) |offset| {
             start = offset + 1;
             const match = immediate_strings.matchSsoTail(
                 code,
