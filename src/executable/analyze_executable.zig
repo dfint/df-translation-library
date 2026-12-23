@@ -315,7 +315,7 @@ fn collectImmediateTraces(
             executable,
             match.code_address,
             code_section,
-            .{ .address = match.code_address, .text = &match.text },
+            .{ .address = match.code_address, .text = match.textSlice() },
         );
     }
 }
@@ -685,28 +685,29 @@ fn reportImmediateStrings(
     seen: *std.StringHashMap(void),
     totals: *Totals,
 ) !void {
-    for (immediate_matches) |match| {
-        const entry = dictionary.entries.getEntry(.{ .original_string = &match.text });
+    for (immediate_matches) |*match| {
+        const text = match.textSlice();
+        const entry = dictionary.entries.getEntry(.{ .original_string = text });
         if (entry == null and skip_untranslated) continue;
         if (entry) |found| try seen.put(found.key_ptr.original_string, {});
         totals.statuses.getPtr(.immediate_patch_not_supported).* += 1;
         try emit(writer, .{
             .kind = "immediate_string",
-            .text = &match.text,
+            .text = text,
             .status = Status.immediate_patch_not_supported,
             .shared_code = shared.contains(match.code_address),
             .translation_bytes = if (entry) |found| found.value_ptr.len else null,
             .code_address = match.code_address,
             .code_file_offset = match.code_file_offset,
             .code_size = match.code_size,
-            .fragments = match.fragments,
+            .fragments = match.fragmentSlice(),
         });
         try emitStackTrace(
             allocator,
             writer,
             executable[match.code_file_offset..][0..match.code_bytes_remaining],
             match.code_address,
-            &match.text,
+            text,
         );
     }
 }

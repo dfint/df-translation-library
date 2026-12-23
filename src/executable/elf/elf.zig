@@ -254,6 +254,17 @@ pub fn findImmediateStrings(allocator: std.mem.Allocator, bytes: []const u8) ![]
                 offset, @as(usize, @intCast(entry.offset)) + offset) orelse continue;
             try matches.append(allocator, match);
         }
+        start = 0;
+        while (std.mem.indexOfPos(u8, code, start, "\x48\xc7")) |offset| {
+            start = offset + 1;
+            const match = immediate_strings.matchSsoTail(
+                code,
+                offset,
+                entry.addr,
+                @intCast(entry.offset),
+            ) orelse continue;
+            try matches.append(allocator, match);
+        }
     }
     return matches.toOwnedSlice(allocator);
 }
@@ -307,12 +318,12 @@ test "elf: reconstructs a stack string and reports its immediate fragments" {
     defer allocator.free(matches);
     try std.testing.expectEqual(@as(usize, 1), matches.len);
     const match = matches[0];
-    try std.testing.expectEqualStrings("flying-loop", &match.text);
+    try std.testing.expectEqualStrings("flying-loop", match.textSlice());
     try std.testing.expectEqual(@as(u64, 0x1015), match.code_address);
-    for (match.fragments) |fragment| {
+    for (match.fragmentSlice()) |fragment| {
         try std.testing.expectEqualSlices(
             u8,
-            match.text[fragment.string_offset..][0..fragment.size],
+            match.textSlice()[fragment.string_offset..][0..fragment.size],
             bytes[fragment.file_offset..][0..fragment.size],
         );
     }
