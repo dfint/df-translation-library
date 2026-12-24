@@ -458,6 +458,31 @@ pub const Plan = struct {
             if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
             return .{ .argument = operand.file_offset };
         }
+        if (self.elf_relocation_imports.counted_ostream_insert) |slot| {
+            if (try elf_consumer.ostreamLengthOperand(
+                executable,
+                ref,
+                old_length,
+                slot,
+                self.branches,
+            )) |operand| {
+                if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
+                return .{ .argument = operand.file_offset };
+            }
+        }
+        if (self.elf_relocation_imports.memcpy) |slot| {
+            if (try elf_consumer.countedAppendLengthOperand(
+                executable,
+                ref,
+                old_length,
+                slot,
+                self.elf_relocation_imports.allocate,
+                self.branches,
+            )) |operand| {
+                if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
+                return .{ .argument = operand.file_offset };
+            }
+        }
         if (!allow_c_string) return null;
         // Checked appends require the separate capacity validation before redirection.
         var imports = self.elf_relocation_imports;
