@@ -38,13 +38,14 @@ file offsets, virtual addresses, and branch displacements from the input executa
 
 See the [CLI documentation](../cli/README.md#patch_executable) for in-place patching, backups, restore behavior,
 and report options. Use `--output` to patch a separate copy without replacing the source, or `--dry_run` to plan
-edits and generate reports without modifying or writing an executable.
+edits and generate reports without modifying or writing an executable (reserved backup sidecar paths such as
+`.bak` and `.bak.patch-id` are still rejected for report outputs during dry runs).
 
 In developer builds, `patch_executable --analysis <path>` (with optional `--skip_untranslated`) and
 `analyze_executable` emit JSON Lines describing literals, references, traces, and patch decisions. They use the
 same single-pass planning logic and counters as the patcher (including ELF `allocated_copies` such as `rep movsd`
-sites, which are reported as `status: "relocated"` and `elf_relocation: "redirected"`), and open the executable
-read-only.
+sites, which are reported as `status: "relocated"` and `elf_relocation: "redirected"`), retain references and
+traces even on no-resize or empty-dictionary early paths, and open the executable read-only.
 Use the original executable or its backup as input when comparing against the source dictionary:
 
 ```sh

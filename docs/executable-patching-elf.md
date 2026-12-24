@@ -160,20 +160,29 @@ Several generalizations were implemented and measured:
   the stub (and redirecting `slow_exit`) handles `interior_entry` on `rejoin`, and `preceding_edx_distance`
   allows up to 32 bytes between `mov edx, imm32` and `lea rsi` when no clobber or interior branch intervenes.
 - **General `_Znwm` heap `std::string` (`collectGeneralHeap`) and `general_sso` `> 15` bytes**
-  (`src/executable/elf/elf_allocated_copy.zig`): `collectGeneralHeap` intercepts `mov edi, imm32` +
-  `call _Znwm@plt`, NOPs original `[rax + ...]` stores, patches length (`+8`) and capacity (`+16`) in place,
-  and copies the translation in the stub via `rep movsb`. On DF 53.18 this added only **+2** covered keys
+  (`src/executable/elf/elf_allocated_copy.zig`, `src/executable/common/relocation_patch.zig`): `collectGeneralHeap`
+  intercepts `mov edi, imm32` + `call _Znwm@plt`, tracks both `mov` and `lea`-offset aliases when collecting
+  original `[rax + ...]` stores to NOP (rejecting indexed writes), patches length (`+8`) and capacity (`+16`)
+  in place, and copies the translation in the out-of-line stub via `rep movsb` (for all translation lengths,
+  including `< 16` bytes). On DF 53.18 this added only **+2** covered keys
   despite `1,961` uncovered `assembled_string` records because:
   1. `findHeapStdStringDelete` scans at most 256 linear bytes after the consumer `call` and stops at `ret` or
      stack-frame writes; in many functions, `std::string::~basic_string()` (`_ZdlPvm`) is emitted farther away
      in a shared cleanup epilogue, across conditional branches, or after subsequent `append` calls.
   2. `splitSsoDeleteTarget` only matches the direct `mov rdi, [base+obj]; lea reg, [base+obj+16]; cmp rdi, reg; je ...; mov rax, [base+obj+16]; lea rsi, [rax+1]; call _ZdlPvm` sequence.
   3. Many `assembled_string` records are `_M_mutate` fast-path copies rather than `_Znwm` constructions.
-- **Shared pointers and indirect-call `general_sso`** (`src/executable/common/relocation_patch.zig`,
-  `elf_allocated_copy.zig`): `sharedElfPointerLengths` now also checks `ostreamLengthOperand` and
+- **Shared pointers, indirect-call `general_sso`, and immediate strings** (`src/executable/common/relocation_patch.zig`,
+  `elf_allocated_copy.zig`, `elf_immediate_strings.zig`): `sharedElfPointerLengths` now also checks `ostreamLengthOperand` and
   `countedAppendLengthOperand` (the remaining `shared_pointer_instruction` sites on DF 53.18 are mostly
   inline `std::string::assign` / `.elf_assign`). Accepting non-`r11` indirect calls (`call rdx`, `call r13`)
-  in `collectSplitSso` and gating heap promotion with `noLiveInlineBufferAliases` added **+4** covered keys.
+  in `collectSplitSso` and gating heap promotion with `noLiveInlineBufferAliases` (which rejects reads, writes,
+  or `lea` derivations through inline-buffer aliases before overwrite) added **+4** covered keys. `matchSsoTail`
+  also rejects tails inside preceding instructions, indexed writes to the buffer base, overlapping fragment
+  stores, and stack-base modifications.
+- **Known limitation (`.eh_frame` FDEs for allocator stubs):** Generated ELF out-of-line stubs that call
+  `_Znwm` or `_M_create` (`dialogue_heap`, `general_sso`, `general_heap`, `sso_allocator`) do not emit DWARF
+  `.eh_frame` FDE records; if an allocation throws `std::bad_alloc` under out-of-memory conditions, stack
+  unwinding cannot locate a handler and terminates the process.
 
 ## Analysis
 
