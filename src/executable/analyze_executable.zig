@@ -157,6 +157,17 @@ pub fn writeReport(
     const initial_spans_len = analysis_data.trace_index.spans.items.len;
     const initial_max_span = analysis_data.trace_index.max_span_length;
     defer {
+        if (immediate_matches.len != 0) {
+            const matches_start = @intFromPtr(immediate_matches.ptr);
+            const matches_end = @intFromPtr(immediate_matches.ptr + immediate_matches.len);
+            for (analysis_data.trace_index.spans.items) |*span| {
+                if (span.owner.text.len == 0) continue;
+                const text_addr = @intFromPtr(span.owner.text.ptr);
+                if (text_addr >= matches_start and text_addr < matches_end) {
+                    span.owner.text = &.{};
+                }
+            }
+        }
         analysis_data.trace_index.spans.shrinkRetainingCapacity(
             @min(initial_spans_len, analysis_data.trace_index.spans.items.len),
         );

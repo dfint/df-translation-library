@@ -2477,7 +2477,7 @@ fn collectGeneralHeap(
             const body_start = call_off + CALL_SIZE;
             const body_limit = @min(code.len, body_start + DIALOGUE_CALL_WINDOW);
             var pos = body_start;
-            var alloc_offsets: [16]?i64 = @splat(null);
+            var alloc_offsets: [17]?i64 = @splat(null);
             alloc_offsets[Gpr.rax.slot()] = 0;
             var ptr_base: u8 = 0;
             var ptr_disp: i64 = 0;
