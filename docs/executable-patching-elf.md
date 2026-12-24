@@ -11,9 +11,12 @@ reference can protect bytes in a parent literal; independent references may stil
 bytes stay unchanged.
 
 ELF-specific relocation checks cover recognized C++ string operations, including constructors, assignment,
-append, `strlen`-based wrappers, and stream output. The patcher can distinguish consumers that use a NUL
-terminator from those that rely on an explicit length. A shorter replacement may use an earlier NUL only when
-all relevant consumers have been verified.
+`_M_replace` (including switch-tail jumps and post-LEA `mov r8d`), append (`countedLengthOperand` with
+linear `mov edx, imm32` lookback and up to two `jmp` hops), `strlen`-based wrappers (tracking pointer
+copies across registers and verifying callee-saved aliases die after the call), and stream output. Data
+pointer tables in `.data`/`.rodata` are also detected to avoid false relocations. The patcher can distinguish
+consumers that use a NUL terminator from those that rely on an explicit length. A shorter replacement may use
+an earlier NUL only when all relevant consumers have been verified.
 
 Relocated strings are stored in `.dftr`, mapped read-only. When patch code is needed, `.dfcp` is added in a
 separate executable segment. Existing segment addresses are preserved.
@@ -43,10 +46,15 @@ The implementation recognizes several families of strings assembled in code:
   small.
 - Stack and heap strings passed to `graphicst::addst` and `curses_text_boxst::add_paragraph`. Heap-backed
   growth requires verification of the object fields, allocation size, and deallocation where applicable.
-- Notification and dialogue strings with recognized object arguments and cleanup paths. The generated copy
-  preserves relevant length, capacity, and NUL-termination invariants.
-- Checked append chains and recognized `_M_mutate` paths. The patcher preserves fragment selection and checks
-  the capacity and finalization paths before redirecting the copy.
+- Notification, dialogue, and general stack/heap `std::string` constructions (`general_sso` with `r11`-only
+  copies up to 15 bytes or `_Znwm` heap promotion above 15 bytes, and `collectGeneralHeap` for arbitrary
+  `rbp`/`rsp` consumers) with verified `_ZdlPvm` cleanup paths. The generated copy preserves relevant length,
+  capacity, and NUL-termination invariants.
+- Checked append chains and recognized `_M_mutate` paths (including generalized `findGeneralMutation`,
+  register-preserving `rep movsb` stubs when scratch registers are live, and private stub copies for shared
+  position-independent `rejoin` blocks). The patcher preserves fragment selection and checks the capacity and
+  finalization paths before redirecting the copy.
+- Immediate stack SSO strings up to 15 bytes reconstructed by `elf_immediate_strings.zig` (`matchSsoTail`).
 
 These are structural recognizers, not general-purpose instruction emulation. Code that does not match a
 verified pattern is left unchanged.
@@ -72,9 +80,9 @@ most of them for four structural reasons:
 - **Shared `rejoin` finalizers and multi-reference literals**: equal-length appends in the same function
   frequently jump to a shared `rejoin` finalization block (e.g., `0x150f9c1` shared by `"sweet"` and
   `"sharp"`, `0x102e078` shared by `"... such hope!"` and `"I must not succumb to fear!"`). Modifying
-  `rejoin` in-place is unsafe for sibling paths; a private finalization stub (as in `writeIndexedPayload`)
-  is required whenever `rejoin` is shared. In addition, literals with `reference_count > 1` remain
-  blocked if any other reference is unverified.
+  `rejoin` in-place is unsafe for sibling paths; a private finalization stub (as in `writeIndexedPayload`
+  and `findGeneralMutation` via `private_rejoin_len`) is required whenever `rejoin` is shared. In addition,
+  literals with `reference_count > 1` remain blocked if any other reference is unverified.
 
 Closing these gaps requires decoding the slow and fast paths structurally to recover the object, length,
 and destination registers rather than adding more fixed byte templates. A probe of the 1,119 `too_long`
