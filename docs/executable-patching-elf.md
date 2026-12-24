@@ -47,9 +47,10 @@ The implementation recognizes several families of strings assembled in code:
 - Stack and heap strings passed to `graphicst::addst` and `curses_text_boxst::add_paragraph`. Heap-backed
   growth requires verification of the object fields, allocation size, and deallocation where applicable.
 - Notification, dialogue, and general stack/heap `std::string` constructions (`general_sso` with `r11`-only
-  copies up to 15 bytes or `_Znwm` heap promotion above 15 bytes, and `collectGeneralHeap` for arbitrary
-  `rbp`/`rsp` consumers) with verified `_ZdlPvm` cleanup paths. The generated copy preserves relevant length,
-  capacity, and NUL-termination invariants.
+  copies up to 15 bytes — including non-`r11` indirect call consumers — or `_Znwm` heap promotion above
+  15 bytes when no live inline-buffer aliases survive, and `collectGeneralHeap` for arbitrary `rbp`/`rsp`
+  consumers) with verified `_ZdlPvm` cleanup paths. The generated copy preserves relevant length, capacity,
+  and NUL-termination invariants.
 - Checked append chains and recognized `_M_mutate` paths (including generalized `findGeneralMutation`,
   register-preserving `rep movsb` stubs when scratch registers are live, and private stub copies for shared
   position-independent `rejoin` blocks). The patcher preserves fragment selection and checks the capacity and
@@ -142,8 +143,8 @@ In the same DF 53.17 Linux analysis (`hardcoded.csv`), 2,072 literals were skipp
 
 ### DF 53.18 Linux coverage experiments and remaining limits
 
-On DF 53.18 Linux (`dwarfort`) with `dfint_dictionary.csv` (25,427 keys), dry-run coverage reaches
-**22,570 / 25,427 (88.76%)** (`22,937` patched executable strings, `825` out-of-line copies, `176` inline copies,
+On DF 53.18 Linux (`dwarfort` with `dfint_dictionary.csv`, 25,427 keys), dry-run coverage reaches
+**22,574 / 25,427 (88.78%)** (`22,942` patched executable strings, `830` out-of-line copies, `176` inline copies,
 `1,348` skipped: `1,041` `too_long`, `272` `protected_interior`, `30` `protected_lua`, `5` `protected_comparison`).
 
 Several generalizations were implemented and measured:
@@ -168,6 +169,11 @@ Several generalizations were implemented and measured:
      in a shared cleanup epilogue, across conditional branches, or after subsequent `append` calls.
   2. `splitSsoDeleteTarget` only matches the direct `mov rdi, [base+obj]; lea reg, [base+obj+16]; cmp rdi, reg; je ...; mov rax, [base+obj+16]; lea rsi, [rax+1]; call _ZdlPvm` sequence.
   3. Many `assembled_string` records are `_M_mutate` fast-path copies rather than `_Znwm` constructions.
+- **Shared pointers and indirect-call `general_sso`** (`src/executable/common/relocation_patch.zig`,
+  `elf_allocated_copy.zig`): `sharedElfPointerLengths` now also checks `ostreamLengthOperand` and
+  `countedAppendLengthOperand` (the remaining `shared_pointer_instruction` sites on DF 53.18 are mostly
+  inline `std::string::assign` / `.elf_assign`). Accepting non-`r11` indirect calls (`call rdx`, `call r13`)
+  in `collectSplitSso` and gating heap promotion with `noLiveInlineBufferAliases` added **+4** covered keys.
 
 ## Analysis
 
