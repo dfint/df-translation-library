@@ -45,6 +45,8 @@ const ENCODING_WINDOW = 128;
 const FAST_COPY_SCRATCH_MASK = Gpr.maskOf(&.{ .rcx, .rdx, .rsi, .rdi, .r8, .r9, .r10, .r11 });
 // The SysV integer and vector return registers can remain live at RET.
 const DEAD_GPRS_AT_RETURN = Gpr.maskOf(&.{ .rcx, .rsi, .rdi, .r8, .r9, .r10, .r11 });
+// R10 and R11 are caller-saved scratch registers never used as SysV integer arguments at CALL.
+const DEAD_GPRS_AT_CALL = Gpr.maskOf(&.{ .r10, .r11 });
 
 const RBX_SLOW_SETUP =
     x86.XOR_EDX_EDX ++ // xor edx, edx
@@ -1922,6 +1924,7 @@ fn pathDoesNotRead(path: tracer.Path, general: u16, vector: u32) bool {
         if (instruction.effects.registers_read & pending != 0 or
             instruction.vector.read & pending_vector != 0) return false;
         if (instruction.flow == .ret) return pending & ~DEAD_GPRS_AT_RETURN == 0 and pending_vector == 0;
+        if (instruction.flow == .call) return pending & ~DEAD_GPRS_AT_CALL == 0 and pending_vector == 0;
         pending &= ~instruction.effects.registers_fully_written;
         if (instruction.vector.load_register != 0 and instruction.vector.width == 16)
             pending_vector &= ~instruction.vector.written;
@@ -2352,6 +2355,7 @@ fn discardsCopyWrites(path: tracer.Path, general: u16, vector: u32) bool {
         if (instruction.effects.registers_read & pending != 0 or
             instruction.vector.read & pending_vector != 0) return false;
         if (instruction.flow == .ret) return pending & ~DEAD_GPRS_AT_RETURN == 0 and pending_vector == 0;
+        if (instruction.flow == .call) return pending & ~DEAD_GPRS_AT_CALL == 0 and pending_vector == 0;
         pending &= ~instruction.effects.registers_fully_written;
         if (instruction.vector.load_register != 0 and instruction.vector.width == 16)
             pending_vector &= ~instruction.vector.written;
