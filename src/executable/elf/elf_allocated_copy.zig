@@ -2004,10 +2004,15 @@ fn noLiveInlineBufferAliases(
         const step = decoder.decode(code[cursor..], address + cursor) catch return false;
         if (step.flow != .next) return false;
         const e = step.effects;
-        if (e.writes_memory and e.source_register != 0 and
-            (inline_mask & registers.registerBit(e.source_register)) != 0)
-        {
-            if (e.memory_base != base_slot or e.displacement != object) return false;
+        if (e.reads_memory and (e.registers_read & inline_mask) != 0) return false;
+        if (e.writes_memory) {
+            if (e.memory_base != 0 and (inline_mask & registers.registerBit(e.memory_base)) != 0) return false;
+            if (e.source_register != 0 and (inline_mask & registers.registerBit(e.source_register)) != 0) {
+                if (e.memory_base != base_slot or e.displacement != object) return false;
+            }
+        }
+        if (e.base_address) |ba| {
+            if ((inline_mask & registers.registerBit(ba.register)) != 0) return false;
         }
         const copied_inline = e.move_width == 8 and e.source_register != 0 and
             (inline_mask & registers.registerBit(e.source_register)) != 0;
@@ -2472,7 +2477,8 @@ fn collectGeneralHeap(
             const body_start = call_off + CALL_SIZE;
             const body_limit = @min(code.len, body_start + DIALOGUE_CALL_WINDOW);
             var pos = body_start;
-            var alloc_mask: u16 = Gpr.rax.mask();
+            var alloc_offsets: [16]?i64 = @splat(null);
+            alloc_offsets[Gpr.rax.slot()] = 0;
             var ptr_base: u8 = 0;
             var ptr_disp: i64 = 0;
             var ptr_count: usize = 0;
@@ -2501,20 +2507,28 @@ fn collectGeneralHeap(
                 const e = step.effects;
                 if (e.registers_written & Gpr.rsp.mask() != 0) saw_rsp_write = true;
                 if (e.writes_memory) {
-                    if (e.memory_base != 0 and (alloc_mask & registers.registerBit(e.memory_base)) != 0 and
-                        e.displacement >= 0 and e.displacement + e.memory_width <= request)
-                    {
-                        if (nop_count >= nop_spans.len) {
+                    if (e.memory_base != 0 and alloc_offsets[e.memory_base] != null) {
+                        if (e.indexed_write != null) {
                             ok = false;
                             break;
                         }
-                        nop_spans[nop_count] = .{ .file_offset = text.offset + pos, .len = step.length };
-                        nop_count += 1;
+                        const write_off = alloc_offsets[e.memory_base].? + e.displacement;
+                        if (write_off >= 0 and write_off + e.memory_width <= request) {
+                            if (nop_count >= nop_spans.len) {
+                                ok = false;
+                                break;
+                            }
+                            nop_spans[nop_count] = .{ .file_offset = text.offset + pos, .len = step.length };
+                            nop_count += 1;
+                        } else {
+                            ok = false;
+                            break;
+                        }
                     } else if (e.memory_width == 8 and
                         (e.memory_base == Gpr.rbp.slot() or e.memory_base == Gpr.rsp.slot()))
                     {
                         if (!e.immediate_source and e.source_register != 0 and
-                            (alloc_mask & registers.registerBit(e.source_register)) != 0)
+                            alloc_offsets[e.source_register] == 0)
                         {
                             ptr_base = e.memory_base;
                             ptr_disp = e.displacement;
@@ -2535,12 +2549,27 @@ fn collectGeneralHeap(
                         }
                     }
                 }
-                const copied_alloc = e.move_width == 8 and e.source_register != 0 and
-                    (alloc_mask & registers.registerBit(e.source_register)) != 0;
-                alloc_mask &= ~e.registers_written;
-                if (copied_alloc and e.destination_register != 0) {
-                    alloc_mask |= registers.registerBit(e.destination_register);
+                const next_alias: ?struct { reg: u8, off: i64 } = if (e.move_width == 8 and
+                    e.source_register != 0 and alloc_offsets[e.source_register] != null and
+                    e.destination_register != 0)
+                    .{ .reg = e.destination_register, .off = alloc_offsets[e.source_register].? }
+                else if (e.destination_register != 0 and
+                    (e.registers_written & registers.registerBit(e.destination_register)) != 0)
+                    if (e.base_address) |ba|
+                        if (alloc_offsets[ba.register]) |base_off|
+                            .{ .reg = e.destination_register, .off = base_off + ba.displacement }
+                        else
+                            null
+                    else
+                        null
+                else
+                    null;
+                for (1..alloc_offsets.len) |slot| {
+                    if ((e.registers_written & registers.registerBit(@intCast(slot))) != 0) {
+                        alloc_offsets[slot] = null;
+                    }
                 }
+                if (next_alias) |alias| alloc_offsets[alias.reg] = alias.off;
                 pos += step.length;
             }
             const call_end_off = (consumer_call_off orelse continue) + consumer_call_len;
@@ -4932,4 +4961,11 @@ test "elf_allocated_copy: collectSplitSso accepts indirect call consumers as gen
         "\x48\x89\x4c\x24\x10" ++ // mov [rsp+0x10], rcx
         "\x31\xc9"; // xor ecx, ecx
     try std.testing.expect(noLiveInlineBufferAliases(overwritten_rcx, text_sec.address, false, 0x10));
+
+    // A memory read through an inline-buffer alias before it is overwritten must disallow promotion.
+    const read_before_overwrite =
+        "\x48\x8d\x4c\x24\x20" ++ // lea rcx, [rsp+0x20]
+        "\x8b\x11" ++ // mov edx, [rcx]
+        "\x31\xc9"; // xor ecx, ecx
+    try std.testing.expect(!noLiveInlineBufferAliases(read_before_overwrite, text_sec.address, false, 0x10));
 }

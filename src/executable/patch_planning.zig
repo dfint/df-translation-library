@@ -516,7 +516,15 @@ fn planLiteralEdits(
     if (timings) |profile| profile.references = started.durationTo(timestamp(timings));
     started = timestamp(timings);
     lua_protected.* = try lua_protection.findProtected(allocator, executable, section, refs);
-    if (relocation_plan == null and entries.count() == 0) return 0;
+    if (relocation_plan == null and entries.count() == 0) {
+        if (analysis_data) |out| {
+            out.refs = refs;
+            out.imports = try findCStringImports(executable);
+            keep_refs = true;
+            try collectPaddingTraces(allocator, executable, section, is_elf, refs, &out.trace_index);
+        }
+        return 0;
+    }
     const imports = try findCStringImports(executable);
     markLuaProtectedEntries(section, lua_protected, refs, entries);
     try markLuaFieldLookups(
@@ -543,6 +551,7 @@ fn planLiteralEdits(
             out.refs = refs;
             out.imports = imports;
             keep_refs = true;
+            try collectPaddingTraces(allocator, executable, section, is_elf, refs, &out.trace_index);
         }
         return 0;
     }

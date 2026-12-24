@@ -64,7 +64,6 @@ pub fn patchExecutableWithOptions(
             if (options.dry_run) null else output_path,
             coverage_path,
             analysis_path,
-            options.dry_run,
         );
     }
     const in_place = !options.dry_run and output_path == null;
@@ -226,7 +225,6 @@ fn checkUntranslatedPath(
     output_path: ?[]const u8,
     coverage_path: ?[]const u8,
     analysis_path: ?[]const u8,
-    dry_run: bool,
 ) !void {
     const cwd = std.Io.Dir.cwd();
     if (cwd.statFile(io, path, .{ .follow_symlinks = false })) |_| {
@@ -245,7 +243,7 @@ fn checkUntranslatedPath(
         if (std.mem.eql(u8, parent, other_parent)) return error.ConflictingReportPath;
     }
 
-    if (!dry_run and output_path == null) {
+    if (output_path == null) {
         const basename = std.fs.path.basename(path);
         const source_name = std.fs.path.basename(source_path);
         if (std.mem.startsWith(u8, basename, source_name)) {

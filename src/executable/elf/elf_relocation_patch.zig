@@ -1852,6 +1852,7 @@ fn usesNullTerminatorWithImportsUncached(
         const is_reg_copy = step.effects.destination_register != 0 and
             !step.effects.writes_memory and
             !step.effects.reads_memory and
+            step.effects.move_width == 8 and
             step.effects.source_register != 0 and
             step.effects.memory_base == 0 and
             (registers.registerBit(step.effects.source_register) & tracked_mask) != 0;

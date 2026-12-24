@@ -159,7 +159,7 @@ pub fn matchSsoTail(
             cursor += 1;
             continue;
         };
-        if (cursor + step.length > tail_offset) break;
+        if (cursor + step.length > tail_offset) return null;
         const inst_bytes = code[cursor..][0..step.length];
         if (step.flow != .next) {
             filled = @splat(false);
@@ -173,12 +173,15 @@ pub fn matchSsoTail(
                 .bytes = inst_bytes[2..10].*,
                 .file_offset = section_file_offset + cursor + 2,
             };
+        } else if (step.effects.indexed_write) |iw| {
+            if (iw.base == le.memory_base or iw.index == le.memory_base) return null;
         } else if (step.effects.writes_memory and step.effects.memory_base == le.memory_base) {
             const rel = step.effects.displacement - buffer_disp;
             const width = step.effects.memory_width;
             if (rel + width > 0 and rel < length) {
                 if (rel < 0 or width == 0 or rel + width > length) return null;
                 const start_idx: usize = @intCast(rel);
+                if (std.mem.indexOfScalar(bool, filled[start_idx..][0..width], true) != null) return null;
                 var recorded = false;
                 if (step.effects.immediate_source) {
                     if (step.immediates[0]) |frag_imm| {
@@ -215,7 +218,11 @@ pub fn matchSsoTail(
                 if (!recorded) return null;
             }
         }
-        if (step.effects.registers_written & Gpr.rax.mask() != 0 and
+        if ((step.effects.registers_written & registers.registerBit(le.memory_base)) != 0) {
+            filled = @splat(false);
+            result.fragment_count = 0;
+            movabs_rax = null;
+        } else if (step.effects.registers_written & Gpr.rax.mask() != 0 and
             !(step.length == 10 and std.mem.startsWith(u8, inst_bytes, encoder.movImm64Prefix(.rax))))
         {
             movabs_rax = null;
@@ -280,4 +287,44 @@ test "elf_immediate_strings: matchSsoTail reconstructs general stack SSO strings
     const matched = matchSsoTail(snippet, tail_offset, 0x1000, 512) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("bar graphics", matched.textSlice());
     try std.testing.expectEqual(@as(usize, 2), matched.fragmentSlice().len);
+
+    // Tail inside a preceding instruction (movabs rcx, ...) must be rejected.
+    const inside_movabs =
+        "\x48\xb8bar grap" ++
+        "\x48\x89\x45\x90" ++
+        "\xc7\x45\x98hics" ++
+        "\x48\xb9" ++ // movabs rcx, <length-store bytes>
+        "\x48\xc7\x45\x88\x0c\x00\x00\x00" ++
+        "\xc6\x45\x9c\x00";
+    try std.testing.expect(matchSsoTail(inside_movabs, tail_offset + 2, 0x1000, 512) == null);
+
+    // Indexed write targeting the buffer must be rejected.
+    const indexed_overwrite =
+        "\x48\xb8bar grap" ++
+        "\x48\x89\x45\x90" ++
+        "\xc7\x45\x98hics" ++
+        "\x31\xc9\xc6\x44\x0d\x90\x58" ++ // xor ecx, ecx; mov byte ptr [rbp+rcx-0x70], 'X'
+        "\x48\xc7\x45\x88\x0c\x00\x00\x00" ++
+        "\xc6\x45\x9c\x00";
+    try std.testing.expect(matchSsoTail(indexed_overwrite, tail_offset + 7, 0x1000, 512) == null);
+
+    // Overlapping store into an earlier fragment must be rejected.
+    const overlapping_store =
+        "\x48\xb8bar grap" ++
+        "\x48\x89\x45\x90" ++
+        "\xc7\x45\x98hics" ++
+        "\xc6\x45\x90\x58" ++ // mov byte ptr [rbp-0x70], 'X'
+        "\x48\xc7\x45\x88\x0c\x00\x00\x00" ++
+        "\xc6\x45\x9c\x00";
+    try std.testing.expect(matchSsoTail(overlapping_store, tail_offset + 4, 0x1000, 512) == null);
+
+    // Modifying the selected stack base invalidates earlier reconstructed bytes.
+    const shifted_rsp =
+        "\x48\xb8bar grap" ++
+        "\x48\x89\x44\x24\x20" ++ // mov [rsp+0x20], rax
+        "\xc7\x44\x24\x28hics" ++ // mov dword ptr [rsp+0x28], "hics"
+        "\x48\x83\xec\x20" ++ // sub rsp, 0x20
+        "\x48\xc7\x44\x24\x18\x0c\x00\x00\x00" ++ // mov qword ptr [rsp+0x18], 12
+        "\xc6\x44\x24\x2c\x00"; // mov byte ptr [rsp+0x2c], 0
+    try std.testing.expect(matchSsoTail(shifted_rsp, 10 + 5 + 8 + 4, 0x1000, 512) == null);
 }

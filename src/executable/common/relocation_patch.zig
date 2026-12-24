@@ -823,6 +823,7 @@ pub const Plan = struct {
         const out_of_line = candidate.inline_object != null or
             candidate.inline_paragraph != null or
             candidate.late_length_store != null or
+            candidate.general_heap != null or
             (!candidate.rep_copy and candidate.menu == null and translation.len >= allocated_copy.PAYLOAD_SIZE);
         const minimum_width: usize = if (candidate.rep_copy) 0 else allocated_copy.PAYLOAD_SIZE;
         const width = @max(translation.len + 1, minimum_width);

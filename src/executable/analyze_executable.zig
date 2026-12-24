@@ -157,7 +157,9 @@ pub fn writeReport(
     const initial_spans_len = analysis_data.trace_index.spans.items.len;
     const initial_max_span = analysis_data.trace_index.max_span_length;
     defer {
-        analysis_data.trace_index.spans.shrinkRetainingCapacity(initial_spans_len);
+        analysis_data.trace_index.spans.shrinkRetainingCapacity(
+            @min(initial_spans_len, analysis_data.trace_index.spans.items.len),
+        );
         analysis_data.trace_index.max_span_length = initial_max_span;
     }
     const input: Input = .{
@@ -305,11 +307,23 @@ fn collectImmediateTraces(
     immediate_matches: []const elf.ImmediateString,
     trace_index: *intersections.Index,
 ) !void {
-    const code_section: intersections.CodeSectionLookup = if (is_elf)
-        &elf.codeSectionAt
-    else
-        &pe.codeSectionAt;
+    if (!is_elf or immediate_matches.len == 0) return;
+    var texts_by_address = std.AutoHashMap(u64, []const u8).init(allocator);
+    defer texts_by_address.deinit();
     for (immediate_matches) |*match| {
+        try texts_by_address.put(match.code_address, match.textSlice());
+    }
+    var covered = std.AutoHashMap(u64, void).init(allocator);
+    defer covered.deinit();
+    for (trace_index.spans.items) |*span| {
+        if (texts_by_address.get(span.owner.address)) |text| {
+            if (span.owner.text.len == 0) span.owner.text = text;
+            try covered.put(span.owner.address, {});
+        }
+    }
+    const code_section: intersections.CodeSectionLookup = &elf.codeSectionAt;
+    for (immediate_matches) |*match| {
+        if (covered.contains(match.code_address)) continue;
         try trace_index.collectMapped(
             allocator,
             executable,
