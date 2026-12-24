@@ -1688,6 +1688,7 @@ fn inlineSsoFields(
         if (cursor >= code.len) return null;
         const extra = decoder.decode(code[cursor..], address + cursor) catch return null;
         if (extra.flow == .call and (general or (code[cursor] == x86.CALL_REL32_OPCODE and cursor + CALL_SIZE <= code.len))) {
+            if (extra.effects.registers_accessed & Gpr.r11.mask() != 0) return null;
             return .{
                 .object = object,
                 .length = length,
@@ -1989,6 +1990,43 @@ fn splitSsoDeleteTarget(
     return false;
 }
 
+fn noLiveInlineBufferAliases(
+    code: []const u8,
+    address: u64,
+    frame: bool,
+    object: i32,
+) bool {
+    const base_slot = if (frame) Gpr.rbp.slot() else Gpr.rsp.slot();
+    const buf_disp: i64 = @as(i64, object) + PAYLOAD_SIZE;
+    var inline_mask: u16 = 0;
+    var cursor: usize = 0;
+    while (cursor < code.len) {
+        const step = decoder.decode(code[cursor..], address + cursor) catch return false;
+        if (step.flow != .next) return false;
+        const e = step.effects;
+        if (e.writes_memory and e.source_register != 0 and
+            (inline_mask & registers.registerBit(e.source_register)) != 0)
+        {
+            if (e.memory_base != base_slot or e.displacement != object) return false;
+        }
+        const copied_inline = e.move_width == 8 and e.source_register != 0 and
+            (inline_mask & registers.registerBit(e.source_register)) != 0;
+        inline_mask &= ~e.registers_written;
+        if (copied_inline and e.destination_register != 0) {
+            inline_mask |= registers.registerBit(e.destination_register);
+        }
+        if (e.destination_register != 0 and (e.registers_written & registers.registerBit(e.destination_register)) != 0) {
+            if (e.base_address) |ba| {
+                if (ba.register == base_slot and ba.displacement == buf_disp) {
+                    inline_mask |= registers.registerBit(e.destination_register);
+                }
+            }
+        }
+        cursor += step.length;
+    }
+    return inline_mask == 0;
+}
+
 fn collectSplitSso(
     executable: []const u8,
     text: executable_layout.Section,
@@ -2066,6 +2104,13 @@ fn collectSplitSso(
                 recovered,
                 allocator,
             )) orelse continue;
+            const block_off: usize = @intCast(match.block - text.address);
+            const can_promote = general_sso and allow_heap and noLiveInlineBufferAliases(
+                code[block_off .. field + fields.call_offset],
+                match.block,
+                frame,
+                fields.object,
+            );
             try candidates.append(allocator, .{
                 .block = match.block,
                 .address = address,
@@ -2073,9 +2118,9 @@ fn collectSplitSso(
                 .load_file_offset = text.offset + field,
                 .length_file_offset = text.offset + field + fields.length_operand_offset,
                 .original = match.original,
-                .growable = general_sso and allow_heap,
+                .growable = can_promote,
                 .sso_allocator = null,
-                .general_sso_allocator = if (general_sso and allow_heap) allocator_thunk else null,
+                .general_sso_allocator = if (can_promote) allocator_thunk else null,
                 .inline_object = fields.object,
                 .inline_frame = frame,
                 .inline_dialogue = dialogue,
@@ -4857,4 +4902,34 @@ test "elf_allocated_copy: collectSplitSso accepts indirect call consumers as gen
     try std.testing.expectEqual(@as(usize, 1), candidates.items.len);
     try std.testing.expect(candidates.items[0].general_sso);
     try std.testing.expectEqualStrings(" Military", candidates.items[0].original);
+
+    // Indirect call through r11 must be rejected because writeGeneralSso clobbers r11.
+    var r11_code = (fn_code[0 .. fn_code.len - 2] ++ "\x41\xff\xd3").*;
+    @memcpy(bytes[544..][0..r11_code.len], &r11_code);
+    starts.deinit(allocator);
+    starts = try instructionStarts(allocator, bytes[text_sec.offset..][0..text_sec.size], text_sec.address);
+    candidates.clearRetainingCapacity();
+    try collectSplitSso(
+        &bytes,
+        text_sec,
+        starts,
+        &dict,
+        false,
+        &.{},
+        false,
+        null,
+        null,
+        &recovered,
+        &candidates,
+        allocator,
+    );
+    try std.testing.expectEqual(@as(usize, 0), candidates.items.len);
+
+    // A live inline-buffer alias (rcx still holding &[rsp+0x20] at call) must disallow heap promotion.
+    try std.testing.expect(!noLiveInlineBufferAliases(&r11_code, text_sec.address, false, 0x10));
+    const overwritten_rcx =
+        "\x48\x8d\x4c\x24\x20" ++ // lea rcx, [rsp+0x20]
+        "\x48\x89\x4c\x24\x10" ++ // mov [rsp+0x10], rcx
+        "\x31\xc9"; // xor ecx, ecx
+    try std.testing.expect(noLiveInlineBufferAliases(overwritten_rcx, text_sec.address, false, 0x10));
 }
