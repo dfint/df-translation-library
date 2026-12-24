@@ -183,6 +183,14 @@ Several generalizations were implemented and measured:
   `_Znwm` or `_M_create` (`dialogue_heap`, `general_sso`, `general_heap`, `sso_allocator`) do not emit DWARF
   `.eh_frame` FDE records; if an allocation throws `std::bad_alloc` under out-of-memory conditions, stack
   unwinding cannot locate a handler and terminates the process.
+- **Known limitation (pre-window `general_sso` inline-buffer aliases):** `recoverSplitSso` scans a 96-byte
+  lookback window and `noLiveInlineBufferAliases` starts with an empty alias mask at `match.block`. An
+  inline-buffer alias formed *before* that window (e.g., `lea r12, [rbp+buffer]` before the window, then
+  `mov rdx, r12` in the tail) is not tracked without full-function dataflow analysis; rejecting all live-in
+  callee-saved registers would break valid `general_sso` promotions that forward non-alias arguments.
+  Direct `[base+disp]` reads overlapping the inline buffer inside the window are rejected, and
+  `writeGeneralHeap` leaves the original `mov edi, imm32` untouched so setup reads of `edi` keep the
+  original size.
 
 ## Analysis
 

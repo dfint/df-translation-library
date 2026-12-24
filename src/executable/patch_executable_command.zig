@@ -55,15 +55,17 @@ pub fn patchExecutableWithOptions(
     const coverage_path = options.coverage_path;
     const analysis_path = options.analysis_path;
     if (options.dry_run and output_path != null) return error.ConflictingOutputPath;
-    if (untranslated_path) |path| {
-        try checkUntranslatedPath(
+    const effective_output = if (options.dry_run) null else output_path;
+    for ([_]?[]const u8{ untranslated_path, coverage_path, analysis_path }) |maybe_path| {
+        const path = maybe_path orelse continue;
+        try checkReportPath(
             io,
             allocator,
             path,
             source_path,
-            if (options.dry_run) null else output_path,
-            coverage_path,
-            analysis_path,
+            dictionary_path,
+            effective_output,
+            &.{ untranslated_path, coverage_path, analysis_path },
         );
     }
     const in_place = !options.dry_run and output_path == null;
@@ -216,15 +218,15 @@ pub fn patchExecutableWithOptions(
     }
 }
 
-/// Rejects occupied report paths and paths shared with another output before publishing the patch.
-fn checkUntranslatedPath(
+/// Rejects occupied report paths and paths shared with inputs, outputs, or backup sidecars.
+fn checkReportPath(
     io: std.Io,
     allocator: std.mem.Allocator,
     path: []const u8,
     source_path: []const u8,
+    dictionary_path: []const u8,
     output_path: ?[]const u8,
-    coverage_path: ?[]const u8,
-    analysis_path: ?[]const u8,
+    report_paths: []const ?[]const u8,
 ) !void {
     const cwd = std.Io.Dir.cwd();
     if (cwd.statFile(io, path, .{ .follow_symlinks = false })) |_| {
@@ -235,19 +237,30 @@ fn checkUntranslatedPath(
     }
     const parent = try cwd.realPathFileAlloc(io, std.fs.path.dirname(path) orelse ".", allocator);
     defer allocator.free(parent);
-    for ([_]?[]const u8{ output_path, coverage_path, analysis_path }) |other_path| {
+    const base = std.fs.path.basename(path);
+    for ([_]?[]const u8{ source_path, dictionary_path, output_path }) |other_path| {
         const other = other_path orelse continue;
-        if (!std.mem.eql(u8, std.fs.path.basename(path), std.fs.path.basename(other))) continue;
+        if (!std.mem.eql(u8, base, std.fs.path.basename(other))) continue;
         const other_parent = try cwd.realPathFileAlloc(io, std.fs.path.dirname(other) orelse ".", allocator);
         defer allocator.free(other_parent);
         if (std.mem.eql(u8, parent, other_parent)) return error.ConflictingReportPath;
     }
+    var self_matches: usize = 0;
+    for (report_paths) |other_path| {
+        const other = other_path orelse continue;
+        if (!std.mem.eql(u8, base, std.fs.path.basename(other))) continue;
+        const other_parent = try cwd.realPathFileAlloc(io, std.fs.path.dirname(other) orelse ".", allocator);
+        defer allocator.free(other_parent);
+        if (std.mem.eql(u8, parent, other_parent)) {
+            self_matches += 1;
+            if (self_matches > 1) return error.ConflictingReportPath;
+        }
+    }
 
     if (output_path == null) {
-        const basename = std.fs.path.basename(path);
         const source_name = std.fs.path.basename(source_path);
-        if (std.mem.startsWith(u8, basename, source_name)) {
-            const suffix = basename[source_name.len..];
+        if (std.mem.startsWith(u8, base, source_name)) {
+            const suffix = base[source_name.len..];
             const sidecar_suffixes = [_][]const u8{ ".bak", ".bak.lock", ".bak.patch-id", ".patch-recovery" };
             for (sidecar_suffixes) |reserved| {
                 if (!std.mem.eql(u8, suffix, reserved)) continue;

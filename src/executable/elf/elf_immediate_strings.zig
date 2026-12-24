@@ -217,6 +217,9 @@ pub fn matchSsoTail(
                 }
                 if (!recorded) return null;
             }
+        } else if (step.effects.writes_memory) {
+            filled = @splat(false);
+            result.fragment_count = 0;
         }
         if ((step.effects.registers_written & registers.registerBit(le.memory_base)) != 0) {
             filled = @splat(false);
@@ -327,4 +330,15 @@ test "elf_immediate_strings: matchSsoTail reconstructs general stack SSO strings
         "\x48\xc7\x44\x24\x18\x0c\x00\x00\x00" ++ // mov qword ptr [rsp+0x18], 12
         "\xc6\x44\x24\x2c\x00"; // mov byte ptr [rsp+0x2c], 0
     try std.testing.expect(matchSsoTail(shifted_rsp, 10 + 5 + 8 + 4, 0x1000, 512) == null);
+
+    // Unproved alias write invalidates earlier reconstructed text.
+    const alias_overwrite =
+        "\x48\xb8bar grap" ++
+        "\x48\x89\x45\x90" ++
+        "\xc7\x45\x98hics" ++
+        "\x48\x8d\x55\x90" ++ // lea rdx, [rbp-0x70]
+        "\xc6\x02\x58" ++ // mov byte ptr [rdx], 'X'
+        "\x48\xc7\x45\x88\x0c\x00\x00\x00" ++
+        "\xc6\x45\x9c\x00";
+    try std.testing.expect(matchSsoTail(alias_overwrite, tail_offset + 7, 0x1000, 512) == null);
 }

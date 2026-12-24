@@ -2004,6 +2004,17 @@ fn noLiveInlineBufferAliases(
         const step = decoder.decode(code[cursor..], address + cursor) catch return false;
         if (step.flow != .next) return false;
         const e = step.effects;
+        if (e.reads_memory) {
+            if (e.memory_base == base_slot and
+                e.displacement + e.memory_width > buf_disp and
+                e.displacement < buf_disp + PAYLOAD_SIZE) return false;
+            for ([_]?decoder.MemoryRead{ e.memory_read, e.source_memory }) |maybe_mr| {
+                const mr = maybe_mr orelse continue;
+                if (mr.base == base_slot and
+                    mr.displacement + mr.width > buf_disp and
+                    mr.displacement < buf_disp + PAYLOAD_SIZE) return false;
+            }
+        }
         if (e.reads_memory and (e.registers_read & inline_mask) != 0) return false;
         if (e.writes_memory) {
             if (e.memory_base != 0 and (inline_mask & registers.registerBit(e.memory_base)) != 0) return false;
@@ -2646,7 +2657,6 @@ fn writeGeneralHeap(
     heap: GeneralHeap,
 ) !void {
     const capacity = @max(length, @as(u32, @intCast(candidate.original.len)));
-    std.mem.writeInt(u32, executable[heap.alloc_imm_offset..][0..FIELD_SIZE], capacity + 1, .little);
     std.mem.writeInt(u32, executable[heap.capacity_operand..][0..FIELD_SIZE], capacity, .little);
     std.mem.writeInt(u32, executable[heap.length_operand..][0..FIELD_SIZE], length, .little);
     for (heap.nop_spans[0..heap.nop_count]) |span| {
@@ -4871,7 +4881,8 @@ test "elf_allocated_copy: collectGeneralHeap and writeGeneralHeap patch arbitrar
 
     const stub: executable_layout.Section = .{ .offset = 800, .address = 0x1120, .size = stubSize(cand, 48) };
     try writeStub(&bytes, cand, 0x2080, 48, stub);
-    try std.testing.expectEqual(@as(u32, 49), std.mem.readInt(u32, bytes[cand.general_heap.?.alloc_imm_offset..][0..4], .little));
+    try std.testing.expectEqual(@as(u32, 19), std.mem.readInt(u32, bytes[cand.general_heap.?.alloc_imm_offset..][0..4], .little));
+    try std.testing.expectEqual(@as(u32, 49), std.mem.readInt(u32, bytes[stub.offset + 1 ..][0..4], .little));
     try std.testing.expectEqual(@as(u32, 48), std.mem.readInt(u32, bytes[cand.general_heap.?.capacity_operand..][0..4], .little));
     try std.testing.expectEqual(@as(u32, 48), std.mem.readInt(u32, bytes[cand.general_heap.?.length_operand..][0..4], .little));
     const jump_to_stub = try decoder.decode(bytes[cand.general_heap.?.alloc_call_offset..][0..JUMP_SIZE], cand.general_heap.?.alloc_call_address);
@@ -4968,4 +4979,8 @@ test "elf_allocated_copy: collectSplitSso accepts indirect call consumers as gen
         "\x8b\x11" ++ // mov edx, [rcx]
         "\x31\xc9"; // xor ecx, ecx
     try std.testing.expect(!noLiveInlineBufferAliases(read_before_overwrite, text_sec.address, false, 0x10));
+
+    // A direct stack/frame read overlapping the inline buffer must disallow promotion.
+    const direct_buffer_read = "\x8b\x54\x24\x20"; // mov edx, [rsp+0x20]
+    try std.testing.expect(!noLiveInlineBufferAliases(direct_buffer_read, text_sec.address, false, 0x10));
 }
