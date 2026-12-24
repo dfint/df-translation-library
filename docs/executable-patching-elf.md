@@ -132,6 +132,35 @@ In the same DF 53.17 Linux analysis (`hardcoded.csv`), 2,072 literals were skipp
   suffixes. These literals have 1,705 `redirected` references alongside 1,824 `no_verified_relocation`
   references, preventing both in-place patching and full relocation.
 
+### DF 53.18 Linux coverage experiments and remaining limits
+
+On DF 53.18 Linux (`dwarfort`) with `dfint_dictionary.csv` (25,427 keys), dry-run coverage reaches
+**22,570 / 25,427 (88.76%)** (`22,937` patched executable strings, `825` out-of-line copies, `176` inline copies,
+`1,348` skipped: `1,041` `too_long`, `272` `protected_interior`, `30` `protected_lua`, `5` `protected_comparison`).
+
+Several generalizations were implemented and measured:
+
+- **Register-preserving `_M_mutate` stubs and `DEAD_GPRS_AT_CALL`** (`src/executable/elf/elf_branch_mutation.zig`):
+  saving `rax`/`rcx`/`rsi`/`rdi` via `push`/`pop` + `rep movsb` and treating `r10`/`r11` as dead at `call`
+  unlocks sites where only caller-saved scratch registers remain live. However, many remaining `_M_mutate`
+  cold-path sites still fail `pathDoesNotRead` because the replaced `fast_copy` wrote `rcx` or `xmm0` and
+  `rejoin` reaches a `call` or `ret` before overwriting them; without interprocedural liveness, `rcx`/`xmm0`
+  cannot be proved unused by the callee or caller.
+- **Shared `rejoin` privatization and `countedLengthOperand` window** (`elf_branch_mutation.zig`,
+  `src/executable/elf/elf_relocation_patch.zig`): copying shared position-independent `rejoin` blocks into
+  the stub (and redirecting `slow_exit`) handles `interior_entry` on `rejoin`, and `preceding_edx_distance`
+  allows up to 32 bytes between `mov edx, imm32` and `lea rsi` when no clobber or interior branch intervenes.
+- **General `_Znwm` heap `std::string` (`collectGeneralHeap`) and `general_sso` `> 15` bytes**
+  (`src/executable/elf/elf_allocated_copy.zig`): `collectGeneralHeap` intercepts `mov edi, imm32` +
+  `call _Znwm@plt`, NOPs original `[rax + ...]` stores, patches length (`+8`) and capacity (`+16`) in place,
+  and copies the translation in the stub via `rep movsb`. On DF 53.18 this added only **+2** covered keys
+  despite `1,961` uncovered `assembled_string` records because:
+  1. `findHeapStdStringDelete` scans at most 256 linear bytes after the consumer `call` and stops at `ret` or
+     stack-frame writes; in many functions, `std::string::~basic_string()` (`_ZdlPvm`) is emitted farther away
+     in a shared cleanup epilogue, across conditional branches, or after subsequent `append` calls.
+  2. `splitSsoDeleteTarget` only matches the direct `mov rdi, [base+obj]; lea reg, [base+obj+16]; cmp rdi, reg; je ...; mov rax, [base+obj+16]; lea rsi, [rax+1]; call _ZdlPvm` sequence.
+  3. Many `assembled_string` records are `_M_mutate` fast-path copies rather than `_Znwm` constructions.
+
 ## Analysis
 
 Use the original executable for analysis and either `--dry_run` or a separate `--output` path:
