@@ -109,18 +109,11 @@ pub fn analyzeExecutable(
 
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     const section = if (is_elf) try elf.stringSection(executable) else try pe.stringSection(executable);
-    const data = executable[section.offset..][0..section.size];
     _ = std.math.add(u64, section.address, section.size) catch return error.InvalidExecutable;
 
-    const refs = try padding_patch.collectReferences(allocator, executable, section, is_elf);
-    defer allocator.free(refs);
-
-    const immediate_matches = if (is_elf) try elf.findImmediateStrings(allocator, executable) else &.{};
-    defer if (is_elf) allocator.free(immediate_matches);
-    var trace_index: intersections.Index = .{};
-    defer trace_index.deinit(allocator);
-
-    var prepared = try planning.PreparedPlan.init(
+    var analysis_data: planning.AnalysisData = .{};
+    defer analysis_data.deinit(allocator);
+    var prepared = try planning.PreparedPlan.initWithAnalysis(
         allocator,
         executable,
         section,
@@ -128,16 +121,66 @@ pub fn analyzeExecutable(
         true,
         null,
         null,
+        &analysis_data,
     );
     defer prepared.deinit();
+
+    try writeReport(
+        allocator,
+        executable,
+        section,
+        &dictionary,
+        &prepared,
+        &analysis_data,
+        skip_untranslated,
+        writer,
+    );
+}
+
+/// Emits an analysis report from an already-computed `PreparedPlan` and its retained `AnalysisData`.
+pub fn writeReport(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    section: Section,
+    dictionary: *const Dictionary,
+    prepared: *const planning.PreparedPlan,
+    analysis_data: *planning.AnalysisData,
+    skip_untranslated: bool,
+    writer: *std.Io.Writer,
+) !void {
+    const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
+    const data = executable[section.offset..][0..section.size];
+    _ = std.math.add(u64, section.address, section.size) catch return error.InvalidExecutable;
+
+    const immediate_matches = if (is_elf) try elf.findImmediateStrings(allocator, executable) else &.{};
+    defer if (is_elf) allocator.free(immediate_matches);
+    const initial_spans_len = analysis_data.trace_index.spans.items.len;
+    const initial_max_span = analysis_data.trace_index.max_span_length;
+    defer {
+        if (immediate_matches.len != 0) {
+            const matches_start = @intFromPtr(immediate_matches.ptr);
+            const matches_end = @intFromPtr(immediate_matches.ptr + immediate_matches.len);
+            for (analysis_data.trace_index.spans.items) |*span| {
+                if (span.owner.text.len == 0) continue;
+                const text_addr = @intFromPtr(span.owner.text.ptr);
+                if (text_addr >= matches_start and text_addr < matches_end) {
+                    span.owner.text = &.{};
+                }
+            }
+        }
+        analysis_data.trace_index.spans.shrinkRetainingCapacity(
+            @min(initial_spans_len, analysis_data.trace_index.spans.items.len),
+        );
+        analysis_data.trace_index.max_span_length = initial_max_span;
+    }
     const input: Input = .{
         .executable = executable,
         .section = section,
         .data = data,
-        .refs = refs,
+        .refs = analysis_data.refs,
         .is_elf = is_elf,
     };
-    try collectTraces(allocator, input, immediate_matches, &trace_index);
+    try collectImmediateTraces(allocator, executable, is_elf, immediate_matches, &analysis_data.trace_index);
 
     try emit(writer, .{
         .kind = "header",
@@ -167,8 +210,8 @@ pub fn analyzeExecutable(
     const overlap_count = try reportIntersections(
         allocator,
         writer,
-        &dictionary,
-        &trace_index,
+        dictionary,
+        &analysis_data.trace_index,
         &shared,
         skip_untranslated,
     );
@@ -223,11 +266,11 @@ pub fn analyzeExecutable(
         writer,
         input,
         .{
-            .dictionary = &dictionary,
+            .dictionary = dictionary,
             .entries = &prepared.entries,
             .shared = &shared,
-            .trace_index = &trace_index,
-            .c_string_imports = try patch.findCStringImports(executable),
+            .trace_index = &analysis_data.trace_index,
+            .c_string_imports = analysis_data.imports,
             .skip_untranslated = skip_untranslated,
             .elf_plan = if (is_elf) &prepared.relocation_plan else null,
             .branches = prepared.relocation_plan.branches,
@@ -241,7 +284,7 @@ pub fn analyzeExecutable(
         allocator,
         writer,
         input.executable,
-        &dictionary,
+        dictionary,
         immediate_matches,
         &shared,
         skip_untranslated,
@@ -252,12 +295,12 @@ pub fn analyzeExecutable(
         allocator,
         writer,
         executable,
-        &dictionary,
+        dictionary,
         &seen,
         &totals,
         relocation_plan,
     );
-    const missing_count = try reportMissingEntries(writer, &dictionary, &seen);
+    const missing_count = try reportMissingEntries(writer, dictionary, &seen);
     try reportSummary(
         writer,
         totals,
@@ -267,39 +310,37 @@ pub fn analyzeExecutable(
     );
 }
 
-/// Collects instruction ranges before reporting.
-fn collectTraces(
+/// Adds immediate stack-string instruction ranges before intersection reporting.
+fn collectImmediateTraces(
     allocator: std.mem.Allocator,
-    input: Input,
+    executable: []const u8,
+    is_elf: bool,
     immediate_matches: []const elf.ImmediateString,
     trace_index: *intersections.Index,
 ) !void {
-    const code_section: intersections.CodeSectionLookup = if (input.is_elf)
-        &elf.codeSectionAt
-    else
-        &pe.codeSectionAt;
-    var literals = LiteralIterator.init(input);
-    while (literals.next()) |literal| {
-        const text = literal.text;
-        const address = literal.address;
-        for (literal.references) |ref| {
-            if (ref.kind == .rip_relative)
-                try trace_index.collectMapped(
-                    allocator,
-                    input.executable,
-                    ref.source,
-                    code_section,
-                    .{ .address = address, .text = text },
-                );
+    if (!is_elf or immediate_matches.len == 0) return;
+    var texts_by_address = std.AutoHashMap(u64, []const u8).init(allocator);
+    defer texts_by_address.deinit();
+    for (immediate_matches) |*match| {
+        try texts_by_address.put(match.code_address, match.textSlice());
+    }
+    var covered = std.AutoHashMap(u64, void).init(allocator);
+    defer covered.deinit();
+    for (trace_index.spans.items) |*span| {
+        if (texts_by_address.get(span.owner.address)) |text| {
+            if (span.owner.text.len == 0) span.owner.text = text;
+            try covered.put(span.owner.address, {});
         }
     }
+    const code_section: intersections.CodeSectionLookup = &elf.codeSectionAt;
     for (immediate_matches) |*match| {
+        if (covered.contains(match.code_address)) continue;
         try trace_index.collectMapped(
             allocator,
-            input.executable,
+            executable,
             match.code_address,
             code_section,
-            .{ .address = match.code_address, .text = &match.text },
+            .{ .address = match.code_address, .text = match.textSlice() },
         );
     }
 }
@@ -669,28 +710,29 @@ fn reportImmediateStrings(
     seen: *std.StringHashMap(void),
     totals: *Totals,
 ) !void {
-    for (immediate_matches) |match| {
-        const entry = dictionary.entries.getEntry(.{ .original_string = &match.text });
+    for (immediate_matches) |*match| {
+        const text = match.textSlice();
+        const entry = dictionary.entries.getEntry(.{ .original_string = text });
         if (entry == null and skip_untranslated) continue;
         if (entry) |found| try seen.put(found.key_ptr.original_string, {});
         totals.statuses.getPtr(.immediate_patch_not_supported).* += 1;
         try emit(writer, .{
             .kind = "immediate_string",
-            .text = &match.text,
+            .text = text,
             .status = Status.immediate_patch_not_supported,
             .shared_code = shared.contains(match.code_address),
             .translation_bytes = if (entry) |found| found.value_ptr.len else null,
             .code_address = match.code_address,
             .code_file_offset = match.code_file_offset,
             .code_size = match.code_size,
-            .fragments = match.fragments,
+            .fragments = match.fragmentSlice(),
         });
         try emitStackTrace(
             allocator,
             writer,
             executable[match.code_file_offset..][0..match.code_bytes_remaining],
             match.code_address,
-            &match.text,
+            text,
         );
     }
 }

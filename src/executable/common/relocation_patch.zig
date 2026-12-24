@@ -458,6 +458,31 @@ pub const Plan = struct {
             if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
             return .{ .argument = operand.file_offset };
         }
+        if (self.elf_relocation_imports.counted_ostream_insert) |slot| {
+            if (try elf_consumer.ostreamLengthOperand(
+                executable,
+                ref,
+                old_length,
+                slot,
+                self.branches,
+            )) |operand| {
+                if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
+                return .{ .argument = operand.file_offset };
+            }
+        }
+        if (self.elf_relocation_imports.memcpy) |slot| {
+            if (try elf_consumer.countedAppendLengthOperand(
+                executable,
+                ref,
+                old_length,
+                slot,
+                self.elf_relocation_imports.allocate,
+                self.branches,
+            )) |operand| {
+                if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
+                return .{ .argument = operand.file_offset };
+            }
+        }
         if (!allow_c_string) return null;
         // Checked appends require the separate capacity validation before redirection.
         var imports = self.elf_relocation_imports;
@@ -788,7 +813,7 @@ pub const Plan = struct {
     /// Records an ELF translation with a bounded copy or a verified allocation resize.
     pub fn recordAllocatedCopy(self: *Plan, candidate: allocated_copy.Candidate, raw_translation: []const u8) !bool {
         const translation = if (candidate.menu != null) trimLegacyCenterPadding(raw_translation) else raw_translation;
-        if (candidate.blocked or translation.len == 0 or (if (candidate.inline_object != null)
+        if (candidate.blocked or translation.len == 0 or (if (candidate.inline_object != null and !candidate.growable)
             translation.len >= allocated_copy.PAYLOAD_SIZE
         else if (candidate.rep_copy or
             candidate.sso_allocator != null or candidate.growable) translation.len >= std.math.maxInt(
@@ -798,6 +823,7 @@ pub const Plan = struct {
         const out_of_line = candidate.inline_object != null or
             candidate.inline_paragraph != null or
             candidate.late_length_store != null or
+            candidate.general_heap != null or
             (!candidate.rep_copy and candidate.menu == null and translation.len >= allocated_copy.PAYLOAD_SIZE);
         const minimum_width: usize = if (candidate.rep_copy) 0 else allocated_copy.PAYLOAD_SIZE;
         const width = @max(translation.len + 1, minimum_width);

@@ -11,9 +11,12 @@ reference can protect bytes in a parent literal; independent references may stil
 bytes stay unchanged.
 
 ELF-specific relocation checks cover recognized C++ string operations, including constructors, assignment,
-append, `strlen`-based wrappers, and stream output. The patcher can distinguish consumers that use a NUL
-terminator from those that rely on an explicit length. A shorter replacement may use an earlier NUL only when
-all relevant consumers have been verified.
+`_M_replace` (including switch-tail jumps and post-LEA `mov r8d`), append (`countedLengthOperand` with
+linear `mov edx, imm32` lookback and up to two `jmp` hops), `strlen`-based wrappers (tracking pointer
+copies across registers and verifying callee-saved aliases die after the call), and stream output. Data
+pointer tables in `.data`/`.rodata` are also detected to avoid false relocations. The patcher can distinguish
+consumers that use a NUL terminator from those that rely on an explicit length. A shorter replacement may use
+an earlier NUL only when all relevant consumers have been verified.
 
 Relocated strings are stored in `.dftr`, mapped read-only. When patch code is needed, `.dfcp` is added in a
 separate executable segment. Existing segment addresses are preserved.
@@ -43,10 +46,16 @@ The implementation recognizes several families of strings assembled in code:
   small.
 - Stack and heap strings passed to `graphicst::addst` and `curses_text_boxst::add_paragraph`. Heap-backed
   growth requires verification of the object fields, allocation size, and deallocation where applicable.
-- Notification and dialogue strings with recognized object arguments and cleanup paths. The generated copy
-  preserves relevant length, capacity, and NUL-termination invariants.
-- Checked append chains and recognized `_M_mutate` paths. The patcher preserves fragment selection and checks
-  the capacity and finalization paths before redirecting the copy.
+- Notification, dialogue, and general stack/heap `std::string` constructions (`general_sso` with `r11`-only
+  copies up to 15 bytes — including non-`r11` indirect call consumers — or `_Znwm` heap promotion above
+  15 bytes when no live inline-buffer aliases survive, and `collectGeneralHeap` for arbitrary `rbp`/`rsp`
+  consumers) with verified `_ZdlPvm` cleanup paths. The generated copy preserves relevant length, capacity,
+  and NUL-termination invariants.
+- Checked append chains and recognized `_M_mutate` paths (including generalized `findGeneralMutation`,
+  register-preserving `rep movsb` stubs when scratch registers are live, and private stub copies for shared
+  position-independent `rejoin` blocks). The patcher preserves fragment selection and checks the capacity and
+  finalization paths before redirecting the copy.
+- Immediate stack SSO strings up to 15 bytes reconstructed by `elf_immediate_strings.zig` (`matchSsoTail`).
 
 These are structural recognizers, not general-purpose instruction emulation. Code that does not match a
 verified pattern is left unchanged.
@@ -72,9 +81,9 @@ most of them for four structural reasons:
 - **Shared `rejoin` finalizers and multi-reference literals**: equal-length appends in the same function
   frequently jump to a shared `rejoin` finalization block (e.g., `0x150f9c1` shared by `"sweet"` and
   `"sharp"`, `0x102e078` shared by `"... such hope!"` and `"I must not succumb to fear!"`). Modifying
-  `rejoin` in-place is unsafe for sibling paths; a private finalization stub (as in `writeIndexedPayload`)
-  is required whenever `rejoin` is shared. In addition, literals with `reference_count > 1` remain
-  blocked if any other reference is unverified.
+  `rejoin` in-place is unsafe for sibling paths; a private finalization stub (as in `writeIndexedPayload`
+  and `findGeneralMutation` via `private_rejoin_len`) is required whenever `rejoin` is shared. In addition,
+  literals with `reference_count > 1` remain blocked if any other reference is unverified.
 
 Closing these gaps requires decoding the slow and fast paths structurally to recover the object, length,
 and destination registers rather than adding more fixed byte templates. A probe of the 1,119 `too_long`
@@ -132,19 +141,68 @@ In the same DF 53.17 Linux analysis (`hardcoded.csv`), 2,072 literals were skipp
   suffixes. These literals have 1,705 `redirected` references alongside 1,824 `no_verified_relocation`
   references, preventing both in-place patching and full relocation.
 
+### DF 53.18 Linux coverage experiments and remaining limits
+
+On DF 53.18 Linux (`dwarfort` with `dfint_dictionary.csv`, 25,427 keys), dry-run coverage reaches
+**22,574 / 25,427 (88.78%)** (`22,942` patched executable strings, `830` out-of-line copies, `176` inline copies,
+`1,348` skipped: `1,041` `too_long`, `272` `protected_interior`, `30` `protected_lua`, `5` `protected_comparison`).
+
+Several generalizations were implemented and measured:
+
+- **Register-preserving `_M_mutate` stubs and `DEAD_GPRS_AT_CALL`** (`src/executable/elf/elf_branch_mutation.zig`):
+  saving `rax`/`rcx`/`rsi`/`rdi` via `push`/`pop` + `rep movsb` and treating `r10`/`r11` as dead at `call`
+  unlocks sites where only caller-saved scratch registers remain live. However, many remaining `_M_mutate`
+  cold-path sites still fail `pathDoesNotRead` because the replaced `fast_copy` wrote `rcx` or `xmm0` and
+  `rejoin` reaches a `call` or `ret` before overwriting them; without interprocedural liveness, `rcx`/`xmm0`
+  cannot be proved unused by the callee or caller.
+- **Shared `rejoin` privatization and `countedLengthOperand` window** (`elf_branch_mutation.zig`,
+  `src/executable/elf/elf_relocation_patch.zig`): copying shared position-independent `rejoin` blocks into
+  the stub (and redirecting `slow_exit`) handles `interior_entry` on `rejoin`, and `preceding_edx_distance`
+  allows up to 32 bytes between `mov edx, imm32` and `lea rsi` when no clobber or interior branch intervenes.
+- **General `_Znwm` heap `std::string` (`collectGeneralHeap`) and `general_sso` `> 15` bytes**
+  (`src/executable/elf/elf_allocated_copy.zig`, `src/executable/common/relocation_patch.zig`): `collectGeneralHeap`
+  intercepts `mov edi, imm32` + `call _Znwm@plt`, tracks both `mov` and `lea`-offset aliases when collecting
+  original `[rax + ...]` stores to NOP (rejecting indexed writes), patches length (`+8`) and capacity (`+16`)
+  in place, and copies the translation in the out-of-line stub via `rep movsb` (for all translation lengths,
+  including `< 16` bytes). On DF 53.18 this added only **+2** covered keys
+  despite `1,961` uncovered `assembled_string` records because:
+  1. `findHeapStdStringDelete` scans at most 256 linear bytes after the consumer `call` and stops at `ret` or
+     stack-frame writes; in many functions, `std::string::~basic_string()` (`_ZdlPvm`) is emitted farther away
+     in a shared cleanup epilogue, across conditional branches, or after subsequent `append` calls.
+  2. `splitSsoDeleteTarget` only matches the direct `mov rdi, [base+obj]; lea reg, [base+obj+16]; cmp rdi, reg; je ...; mov rax, [base+obj+16]; lea rsi, [rax+1]; call _ZdlPvm` sequence.
+  3. Many `assembled_string` records are `_M_mutate` fast-path copies rather than `_Znwm` constructions.
+- **Shared pointers, indirect-call `general_sso`, and immediate strings** (`src/executable/common/relocation_patch.zig`,
+  `elf_allocated_copy.zig`, `elf_immediate_strings.zig`): `sharedElfPointerLengths` now also checks `ostreamLengthOperand` and
+  `countedAppendLengthOperand` (the remaining `shared_pointer_instruction` sites on DF 53.18 are mostly
+  inline `std::string::assign` / `.elf_assign`). Accepting non-`r11` indirect calls (`call rdx`, `call r13`)
+  in `collectSplitSso` and gating heap promotion with `noLiveInlineBufferAliases` (which rejects reads, writes,
+  or `lea` derivations through inline-buffer aliases before overwrite) added **+4** covered keys. `matchSsoTail`
+  also rejects tails inside preceding instructions, indexed writes to the buffer base, overlapping fragment
+  stores, and stack-base modifications.
+- **Known limitation (`.eh_frame` FDEs for allocator stubs):** Generated ELF out-of-line stubs that call
+  `_Znwm` or `_M_create` (`dialogue_heap`, `general_sso`, `general_heap`, `sso_allocator`) do not emit DWARF
+  `.eh_frame` FDE records; if an allocation throws `std::bad_alloc` under out-of-memory conditions, stack
+  unwinding cannot locate a handler and terminates the process.
+- **Known limitation (pre-window `general_sso` inline-buffer aliases):** `recoverSplitSso` scans a 96-byte
+  lookback window and `noLiveInlineBufferAliases` starts with an empty alias mask at `match.block`. An
+  inline-buffer alias formed *before* that window (e.g., `lea r12, [rbp+buffer]` before the window, then
+  `mov rdx, r12` in the tail) is not tracked without full-function dataflow analysis; rejecting all live-in
+  callee-saved registers would break valid `general_sso` promotions that forward non-alias arguments.
+  Direct `[base+disp]` reads overlapping the inline buffer inside the window are rejected, and
+  `writeGeneralHeap` leaves the original `mov edi, imm32` untouched so setup reads of `edi` keep the
+  original size.
+
 ## Analysis
 
-Use the original executable for analysis and a separate output path for the patched copy:
+Use the original executable for analysis and either `--dry_run` or a separate `--output` path:
 
 ```sh
 cli=cli/zig-out/bin/df_translation_cli
 original="path/to/dwarfort.bak"
 work=$(mktemp -d)
 
-"$cli" patch_executable --source "$original" --dictionary dfint_dictionary.csv \
-  --output "$work/dwarfort" --coverage "$work/coverage.jsonl"
-"$cli" analyze_executable --source "$original" --dictionary dfint_dictionary.csv \
-  > "$work/analysis.jsonl"
+"$cli" patch_executable --dry_run --source "$original" --dictionary dfint_dictionary.csv \
+  --coverage "$work/coverage.jsonl" --analysis "$work/analysis.jsonl"
 ```
 
 In dev builds (`-Ddev=true`), `coverage.jsonl` also emits `{"kind":"rejection",...}` records for uncovered

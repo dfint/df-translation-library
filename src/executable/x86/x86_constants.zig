@@ -160,3 +160,18 @@ pub const ADD_RAX_IMM32_PREFIX = "\x48\x05";
 
 pub const MOV_RDX_RSP_DISP32_PREFIX = "\x48\x8b\x94\x24";
 pub const CMOVNE_RAX_RSP_DISP32_PREFIX = "\x48\x0f\x45\x84\x24";
+
+pub const MOV_QWORD_IMM32_OPCODE_PREFIX = "\x48\xc7";
+pub const JNZ_REL32_PREFIX = "\x0f\x85";
+pub const MOV_R11_RIP_PREFIX = "\x4c\x8b\x1d";
+pub const MOV_R11D_RIP_PREFIX = "\x44\x8b\x1d";
+pub const MOV_R11W_RIP_PREFIX = "\x66\x44\x8b\x1d";
+pub const MOV_R11B_RIP_PREFIX = "\x44\x8a\x1d";
+pub const MOV_RBP_DISP32_R11_PREFIX = "\x4c\x89\x9d";
+pub const MOV_RSP_DISP32_R11_PREFIX = "\x4c\x89\x9c\x24";
+pub const MOV_RBP_DISP32_R11D_PREFIX = "\x44\x89\x9d";
+pub const MOV_RSP_DISP32_R11D_PREFIX = "\x44\x89\x9c\x24";
+pub const MOV_RBP_DISP32_R11W_PREFIX = "\x66\x44\x89\x9d";
+pub const MOV_RSP_DISP32_R11W_PREFIX = "\x66\x44\x89\x9c\x24";
+pub const MOV_RBP_DISP32_R11B_PREFIX = "\x44\x88\x9d";
+pub const MOV_RSP_DISP32_R11B_PREFIX = "\x44\x88\x9c\x24";

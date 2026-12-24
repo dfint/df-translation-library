@@ -342,12 +342,27 @@ fn countedLengthOperand(
     consumer: CountedConsumer,
     branches: []const branch_index.DirectBranch,
 ) !?padding.Edit {
-    const code = bytes[ref.file_offset..][0..ref.code_remaining];
+    var code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rsi))) return null;
 
     var start = ref.source;
     var length: ?padding.Edit = null;
-    if (ref.previous_instruction_length == MOV_EDX_IMM32_SIZE and ref.file_offset >= MOV_EDX_IMM32_SIZE and
+    if (ref.preceding_edx_distance >= MOV_EDX_IMM32_SIZE and ref.file_offset >= ref.preceding_edx_distance and
+        ref.source >= ref.preceding_edx_distance)
+    {
+        const back: usize = ref.preceding_edx_distance;
+        const off = ref.file_offset - back;
+        const addr = ref.source - back;
+        if (try elf.codeAt(bytes, addr)) |window| {
+            if (window.len >= back and window.ptr == bytes[off..].ptr and
+                matchesStreamLength(window[0..MOV_EDX_IMM32_SIZE], old_length) and
+                reachesCountedLeaWithoutClobber(window[MOV_EDX_IMM32_SIZE..back], addr + MOV_EDX_IMM32_SIZE))
+            {
+                start = addr;
+                length = .{ .file_offset = off + 1, .address = addr + 1 };
+            }
+        }
+    } else if (ref.previous_instruction_length == MOV_EDX_IMM32_SIZE and ref.file_offset >= MOV_EDX_IMM32_SIZE and
         ref.source >= MOV_EDX_IMM32_SIZE)
     {
         const previous = ref.file_offset - MOV_EDX_IMM32_SIZE;
@@ -357,31 +372,56 @@ fn countedLengthOperand(
         }
     }
 
-    var offset: usize = x86.RIP_LEA_SIZE;
-    for (0..12) |_| {
+    var pc = ref.source + x86.RIP_LEA_SIZE;
+    const file_base = ref.file_offset + x86.RIP_LEA_SIZE;
+    code = code[x86.RIP_LEA_SIZE..];
+    var offset: usize = 0;
+    var hops: usize = 0;
+    var first_block_end: ?u64 = null;
+    for (0..16) |_| {
         if (offset >= code.len) return null;
-        const address = ref.source + offset;
+        const address = pc + offset;
         const step = decoder.decode(code[offset..], address) catch return null;
         if (step.flow == .call or step.flow == .jump) {
+            if (first_block_end == null) first_block_end = address + step.length;
             const operand = length orelse return null;
             const target = step.branch_target orelse return null;
-            if (branch_index.hasInteriorEntry(branches, start, address + step.length)) return null;
             const matched = switch (consumer) {
                 .ostream => |slot| try elf.isImportThunk(bytes, target, slot),
                 .append => |slots| (try isCountedAppend(bytes, target, slots.memcpy)) or
                     (try isFragmentAppend(bytes, target, slots.memcpy, slots.allocate)),
             };
-            return if (matched) operand else null;
+            if (matched) {
+                if (branch_index.hasInteriorEntry(branches, start, first_block_end.?)) return null;
+                return operand;
+            }
+            if (step.flow != .jump or hops >= 2 or target == address) return null;
+            code = (try elf.codeAt(bytes, target)) orelse return null;
+            pc = target;
+            offset = 0;
+            hops += 1;
+            continue;
         }
         if (step.flow != .next) return null;
-        if (length == null and step.length == MOV_EDX_IMM32_SIZE and
+        if (length == null and hops == 0 and step.length == MOV_EDX_IMM32_SIZE and
             matchesStreamLength(code[offset..][0..step.length], old_length))
         {
-            length = .{ .file_offset = ref.file_offset + offset + 1, .address = address + 1 };
+            length = .{ .file_offset = file_base + offset + 1, .address = address + 1 };
         } else if (step.effects.registers_accessed & STREAM_TEXT_AND_LENGTH_REGISTERS != 0) return null;
         offset += step.length;
     }
     return null;
+}
+
+fn reachesCountedLeaWithoutClobber(between: []const u8, start_address: u64) bool {
+    var cursor: usize = 0;
+    while (cursor < between.len) {
+        const step = decoder.decode(between[cursor..], start_address + cursor) catch return false;
+        if (step.flow != .next) return false;
+        if (step.effects.registers_accessed & STREAM_TEXT_AND_LENGTH_REGISTERS != 0) return false;
+        cursor += step.length;
+    }
+    return cursor == between.len;
 }
 
 const counted_append_setup =
@@ -1711,15 +1751,10 @@ fn usesNullTerminatorWithImportsUncached(
     imports: CStringImports,
 ) !bool {
     const code = executable[ref.file_offset..][0..ref.code_remaining];
-    const from_rdx = std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx));
-    const from_rdi = !from_rdx and std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdi));
-    if (!from_rdx and !from_rdi and !std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rsi))) return false;
-    const literal_register: u16 = if (from_rdx)
-        Gpr.rdx.mask()
-    else if (from_rdi)
-        Gpr.rdi.mask()
-    else
-        Gpr.rsi.mask();
+    if (!decoder.isRipLea(code)) return false;
+    const lea = decoder.decode(code, ref.source) catch return false;
+    if (lea.effects.destination_register == 0) return false;
+    var tracked_mask: u16 = registers.registerBit(lea.effects.destination_register);
     var current_code = code[7..];
     var current_address = ref.source + 7;
     for (0..12) |_| {
@@ -1727,11 +1762,19 @@ fn usesNullTerminatorWithImportsUncached(
         const step = decoder.decode(current_code, current_address) catch return false;
         if (step.flow == .call or step.flow == .jump) {
             const target = step.branch_target orelse return false;
+            const from_rsi = (tracked_mask & Gpr.rsi.mask()) != 0;
+            const from_rdx = !from_rsi and (tracked_mask & Gpr.rdx.mask()) != 0;
+            const from_rdi = !from_rsi and !from_rdx and (tracked_mask & Gpr.rdi.mask()) != 0;
+            if (!from_rsi and !from_rdx and !from_rdi) return false;
+            var recognized = false;
+            var arg_mask: u16 = 0;
             if (from_rdi) {
+                arg_mask = Gpr.rdi.mask();
                 if (imports.errorlog_string) |slot| {
-                    if (try elf.isImportThunk(executable, target, slot)) return true;
+                    if (try elf.isImportThunk(executable, target, slot)) recognized = true;
                 }
             } else {
+                arg_mask = if (from_rsi) Gpr.rsi.mask() else Gpr.rdx.mask();
                 const callee_map = if (step.flow == .call)
                     if (cache) |c|
                         if (from_rdx) &c.rdx_callees else &c.other_callees
@@ -1740,59 +1783,102 @@ fn usesNullTerminatorWithImportsUncached(
                 else
                     null;
                 const callee_key: CStringCacheKey = .{ .address = target, .imports = imports };
+                var resolved_from_cache = false;
                 if (callee_map) |map| {
                     if (map.get(callee_key)) |cached| {
-                        if (cached) return true;
-                        if (step.flow != .jump or target == current_address) return false;
-                        current_code = (try elf.codeAt(executable, target)) orelse return false;
-                        current_address = target;
-                        continue;
-                    }
-                }
-                const body = (try elf.codeAt(executable, target)) orelse return false;
-                var recognized = false;
-                if (!from_rdx) {
-                    if (try isHealthDescriptionConsumer(executable, target, body, imports) or
-                        try isOrdersAppend(executable, target, body, imports) or
-                        try isCStringAssign(executable, target, body, imports) or
-                        (step.flow == .call and std.mem.startsWith(
-                            u8,
-                            body,
-                            elf_constants.C_STRING_CONSTRUCTOR_PREFIX,
-                        )))
-                    {
-                        recognized = true;
-                    } else if (imports.checked_append) |slot| {
-                        if (try elf.isImportThunk(executable, target, slot)) recognized = true;
-                    }
-                    if (!recognized) {
-                        if (imports.ostream_insert) |slot| {
-                            if (try elf.isImportThunk(executable, target, slot)) recognized = true;
+                        if (cached) {
+                            recognized = true;
+                            resolved_from_cache = true;
+                        } else {
+                            if (step.flow != .jump or target == current_address) return false;
+                            current_code = (try elf.codeAt(executable, target)) orelse return false;
+                            current_address = target;
+                            continue;
                         }
                     }
                 }
-                if (!recognized and imports.strlen != null) {
-                    if (try measuresCString(
-                        executable,
-                        target,
-                        body,
-                        imports,
-                        from_rdx,
-                    )) recognized = true;
+                if (!resolved_from_cache) {
+                    const body = (try elf.codeAt(executable, target)) orelse return false;
+                    if (!from_rdx) {
+                        if (try isHealthDescriptionConsumer(executable, target, body, imports) or
+                            try isOrdersAppend(executable, target, body, imports) or
+                            try isCStringAssign(executable, target, body, imports) or
+                            (step.flow == .call and std.mem.startsWith(
+                                u8,
+                                body,
+                                elf_constants.C_STRING_CONSTRUCTOR_PREFIX,
+                            )))
+                        {
+                            recognized = true;
+                        } else if (imports.checked_append) |slot| {
+                            if (try elf.isImportThunk(executable, target, slot)) recognized = true;
+                        }
+                        if (!recognized) {
+                            if (imports.ostream_insert) |slot| {
+                                if (try elf.isImportThunk(executable, target, slot)) recognized = true;
+                            }
+                        }
+                    }
+                    if (!recognized and imports.strlen != null) {
+                        if (try measuresCString(
+                            executable,
+                            target,
+                            body,
+                            imports,
+                            from_rdx,
+                        )) recognized = true;
+                    }
+                    if (callee_map) |map| {
+                        if (allocator) |alloc| try map.put(alloc, callee_key, recognized);
+                    }
                 }
-                if (callee_map) |map| {
-                    if (allocator) |alloc| try map.put(alloc, callee_key, recognized);
-                }
-                if (recognized) return true;
+            }
+            if (recognized) {
+                const surviving_callee_saved = (tracked_mask & ~arg_mask) & CALLEE_SAVED_GPRS;
+                if (surviving_callee_saved == 0) return true;
+                return step.flow == .call and
+                    calleeSavedAliasDiesAfterCall(
+                        current_code[step.length..],
+                        current_address + step.length,
+                        surviving_callee_saved,
+                    );
             }
             if (step.flow != .jump or target == current_address) return false;
             current_code = (try elf.codeAt(executable, target)) orelse return false;
             current_address = target;
             continue;
         }
-        if (step.flow != .next or step.effects.registers_accessed & literal_register != 0) return false;
+        if (step.flow != .next) return false;
+        const is_reg_copy = step.effects.destination_register != 0 and
+            !step.effects.writes_memory and
+            !step.effects.reads_memory and
+            step.effects.move_width == 8 and
+            step.effects.source_register != 0 and
+            step.effects.memory_base == 0 and
+            (registers.registerBit(step.effects.source_register) & tracked_mask) != 0;
+        if (is_reg_copy) {
+            tracked_mask = updateTrackedRegisterMask(tracked_mask, step.effects);
+        } else if (step.effects.registers_accessed & tracked_mask != 0) {
+            return false;
+        }
         current_code = current_code[step.length..];
         current_address += step.length;
+    }
+    return false;
+}
+
+/// Verifies that any surviving callee-saved copy of the literal pointer is overwritten before being read.
+fn calleeSavedAliasDiesAfterCall(code: []const u8, address: u64, initial_mask: u16) bool {
+    var pending = initial_mask;
+    var offset: usize = 0;
+    for (0..8) |_| {
+        if (offset >= code.len) return false;
+        const step = decoder.decode(code[offset..], address + offset) catch return false;
+        if (step.effects.registers_read & pending != 0) return false;
+        pending &= ~step.effects.registers_fully_written;
+        if (pending == 0 or step.flow == .ret) return true;
+        if (step.flow != .next) return false;
+        offset += step.length;
     }
     return false;
 }
@@ -2934,4 +3020,117 @@ test "elf_relocation_patch: CStringCache distinguishes different CStringImports 
         ref,
         .{},
     ));
+}
+
+test "elf_relocation_patch: tracks C-string literal loaded into callee-saved register before mov rsi" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const slot_address: u64 = 0x3000;
+    const thunk_address: u64 = 0x1014;
+    var thunk = (x86.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00").*;
+    std.mem.writeInt(i32, thunk[2..6], @intCast(slot_address - thunk_address - thunk.len), .little);
+    var bytes: [1024]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, &thunk, false, false);
+
+    // lea r12, [rip+0] (7) + mov rsi, r12 (3) + call 0x1014 (5) + pop r12 (2) + ret (1) = 18 bytes
+    const call_disp: i32 = @intCast(@as(i64, @intCast(thunk_address)) - @as(i64, 0x1000 + 15));
+    var disp_bytes: [4]u8 = undefined;
+    std.mem.writeInt(i32, &disp_bytes, call_disp, .little);
+    const caller =
+        "\x4c\x8d\x25\x00\x00\x00\x00" ++ // lea r12, [rip+0]
+        "\x4c\x89\xe6" ++ // mov rsi, r12
+        "\xe8" ++ disp_bytes ++ // call thunk
+        "\x41\x5c" ++ // pop r12
+        "\xc3"; // ret
+    @memcpy(bytes[544..][0..caller.len], caller);
+
+    const ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 544,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = caller.len,
+    };
+    try std.testing.expect(try usesNullTerminatorWithImports(&bytes, ref, .{ .checked_append = slot_address }));
+
+    // When r12 is read after the call before being overwritten, the surviving alias is rejected
+    // even when a shared callee cache already marked the target as recognized.
+    var cache: CStringCache = .{};
+    defer cache.deinit(std.testing.allocator);
+    try std.testing.expect(try usesNullTerminatorWithImportsCached(
+        &cache,
+        std.testing.allocator,
+        &bytes,
+        ref,
+        .{ .checked_append = slot_address },
+    ));
+    const unsafe_addr: u64 = 0x1020;
+    const unsafe_off: usize = 544 + 32;
+    const unsafe_disp: i32 = @intCast(@as(i64, @intCast(thunk_address)) - @as(i64, @intCast(unsafe_addr + 15)));
+    var unsafe_disp_bytes: [4]u8 = undefined;
+    std.mem.writeInt(i32, &unsafe_disp_bytes, unsafe_disp, .little);
+    const unsafe_caller =
+        "\x4c\x8d\x25\x00\x00\x00\x00" ++ // lea r12, [rip+0]
+        "\x4c\x89\xe6" ++ // mov rsi, r12
+        "\xe8" ++ unsafe_disp_bytes ++ // call thunk
+        "\x4c\x89\xe6" ++ // mov rsi, r12 (reads surviving alias)
+        "\xc3"; // ret
+    @memcpy(bytes[unsafe_off..][0..unsafe_caller.len], unsafe_caller);
+    const unsafe_ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = unsafe_addr,
+        .file_offset = unsafe_off,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = unsafe_caller.len,
+    };
+    try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, unsafe_ref, .{ .checked_append = slot_address }));
+    try std.testing.expect(!try usesNullTerminatorWithImportsCached(
+        &cache,
+        std.testing.allocator,
+        &bytes,
+        unsafe_ref,
+        .{ .checked_append = slot_address },
+    ));
+}
+
+test "elf_relocation_patch: ostreamLengthOperand accepts mov edx separated from lea rsi by unrelated instructions" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const slot_address: u64 = 0x3000;
+    const thunk_address: u64 = 0x1014;
+    var thunk = (x86.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00").*;
+    std.mem.writeInt(i32, thunk[2..6], @intCast(slot_address - thunk_address - thunk.len), .little);
+    var bytes: [1024]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, &thunk, false, false);
+
+    // mov edx, 5 (5) + mov rdi, rbx (3) + lea rsi, [rip+0] (7) + call thunk (5) + ret (1) = 21 bytes
+    const caller_addr: u64 = 0x1020;
+    const caller_off: usize = 544 + 32;
+    const call_disp: i32 = @intCast(@as(i64, @intCast(thunk_address)) - @as(i64, @intCast(caller_addr + 20)));
+    var disp_bytes: [4]u8 = undefined;
+    std.mem.writeInt(i32, &disp_bytes, call_disp, .little);
+    const caller =
+        x86.MOV_EDX_IMM32_PREFIX ++ "\x05\x00\x00\x00" ++ // mov edx, 5
+        "\x48\x89\xdf" ++ // mov rdi, rbx
+        "\x48\x8d\x35\x00\x00\x00\x00" ++ // lea rsi, [rip+0]
+        "\xe8" ++ disp_bytes ++ // call thunk
+        "\xc3"; // ret
+    @memcpy(bytes[caller_off..][0..caller.len], caller);
+
+    const ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = caller_addr + 8,
+        .file_offset = caller_off + 8,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = caller.len - 8,
+        .preceding_edx_distance = 8,
+    };
+    const edit = (try ostreamLengthOperand(&bytes, ref, 5, slot_address, &.{})).?;
+    try std.testing.expectEqual(@as(usize, caller_off + 1), edit.file_offset);
+    try std.testing.expectEqual(caller_addr + 1, edit.address);
+
+    // A branch entering between mov edx and lea rsi must still be rejected.
+    const branch = [_]branch_index.DirectBranch{.{ .source = 0x1050, .target = caller_addr + 5 }};
+    try std.testing.expect((try ostreamLengthOperand(&bytes, ref, 5, slot_address, &branch)) == null);
 }

@@ -2,7 +2,13 @@
 
 const std = @import("std");
 const x86_constants = @import("../x86/x86_constants.zig");
+const decoder = @import("../x86/x86_decoder.zig");
 const encoder = @import("../x86/x86_encoder.zig");
+const registers = @import("../x86/x86_registers.zig");
+const Gpr = registers.Gpr;
+
+pub const MAX_TEXT = 15;
+pub const MAX_FRAGMENTS = 4;
 
 pub const Fragment = struct {
     file_offset: usize,
@@ -15,8 +21,20 @@ pub const Match = struct {
     code_file_offset: usize,
     code_size: usize,
     code_bytes_remaining: usize,
-    text: [11]u8,
-    fragments: [3]Fragment,
+    text_buf: [MAX_TEXT]u8 = @splat(0),
+    text_len: u8 = 0,
+    fragments_buf: [MAX_FRAGMENTS]Fragment = @splat(.{ .file_offset = 0, .string_offset = 0, .size = 0 }),
+    fragment_count: u8 = 0,
+
+    /// Returns the reconstructed ASCII text slice.
+    pub fn textSlice(self: *const Match) []const u8 {
+        return self.text_buf[0..self.text_len];
+    }
+
+    /// Returns the active immediate fragments for this match.
+    pub fn fragmentSlice(self: *const Match) []const Fragment {
+        return self.fragments_buf[0..self.fragment_count];
+    }
 };
 
 const before_head =
@@ -82,18 +100,143 @@ pub fn matchAt(code: []const u8, address: u64, file_offset: usize) ?Match {
     for (text) |byte| {
         if (byte < ' ' or byte > '~') return null;
     }
-    return .{
+    var result: Match = .{
         .code_address = address,
         .code_file_offset = file_offset,
         .code_size = end,
         .code_bytes_remaining = code.len,
-        .text = text,
-        .fragments = .{
-            .{ .file_offset = file_offset + head, .string_offset = 0, .size = 8 },
-            .{ .file_offset = file_offset + middle, .string_offset = 8, .size = 2 },
-            .{ .file_offset = file_offset + tail, .string_offset = 10, .size = 1 },
-        },
+        .text_len = 11,
+        .fragment_count = 3,
     };
+    @memcpy(result.text_buf[0..11], &text);
+    result.fragments_buf[0] = .{ .file_offset = file_offset + head, .string_offset = 0, .size = 8 };
+    result.fragments_buf[1] = .{ .file_offset = file_offset + middle, .string_offset = 8, .size = 2 };
+    result.fragments_buf[2] = .{ .file_offset = file_offset + tail, .string_offset = 10, .size = 1 };
+    return result;
+}
+
+/// Reconstructs a printable stack SSO string ending at a `mov qword [base+disp], len` + NUL store.
+pub fn matchSsoTail(
+    code: []const u8,
+    tail_offset: usize,
+    section_address: u64,
+    section_file_offset: usize,
+) ?Match {
+    if (tail_offset >= code.len) return null;
+    const address = section_address + tail_offset;
+    const length_inst = decoder.decode(code[tail_offset..], address) catch return null;
+    const le = length_inst.effects;
+    const imm = length_inst.immediates[0] orelse return null;
+    if (length_inst.flow != .next or !le.writes_memory or !le.immediate_source or
+        (le.memory_base != Gpr.rsp.slot() and le.memory_base != Gpr.rbp.slot()) or
+        le.memory_width != 8 or imm.bit_size != 32 or imm.value == 0 or imm.value > MAX_TEXT) return null;
+    const length: usize = @intCast(imm.value);
+    const buffer_disp = le.displacement + 8;
+
+    const nul_offset = tail_offset + length_inst.length;
+    if (nul_offset >= code.len) return null;
+    const nul_inst = decoder.decode(code[nul_offset..], section_address + nul_offset) catch return null;
+    const ne = nul_inst.effects;
+    const nul_imm = nul_inst.immediates[0] orelse return null;
+    if (nul_inst.flow != .next or !ne.writes_memory or !ne.immediate_source or
+        ne.memory_base != le.memory_base or ne.memory_width != 1 or nul_imm.value != 0 or
+        ne.displacement != buffer_disp + @as(i64, @intCast(length))) return null;
+
+    var result: Match = .{
+        .code_address = address,
+        .code_file_offset = section_file_offset + tail_offset,
+        .code_size = length_inst.length + nul_inst.length,
+        .code_bytes_remaining = code.len - tail_offset,
+        .text_len = @intCast(length),
+    };
+    var filled: [MAX_TEXT]bool = @splat(false);
+    var movabs_rax: ?struct { bytes: [8]u8, file_offset: usize } = null;
+
+    const scan_start = tail_offset -| 64;
+    var cursor = scan_start;
+    while (cursor < tail_offset) {
+        const step = decoder.decode(code[cursor..], section_address + cursor) catch {
+            cursor += 1;
+            continue;
+        };
+        if (cursor + step.length > tail_offset) return null;
+        const inst_bytes = code[cursor..][0..step.length];
+        if (step.flow != .next) {
+            filled = @splat(false);
+            result.fragment_count = 0;
+            movabs_rax = null;
+            cursor += step.length;
+            continue;
+        }
+        if (step.length == 10 and std.mem.startsWith(u8, inst_bytes, encoder.movImm64Prefix(.rax))) {
+            movabs_rax = .{
+                .bytes = inst_bytes[2..10].*,
+                .file_offset = section_file_offset + cursor + 2,
+            };
+        } else if (step.effects.indexed_write) |iw| {
+            if (iw.base == le.memory_base or iw.index == le.memory_base) return null;
+        } else if (step.effects.writes_memory and step.effects.memory_base == le.memory_base) {
+            const rel = step.effects.displacement - buffer_disp;
+            const width = step.effects.memory_width;
+            if (rel + width > 0 and rel < length) {
+                if (rel < 0 or width == 0 or rel + width > length) return null;
+                const start_idx: usize = @intCast(rel);
+                if (std.mem.indexOfScalar(bool, filled[start_idx..][0..width], true) != null) return null;
+                var recorded = false;
+                if (step.effects.immediate_source) {
+                    if (step.immediates[0]) |frag_imm| {
+                        if (frag_imm.byte_offset + width <= step.length and
+                            result.fragment_count < MAX_FRAGMENTS)
+                        {
+                            const frag_bytes = inst_bytes[frag_imm.byte_offset..][0..width];
+                            @memcpy(result.text_buf[start_idx..][0..width], frag_bytes);
+                            @memset(filled[start_idx..][0..width], true);
+                            result.fragments_buf[result.fragment_count] = .{
+                                .file_offset = section_file_offset + cursor + frag_imm.byte_offset,
+                                .string_offset = @intCast(start_idx),
+                                .size = @intCast(width),
+                            };
+                            result.fragment_count += 1;
+                            recorded = true;
+                        }
+                    }
+                } else if (width == 8 and step.effects.source_register == Gpr.rax.slot()) {
+                    if (movabs_rax) |rax_val| {
+                        if (result.fragment_count < MAX_FRAGMENTS) {
+                            @memcpy(result.text_buf[start_idx..][0..8], &rax_val.bytes);
+                            @memset(filled[start_idx..][0..8], true);
+                            result.fragments_buf[result.fragment_count] = .{
+                                .file_offset = rax_val.file_offset,
+                                .string_offset = @intCast(start_idx),
+                                .size = 8,
+                            };
+                            result.fragment_count += 1;
+                            recorded = true;
+                        }
+                    }
+                }
+                if (!recorded) return null;
+            }
+        } else if (step.effects.writes_memory) {
+            filled = @splat(false);
+            result.fragment_count = 0;
+        }
+        if ((step.effects.registers_written & registers.registerBit(le.memory_base)) != 0) {
+            filled = @splat(false);
+            result.fragment_count = 0;
+            movabs_rax = null;
+        } else if (step.effects.registers_written & Gpr.rax.mask() != 0 and
+            !(step.length == 10 and std.mem.startsWith(u8, inst_bytes, encoder.movImm64Prefix(.rax))))
+        {
+            movabs_rax = null;
+        }
+        cursor += step.length;
+    }
+
+    for (0..length) |i| {
+        if (!filled[i] or result.text_buf[i] < ' ' or result.text_buf[i] > '~') return null;
+    }
+    return result;
 }
 
 test "elf_immediate_strings: extracts signed slots and checks the remaining instruction bytes" {
@@ -125,7 +268,7 @@ test "elf_immediate_strings: accepts relocated stack slots and rejects broken re
         }
     }
     const matched = matchAt(&code, 0, 0) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings("flying-loop", &matched.text);
+    try std.testing.expectEqualStrings("flying-loop", matched.textSlice());
 
     var wrong_slot = code;
     wrong_slot[groups[0].start + before_head_slots[3]] ^= 1;
@@ -134,4 +277,68 @@ test "elf_immediate_strings: accepts relocated stack slots and rejects broken re
     var wrong_instruction = code;
     wrong_instruction[groups[2].start + 1] ^= 1;
     try std.testing.expect(matchAt(&wrong_instruction, 0, 0) == null);
+}
+
+test "elf_immediate_strings: matchSsoTail reconstructs general stack SSO strings" {
+    const snippet =
+        "\x48\xb8bar grap" ++ // movabs rax, "bar grap"
+        "\x48\x89\x45\x90" ++ // mov [rbp-0x70], rax
+        "\xc7\x45\x98hics" ++ // mov dword ptr [rbp-0x68], "hics"
+        "\x48\xc7\x45\x88\x0c\x00\x00\x00" ++ // mov qword ptr [rbp-0x78], 12
+        "\xc6\x45\x9c\x00"; // mov byte ptr [rbp-0x64], 0
+    const tail_offset = 10 + 4 + 7;
+    const matched = matchSsoTail(snippet, tail_offset, 0x1000, 512) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("bar graphics", matched.textSlice());
+    try std.testing.expectEqual(@as(usize, 2), matched.fragmentSlice().len);
+
+    // Tail inside a preceding instruction (movabs rcx, ...) must be rejected.
+    const inside_movabs =
+        "\x48\xb8bar grap" ++
+        "\x48\x89\x45\x90" ++
+        "\xc7\x45\x98hics" ++
+        "\x48\xb9" ++ // movabs rcx, <length-store bytes>
+        "\x48\xc7\x45\x88\x0c\x00\x00\x00" ++
+        "\xc6\x45\x9c\x00";
+    try std.testing.expect(matchSsoTail(inside_movabs, tail_offset + 2, 0x1000, 512) == null);
+
+    // Indexed write targeting the buffer must be rejected.
+    const indexed_overwrite =
+        "\x48\xb8bar grap" ++
+        "\x48\x89\x45\x90" ++
+        "\xc7\x45\x98hics" ++
+        "\x31\xc9\xc6\x44\x0d\x90\x58" ++ // xor ecx, ecx; mov byte ptr [rbp+rcx-0x70], 'X'
+        "\x48\xc7\x45\x88\x0c\x00\x00\x00" ++
+        "\xc6\x45\x9c\x00";
+    try std.testing.expect(matchSsoTail(indexed_overwrite, tail_offset + 7, 0x1000, 512) == null);
+
+    // Overlapping store into an earlier fragment must be rejected.
+    const overlapping_store =
+        "\x48\xb8bar grap" ++
+        "\x48\x89\x45\x90" ++
+        "\xc7\x45\x98hics" ++
+        "\xc6\x45\x90\x58" ++ // mov byte ptr [rbp-0x70], 'X'
+        "\x48\xc7\x45\x88\x0c\x00\x00\x00" ++
+        "\xc6\x45\x9c\x00";
+    try std.testing.expect(matchSsoTail(overlapping_store, tail_offset + 4, 0x1000, 512) == null);
+
+    // Modifying the selected stack base invalidates earlier reconstructed bytes.
+    const shifted_rsp =
+        "\x48\xb8bar grap" ++
+        "\x48\x89\x44\x24\x20" ++ // mov [rsp+0x20], rax
+        "\xc7\x44\x24\x28hics" ++ // mov dword ptr [rsp+0x28], "hics"
+        "\x48\x83\xec\x20" ++ // sub rsp, 0x20
+        "\x48\xc7\x44\x24\x18\x0c\x00\x00\x00" ++ // mov qword ptr [rsp+0x18], 12
+        "\xc6\x44\x24\x2c\x00"; // mov byte ptr [rsp+0x2c], 0
+    try std.testing.expect(matchSsoTail(shifted_rsp, 10 + 5 + 8 + 4, 0x1000, 512) == null);
+
+    // Unproved alias write invalidates earlier reconstructed text.
+    const alias_overwrite =
+        "\x48\xb8bar grap" ++
+        "\x48\x89\x45\x90" ++
+        "\xc7\x45\x98hics" ++
+        "\x48\x8d\x55\x90" ++ // lea rdx, [rbp-0x70]
+        "\xc6\x02\x58" ++ // mov byte ptr [rdx], 'X'
+        "\x48\xc7\x45\x88\x0c\x00\x00\x00" ++
+        "\xc6\x45\x9c\x00";
+    try std.testing.expect(matchSsoTail(alias_overwrite, tail_offset + 7, 0x1000, 512) == null);
 }

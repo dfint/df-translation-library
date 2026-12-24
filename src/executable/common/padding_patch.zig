@@ -23,6 +23,7 @@ pub const Reference = struct {
     pointer_table: bool = false,
     technical_table: bool = false,
     preceding_r8d_distance: u8 = 0,
+    preceding_edx_distance: u8 = 0,
     previous_instruction_length: u8 = 0,
     next_entry_distance: u8 = std.math.maxInt(u8),
 
@@ -92,11 +93,26 @@ pub fn collectReferencesBranchesAndStarts(
             .source = ref.source_address,
             .previous_instruction_length = ref.previous_instruction_length,
             .preceding_r8d_distance = ref.preceding_r8d_distance,
+            .preceding_edx_distance = ref.preceding_edx_distance,
             .file_offset = ref.source_file_offset,
             .target = ref.target_address,
             .instruction_length = ref.instruction_length,
             .code_remaining = ref.code_bytes_remaining,
         });
+        const data_pointers = try elf.collectDataPointers(allocator, executable);
+        defer allocator.free(data_pointers);
+        for (data_pointers) |ptr| {
+            if (ptr.target < section.address or ptr.target - section.address >= section.size) continue;
+            const file_offset = (try elf.dataOffsetAt(executable, ptr.slot_address)) orelse continue;
+            try refs.append(allocator, .{
+                .kind = .dir64,
+                .source = ptr.slot_address,
+                .file_offset = file_offset,
+                .target = ptr.target,
+                .instruction_length = null,
+                .code_remaining = 0,
+            });
+        }
     } else {
         const found = try pe.findCrossReferencesAndBranches(
             allocator,
@@ -118,8 +134,8 @@ pub fn collectReferencesBranchesAndStarts(
             .preceding_r8d_distance = ref.preceding_r8d_distance,
             .next_entry_distance = ref.next_entry_distance,
         });
-        markPointerTables(refs.items, executable[section.offset..][0..section.size], section.address);
     }
+    markPointerTables(refs.items, executable[section.offset..][0..section.size], section.address);
     std.mem.sort(Reference, refs.items, {}, Reference.lessThan);
     return refs.toOwnedSlice(allocator);
 }
@@ -368,41 +384,76 @@ pub fn elfReplaceLengthOperand(
     const lea_code = executable[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, lea_code, encoder.leaRipPrefix(.rcx))) return null;
 
-    const after_lea = (try elf.codeAt(executable, ref.source + x86_constants.RIP_LEA_SIZE)) orelse return null;
-    var post_offset: usize = 0;
-    var call_end: u64 = 0;
-    var target: ?u64 = null;
-    for (0..6) |_| {
-        if (post_offset >= after_lea.len) return null;
-        const step = decoder.decode(after_lea[post_offset..], ref.source + x86_constants.RIP_LEA_SIZE + post_offset) catch
-            return null;
-        if (step.flow == .call or step.flow == .jump) {
-            call_end = ref.source + x86_constants.RIP_LEA_SIZE + post_offset + step.length;
-            target = step.branch_target;
-            break;
+    var start: u64 = ref.source;
+    var length: ?Edit = null;
+    if (ref.preceding_r8d_distance >= 6 and ref.preceding_r8d_distance <= ref.file_offset and
+        ref.preceding_r8d_distance <= ref.source)
+    {
+        const back: usize = ref.preceding_r8d_distance;
+        const off = ref.file_offset - back;
+        const addr = ref.source - back;
+        if (try elf.codeAt(executable, addr)) |window| {
+            if (window.len >= back and window.ptr == executable[off..].ptr and
+                std.mem.startsWith(u8, window, encoder.movImm32Prefix(.r8)))
+            {
+                if (decoder.decode(window, addr)) |mov| {
+                    if (mov.immediates[0]) |immediate| {
+                        if (mov.length == 6 and immediate.bit_size == 32 and immediate.value == old_length and
+                            reachesLeaWithoutClobber(window[6..back], addr + 6))
+                        {
+                            start = addr;
+                            length = .{
+                                .file_offset = off + immediate.byte_offset,
+                                .address = addr + immediate.byte_offset,
+                            };
+                        }
+                    }
+                } else |_| {}
+            }
         }
-        if (step.flow != .next or
-            step.effects.registers_accessed & (registers.Gpr.rcx.mask() | registers.Gpr.r8.mask()) != 0)
-            return null;
-        post_offset += step.length;
     }
-    const consumer = target orelse return null;
-    const body = (try elf.codeAt(executable, consumer)) orelse return null;
-    if (!std.mem.startsWith(u8, body, ELF_REPLACE_PREFIX)) return null;
 
-    const back: usize = ref.preceding_r8d_distance;
-    if (back < 6 or back > ref.file_offset or back > ref.source) return null;
-    const start = ref.file_offset - back;
-    const address = ref.source - back;
-    const window = (try elf.codeAt(executable, address)) orelse return null;
-    if (window.len < back or window.ptr != executable[start..].ptr or
-        !std.mem.startsWith(u8, window, encoder.movImm32Prefix(.r8))) return null;
-    const mov = decoder.decode(window, address) catch return null;
-    const immediate = mov.immediates[0] orelse return null;
-    if (mov.length != 6 or immediate.bit_size != 32 or immediate.value != old_length) return null;
-    if (!reachesLeaWithoutClobber(window[6..back], address + 6)) return null;
-    if (branch_index.hasInteriorEntry(branches, address, call_end)) return null;
-    return .{ .file_offset = start + immediate.byte_offset, .address = address + immediate.byte_offset };
+    var code = (try elf.codeAt(executable, ref.source + x86_constants.RIP_LEA_SIZE)) orelse return null;
+    var pc = ref.source + x86_constants.RIP_LEA_SIZE;
+    const file_base = ref.file_offset + x86_constants.RIP_LEA_SIZE;
+    var cursor: usize = 0;
+    var hops: usize = 0;
+    var first_block_end: ?u64 = null;
+    for (0..20) |_| {
+        if (cursor >= code.len) return null;
+        const step = decoder.decode(code[cursor..], pc + cursor) catch return null;
+        if (step.flow == .call or step.flow == .jump) {
+            if (first_block_end == null) first_block_end = pc + cursor + step.length;
+            const target = step.branch_target orelse return null;
+            const body = (try elf.codeAt(executable, target)) orelse return null;
+            if (std.mem.startsWith(u8, body, ELF_REPLACE_PREFIX)) {
+                const operand = length orelse return null;
+                if (branch_index.hasInteriorEntry(branches, start, first_block_end.?)) return null;
+                return operand;
+            }
+            if (step.flow != .jump or hops >= 2 or target == pc + cursor) return null;
+            code = body;
+            pc = target;
+            cursor = 0;
+            hops += 1;
+            continue;
+        }
+        if (step.flow != .next) return null;
+        if (length == null and hops == 0 and step.length == 6 and
+            std.mem.startsWith(u8, code[cursor..], encoder.movImm32Prefix(.r8)))
+        {
+            const immediate = step.immediates[0] orelse return null;
+            if (immediate.bit_size != 32 or immediate.value != old_length) return null;
+            length = .{
+                .file_offset = file_base + cursor + immediate.byte_offset,
+                .address = pc + cursor + immediate.byte_offset,
+            };
+        } else if (step.effects.registers_accessed & (registers.Gpr.rcx.mask() | registers.Gpr.r8.mask()) != 0) {
+            return null;
+        }
+        cursor += step.length;
+    }
+    return null;
 }
 
 /// Verifies linear instructions between `mov r8d, imm32` and `lea rcx` without reading or writing `r8`.
@@ -1320,4 +1371,79 @@ test "padding_patch: recognizes ELF _M_replace with reordered arguments" {
     @memcpy(bytes[544 + 13 ..][0..3], x86_constants.XOR_ESI_ESI ++ x86_constants.NOP_1_BYTE);
     const valid_edit = (try elfReplaceLengthOperand(&bytes, r8_read_ref, 5, &.{})).?;
     try std.testing.expectEqual(@as(usize, 544 + 2), valid_edit.file_offset);
+}
+
+test "padding_patch: follows ELF switch-tail jumps to _M_replace" {
+    const elf_fixture = @import("../elf/elf_fixture.zig");
+    var bytes: [768]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, ELF_REPLACE_PREFIX, false, false);
+
+    // Place ELF_REPLACE_PREFIX at 0x1040 (offset 608), shared tail at 0x1020 (offset 576),
+    // and switch arm at 0x1000 (offset 544): mov r8d, 5; lea rcx, [rip+0]; jmp 0x1020.
+    const tail_offset: usize = 576;
+    const tail_address: u64 = 0x1020;
+    const consumer_offset: usize = 608;
+    const consumer_address: u64 = 0x1040;
+    @memcpy(bytes[consumer_offset..][0..ELF_REPLACE_PREFIX.len], ELF_REPLACE_PREFIX);
+
+    const call_disp: i32 = @intCast(@as(i64, @intCast(consumer_address)) - @as(i64, @intCast(tail_address + 7)));
+    var call_disp_bytes: [4]u8 = undefined;
+    std.mem.writeInt(i32, &call_disp_bytes, call_disp, .little);
+    const shared_tail = x86_constants.XOR_ESI_ESI ++ "\xe8" ++ call_disp_bytes;
+    @memcpy(bytes[tail_offset..][0..shared_tail.len], shared_tail);
+
+    const jmp_disp: i32 = @intCast(@as(i64, @intCast(tail_address)) - @as(i64, 0x1000 + 18));
+    var jmp_disp_bytes: [4]u8 = undefined;
+    std.mem.writeInt(i32, &jmp_disp_bytes, jmp_disp, .little);
+    const arm =
+        encoder.movImm32Prefix(.r8) ++ "\x05\x00\x00\x00" ++ // mov r8d, 5
+        encoder.leaRipPrefix(.rcx) ++ "\x00\x00\x00\x00" ++ // lea rcx, [rip+0]
+        "\xe9" ++ jmp_disp_bytes; // jmp shared_tail
+    @memcpy(bytes[544..][0..arm.len], arm);
+
+    const ref: Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000 + 6,
+        .preceding_r8d_distance = 6,
+        .file_offset = 544 + 6,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = arm.len - 6,
+    };
+    const edit = (try elfReplaceLengthOperand(&bytes, ref, 5, &.{})).?;
+    try std.testing.expectEqual(@as(usize, 544 + 2), edit.file_offset);
+
+    // An external jump to the shared tail is allowed, while an interior jump into the arm rejects it.
+    const tail_branch = [_]branch_index.DirectBranch{.{ .source = 0x1080, .target = tail_address }};
+    try std.testing.expect((try elfReplaceLengthOperand(&bytes, ref, 5, &tail_branch)) != null);
+    const arm_branch = [_]branch_index.DirectBranch{.{ .source = 0x1080, .target = 0x1000 + 6 }};
+    try std.testing.expect((try elfReplaceLengthOperand(&bytes, ref, 5, &arm_branch)) == null);
+}
+
+test "padding_patch: recognizes ELF _M_replace with length loaded after lea rcx" {
+    const elf_fixture = @import("../elf/elf_fixture.zig");
+    var bytes: [768]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, ELF_REPLACE_PREFIX, false, false);
+    // lea rcx, [rip+0] (7) + mov r8d, 5 (6) + xor esi, esi (2) + call 0x1014 (5) = 20 bytes at 544..564
+    const call_disp: i32 = @intCast(@as(i64, 0x1014) - @as(i64, 0x1000 + 20));
+    var disp_bytes: [4]u8 = undefined;
+    std.mem.writeInt(i32, &disp_bytes, call_disp, .little);
+    const caller =
+        encoder.leaRipPrefix(.rcx) ++ "\x00\x00\x00\x00" ++ // lea rcx, [rip+0]
+        encoder.movImm32Prefix(.r8) ++ "\x05\x00\x00\x00" ++ // mov r8d, 5
+        x86_constants.XOR_ESI_ESI ++ // xor esi, esi
+        "\xe8" ++ disp_bytes; // call _M_replace
+    @memcpy(bytes[544..][0..caller.len], caller);
+
+    const ref: Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .preceding_r8d_distance = 0,
+        .file_offset = 544,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = caller.len,
+    };
+    const edit = (try elfReplaceLengthOperand(&bytes, ref, 5, &.{})).?;
+    try std.testing.expectEqual(@as(usize, 544 + 9), edit.file_offset);
 }

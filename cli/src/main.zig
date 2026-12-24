@@ -32,8 +32,11 @@ const DevVerbs = union(enum) {
         dictionary: ?[]const u8 = null,
         untranslated: ?[]const u8 = null,
         output: ?[]const u8 = null,
+        dry_run: bool = false,
         timings: bool = false,
         coverage: ?[]const u8 = null,
+        analysis: ?[]const u8 = null,
+        skip_untranslated: bool = false,
     },
     restore_executable: struct {
         source: ?[]const u8 = null,
@@ -51,6 +54,7 @@ const Verbs = if (dev) DevVerbs else union(enum) {
         dictionary: ?[]const u8 = null,
         untranslated: ?[]const u8 = null,
         output: ?[]const u8 = null,
+        dry_run: bool = false,
     },
     restore_executable: @FieldType(DevVerbs, "restore_executable"),
     clean: @FieldType(DevVerbs, "clean"),
@@ -87,6 +91,7 @@ pub fn main(init: std.process.Init) !void {
                 .dictionary = opts.dictionary,
                 .untranslated = opts.untranslated,
                 .output = opts.output,
+                .dry_run = opts.dry_run,
             } },
             inline else => |opts, tag| @unionInit(DevVerbs, @tagName(tag), opts),
         };
@@ -100,16 +105,21 @@ pub fn main(init: std.process.Init) !void {
 /// Dispatches a parsed CLI verb to the corresponding library operation.
 fn runVerb(io: std.Io, allocator: std.mem.Allocator, verb: DevVerbs) !void {
     switch (verb) {
-        .patch_executable => |opts| try library.patchExecutable(
+        .patch_executable => |opts| try library.patchExecutableWithOptions(
             io,
             allocator,
-            opts.source orelse return error.MissingExecutablePath,
-            opts.dictionary orelse "dfint_dictionary.csv",
-            opts.output,
-            opts.untranslated,
-            if (dev) opts.timings else false,
-            if (dev) opts.coverage else null,
-            true,
+            .{
+                .source_path = opts.source orelse return error.MissingExecutablePath,
+                .dictionary_path = opts.dictionary orelse "dfint_dictionary.csv",
+                .output_path = opts.output,
+                .untranslated_path = opts.untranslated,
+                .show_timings = if (dev) opts.timings else false,
+                .coverage_path = if (dev) opts.coverage else null,
+                .analysis_path = if (dev) opts.analysis else null,
+                .skip_untranslated = if (dev) opts.skip_untranslated else false,
+                .dry_run = opts.dry_run,
+                .print_summary = true,
+            },
         ),
         .restore_executable => |opts| try library.patch_executable.restoreExecutable(
             io,

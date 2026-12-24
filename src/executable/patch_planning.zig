@@ -139,6 +139,19 @@ const PlannedEdits = struct {
     append_edits: []const pe_append.Edit,
 };
 
+/// Retains references, traces, and imports from a planning pass for analysis reporting.
+pub const AnalysisData = struct {
+    refs: []const padding_patch.Reference = &.{},
+    trace_index: trace_intersections.Index = .{},
+    imports: CStringImports = .{},
+
+    /// Releases retained analysis buffers.
+    pub fn deinit(self: *AnalysisData, allocator: std.mem.Allocator) void {
+        allocator.free(self.refs);
+        self.trace_index.deinit(allocator);
+    }
+};
+
 /// Plans edits before the image is mutated and returns the owned PE append edits.
 fn planEdits(
     allocator: std.mem.Allocator,
@@ -148,6 +161,7 @@ fn planEdits(
     allow_relocation: bool,
     timings: ?*Timings,
     short_edits: *std.ArrayList(ShorteningEdit),
+    analysis_data: ?*AnalysisData,
 ) !PlannedEdits {
     const is_elf = std.mem.startsWith(u8, context.executable, std.elf.MAGIC);
     const can_relocate = if (is_elf)
@@ -168,6 +182,7 @@ fn planEdits(
         &lua_protected,
         timings,
         short_edits,
+        analysis_data,
     );
     const extra_started = timestamp(timings);
     if (is_elf and relocation_plan != null) {
@@ -302,6 +317,29 @@ pub const PreparedPlan = struct {
         timings: ?*Timings,
         coverage: ?*relocation.Coverage,
     ) !PreparedPlan {
+        return initWithAnalysis(
+            allocator,
+            executable,
+            section,
+            dictionary,
+            allow_relocation,
+            timings,
+            coverage,
+            null,
+        );
+    }
+
+    /// Plans against the original image and optionally retains analysis data for reporting.
+    pub fn initWithAnalysis(
+        allocator: std.mem.Allocator,
+        executable: []const u8,
+        section: executable_layout.Section,
+        dictionary: *const Dictionary,
+        allow_relocation: bool,
+        timings: ?*Timings,
+        coverage: ?*relocation.Coverage,
+        analysis_data: ?*AnalysisData,
+    ) !PreparedPlan {
         const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
         var result: PreparedPlan = .{
             .entries = Entries.init(allocator),
@@ -329,6 +367,7 @@ pub const PreparedPlan = struct {
             allow_relocation,
             timings,
             &result.short_edits,
+            analysis_data,
         );
         return result;
     }
@@ -451,6 +490,7 @@ fn planLiteralEdits(
     lua_protected: *lua_protection.Protected,
     timings: ?*Timings,
     short_edits: *std.ArrayList(ShorteningEdit),
+    analysis_data: ?*AnalysisData,
 ) !usize {
     const branches = context.branches;
     const executable = context.executable;
@@ -471,11 +511,20 @@ fn planLiteralEdits(
         if (is_elf or relocation_plan != null) &direct_branches else null,
         if (is_elf) &branches.text_instruction_starts else null,
     );
-    defer allocator.free(refs);
+    var keep_refs = false;
+    defer if (!keep_refs) allocator.free(refs);
     if (timings) |profile| profile.references = started.durationTo(timestamp(timings));
     started = timestamp(timings);
     lua_protected.* = try lua_protection.findProtected(allocator, executable, section, refs);
-    if (relocation_plan == null and entries.count() == 0) return 0;
+    if (relocation_plan == null and entries.count() == 0) {
+        if (analysis_data) |out| {
+            out.refs = refs;
+            out.imports = try findCStringImports(executable);
+            keep_refs = true;
+            try collectPaddingTraces(allocator, executable, section, is_elf, refs, &out.trace_index);
+        }
+        return 0;
+    }
     const imports = try findCStringImports(executable);
     markLuaProtectedEntries(section, lua_protected, refs, entries);
     try markLuaFieldLookups(
@@ -488,7 +537,7 @@ fn planLiteralEdits(
         entries,
         pe_cache,
     );
-    if (is_elf) markInteriorReferences(section, refs, entries) else markTableEntries(section, refs, entries);
+    markTableEntries(section, is_elf, refs, entries);
     markAmbiguousExternalRefs(
         executable[section.offset..][0..section.size],
         section,
@@ -497,7 +546,15 @@ fn planLiteralEdits(
         entries,
     );
     if (timings) |profile| profile.protection = started.durationTo(timestamp(timings));
-    if (!needs_resize) return 0;
+    if (!needs_resize) {
+        if (analysis_data) |out| {
+            out.refs = refs;
+            out.imports = imports;
+            keep_refs = true;
+            try collectPaddingTraces(allocator, executable, section, is_elf, refs, &out.trace_index);
+        }
+        return 0;
+    }
     started = timestamp(timings);
     if (is_elf or (relocation_plan != null and section.size != 0)) try branches.adopt(allocator, &direct_branches);
     if (timings) |profile| profile.branches = started.durationTo(timestamp(timings));
@@ -514,7 +571,8 @@ fn planLiteralEdits(
         if (timings) |profile| profile.checked_append = started.durationTo(timestamp(timings));
     }
     var index: trace_intersections.Index = .{};
-    defer index.deinit(allocator);
+    var keep_index = false;
+    defer if (!keep_index) index.deinit(allocator);
     started = timestamp(timings);
     try collectPaddingTraces(
         allocator,
@@ -570,6 +628,7 @@ fn planLiteralEdits(
             short_edits,
         );
     }
+    var extra_relocations: usize = 0;
     if (is_elf) {
         if (relocation_plan) |plan| {
             if (plan.allowsElfCode()) try planBranchMutations(
@@ -586,7 +645,7 @@ fn planLiteralEdits(
                 entries,
                 plan,
             );
-            return planSuffixes(
+            extra_relocations = try planSuffixes(
                 context,
                 refs,
                 &index,
@@ -621,7 +680,7 @@ fn planLiteralEdits(
             plan,
         );
         const selected = try planPeSetccPairs(allocator, context, refs, plan, lua_protected);
-        return selected + try planSuffixes(
+        extra_relocations = selected + try planSuffixes(
             context,
             refs,
             &index,
@@ -632,7 +691,14 @@ fn planLiteralEdits(
             lua_protected,
         );
     }
-    return 0;
+    if (analysis_data) |out| {
+        out.refs = refs;
+        out.trace_index = index;
+        out.imports = imports;
+        keep_refs = true;
+        keep_index = true;
+    }
+    return extra_relocations;
 }
 
 const LiteralAnalysis = struct {
@@ -683,19 +749,17 @@ fn planLiteralEdit(
     if (entry.pointer_table) {
         if (entry.technical_table or entry.translation.len > old_length) {
             if (relocation_plan) |plan| {
-                if (plan.pe_layout != null) {
-                    var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
-                    const full = padding_patch.referencesFor(refs, &cursor, address, 1);
-                    entry.relocated = try plan.recordIndependentCodeReferences(
-                        executable,
-                        full,
-                        index,
-                        address,
-                        old_length,
-                        entry.translation,
-                        analysis.lua_protected,
-                    );
-                }
+                var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+                const full = padding_patch.referencesFor(refs, &cursor, address, 1);
+                entry.relocated = try plan.recordIndependentCodeReferences(
+                    executable,
+                    full,
+                    index,
+                    address,
+                    old_length,
+                    entry.translation,
+                    analysis.lua_protected,
+                );
             }
         }
         return;
@@ -1241,8 +1305,13 @@ fn markLuaProtectedEntries(
     }
 }
 
-/// Protects full literals even when a table points at one of their interior bytes.
-fn markTableEntries(section: executable_layout.Section, refs: []const padding_patch.Reference, entries: *Entries) void {
+/// Marks pointer-table entries and protects ELF or table-backed interior bytes.
+fn markTableEntries(
+    section: executable_layout.Section,
+    is_elf: bool,
+    refs: []const padding_patch.Reference,
+    entries: *Entries,
+) void {
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
@@ -1253,7 +1322,8 @@ fn markTableEntries(section: executable_layout.Section, refs: []const padding_pa
         entry.technical_table = padding_patch.hasTechnicalTableReference(matching);
         entry.technical_table_external_ref = entry.technical_table and
             padding_patch.hasNonTechnicalReference(matching);
-        entry.protected_interior = entry.pointer_table and
+        entry.protected_interior = (is_elf or entry.pointer_table) and
+            item.key_ptr.len >= 2 and
             padding_patch.hasInteriorReference(matching, address, item.key_ptr.len);
     }
 }
@@ -1722,21 +1792,6 @@ fn planSharedElfReferences(
     return count;
 }
 
-/// Protects source bytes that are still addressable through an ELF interior reference.
-fn markInteriorReferences(
-    section: executable_layout.Section,
-    refs: []const padding_patch.Reference,
-    entries: *Entries,
-) void {
-    var iterator = entries.iterator();
-    while (iterator.next()) |item| {
-        if (item.key_ptr.len < 2) continue;
-        const entry = item.value_ptr;
-        const address = section.address + entry.offset;
-        entry.protected_interior = padding_patch.hasInteriorReference(refs, address, item.key_ptr.len);
-    }
-}
-
 /// Checks whether any unique literal can shrink or grow in place with a verified length operand.
 fn hasResizeCandidates(data: []const u8, entries: *const Entries) bool {
     var iterator = entries.iterator();
@@ -2056,4 +2111,62 @@ test "patch_planning: relocates a shortened switch arm without space padding" {
         );
         try std.testing.expect(std.mem.indexOf(u8, output[1024..1536], translation) != null);
     }
+}
+
+test "patch_planning: marks ELF pointer tables and technical runs" {
+    const elf_fixture = @import("elf/elf_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [1024]u8 = undefined;
+    elf_fixture.build(&bytes, 512, "a_b\x00c_d\x00e_f\x00");
+
+    // Add a .data section header right after .rodata (index 3) with 3 contiguous 64-bit pointers.
+    const Header = std.elf.Elf64.Ehdr;
+    const SectionHeader = std.elf.Elf64.Shdr;
+    var header = try executable_layout.read(Header, &bytes, 0);
+    header.shnum += 1;
+    executable_layout.writeFixture(Header, &bytes, 0, header);
+
+    const names_offset = @sizeOf(Header) + @sizeOf(SectionHeader);
+    var names = try executable_layout.read(SectionHeader, &bytes, names_offset);
+    const data_name = ".data\x00";
+    const name_offset = names.size;
+    names.size += data_name.len;
+    names.offset = 400;
+    executable_layout.writeFixture(SectionHeader, &bytes, names_offset, names);
+    @memcpy(bytes[400..][0..names.size], "\x00.shstrtab\x00.rodata\x00" ++ data_name);
+
+    const strings_offset = @sizeOf(Header) + 2 * @sizeOf(SectionHeader);
+    var rodata_sec = try executable_layout.read(SectionHeader, &bytes, strings_offset);
+    rodata_sec.addr = 0x2000;
+    executable_layout.writeFixture(SectionHeader, &bytes, strings_offset, rodata_sec);
+    const rodata = try elf.stringSection(&bytes);
+    var data_sec = std.mem.zeroes(SectionHeader);
+    data_sec.name = @intCast(name_offset);
+    data_sec.type = .PROGBITS;
+    data_sec.flags.shf = .{ .ALLOC = true, .WRITE = true };
+    data_sec.addr = 0x3000;
+    data_sec.offset = 640;
+    data_sec.size = 24;
+    executable_layout.writeFixture(SectionHeader, &bytes, @sizeOf(Header) + 3 * @sizeOf(SectionHeader), data_sec);
+    std.mem.writeInt(u64, bytes[640..][0..8], rodata.address, .little);
+    std.mem.writeInt(u64, bytes[648..][0..8], rodata.address + 4, .little);
+    std.mem.writeInt(u64, bytes[656..][0..8], rodata.address + 8, .little);
+
+    const refs = try padding_patch.collectReferencesBranchesAndStarts(
+        allocator,
+        &bytes,
+        rodata,
+        true,
+        null,
+        null,
+    );
+    defer allocator.free(refs);
+    var entries: Entries = .init(allocator);
+    defer entries.deinit();
+    try entries.put("a_b", .{ .translation = "x_y", .offset = 0 });
+    markTableEntries(rodata, true, refs, &entries);
+    const entry = entries.get("a_b").?;
+    try std.testing.expect(entry.pointer_table);
+    try std.testing.expect(entry.technical_table);
+    try std.testing.expect(!entry.technical_table_external_ref);
 }
