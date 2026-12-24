@@ -1685,8 +1685,9 @@ fn inlineSsoFields(
     const forbidden = base.mask() | Gpr.rsp.mask() | arg_mask;
     var cursor = span;
     for (0..MAX_SPLIT_SSO_TAIL_INSTRUCTIONS + 1) |_| {
-        if (cursor + CALL_SIZE > code.len) return null;
-        if (code[cursor] == x86.CALL_REL32_OPCODE) {
+        if (cursor >= code.len) return null;
+        const extra = decoder.decode(code[cursor..], address + cursor) catch return null;
+        if (extra.flow == .call and (general or (code[cursor] == x86.CALL_REL32_OPCODE and cursor + CALL_SIZE <= code.len))) {
             return .{
                 .object = object,
                 .length = length,
@@ -1696,7 +1697,6 @@ fn inlineSsoFields(
                 .call_offset = cursor,
             };
         }
-        const extra = decoder.decode(code[cursor..], address + cursor) catch return null;
         if (extra.flow != .next or
             !isSafeSplitSsoTailInstruction(extra, code[cursor..][0..extra.length]) or
             extra.effects.registers_written & forbidden != 0 or
@@ -2018,20 +2018,25 @@ fn collectSplitSso(
         ) orelse continue;
         const address = text.address + field;
         const call = decoder.decode(code[field + fields.call_offset ..], address + fields.call_offset) catch continue;
-        const target = call.branch_target orelse continue;
+        if (call.flow != .call) continue;
         var general_sso = false;
-        if (dialogue) {
-            const body = (try elf.codeAt(executable, target)) orelse continue;
-            if (!isDialogueConsumer(body)) continue;
-        } else if (try isConsumer(executable, target, render_slots)) {
-            if (inlineSsoFields(
-                code[field..],
-                text.address + field,
-                frame,
-                false,
-                false,
-            ) == null) continue;
+        if (call.branch_target) |target| {
+            if (dialogue) {
+                const body = (try elf.codeAt(executable, target)) orelse continue;
+                if (!isDialogueConsumer(body)) continue;
+            } else if (try isConsumer(executable, target, render_slots)) {
+                if (inlineSsoFields(
+                    code[field..],
+                    text.address + field,
+                    frame,
+                    false,
+                    false,
+                ) == null) continue;
+            } else {
+                general_sso = true;
+            }
         } else {
+            if (dialogue) continue;
             general_sso = true;
         }
         for (candidates.items[0..existing]) |candidate| {
@@ -4797,4 +4802,59 @@ test "elf_allocated_copy: collectGeneralHeap and writeGeneralHeap patch arbitrar
     try std.testing.expectEqual(@as(u32, 48), std.mem.readInt(u32, bytes[cand.general_heap.?.length_operand..][0..4], .little));
     const jump_to_stub = try decoder.decode(bytes[cand.general_heap.?.alloc_call_offset..][0..JUMP_SIZE], cand.general_heap.?.alloc_call_address);
     try std.testing.expectEqual(stub.address, jump_to_stub.branch_target.?);
+}
+
+test "elf_allocated_copy: collectSplitSso accepts indirect call consumers as general_sso" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [2048]u8 = @splat(0);
+    try elf_fixture.buildReferenceImage(&bytes, 0);
+    @memset(bytes[544..1056], x86.NOP_OPCODE);
+    const sh_off = @sizeOf(std.elf.Elf64.Ehdr) + 3 * @sizeOf(std.elf.Elf64.Shdr);
+    var sh = try executable_layout.read(std.elf.Elf64.Shdr, &bytes, sh_off);
+    sh.size = 512;
+    executable_layout.writeFixture(std.elf.Elf64.Shdr, &bytes, sh_off, sh);
+
+    // movabs rax, " Militar" (10) + mov byte [rsp+0x28], 'y' (5) + mov rdi, rbp (3) +
+    // mov [rsp+0x20], rax (5) + mov qword [rsp+0x18], 9 (9) + mov byte [rsp+0x29], 0 (5) + call rdx (2)
+    const fn_code =
+        "\x48\x8d\x4c\x24\x20" ++ // lea rcx, [rsp+0x20]
+        "\x48\x89\x4c\x24\x10" ++ // mov [rsp+0x10], rcx
+        "\x48\xb8" ++ " Militar" ++
+        "\xc6\x44\x24\x28y" ++
+        "\x48\x89\xef" ++
+        "\x48\x89\x44\x24\x20" ++
+        "\x48\xc7\x44\x24\x18\x09\x00\x00\x00" ++
+        "\xc6\x44\x24\x29\x00" ++
+        "\xff\xd2";
+    @memcpy(bytes[544..][0..fn_code.len], fn_code);
+
+    const csv = @import("../../dictionary/load_csv_dictionary.zig");
+    var dict = try csv.loadFromBytes(allocator, " Military,Voennye", .context_free);
+    defer dict.deinit();
+    const text_sec = (try elf.namedCodeSection(&bytes, ".text")).?;
+    var starts = try instructionStarts(allocator, bytes[text_sec.offset..][0..text_sec.size], text_sec.address);
+    defer starts.deinit(allocator);
+    var recovered: std.ArrayList(assembled.Match) = .empty;
+    defer recovered.deinit(allocator);
+    var candidates: std.ArrayList(Candidate) = .empty;
+    defer candidates.deinit(allocator);
+
+    try collectSplitSso(
+        &bytes,
+        text_sec,
+        starts,
+        &dict,
+        false,
+        &.{},
+        false,
+        null,
+        null,
+        &recovered,
+        &candidates,
+        allocator,
+    );
+    try std.testing.expectEqual(@as(usize, 1), candidates.items.len);
+    try std.testing.expect(candidates.items[0].general_sso);
+    try std.testing.expectEqualStrings(" Military", candidates.items[0].original);
 }
