@@ -69,7 +69,7 @@ Measured against the Russian `dictionary.csv` (~25,735 matched executable string
 
 ## Remaining gaps and investigation notes (DF 53.18 win64)
 
-Measured on DF 53.18 win64 with `autobuild` Russian `dfint_dictionary.csv` (`25,711` matched strings): after fixing `copied_in_text` accounting (`83` `.text`-copied literals removed from `too_long` and `--untranslated`), generalizing `isCmovRdx` in `pe.zig`, and expanding `pe_heap_copy.zig` (callee-saved zeroed NUL terminators, `r8`/`r9` widget arguments, `jb` in `verifiesInlineTidy`, `scratchRegistersDead` for explicit-field and fixed-capacity `packed_fields` copies, `edx`/`rdx` scalar loads, deferred `mov [rbp/rsp+slot], rax`, explicit-field `render_packed`, and `[rsp+slot]` objects), **`24,909`** strings are patched (**96.88%**, `191` inline copies, `229` out-of-line copies), **`660`** remain `too_long` (`142` protected), and space-padded shortenings dropped to **`877`**.
+Measured on DF 53.18 win64 with `autobuild` Russian `dfint_dictionary.csv` (`25,698` matched strings): after fixing `copied_in_text` accounting (`83` `.text`-copied literals removed from `too_long` and `--untranslated`), generalizing `isCmovRdx` in `pe.zig`, and expanding `pe_heap_copy.zig` (callee-saved zeroed NUL terminators, `r8`/`r9` widget arguments, `jb` in `verifiesInlineTidy`, `scratchRegistersDead` for fixed-capacity copies, `edx`/`rdx` scalar loads, deferred `mov [rbp/rsp+slot], rax`, explicit-field `render_packed`, and `[rsp+slot]` objects), **`24,882`** strings are patched (**96.82%**, `174` inline copies, `219` out-of-line copies), **`674`** remain `too_long` (`142` protected), and space-padded shortenings dropped to **`877`**.
 
 ### Approaches tested without coverage gain
 

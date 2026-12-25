@@ -853,7 +853,8 @@ pub const Plan = struct {
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         const in_place = pe_heap.canWriteInline(candidate, translation.len);
         if (!in_place and (!layout.has_code_header or !try self.canRecordPeStub(candidate.address, null, true) or
-            (!candidate.can_grow and translation.len > candidate.original_capacity))) return false;
+            ((!candidate.can_grow or (candidate.render_slot != null and !candidate.packed_fields)) and
+                translation.len > candidate.original_capacity))) return false;
 
         const offset = self.payload.items.len;
         const code_size = if (in_place)
