@@ -87,3 +87,7 @@ Measured on DF 53.18 win64 with `autobuild` Russian `dfint_dictionary.csv` (`25,
 - `std::string::append` (`0x70f50`, `133`) and `std::string::assign` (`0x70e10`, `59`): mostly blocked by incoming branches on `lea rdx` (`shared_pointer_instruction`, `142` refs) or `.pdata` frame limits.
 - Non-`rdx`/`r8` pointer loads (`lea_rcx` `63`, `lea_rax` `23`, `lea_r9` `15`, `lea_rsi` `7`, etc.): includes `cmovCC rdx, rcx/rax` with `setcc` + `lea r8, [r14+4]` (`"look"`/`"looks"` at `0x1488e8`), `lea rdx` placed before `mov ecx; mov r8d; cmov` (`"Made"` at `0x2c31ab`), and `lea rcx` before shared `mov r8d; mov rdx, rcx` join points (`"Learn "` at `0xa3db3`).
 - Smaller wrappers: `0x713c0` (`std::string::operator==`, `11` — verify comparison safety before translating), `0x70aa0` (`8`), `0x70ac0` (`8`), `0x4ffce0` (`std::string::insert`, `6`), `0xec4f0` (`operator+`, `3`), and `no_refs` (`4`).
+
+### Next steps for larger coverage gains
+
+Achieving another substantial jump in PE coverage will require either a generalized stack `std::string` recognizer (`movsd`/`movups` targeting `[rbp+disp]` or `[rsp+disp]` with hoisted `xorps` and shared join blocks, analogous to ELF `allocated_copy`) or handling `shared_pointer_instruction` on `std::string::append`/`assign` branch merges.
