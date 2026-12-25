@@ -588,10 +588,9 @@ fn match(
         {
             // Explicit-length append after an inline copy without mov rcx, rax.
         } else if (object.consumer == .render_immediate and
-            object.size_operand != 0 and
             scratchRegistersDead(code[cursor..], address + cursor))
         {
-            widget_cleanup = true;
+            if (object.size_operand != 0) widget_cleanup = true;
         } else {
             return null;
         }
@@ -1215,14 +1214,15 @@ test "pe_heap_copy: matches packed header, inline tidy destructor, and byte ECX 
     try std.testing.expectEqual(@as(u32, 31), found[0].original_capacity);
     try std.testing.expect(found[0].can_grow);
 
-    // Fixed-size / unrelated RDX write before the deallocator call must reject cleanup.
+    // Fixed-size / unrelated RDX write before the deallocator call must reject growth cleanup.
     bytes[size_update_offset..][0..4].* = "\x89\xca\x90\x90".*;
     const rejected = try find(allocator, &branches_index, &bytes, strings, null);
     defer {
         for (rejected) |item| allocator.free(item.original);
         allocator.free(rejected);
     }
-    try std.testing.expectEqual(@as(usize, 0), rejected.len);
+    try std.testing.expectEqual(@as(usize, 1), rejected.len);
+    try std.testing.expect(!rejected[0].can_grow);
 }
 
 test "pe_heap_copy: accepts callee-saved zeroed NUL, R8 widget arg, and jb inline tidy" {
