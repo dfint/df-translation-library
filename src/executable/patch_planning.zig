@@ -406,6 +406,7 @@ fn planAllocatedCopies(
 }
 
 /// Marks a matched `.rdata` entry as covered by a `.text` copy so it is not reported as `too_long`.
+/// Consistent with partial relocations, any verified `.text` copy suppresses `--untranslated` for the key.
 fn markCopiedInText(entries: *Entries, original: []const u8) void {
     if (entries.getPtr(original)) |entry| {
         entry.copied_in_text = true;
