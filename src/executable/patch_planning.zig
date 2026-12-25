@@ -54,6 +54,7 @@ const Entry = struct {
     protected_lua_keyword: bool = false,
     length_operand: ?usize = null,
     relocated: bool = false,
+    copied_in_text: bool = false,
     shorten_at_nul: bool = false,
     padding_operand_shared: bool = false,
 
@@ -73,6 +74,7 @@ const Entry = struct {
         if (self.length_operand != null or self.shorten_at_nul) return .resized;
         if (self.translation.len <= size) return .in_place;
         if (self.pointer_table) return .pointer_table;
+        if (self.copied_in_text) return .relocated;
         return .too_long;
     }
 
@@ -188,10 +190,12 @@ fn planEdits(
             const original = candidate.original;
             if (lua_protected.isLuaCode(candidate.address)) continue;
             const translation = (try context.dictionary.get(.{ .original_string = original })) orelse continue;
-            try plan.recordPeHeapCopy(candidate, translation);
+            if (try plan.recordPeHeapCopy(candidate, translation)) {
+                markCopiedInText(entries, original);
+            }
         }
-        try planPeInlineCopies(allocator, context, plan, &lua_protected);
-        try planPeMenuCopies(allocator, context, plan, &lua_protected);
+        try planPeInlineCopies(allocator, context, entries, plan, &lua_protected);
+        try planPeMenuCopies(allocator, context, entries, plan, &lua_protected);
     }
     const append_edits = if (allow_relocation and !is_elf)
         try pe_append.plan(
@@ -216,7 +220,9 @@ fn planEdits(
         }
         append_edits[accepted] = edit;
         accepted += 1;
-        try plan.recordKey(edit.original[0..edit.original_len]);
+        const original = edit.original[0..edit.original_len];
+        try plan.recordKey(original);
+        markCopiedInText(entries, original);
     }
     if (timings) |profile| profile.extra_copies = extra_started.durationTo(timestamp(timings));
     return .{
@@ -255,8 +261,10 @@ pub const Stats = struct {
                 .protected_comparison => result.protected_comparison += 1,
                 .too_long => result.too_long += 1,
                 .relocated => {
-                    result.patched += 1;
-                    result.relocated += 1;
+                    if (!entry.copied_in_text or entry.relocated) {
+                        result.patched += 1;
+                        result.relocated += 1;
+                    }
                 },
                 .resized => {
                     result.patched += 1;
@@ -397,10 +405,18 @@ fn planAllocatedCopies(
     }
 }
 
+/// Marks a matched `.rdata` entry as covered by a `.text` copy so it is not reported as `too_long`.
+fn markCopiedInText(entries: *Entries, original: []const u8) void {
+    if (entries.getPtr(original)) |entry| {
+        entry.copied_in_text = true;
+    }
+}
+
 /// Looks up translations for verified PE inline string objects.
 fn planPeInlineCopies(
     allocator: std.mem.Allocator,
     context: *const PatchPlanningContext,
+    entries: *Entries,
     plan: *relocation.Plan,
     lua_protected: *const lua_protection.Protected,
 ) !void {
@@ -416,7 +432,9 @@ fn planPeInlineCopies(
         const original = candidate.original[0..candidate.original_len];
         if (lua_protected.isLuaCode(candidate.address)) continue;
         const translation = (try context.dictionary.get(.{ .original_string = original })) orelse continue;
-        _ = try plan.recordPeInlineCopy(candidate, translation);
+        if (try plan.recordPeInlineCopy(candidate, translation)) {
+            markCopiedInText(entries, original);
+        }
     }
 }
 
@@ -424,6 +442,7 @@ fn planPeInlineCopies(
 fn planPeMenuCopies(
     allocator: std.mem.Allocator,
     context: *const PatchPlanningContext,
+    entries: *Entries,
     plan: *relocation.Plan,
     lua_protected: *const lua_protection.Protected,
 ) !void {
@@ -433,7 +452,9 @@ fn planPeMenuCopies(
         const original = candidate.original[0..candidate.original_len];
         if (lua_protected.isLuaCode(candidate.address)) continue;
         const translation = (try context.dictionary.get(.{ .original_string = original })) orelse continue;
-        try plan.recordPeMenuCopy(candidate, translation);
+        if (try plan.recordPeMenuCopy(candidate, translation)) {
+            markCopiedInText(entries, original);
+        }
     }
 }
 
@@ -1965,6 +1986,10 @@ test "patch_planning: shouldReportUntranslated excludes protected Lua and techni
 
     const too_long: Entry = .{ .translation = "longer", .offset = 0 };
     try std.testing.expectEqual(true, too_long.shouldReportUntranslated(3));
+
+    const copied_too_long: Entry = .{ .translation = "longer", .offset = 0, .copied_in_text = true };
+    try std.testing.expectEqual(LiteralDecision.relocated, copied_too_long.decision(3));
+    try std.testing.expectEqual(false, copied_too_long.shouldReportUntranslated(3));
 
     const ambiguous: Entry = .{ .translation = "ok", .offset = 0, .ambiguous = true };
     try std.testing.expectEqual(true, ambiguous.shouldReportUntranslated(3));

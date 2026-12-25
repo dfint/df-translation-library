@@ -953,6 +953,17 @@ fn isCmovRdxFrom(code: []const u8, src_slot: u8) bool {
         (code[2] & 0xf0) == 0x40 and code[3] == modrm;
 }
 
+/// Matches `cmovCC rdx, src` for any 64-bit GPR source other than `rdx` and `rsp`.
+fn isCmovRdx(code: []const u8) bool {
+    if (code.len < 4) return false;
+    if ((code[0] != 0x48 and code[0] != 0x49) or
+        code[1] != x86_constants.TWO_BYTE_OPCODE_ESCAPE or
+        (code[2] & 0xf0) != 0x40 or
+        (code[3] & 0xf8) != 0xd0) return false;
+    const src_slot: u8 = (code[3] & 7) + (if (code[0] == 0x49) @as(u8, 8) else 0) + 1;
+    return src_slot != Gpr.rdx.slot() and src_slot != Gpr.rsp.slot();
+}
+
 const MAX_CSTRING_EXPLORE_STATES = 64;
 const MAX_CSTRING_CHOICES: u8 = 12;
 const PRE_TRANSFER_STEP_LIMIT: u8 = 4;
@@ -1293,8 +1304,7 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
 
         if (step.effects.registers_accessed & ptr_mask != 0) {
             if (state.ptr_slot == Gpr.rdx.slot() and !state.seen_cmov and step.length == 4 and
-                (isCmovRdxFrom(code, Gpr.rax.slot()) or
-                    isCmovRdxFrom(code, Gpr.rcx.slot())))
+                isCmovRdx(code))
             {
                 state.seen_cmov = true;
                 state.address += step.length;
@@ -2887,5 +2897,31 @@ test "pe: follows backward jump to C-string consumer" {
     try std.testing.expectEqual(
         CStringPath.comparison_lookup,
         try classifyCStringPath(&bytes, 0x1050, bytes[720..][0..caller.len]),
+    );
+}
+
+test "pe: recognizes cmovCC rdx from extended registers" {
+    const pe_fixture = @import("pe_fixture.zig");
+    var bytes: [1024]u8 = undefined;
+    const body = C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00" ++ STRING_ASSIGN_PREFIX;
+    const nops: [64]u8 = @splat(x86_constants.NOP_OPCODE);
+    const wrapper = try pe_fixture.buildPaddingCandidate(&bytes, body ++ &nops, false);
+    const lea_offset: usize = wrapper + body.len;
+    const lea_rva: u64 = 0x1000 + (lea_offset - 640);
+
+    var call_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &call_disp, @as(i32, @intCast(wrapper)) - @as(i32, @intCast(lea_offset + 7 + 4 + 5)), .little);
+    var lea_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &lea_disp, @as(i32, 0x2000) - @as(i32, @intCast(lea_rva + 7)), .little);
+    const caller =
+        encoder.leaRipPrefix(.rdx) ++ lea_disp ++ // lea rdx, [rip + disp32]
+        "\x49\x0f\x45\xd2" ++ // cmovne rdx, r10
+        x86_constants.CALL_REL32_PREFIX ++ call_disp ++ // call assign
+        &[_]u8{x86_constants.RET_NEAR_OPCODE}; // ret
+    @memcpy(bytes[lea_offset..][0..caller.len], caller);
+
+    try std.testing.expectEqual(
+        CStringPath.recognized,
+        try classifyCStringPath(&bytes, lea_rva, bytes[lea_offset..][0..caller.len]),
     );
 }

@@ -306,6 +306,14 @@ fn verifiesInlineTidy(code: []const u8, address: u64, pointer_base: u8, slot: i6
         if (cursor >= code.len or address + cursor >= done) return false;
         const step = decoder.decode(code[cursor..], address + cursor) catch return false;
         if (step.flow == .call) return saw_ptr_load and saw_size_update;
+        if (step.flow == .conditional) {
+            const target = step.branch_target orelse return false;
+            if (target > address + cursor and target < done) {
+                cursor = @intCast(target - address);
+                continue;
+            }
+            return false;
+        }
         if (step.effects.registers_written & Gpr.rdx.mask() != 0) {
             if (step.effects.registers_read & Gpr.rdx.mask() == 0) return false;
             saw_size_update = true;
@@ -327,6 +335,72 @@ fn verifiesInlineTidy(code: []const u8, address: u64, pointer_base: u8, slot: i6
     return false;
 }
 
+/// Returns whether `code` at `offset` is `xor r32, r32` or `mov r32, 0` zeroing `reg_slot`.
+fn isZeroingRegInstruction(code: []const u8, reg_slot: u8) ?usize {
+    if (reg_slot == 0) return null;
+    const enc = reg_slot - 1;
+    var cursor: usize = 0;
+    if (enc >= 8) {
+        if (code.len < 3 or (code[0] != 0x41 and code[0] != 0x45)) return null;
+        cursor = 1;
+    } else if (code.len >= 2 and code[0] == 0x40) {
+        cursor = 1;
+    }
+    const low = enc & 7;
+    if (code.len >= cursor + 2 and (code[cursor] == 0x31 or code[cursor] == 0x33) and
+        code[cursor + 1] == (@as(u8, 0xc0) | (low << 3) | low))
+    {
+        return cursor + 2;
+    }
+    if (code.len >= cursor + 5 and code[cursor] == (@as(u8, 0xb8) + low) and
+        std.mem.readInt(u32, code[cursor + 1 ..][0..4], .little) == 0)
+    {
+        return cursor + 5;
+    }
+    return null;
+}
+
+/// Verifies `reg_slot` is zeroed in the same linear block within 64 bytes before `copy_offset`.
+fn isZeroedRegisterBefore(
+    allocator: std.mem.Allocator,
+    index: *branches.BranchIndex,
+    executable: []const u8,
+    text_offset: usize,
+    copy_offset: usize,
+    copy_address: u64,
+    reg_slot: u8,
+) !bool {
+    if (reg_slot == 0) return false;
+    const reg_mask = registers.registerBit(reg_slot);
+    if (reg_mask & (Gpr.rax.mask() | Gpr.rcx.mask()) != 0) return false;
+    const max_back = @min(@as(usize, 128), copy_offset - text_offset);
+    var back: usize = 2;
+    while (back <= max_back) : (back += 1) {
+        const start_off = copy_offset - back;
+        const first_len = isZeroingRegInstruction(executable[start_off..copy_offset], reg_slot) orelse continue;
+        var cursor = start_off + first_len;
+        const start_addr = copy_address - back;
+        var valid = true;
+        while (cursor < copy_offset) {
+            const addr = start_addr + (cursor - start_off);
+            const step = decoder.decode(executable[cursor..copy_offset], addr) catch {
+                valid = false;
+                break;
+            };
+            const call_ok = step.flow == .call and (reg_mask & pe.CALLEE_SAVED_MASK) != 0;
+            if ((!call_ok and step.flow != .next) or step.effects.registers_written & reg_mask != 0) {
+                valid = false;
+                break;
+            }
+            cursor += step.length;
+        }
+        if (!valid or cursor != copy_offset) continue;
+        if (try index.hasOutsideEntry(allocator, executable, start_addr + first_len, copy_address + 1)) continue;
+        return true;
+    }
+    return false;
+}
+
 /// Confirms the tail passes the local string to a widget consumer and frees it with std::string's destructor.
 fn reachesWidgetWithCleanup(
     executable: []const u8,
@@ -336,33 +410,40 @@ fn reachesWidgetWithCleanup(
     slot: i64,
 ) !bool {
     var cursor: usize = 0;
-    var found_arg = false;
-    for (0..4) |_| {
+    var arg_mask: u16 = 0;
+    for (0..5) |_| {
         if (cursor >= tail.len) return false;
         const step = decoder.decode(tail[cursor..], address + cursor) catch return false;
         if (step.flow != .next or step.effects.writes_memory) return false;
-        if (step.effects.base_address) |arg_base| {
-            if (step.effects.destination_register == Gpr.rdx.slot() and
-                arg_base.register == pointer_base and
-                arg_base.displacement == slot)
-            {
-                cursor += step.length;
-                found_arg = true;
-                break;
+        if (arg_mask == 0) {
+            if (step.effects.base_address) |arg_base| {
+                if ((step.effects.destination_register == Gpr.rdx.slot() or
+                    step.effects.destination_register == Gpr.r8.slot() or
+                    step.effects.destination_register == Gpr.r9.slot()) and
+                    arg_base.register == pointer_base and
+                    arg_base.displacement == slot)
+                {
+                    arg_mask = registers.registerBit(step.effects.destination_register);
+                    cursor += step.length;
+                    continue;
+                }
             }
+            if (step.effects.registers_written & Gpr.maskOf(&.{ .rdx, .rbp, .rsp }) != 0 or
+                step.effects.registers_read & Gpr.maskOf(&.{ .rcx, .r10, .r11 }) != 0) return false;
+            cursor += step.length;
+            continue;
         }
-        if (step.effects.registers_written & Gpr.maskOf(&.{ .rdx, .rbp, .rsp }) != 0 or
+        if (step.effects.destination_register == Gpr.rcx.slot() and
+            step.effects.registers_written & arg_mask == 0 and
+            step.effects.registers_read & Gpr.maskOf(&.{ .rcx, .r10, .r11 }) == 0)
+        {
+            cursor += step.length;
+            break;
+        }
+        if (step.effects.registers_written & (arg_mask | Gpr.maskOf(&.{ .rbp, .rsp })) != 0 or
             step.effects.registers_read & Gpr.maskOf(&.{ .rcx, .r10, .r11 }) != 0) return false;
         cursor += step.length;
-    }
-    if (!found_arg or cursor >= tail.len) return false;
-
-    const this_load = decoder.decode(tail[cursor..], address + cursor) catch return false;
-    if (this_load.flow != .next or
-        this_load.effects.writes_memory or
-        this_load.effects.destination_register != Gpr.rcx.slot() or
-        this_load.effects.registers_read & Gpr.maskOf(&.{ .rcx, .r10, .r11 }) != 0) return false;
-    cursor += this_load.length;
+    } else return false;
     if (cursor >= tail.len) return false;
 
     const widget_call = decoder.decode(tail[cursor..], address + cursor) catch return false;
@@ -389,10 +470,12 @@ fn reachesWidgetWithCleanup(
 /// Collects a complete chain of consecutive constant loads and writes.
 fn match(
     allocator: std.mem.Allocator,
+    index: *branches.BranchIndex,
     executable: []const u8,
     code: []const u8,
     address: u64,
     file_offset: usize,
+    text_offset: usize,
     strings: layout.Section,
     dictionary: ?*const Dictionary,
 ) !?Candidate {
@@ -451,8 +534,21 @@ fn match(
     var render_consumer = false;
     if (object.consumer != .append_string) {
         const base = if (object.consumer == .render_packed) Gpr.rdx else Gpr.rax;
-        if (zero.effects.memory_base != base.slot() or !zero.effects.immediate_source or
-            zero.immediates[0] == null or zero.immediates[0].?.value != 0) return null;
+        if (zero.effects.memory_base != base.slot()) return null;
+        const imm_zero = zero.effects.immediate_source and
+            zero.immediates[0] != null and
+            zero.immediates[0].?.value == 0;
+        const reg_zero = !zero.effects.immediate_source and
+            try isZeroedRegisterBefore(
+                allocator,
+                index,
+                executable,
+                text_offset,
+                file_offset + object.copy,
+                address + object.copy,
+                zero.effects.source_register,
+            );
+        if (!imm_zero and !reg_zero) return null;
         if (try inline_copy.verifyConsumer(executable, code[cursor..], address + cursor, object.slot)) {
             render_consumer = true;
         } else if (object.consumer == .render_immediate and
@@ -555,11 +651,13 @@ pub fn find(
         cursor = start + x86.MOV_ECX_IMM32_PREFIX.len;
         const candidate = (try match(
             allocator,
+            index,
             executable,
             code[start..],
             text.address +
                 start,
             text.offset + start,
+            text.offset,
             strings,
             dictionary,
         )) orelse continue;
@@ -1099,4 +1197,129 @@ test "pe_heap_copy: matches packed header, inline tidy destructor, and byte ECX 
         allocator.free(rejected);
     }
     try std.testing.expectEqual(@as(usize, 0), rejected.len);
+}
+
+test "pe_heap_copy: accepts callee-saved zeroed NUL, R8 widget arg, and jb inline tidy" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [1024]u8 = @splat(0);
+    try pe_fixture.buildWithReferences(&bytes);
+
+    const original = "HelloWorld123456";
+    @memcpy(bytes[512..][0..original.len], original);
+    bytes[512 + original.len] = 0;
+    std.mem.writeInt(u64, bytes[544..552], 16, .little);
+    std.mem.writeInt(u64, bytes[552..560], 31, .little);
+
+    const alloc_rva: u32 = 0x1000;
+    const free_rva: u32 = 0x1040;
+    const widget_rva: u32 = 0x10b0;
+    const site_rva: u32 = 0x10c0;
+    const text_base: usize = 576;
+
+    const alloc_code =
+        "\x48\x83\xec\x28\x48\x85\xc9\x75\x07\x33\xc0\x48\x83\xc4\x28\xc3" ++
+        "\x48\x81\xf9\x00\x10\x00\x00\x72\x10\x48\x8d\x41\x27\x48\x3b\xc1\x76\x07\x48\x8b\xc8\xe8\x00\x00\x00\x00";
+    @memcpy(bytes[text_base..][0..alloc_code.len], alloc_code);
+    bytes[text_base + 0x40] = 0xc3;
+    bytes[text_base + 0xb0] = 0xc3;
+
+    const site_start: usize = text_base + 0xc0;
+    var pos: usize = site_start;
+
+    // 1. xor ebx, ebx (callee-saved zero before allocator call)
+    bytes[pos..][0..2].* = "\x33\xdb".*;
+    pos += 2;
+
+    // 2. mov ecx, 0x20; call alloc_rva
+    bytes[pos..][0..5].* = "\xb9\x20\x00\x00\x00".*;
+    pos += 5;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const alloc_disp: i32 = @as(i32, @intCast(alloc_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], alloc_disp, .little);
+    pos += 5;
+
+    // 3. mov [rbp - 0x40], rax
+    bytes[pos..][0..4].* = "\x48\x89\x45\xc0".*;
+    pos += 4;
+
+    // 4. movdqa xmm0, [rip + disp] -> RVA 0x2020; movdqu [rbp - 0x30], xmm0
+    bytes[pos..][0..4].* = "\x66\x0f\x6f\x05".*;
+    const xmm_disp: i32 = @as(i32, 0x2020) - @as(i32, @intCast(site_rva + (pos - site_start) + 8));
+    std.mem.writeInt(i32, bytes[pos + 4 ..][0..4], xmm_disp, .little);
+    pos += 8;
+    bytes[pos..][0..5].* = "\xf3\x0f\x7f\x45\xd0".*;
+    pos += 5;
+
+    // 5. movups xmm0, [rip + disp] -> RVA 0x2000; movups [rax], xmm0
+    bytes[pos..][0..3].* = "\x0f\x10\x05".*;
+    const str_xmm_disp: i32 = @as(i32, 0x2000) - @as(i32, @intCast(site_rva + (pos - site_start) + 7));
+    std.mem.writeInt(i32, bytes[pos + 3 ..][0..4], str_xmm_disp, .little);
+    pos += 7;
+    bytes[pos..][0..3].* = "\x0f\x11\x00".*;
+    pos += 3;
+
+    // 6. mov byte ptr [rax + 16], bl
+    bytes[pos..][0..3].* = "\x88\x58\x10".*;
+    pos += 3;
+
+    // 7. lea r8, [rbp - 0x40]; lea rdx, [rbp - 0x20]; mov rcx, rdi; call widget_rva
+    bytes[pos..][0..4].* = "\x4c\x8d\x45\xc0".*;
+    pos += 4;
+    bytes[pos..][0..4].* = "\x48\x8d\x55\xe0".*;
+    pos += 4;
+    bytes[pos..][0..3].* = "\x48\x8b\xcf".*;
+    pos += 3;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const widget_disp: i32 = @as(i32, @intCast(widget_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], widget_disp, .little);
+    pos += 5;
+
+    // 8. Inline tidy with jb over large-allocation adjustment:
+    // mov rdx, [rbp - 0x28]; cmp rdx, 15; jbe +23; inc rdx; mov rcx, [rbp - 0x40]; cmp rdx, 0x1000; jb +4; add rdx, 0x27; call free_rva; ret
+    bytes[pos..][0..4].* = "\x48\x8b\x55\xd8".*;
+    pos += 4;
+    bytes[pos..][0..4].* = "\x48\x83\xfa\x0f".*;
+    pos += 4;
+    bytes[pos..][0..2].* = "\x76\x17".*;
+    pos += 2;
+    bytes[pos..][0..3].* = "\x48\xff\xc2".*;
+    pos += 3;
+    bytes[pos..][0..4].* = "\x48\x8b\x4d\xc0".*;
+    pos += 4;
+    bytes[pos..][0..7].* = "\x48\x81\xfa\x00\x10\x00\x00".*;
+    pos += 7;
+    bytes[pos..][0..2].* = "\x72\x04".*;
+    pos += 2;
+    bytes[pos..][0..4].* = "\x48\x83\xc2\x27".*;
+    pos += 4;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const free_disp: i32 = @as(i32, @intCast(free_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], free_disp, .little);
+    pos += 5;
+    bytes[pos] = 0xc3;
+    pos += 1;
+
+    const rdata_hdr = std.mem.indexOf(u8, bytes[0..512], ".rdata\x00\x00").?;
+    std.mem.writeInt(u32, bytes[rdata_hdr + 8 ..][0..4], 64, .little);
+    std.mem.writeInt(u32, bytes[rdata_hdr + 16 ..][0..4], 64, .little);
+    const text_hdr = std.mem.indexOf(u8, bytes[0..512], ".text\x00\x00\x00").?;
+    std.mem.writeInt(u32, bytes[text_hdr + 8 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 16 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 20 ..][0..4], text_base, .little);
+
+    const strings = layout.Section{ .address = 0x2000, .offset = 512, .size = 64 };
+    const collect = struct {
+        fn empty(_: std.mem.Allocator, _: []const u8, _: *std.ArrayList(branches.DirectBranch)) !void {}
+    }.empty;
+    var branches_index: branches.BranchIndex = .{ .collect = collect };
+    defer branches_index.deinit(allocator);
+    const found = try find(allocator, &branches_index, &bytes, strings, null);
+    defer {
+        for (found) |item| allocator.free(item.original);
+        allocator.free(found);
+    }
+    try std.testing.expectEqual(@as(usize, 1), found.len);
+    try std.testing.expectEqualStrings(original, found[0].original);
+    try std.testing.expect(found[0].can_grow);
 }
