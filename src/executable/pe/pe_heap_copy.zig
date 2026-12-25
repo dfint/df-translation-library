@@ -401,6 +401,27 @@ fn isZeroedRegisterBefore(
     return false;
 }
 
+/// Confirms scratch registers clobbered by `writeCopy` (`r10`, `r11`, `rcx`) are dead after `copy`.
+fn scratchRegistersDead(tail: []const u8, address: u64) bool {
+    var pending: u16 = Gpr.maskOf(&.{ .rcx, .r10, .r11 });
+    var cursor: usize = 0;
+    for (0..16) |_| {
+        if (pending == 0) return true;
+        if (cursor >= tail.len) return false;
+        const step = decoder.decode(tail[cursor..], address + cursor) catch return false;
+        if (step.effects.registers_read & pending != 0) return false;
+        pending &= ~step.effects.registers_fully_written;
+        if (step.flow == .call) {
+            pending &= ~Gpr.maskOf(&.{ .r10, .r11 });
+            return pending == 0;
+        }
+        if (step.flow == .ret) return true;
+        if (step.flow != .next) return false;
+        cursor += step.length;
+    }
+    return false;
+}
+
 /// Confirms the tail passes the local string to a widget consumer and frees it with std::string's destructor.
 fn reachesWidgetWithCleanup(
     executable: []const u8,
@@ -566,6 +587,11 @@ fn match(
             try reachesAppend(executable, code[cursor..], address + cursor, object.slot))
         {
             // Explicit-length append after an inline copy without mov rcx, rax.
+        } else if (object.consumer == .render_immediate and
+            object.size_operand != 0 and
+            scratchRegistersDead(code[cursor..], address + cursor))
+        {
+            widget_cleanup = true;
         } else {
             return null;
         }
@@ -1296,6 +1322,92 @@ test "pe_heap_copy: accepts callee-saved zeroed NUL, R8 widget arg, and jb inlin
     bytes[pos] = x86.CALL_REL32_OPCODE;
     const free_disp: i32 = @as(i32, @intCast(free_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
     std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], free_disp, .little);
+    pos += 5;
+    bytes[pos] = 0xc3;
+    pos += 1;
+
+    const rdata_hdr = std.mem.indexOf(u8, bytes[0..512], ".rdata\x00\x00").?;
+    std.mem.writeInt(u32, bytes[rdata_hdr + 8 ..][0..4], 64, .little);
+    std.mem.writeInt(u32, bytes[rdata_hdr + 16 ..][0..4], 64, .little);
+    const text_hdr = std.mem.indexOf(u8, bytes[0..512], ".text\x00\x00\x00").?;
+    std.mem.writeInt(u32, bytes[text_hdr + 8 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 16 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 20 ..][0..4], text_base, .little);
+
+    const strings = layout.Section{ .address = 0x2000, .offset = 512, .size = 64 };
+    const collect = struct {
+        fn empty(_: std.mem.Allocator, _: []const u8, _: *std.ArrayList(branches.DirectBranch)) !void {}
+    }.empty;
+    var branches_index: branches.BranchIndex = .{ .collect = collect };
+    defer branches_index.deinit(allocator);
+    const found = try find(allocator, &branches_index, &bytes, strings, null);
+    defer {
+        for (found) |item| allocator.free(item.original);
+        allocator.free(found);
+    }
+    try std.testing.expectEqual(@as(usize, 1), found.len);
+    try std.testing.expectEqualStrings(original, found[0].original);
+    try std.testing.expect(found[0].can_grow);
+}
+
+test "pe_heap_copy: accepts explicit-field heap copy when scratch registers are dead" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [1024]u8 = @splat(0);
+    try pe_fixture.buildWithReferences(&bytes);
+
+    const original = "HelloWorld123456";
+    @memcpy(bytes[512..][0..original.len], original);
+    bytes[512 + original.len] = 0;
+
+    const alloc_rva: u32 = 0x1000;
+    const helper_rva: u32 = 0x10b0;
+    const site_rva: u32 = 0x10c0;
+    const text_base: usize = 576;
+
+    const alloc_code =
+        "\x48\x83\xec\x28\x48\x85\xc9\x75\x07\x33\xc0\x48\x83\xc4\x28\xc3" ++
+        "\x48\x81\xf9\x00\x10\x00\x00\x72\x10\x48\x8d\x41\x27\x48\x3b\xc1\x76\x07\x48\x8b\xc8\xe8\x00\x00\x00\x00";
+    @memcpy(bytes[text_base..][0..alloc_code.len], alloc_code);
+    bytes[text_base + 0xb0] = 0xc3;
+
+    const site_start: usize = text_base + 0xc0;
+    var pos: usize = site_start;
+
+    // 1. mov ecx, 0x20; call alloc_rva
+    bytes[pos..][0..5].* = "\xb9\x20\x00\x00\x00".*;
+    pos += 5;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const alloc_disp: i32 = @as(i32, @intCast(alloc_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], alloc_disp, .little);
+    pos += 5;
+
+    // 2. mov [rbp - 0x40], rax; mov qword [rbp - 0x30], 16; mov qword [rbp - 0x28], 31
+    bytes[pos..][0..4].* = "\x48\x89\x45\xc0".*;
+    pos += 4;
+    bytes[pos..][0..8].* = "\x48\xc7\x45\xd0\x10\x00\x00\x00".*;
+    pos += 8;
+    bytes[pos..][0..8].* = "\x48\xc7\x45\xd8\x1f\x00\x00\x00".*;
+    pos += 8;
+
+    // 3. movups xmm0, [rip + disp] -> RVA 0x2000; movups [rax], xmm0; mov byte ptr [rax + 16], 0
+    bytes[pos..][0..3].* = "\x0f\x10\x05".*;
+    const str_xmm_disp: i32 = @as(i32, 0x2000) - @as(i32, @intCast(site_rva + (pos - site_start) + 7));
+    std.mem.writeInt(i32, bytes[pos + 3 ..][0..4], str_xmm_disp, .little);
+    pos += 7;
+    bytes[pos..][0..3].* = "\x0f\x11\x00".*;
+    pos += 3;
+    bytes[pos..][0..4].* = "\xc6\x40\x10\x00".*;
+    pos += 4;
+
+    // 4. Unrelated work overwriting RCX before call helper_rva (R10/R11/RCX dead)
+    bytes[pos..][0..2].* = "\x8b\xd6".*; // mov edx, esi
+    pos += 2;
+    bytes[pos..][0..3].* = "\x48\x8b\xcb".*; // mov rcx, rbx
+    pos += 3;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const helper_disp: i32 = @as(i32, @intCast(helper_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], helper_disp, .little);
     pos += 5;
     bytes[pos] = 0xc3;
     pos += 1;
