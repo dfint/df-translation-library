@@ -45,6 +45,9 @@ const loads = [_]LoadShape{
     .{ .opcode_prefix = encoder.movzxRipPrefix(.rax, 2), .byte_width = 2 },
     .{ .opcode_prefix = encoder.movzxRipPrefix(.rax, 1), .byte_width = 1 },
     .{ .opcode_prefix = encoder.movzxRipPrefix(.rcx, 1), .byte_width = 1, .scalar_register = .rcx },
+    .{ .opcode_prefix = x86.MOV_EDX_RIP_PREFIX, .byte_width = 4, .scalar_register = .rdx },
+    .{ .opcode_prefix = encoder.movzxRipPrefix(.rdx, 2), .byte_width = 2, .scalar_register = .rdx },
+    .{ .opcode_prefix = encoder.movzxRipPrefix(.rdx, 1), .byte_width = 1, .scalar_register = .rdx },
 };
 
 pub const Candidate = struct {
@@ -84,6 +87,7 @@ const Object = struct {
     copy: usize,
     fields: usize = 0,
     consumer: Consumer,
+    pointer_stored_after: bool = false,
 };
 
 /// Verifies that the allocator request and MSVC string fields describe the same heap buffer.
@@ -115,11 +119,14 @@ fn readObject(
         !try pe.isHeapStringAllocator(executable, call.branch_target orelse return null)) return null;
 
     const pointer = decoder.decode(code[pointer_offset..], address + pointer_offset) catch return null;
-    const pointer_base = pointer.effects.memory_base;
-    if ((pointer_base != Gpr.rbp.slot() and pointer_base != Gpr.rsp.slot()) or
-        pointer.effects.memory_width != 8 or pointer.effects.source_register != Gpr.rax.slot()) return null;
-    const slot = pointer.effects.displacement;
-    var cursor = pointer_offset + pointer.length;
+    const immediate_ptr = (pointer.effects.memory_base == Gpr.rbp.slot() or
+        pointer.effects.memory_base == Gpr.rsp.slot()) and
+        pointer.effects.memory_width == 8 and
+        pointer.effects.source_register == Gpr.rax.slot();
+    if (!immediate_ptr and consumer != .render_immediate) return null;
+    var pointer_base: u8 = if (immediate_ptr) pointer.effects.memory_base else Gpr.rbp.slot();
+    var slot: i64 = if (immediate_ptr) pointer.effects.displacement else 0;
+    var cursor = pointer_offset + if (immediate_ptr) pointer.length else @as(usize, 0);
     if (consumer != .append_string and pointer_base != Gpr.rbp.slot()) return null;
     if (consumer == .render_packed) {
         return readRenderObject(
@@ -141,7 +148,7 @@ fn readObject(
         );
     }
     const fields = cursor;
-    if (std.mem.startsWith(u8, code[cursor..], x86.MOVDQA_XMM0_RIP_PREFIX)) {
+    if (immediate_ptr and std.mem.startsWith(u8, code[cursor..], x86.MOVDQA_XMM0_RIP_PREFIX)) {
         return readRenderObject(
             executable,
             code[cursor..],
@@ -178,7 +185,7 @@ fn readObject(
         } else {
             field_base = base;
         }
-        if (base == pointer_base) {
+        if (immediate_ptr and base == pointer_base) {
             if (store.effects.displacement == slot + 16 and size_operand == 0 and
                 immediate.value >= 16 and immediate.value < allocation)
             {
@@ -202,7 +209,11 @@ fn readObject(
         cursor += store.length;
     }
     if (size_operand == 0 or capacity_operand == 0) return null;
-    if (field_base.? != pointer_base) {
+    if (!immediate_ptr) {
+        if (field_base.? != Gpr.rbp.slot() or capacity_displacement != size_displacement + 8) return null;
+        pointer_base = field_base.?;
+        slot = size_displacement - 16;
+    } else if (field_base.? != pointer_base) {
         const frame_offset = (try pe.framePointerOffset(executable, address)) orelse return null;
         const pointer_rsp = if (pointer_base == Gpr.rsp.slot()) slot else slot + frame_offset;
         const size_rsp = if (field_base.? == Gpr.rsp.slot()) size_displacement else size_displacement + frame_offset;
@@ -222,6 +233,7 @@ fn readObject(
         .copy = cursor,
         .fields = fields,
         .consumer = consumer,
+        .pointer_stored_after = !immediate_ptr,
     };
 }
 
@@ -551,6 +563,17 @@ fn match(
     const zero = decoder.decode(code[cursor..], address + cursor) catch return null;
     if (zero.effects.memory_width != 1 or zero.effects.displacement != count) return null;
     cursor += zero.length;
+    const copy_end = cursor;
+    if (object.pointer_stored_after) {
+        if (cursor >= code.len) return null;
+        const ptr_store = decoder.decode(code[cursor..], address + cursor) catch return null;
+        if (ptr_store.flow != .next or
+            ptr_store.effects.memory_base != object.pointer_base or
+            ptr_store.effects.displacement != object.slot or
+            ptr_store.effects.memory_width != 8 or
+            ptr_store.effects.source_register != Gpr.rax.slot()) return null;
+        cursor += ptr_store.length;
+    }
     var widget_cleanup = false;
     var render_consumer = false;
     if (object.consumer != .append_string) {
@@ -626,6 +649,7 @@ fn match(
     else
         widget_cleanup;
     const inline_render: ?InlineRender = if (render_consumer and
+        !object.pointer_stored_after and
         cursor - object.fields >= 2 * WRITE_LENGTH_SIZE + STUB_SIZE - JMP_REL32_SIZE)
         .{
             .address = address + object.fields,
@@ -640,7 +664,7 @@ fn match(
     return .{
         .block = address,
         .address = address + object.copy,
-        .span = cursor - object.copy,
+        .span = copy_end - object.copy,
         .file_offset = file_offset + object.copy,
         .allocation = file_offset + x86.MOV_ECX_IMM32_PREFIX.len,
         .size = file_offset + object.size_operand,
@@ -654,7 +678,7 @@ fn match(
         .can_grow = can_grow,
         .original = if (entry) |item| item.key_ptr.original_string else try allocator.dupe(u8, text[0..count]),
         .inline_render = inline_render,
-        .inline_copy = widget_cleanup and cursor - object.copy >= min_inline_copy,
+        .inline_copy = widget_cleanup and copy_end - object.copy >= min_inline_copy,
     };
 }
 
@@ -1404,6 +1428,102 @@ test "pe_heap_copy: accepts explicit-field heap copy when scratch registers are 
     bytes[pos..][0..2].* = "\x8b\xd6".*; // mov edx, esi
     pos += 2;
     bytes[pos..][0..3].* = "\x48\x8b\xcb".*; // mov rcx, rbx
+    pos += 3;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const helper_disp: i32 = @as(i32, @intCast(helper_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], helper_disp, .little);
+    pos += 5;
+    bytes[pos] = 0xc3;
+    pos += 1;
+
+    const rdata_hdr = std.mem.indexOf(u8, bytes[0..512], ".rdata\x00\x00").?;
+    std.mem.writeInt(u32, bytes[rdata_hdr + 8 ..][0..4], 64, .little);
+    std.mem.writeInt(u32, bytes[rdata_hdr + 16 ..][0..4], 64, .little);
+    const text_hdr = std.mem.indexOf(u8, bytes[0..512], ".text\x00\x00\x00").?;
+    std.mem.writeInt(u32, bytes[text_hdr + 8 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 16 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 20 ..][0..4], text_base, .little);
+
+    const strings = layout.Section{ .address = 0x2000, .offset = 512, .size = 64 };
+    const collect = struct {
+        fn empty(_: std.mem.Allocator, _: []const u8, _: *std.ArrayList(branches.DirectBranch)) !void {}
+    }.empty;
+    var branches_index: branches.BranchIndex = .{ .collect = collect };
+    defer branches_index.deinit(allocator);
+    const found = try find(allocator, &branches_index, &bytes, strings, null);
+    defer {
+        for (found) |item| allocator.free(item.original);
+        allocator.free(found);
+    }
+    try std.testing.expectEqual(@as(usize, 1), found.len);
+    try std.testing.expectEqualStrings(original, found[0].original);
+    try std.testing.expect(found[0].can_grow);
+}
+
+test "pe_heap_copy: accepts EDX scalar load and deferred RBP pointer store" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [1024]u8 = @splat(0);
+    try pe_fixture.buildWithReferences(&bytes);
+
+    const original = "HelloWorld1234567";
+    @memcpy(bytes[512..][0..original.len], original);
+    bytes[512 + original.len] = 0;
+
+    const alloc_rva: u32 = 0x1000;
+    const helper_rva: u32 = 0x10b0;
+    const site_rva: u32 = 0x10c0;
+    const text_base: usize = 576;
+
+    const alloc_code =
+        "\x48\x83\xec\x28\x48\x85\xc9\x75\x07\x33\xc0\x48\x83\xc4\x28\xc3" ++
+        "\x48\x81\xf9\x00\x10\x00\x00\x72\x10\x48\x8d\x41\x27\x48\x3b\xc1\x76\x07\x48\x8b\xc8\xe8\x00\x00\x00\x00";
+    @memcpy(bytes[text_base..][0..alloc_code.len], alloc_code);
+    bytes[text_base + 0xb0] = 0xc3;
+
+    const site_start: usize = text_base + 0xc0;
+    var pos: usize = site_start;
+
+    // 1. mov ecx, 0x20; call alloc_rva
+    bytes[pos..][0..5].* = "\xb9\x20\x00\x00\x00".*;
+    pos += 5;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const alloc_disp: i32 = @as(i32, @intCast(alloc_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], alloc_disp, .little);
+    pos += 5;
+
+    // 2. mov qword [rbp - 0x30], 17; mov qword [rbp - 0x28], 31 (before mov [rbp - 0x40], rax)
+    bytes[pos..][0..8].* = "\x48\xc7\x45\xd0\x11\x00\x00\x00".*;
+    pos += 8;
+    bytes[pos..][0..8].* = "\x48\xc7\x45\xd8\x1f\x00\x00\x00".*;
+    pos += 8;
+
+    // 3. movups xmm0, [rip + disp] -> RVA 0x2000; movups [rax], xmm0
+    bytes[pos..][0..3].* = "\x0f\x10\x05".*;
+    const str_xmm_disp: i32 = @as(i32, 0x2000) - @as(i32, @intCast(site_rva + (pos - site_start) + 7));
+    std.mem.writeInt(i32, bytes[pos + 3 ..][0..4], str_xmm_disp, .little);
+    pos += 7;
+    bytes[pos..][0..3].* = "\x0f\x11\x00".*;
+    pos += 3;
+
+    // 4. movzx edx, byte ptr [rip + disp] -> RVA 0x2010; mov byte ptr [rax + 16], dl; mov byte ptr [rax + 17], 0
+    bytes[pos..][0..3].* = "\x0f\xb6\x15".*;
+    const byte_disp: i32 = @as(i32, 0x2010) - @as(i32, @intCast(site_rva + (pos - site_start) + 7));
+    std.mem.writeInt(i32, bytes[pos + 3 ..][0..4], byte_disp, .little);
+    pos += 7;
+    bytes[pos..][0..3].* = "\x88\x50\x10".*;
+    pos += 3;
+    bytes[pos..][0..4].* = "\xc6\x40\x11\x00".*;
+    pos += 4;
+
+    // 5. Deferred mov [rbp - 0x40], rax
+    bytes[pos..][0..4].* = "\x48\x89\x45\xc0".*;
+    pos += 4;
+
+    // 6. lea rdx, [rbp - 0x40]; mov rcx, rbx; call helper_rva; ret
+    bytes[pos..][0..4].* = "\x48\x8d\x55\xc0".*;
+    pos += 4;
+    bytes[pos..][0..3].* = "\x48\x8b\xcb".*;
     pos += 3;
     bytes[pos] = x86.CALL_REL32_OPCODE;
     const helper_disp: i32 = @as(i32, @intCast(helper_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
