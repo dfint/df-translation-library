@@ -127,8 +127,9 @@ fn readObject(
     var pointer_base: u8 = if (immediate_ptr) pointer.effects.memory_base else Gpr.rbp.slot();
     var slot: i64 = if (immediate_ptr) pointer.effects.displacement else 0;
     var cursor = pointer_offset + if (immediate_ptr) pointer.length else @as(usize, 0);
-    if (consumer != .append_string and pointer_base != Gpr.rbp.slot()) return null;
-    if (consumer == .render_packed and std.mem.startsWith(u8, code[cursor..], x86.MOVDQA_XMM0_RIP_PREFIX)) {
+    if (consumer == .render_packed and pointer_base == Gpr.rbp.slot() and
+        std.mem.startsWith(u8, code[cursor..], x86.MOVDQA_XMM0_RIP_PREFIX))
+    {
         return readRenderObject(
             executable,
             code[cursor..],
@@ -148,7 +149,9 @@ fn readObject(
         );
     }
     const fields = cursor;
-    if (immediate_ptr and std.mem.startsWith(u8, code[cursor..], x86.MOVDQA_XMM0_RIP_PREFIX)) {
+    if (immediate_ptr and pointer_base == Gpr.rbp.slot() and
+        std.mem.startsWith(u8, code[cursor..], x86.MOVDQA_XMM0_RIP_PREFIX))
+    {
         return readRenderObject(
             executable,
             code[cursor..],
@@ -210,7 +213,8 @@ fn readObject(
     }
     if (size_operand == 0 or capacity_operand == 0) return null;
     if (!immediate_ptr) {
-        if (field_base.? != Gpr.rbp.slot() or capacity_displacement != size_displacement + 8) return null;
+        if ((field_base.? != Gpr.rbp.slot() and field_base.? != Gpr.rsp.slot()) or
+            capacity_displacement != size_displacement + 8) return null;
         pointer_base = field_base.?;
         slot = size_displacement - 16;
     } else if (field_base.? != pointer_base) {
@@ -385,7 +389,7 @@ fn isZeroedRegisterBefore(
     if (reg_slot == 0) return false;
     const reg_mask = registers.registerBit(reg_slot);
     if (reg_mask & (Gpr.rax.mask() | Gpr.rcx.mask()) != 0) return false;
-    const max_back = @min(@as(usize, 128), copy_offset - text_offset);
+    const max_back = @min(@as(usize, 256), copy_offset - text_offset);
     var back: usize = 2;
     while (back <= max_back) : (back += 1) {
         const start_off = copy_offset - back;
@@ -593,7 +597,9 @@ fn match(
                 zero.effects.source_register,
             );
         if (!imm_zero and !reg_zero) return null;
-        if (try inline_copy.verifyConsumer(executable, code[cursor..], address + cursor, object.slot)) {
+        if (object.pointer_base == Gpr.rbp.slot() and
+            try inline_copy.verifyConsumer(executable, code[cursor..], address + cursor, object.slot))
+        {
             render_consumer = true;
         } else if (object.consumer == .render_immediate and
             try reachesWidgetWithCleanup(
