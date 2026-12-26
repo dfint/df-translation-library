@@ -173,7 +173,7 @@ pub fn patchExecutableWithOptions(
         try stdout.interface.print(
             "Processed executable strings: total {d}, patched {d} (using padding {d}, " ++
                 "relocated {d}), skipped {d} (too long {d}, ambiguous {d}, pointer table {d}, " ++
-                "interior reference {d}, lua {d}, comparison {d})\n",
+                "interior reference {d}, lua {d}, comparison {d}, consumer {d})\n",
             .{
                 stats.total(),
                 stats.patched,
@@ -186,6 +186,7 @@ pub fn patchExecutableWithOptions(
                 stats.protected_interior,
                 stats.protected_lua,
                 stats.protected_comparison,
+                stats.protected_consumer,
             },
         );
         try stdout.interface.print(

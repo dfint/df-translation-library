@@ -26,6 +26,7 @@ const Status = enum {
     protected_interior,
     protected_lua,
     protected_comparison,
+    protected_consumer,
     relocated,
 };
 
@@ -540,6 +541,7 @@ fn reportLiteral(
             .protected_interior => .protected_interior,
             .protected_lua => .protected_lua,
             .protected_comparison => .protected_comparison,
+            .protected_consumer => .protected_consumer,
         }
     else
         .unaligned;
@@ -707,6 +709,7 @@ fn reportSummary(
         .protected_interior = totals.statuses.get(.protected_interior),
         .protected_lua = totals.statuses.get(.protected_lua),
         .protected_comparison = totals.statuses.get(.protected_comparison),
+        .protected_consumer = totals.statuses.get(.protected_consumer),
         .trace_intersections = overlap_count,
         .interior_strings = totals.interior_strings,
         .shorter_c_strings = totals.shorter_c_strings,

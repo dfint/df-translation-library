@@ -934,8 +934,10 @@ pub const CStringPath = enum {
     recognized,
     lua_field_lookup,
     comparison_lookup,
+    protected_consumer,
     mixed_lua_field_lookup,
     mixed_comparison_lookup,
+    mixed_protected_consumer,
     unsupported_pointer,
     unsupported_consumer,
     rdx_access,
@@ -997,6 +999,7 @@ const CStringMemoEntry = struct {
 
 const R8CalleeKind = enum {
     lua_field,
+    protected_consumer,
     recognized,
     other,
 };
@@ -1076,15 +1079,17 @@ fn isSuccessPath(path: CStringPath) bool {
         .recognized,
         .lua_field_lookup,
         .comparison_lookup,
+        .protected_consumer,
         .mixed_lua_field_lookup,
         .mixed_comparison_lookup,
+        .mixed_protected_consumer,
         => true,
         else => false,
     };
 }
 
 fn isPureLookupPath(path: CStringPath) bool {
-    return path == .lua_field_lookup or path == .comparison_lookup;
+    return path == .lua_field_lookup or path == .comparison_lookup or path == .protected_consumer;
 }
 
 fn pointerOverwriteFailure(ptr_slot: u8) CStringPath {
@@ -1115,6 +1120,13 @@ fn combineBranchOutcomes(left: CStringOutcome, right: CStringOutcome) CStringOut
                     if (isPureLookupPath(left_path) and isPureLookupPath(right_path))
                         break :blk .{ .terminal = .comparison_lookup };
                     break :blk .{ .terminal = .mixed_comparison_lookup };
+                }
+                if (left_path == .mixed_protected_consumer or right_path == .mixed_protected_consumer)
+                    break :blk .{ .terminal = .mixed_protected_consumer };
+                if (left_path == .protected_consumer or right_path == .protected_consumer) {
+                    if (isPureLookupPath(left_path) and isPureLookupPath(right_path))
+                        break :blk .{ .terminal = .protected_consumer };
+                    break :blk .{ .terminal = .mixed_protected_consumer };
                 }
                 if (!isSuccessPath(left_path)) break :blk left;
                 if (!isSuccessPath(right_path)) break :blk right;
@@ -1206,6 +1218,9 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
                 );
                 if (kind == .lua_field) {
                     return .{ .terminal = .lua_field_lookup };
+                }
+                if (kind == .protected_consumer) {
+                    return .{ .terminal = .protected_consumer };
                 }
                 if (kind == .recognized) {
                     if (state.alt_register & CALLEE_SAVED_MASK != 0) {
@@ -1352,6 +1367,8 @@ fn classifyR8Callee(
     }
     const kind: R8CalleeKind = if (try isR8LuaFieldWrapper(bytes, target, body))
         .lua_field
+    else if (isR8StringInsert(body))
+        .protected_consumer
     else if (try isR8CStringAppendWrapper(bytes, target, body) or
         try isR8CStringConstructorWrapper(bytes, target, body) or
         try isR8UiLabelWrapper(bytes, target, body) or
@@ -1828,6 +1845,22 @@ fn isCStringStream(body: []const u8, address: u64) bool {
         }
     }
     return found_write;
+}
+
+const STRING_INSERT_PREFIX =
+    "\x48\x89\x5c\x24\x18" ++ // mov QWORD PTR [rsp+0x18], rbx
+    "\x48\x89\x74\x24\x20" ++ // mov QWORD PTR [rsp+0x20], rsi
+    "\x57" ++ // push rdi
+    "\x48\x83\xec\x30" ++ // sub rsp, 0x30
+    "\x49\x8b\xf0" ++ // mov rsi, r8
+    "\x49\x8b\xd9" ++ // mov rbx, r9
+    "\x4c\x8b\x41\x10" ++ // mov r8, QWORD PTR [rcx+0x10]
+    "\x48\x8b\xf9" ++ // mov rdi, rcx
+    "\x4c\x3b\xc2"; // cmp r8, rdx
+
+/// Recognizes MSVC `std::string::insert(pos, ptr, count)` taking the string pointer in R8.
+fn isR8StringInsert(body: []const u8) bool {
+    return std.mem.startsWith(u8, body, STRING_INSERT_PREFIX);
 }
 
 /// Recognizes Win64 `errorlog_string(const char*)` taking a NUL-terminated pointer in RCX.
