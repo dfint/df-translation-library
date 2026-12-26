@@ -386,22 +386,6 @@ fn startsAtInstruction(code: []const u8, address: u64, target: u64) bool {
     return offset == distance;
 }
 
-/// Resolves a single unconditional jump to an in-section join block when present.
-fn followJoinJump(
-    executable: []const u8,
-    tail: []const u8,
-    address: u64,
-) !struct { code: []const u8, address: u64 } {
-    if (tail.len == 0) return .{ .code = tail, .address = address };
-    const step = decoder.decode(tail, address) catch return .{ .code = tail, .address = address };
-    if (step.flow != .jump) return .{ .code = tail, .address = address };
-    const target = step.branch_target orelse return .{ .code = tail, .address = address };
-    const text = (try pe.namedCodeSection(executable, ".text")) orelse return .{ .code = tail, .address = address };
-    if (target < text.address or target >= text.address + text.size) return .{ .code = tail, .address = address };
-    const rel = std.math.cast(usize, target - text.address) orelse return .{ .code = tail, .address = address };
-    return .{ .code = executable[text.offset + rel .. text.offset + text.size], .address = target };
-}
-
 /// Confirms a join block reads the stack object via `cmp [base+slot+24], 15; cmova rdx, [base+slot]; mov r8, [base+slot+16]`
 /// after overwriting any clobbered `clobbered_gprs` and `clobbered_xmms`.
 fn reachesCmovaStringAssign(
@@ -546,7 +530,7 @@ pub fn find(
             candidate.zero_xmm0 = true;
             verified_cleanup = try verifiesHeapCleanup(executable, raw_tail, raw_tail_addr, candidate.slot);
         } else {
-            const joined = try followJoinJump(executable, raw_tail, raw_tail_addr);
+            const joined = try pe_heap_copy.followJoinJump(executable, raw_tail, raw_tail_addr);
             if (try pe_heap_copy.reachesWidgetWithCleanup(
                 executable,
                 joined.code,

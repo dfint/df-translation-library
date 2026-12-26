@@ -96,10 +96,11 @@ fn readObject(
     code: []const u8,
     address: u64,
     strings: layout.Section,
+    allocation: u32,
+    call_offset: usize,
 ) !?Object {
-    const call_offset = x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32);
     const saved = call_offset + CALL_SIZE;
-    if (code.len <= saved or !std.mem.startsWith(u8, code, x86.MOV_ECX_IMM32_PREFIX)) return null;
+    if (code.len <= saved) return null;
     const consumer: Consumer = if (std.mem.startsWith(u8, code[saved..], encoder.movRmToReg(.rdx, .rax)))
         .render_packed
     else if (std.mem.startsWith(u8, code[saved..], encoder.movRmToReg(.rcx, .rax)))
@@ -112,7 +113,6 @@ fn readObject(
         .render_immediate => 0,
     };
     if (pointer_offset >= code.len) return null;
-    const allocation = std.mem.readInt(u32, code[x86.MOV_ECX_IMM32_PREFIX.len..][0..4], .little);
     if (allocation < 32 or allocation > MAX_LENGTH or allocation % 16 != 0) return null;
     const call = decoder.decode(code[call_offset..], address + call_offset) catch return null;
     if (call.flow != .call or call.length != CALL_SIZE or
@@ -562,6 +562,22 @@ pub fn reachesWidgetWithCleanup(
     return inline_copy.isStringDestructor(executable, destructor_call.branch_target orelse return false);
 }
 
+/// Resolves a single unconditional jump to an in-section join block when present.
+pub fn followJoinJump(
+    executable: []const u8,
+    tail: []const u8,
+    address: u64,
+) !struct { code: []const u8, address: u64 } {
+    if (tail.len == 0) return .{ .code = tail, .address = address };
+    const step = decoder.decode(tail, address) catch return .{ .code = tail, .address = address };
+    if (step.flow != .jump) return .{ .code = tail, .address = address };
+    const target = step.branch_target orelse return .{ .code = tail, .address = address };
+    const text = (try pe.namedCodeSection(executable, ".text")) orelse return .{ .code = tail, .address = address };
+    if (target < text.address or target >= text.address + text.size) return .{ .code = tail, .address = address };
+    const rel = std.math.cast(usize, target - text.address) orelse return .{ .code = tail, .address = address };
+    return .{ .code = executable[text.offset + rel .. text.offset + text.size], .address = target };
+}
+
 /// Collects a complete chain of consecutive constant loads and writes.
 fn match(
     allocator: std.mem.Allocator,
@@ -573,8 +589,11 @@ fn match(
     text_offset: usize,
     strings: layout.Section,
     dictionary: ?*const Dictionary,
+    allocation: u32,
+    call_offset: usize,
+    hoisted_alloc: bool,
 ) !?Candidate {
-    const object = (try readObject(executable, code, address, strings)) orelse return null;
+    const object = (try readObject(executable, code, address, strings, allocation, call_offset)) orelse return null;
     var cursor = object.copy;
     var count: usize = 0;
     var text: [MAX_LENGTH]u8 = undefined;
@@ -665,15 +684,18 @@ fn match(
             try inline_copy.verifyConsumer(executable, code[cursor..], address + cursor, object.slot))
         {
             render_consumer = true;
-        } else if (try reachesWidgetWithCleanup(
-            executable,
-            code[cursor..],
-            address + cursor,
-            object.pointer_base,
-            object.slot,
-            clobbered_gprs,
-            clobbered_xmms,
-        )) {
+        } else if (blk: {
+            const joined = try followJoinJump(executable, code[cursor..], address + cursor);
+            break :blk try reachesWidgetWithCleanup(
+                executable,
+                joined.code,
+                joined.address,
+                object.pointer_base,
+                object.slot,
+                clobbered_gprs,
+                clobbered_xmms,
+            );
+        }) {
             widget_cleanup = true;
         } else if (object.consumer == .render_immediate and
             object.pointer_base == Gpr.rbp.slot() and
@@ -712,7 +734,9 @@ fn match(
         keys.entries.getEntry(.{ .original_string = text[0..count] }) orelse return null
     else
         null;
-    const can_grow = if (render_consumer)
+    const can_grow = if (hoisted_alloc)
+        false
+    else if (render_consumer)
         try inline_copy.verifiesHeapCleanup(executable, code[cursor..], address + cursor, object.slot)
     else
         widget_cleanup;
@@ -767,20 +791,85 @@ pub fn find(
     var cursor: usize = 0;
     while (std.mem.indexOfPos(u8, code, cursor, x86.MOV_ECX_IMM32_PREFIX)) |start| {
         cursor = start + x86.MOV_ECX_IMM32_PREFIX.len;
-        const candidate = (try match(
+        const imm_end = start + x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32);
+        if (imm_end >= code.len) continue;
+        const allocation = std.mem.readInt(u32, code[start + x86.MOV_ECX_IMM32_PREFIX.len ..][0..4], .little);
+        if (allocation < 32 or allocation > MAX_LENGTH or allocation % 16 != 0) continue;
+        const call_offset = x86.MOV_ECX_IMM32_PREFIX.len + @sizeOf(u32);
+        if (try match(
             allocator,
             index,
             executable,
             code[start..],
-            text.address +
-                start,
+            text.address + start,
             text.offset + start,
             text.offset,
             strings,
             dictionary,
-        )) orelse continue;
-        try candidates.append(allocator, candidate);
-        cursor = start + (candidate.address - candidate.block) + candidate.span;
+            allocation,
+            call_offset,
+            false,
+        )) |candidate| {
+            try candidates.append(allocator, candidate);
+            cursor = start + (candidate.address - candidate.block) + candidate.span;
+            continue;
+        }
+        // Check hoisted `mov ecx, allocation` followed by up to 6 instructions before `call alloc`.
+        var scan_pos = imm_end;
+        var cond_target: ?usize = null;
+        for (0..6) |_| {
+            if (scan_pos >= code.len) break;
+            const step = decoder.decode(code[scan_pos..], text.address + scan_pos) catch break;
+            if (step.flow == .call) {
+                if (try match(
+                    allocator,
+                    index,
+                    executable,
+                    code[scan_pos..],
+                    text.address + scan_pos,
+                    text.offset + scan_pos,
+                    text.offset,
+                    strings,
+                    dictionary,
+                    allocation,
+                    0,
+                    true,
+                )) |candidate| {
+                    try candidates.append(allocator, candidate);
+                }
+                break;
+            }
+            if (step.effects.registers_written & Gpr.rcx.mask() != 0) break;
+            if (step.flow == .conditional) {
+                if (cond_target != null) break;
+                if (step.branch_target) |target| {
+                    if (target >= text.address and target < text.address + text.size) {
+                        cond_target = @intCast(target - text.address);
+                    }
+                }
+            } else if (step.flow != .next) {
+                break;
+            }
+            scan_pos += step.length;
+        }
+        if (cond_target) |arm_start| {
+            if (try match(
+                allocator,
+                index,
+                executable,
+                code[arm_start..],
+                text.address + arm_start,
+                text.offset + arm_start,
+                text.offset,
+                strings,
+                dictionary,
+                allocation,
+                0,
+                true,
+            )) |candidate| {
+                try candidates.append(allocator, candidate);
+            }
+        }
     }
     if (candidates.items.len != 0)
         try index.markInlineBranchEntries(allocator, executable, Candidate, candidates.items);
@@ -1908,4 +1997,130 @@ test "pe_heap_copy: accepts EDX scalar load, deferred RBP pointer store, and wid
         allocator.free(unresolved_xmm_at_ret);
     }
     try std.testing.expectEqual(@as(usize, 0), unresolved_xmm_at_ret.len);
+}
+
+test "pe_heap_copy: accepts hoisted mov ecx, 0x20 before conditional branch with can_grow false" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [1024]u8 = @splat(0);
+    try pe_fixture.buildWithReferences(&bytes);
+
+    const original = "No object of worship";
+    @memcpy(bytes[512..][0..original.len], original);
+    bytes[512 + original.len] = 0;
+
+    const alloc_rva: u32 = 0x1000;
+    const helper_rva: u32 = 0x10b0;
+    const site_rva: u32 = 0x10c0;
+    const text_base: usize = 576;
+
+    const alloc_code =
+        "\x48\x83\xec\x28\x48\x85\xc9\x75\x07\x33\xc0\x48\x83\xc4\x28\xc3" ++
+        "\x48\x81\xf9\x00\x10\x00\x00\x72\x10\x48\x8d\x41\x27\x48\x3b\xc1\x76\x07\x48\x8b\xc8\xe8\x00\x00\x00\x00";
+    @memcpy(bytes[text_base..][0..alloc_code.len], alloc_code);
+    bytes[text_base + 0xb0 ..][0..4].* = "\x0f\x57\xc0\xc3".*; // xorps xmm0, xmm0; ret
+
+    const site_start: usize = text_base + 0xc0;
+    var pos: usize = site_start;
+
+    // 1. Hoisted mov ecx, 0x20; test ebx, ebx; jne +2; call alloc_rva
+    bytes[pos..][0..5].* = "\xb9\x20\x00\x00\x00".*;
+    pos += 5;
+    bytes[pos..][0..2].* = "\x85\xdb".*; // test ebx, ebx
+    pos += 2;
+    bytes[pos..][0..2].* = "\x75\x02".*; // jne +2
+    pos += 2;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const alloc_disp: i32 = @as(i32, @intCast(alloc_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], alloc_disp, .little);
+    pos += 5;
+
+    // 2. mov qword [rbp - 0x30], 20; mov qword [rbp - 0x28], 31
+    bytes[pos..][0..8].* = "\x48\xc7\x45\xd0\x14\x00\x00\x00".*;
+    pos += 8;
+    bytes[pos..][0..8].* = "\x48\xc7\x45\xd8\x1f\x00\x00\x00".*;
+    pos += 8;
+
+    // 3. movups xmm0, [rip + disp] -> RVA 0x2000; movups [rax], xmm0
+    bytes[pos..][0..3].* = "\x0f\x10\x05".*;
+    const str_xmm_disp: i32 = @as(i32, 0x2000) - @as(i32, @intCast(site_rva + (pos - site_start) + 7));
+    std.mem.writeInt(i32, bytes[pos + 3 ..][0..4], str_xmm_disp, .little);
+    pos += 7;
+    bytes[pos..][0..3].* = "\x0f\x11\x00".*;
+    pos += 3;
+
+    // 4. mov ecx, [rip + disp] -> RVA 0x2010; mov [rax + 16], ecx; mov byte [rax + 20], 0
+    bytes[pos..][0..2].* = "\x8b\x0d".*;
+    const dword_disp: i32 = @as(i32, 0x2010) - @as(i32, @intCast(site_rva + (pos - site_start) + 6));
+    std.mem.writeInt(i32, bytes[pos + 2 ..][0..4], dword_disp, .little);
+    pos += 6;
+    bytes[pos..][0..3].* = "\x89\x48\x10".*;
+    pos += 3;
+    bytes[pos..][0..4].* = "\xc6\x40\x14\x00".*;
+    pos += 4;
+
+    // 5. Deferred mov [rbp - 0x40], rax
+    bytes[pos..][0..4].* = "\x48\x89\x45\xc0".*;
+    pos += 4;
+
+    // 6. lea rdx, [rbp - 0x40]; mov rcx, rbx; call helper_rva; inline tidy; ret
+    bytes[pos..][0..4].* = "\x48\x8d\x55\xc0".*;
+    pos += 4;
+    bytes[pos..][0..3].* = "\x48\x8b\xcb".*;
+    pos += 3;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const helper_disp: i32 = @as(i32, @intCast(helper_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], helper_disp, .little);
+    pos += 5;
+    bytes[pos..][0..4].* = "\x48\x8b\x55\xd8".*;
+    pos += 4;
+    bytes[pos..][0..4].* = "\x48\x83\xfa\x0f".*;
+    pos += 4;
+    bytes[pos..][0..2].* = "\x76\x17".*;
+    pos += 2;
+    bytes[pos..][0..3].* = "\x48\xff\xc2".*;
+    pos += 3;
+    bytes[pos..][0..4].* = "\x48\x8b\x4d\xc0".*;
+    pos += 4;
+    bytes[pos..][0..7].* = "\x48\x81\xfa\x00\x10\x00\x00".*;
+    pos += 7;
+    bytes[pos..][0..2].* = "\x72\x04".*;
+    pos += 2;
+    bytes[pos..][0..4].* = "\x48\x83\xc2\x27".*;
+    pos += 4;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const free_disp: i32 = @as(i32, @intCast(helper_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], free_disp, .little);
+    pos += 5;
+    bytes[pos] = 0xc3;
+    pos += 1;
+
+    const rdata_hdr = std.mem.indexOf(u8, bytes[0..512], ".rdata\x00\x00").?;
+    std.mem.writeInt(u32, bytes[rdata_hdr + 8 ..][0..4], 64, .little);
+    std.mem.writeInt(u32, bytes[rdata_hdr + 16 ..][0..4], 64, .little);
+    const text_hdr = std.mem.indexOf(u8, bytes[0..512], ".text\x00\x00\x00").?;
+    std.mem.writeInt(u32, bytes[text_hdr + 8 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 16 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 20 ..][0..4], text_base, .little);
+
+    const strings = layout.Section{ .address = 0x2000, .offset = 512, .size = 64 };
+    const collect = struct {
+        fn empty(_: std.mem.Allocator, _: []const u8, _: *std.ArrayList(branches.DirectBranch)) !void {}
+    }.empty;
+    var branches_index: branches.BranchIndex = .{ .collect = collect };
+    defer branches_index.deinit(allocator);
+    const found = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
+    defer {
+        for (found) |item| allocator.free(item.original);
+        allocator.free(found);
+    }
+    try std.testing.expectEqual(@as(usize, 1), found.len);
+    try std.testing.expectEqualStrings(original, found[0].original);
+    try std.testing.expect(!found[0].can_grow);
 }
