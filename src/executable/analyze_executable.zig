@@ -11,9 +11,6 @@ const tracer = @import("x86/x86_trace.zig");
 const padding_patch = patch.padding_patch;
 const Section = @import("common/executable_layout.zig").Section;
 const relocation = @import("common/relocation_patch.zig");
-const x86 = @import("x86/x86_constants.zig");
-const decoder = @import("x86/x86_decoder.zig");
-const encoder = @import("x86/x86_encoder.zig");
 const stack = @import("x86/x86_stack_values.zig");
 
 const Status = enum {
@@ -152,27 +149,7 @@ pub fn writeReport(
     const data = executable[section.offset..][0..section.size];
     _ = std.math.add(u64, section.address, section.size) catch return error.InvalidExecutable;
 
-    const immediate_matches = if (is_elf) try elf.findImmediateStrings(allocator, executable) else &.{};
-    defer if (is_elf) allocator.free(immediate_matches);
-    const initial_spans_len = analysis_data.trace_index.spans.items.len;
-    const initial_max_span = analysis_data.trace_index.max_span_length;
-    defer {
-        if (immediate_matches.len != 0) {
-            const matches_start = @intFromPtr(immediate_matches.ptr);
-            const matches_end = @intFromPtr(immediate_matches.ptr + immediate_matches.len);
-            for (analysis_data.trace_index.spans.items) |*span| {
-                if (span.owner.text.len == 0) continue;
-                const text_addr = @intFromPtr(span.owner.text.ptr);
-                if (text_addr >= matches_start and text_addr < matches_end) {
-                    span.owner.text = &.{};
-                }
-            }
-        }
-        analysis_data.trace_index.spans.shrinkRetainingCapacity(
-            @min(initial_spans_len, analysis_data.trace_index.spans.items.len),
-        );
-        analysis_data.trace_index.max_span_length = initial_max_span;
-    }
+    const immediate_matches = analysis_data.immediate_matches;
     const input: Input = .{
         .executable = executable,
         .section = section,
@@ -180,7 +157,6 @@ pub fn writeReport(
         .refs = analysis_data.refs,
         .is_elf = is_elf,
     };
-    try collectImmediateTraces(allocator, executable, is_elf, immediate_matches, &analysis_data.trace_index);
 
     try emit(writer, .{
         .kind = "header",
@@ -201,7 +177,7 @@ pub fn writeReport(
             .address = edit.address,
             .file_offset = edit.offset,
             .span = edit.span,
-            .strategy = if (edit.needsStub()) "stub" else if (edit.payload != null) "inline_load" else "inline_stores",
+            .strategy = edit.strategyName(),
         });
     }
 
@@ -218,75 +194,9 @@ pub fn writeReport(
     var redirects = std.AutoHashMap(u64, void).init(allocator);
     defer redirects.deinit();
     const relocation_plan = &prepared.relocation_plan;
-    for (relocation_plan.replacements.items) |replacement| {
-        for (replacement.edits) |edit| try redirects.put(edit.reference.source, {});
-    }
-    for (relocation_plan.mutation_copies.items) |copy| {
-        try redirects.put(copy.candidate.ref.source, {});
-    }
     var allocated_originals = std.AutoHashMap(u64, []const u8).init(allocator);
     defer allocated_originals.deinit();
-    for (relocation_plan.allocated_copies.items) |copy| {
-        if (copy.candidate.load_file_offset != 0) {
-            if (try elf.codeSectionAt(executable, copy.candidate.address)) |code_sec| {
-                if (copy.candidate.load_file_offset >= code_sec.offset and
-                    copy.candidate.load_file_offset - code_sec.offset < code_sec.size)
-                {
-                    const source_addr = code_sec.address + (copy.candidate.load_file_offset - code_sec.offset);
-                    try redirects.put(source_addr, {});
-                    if (copy.candidate.rep_copy or
-                        (copy.candidate.inline_paragraph == null and copy.candidate.inline_object == null))
-                    {
-                        if (decoder.decode(executable[copy.candidate.load_file_offset..], source_addr)) |step| {
-                            if (step.rip_relative_address) |target| {
-                                try allocated_originals.put(target, copy.candidate.original);
-                            }
-                        } else |_| {}
-                    }
-                }
-            }
-        }
-    }
-    for (relocation_plan.pe_heap_copies.items) |copy| {
-        try recordRedirectedSpan(
-            input.executable,
-            copy.candidate.file_offset,
-            copy.candidate.address,
-            copy.candidate.span,
-            &redirects,
-        );
-    }
-    for (relocation_plan.pe_inline_copies.items) |copy| {
-        try recordRedirectedSpan(
-            input.executable,
-            copy.candidate.file_offset,
-            copy.candidate.address,
-            copy.candidate.span,
-            &redirects,
-        );
-    }
-    for (relocation_plan.pe_menu_copies.items) |copy| {
-        try recordRedirectedSpan(
-            input.executable,
-            copy.candidate.file_offset,
-            copy.candidate.address,
-            copy.candidate.span,
-            &redirects,
-        );
-    }
-    for (relocation_plan.switch_arms.items) |arm| try redirects.put(arm.candidate.ref.source, {});
-    for (relocation_plan.pe_pair_stubs.items) |pair| {
-        switch (pair.selection) {
-            .branch => |candidate| {
-                try redirects.put(candidate.first.source, {});
-                try redirects.put(candidate.second.source, {});
-            },
-            .cmov => |candidate| {
-                try redirects.put(candidate.first.source, {});
-                try redirects.put(candidate.alternate_source, {});
-            },
-        }
-    }
+    try relocation_plan.collectAnalysisRedirects(executable, &redirects, &allocated_originals);
     var totals: Totals = .{};
     try reportLiterals(
         allocator,
@@ -337,41 +247,6 @@ pub fn writeReport(
     );
 }
 
-/// Adds immediate stack-string instruction ranges before intersection reporting.
-fn collectImmediateTraces(
-    allocator: std.mem.Allocator,
-    executable: []const u8,
-    is_elf: bool,
-    immediate_matches: []const elf.ImmediateString,
-    trace_index: *intersections.Index,
-) !void {
-    if (!is_elf or immediate_matches.len == 0) return;
-    var texts_by_address = std.AutoHashMap(u64, []const u8).init(allocator);
-    defer texts_by_address.deinit();
-    for (immediate_matches) |*match| {
-        try texts_by_address.put(match.code_address, match.textSlice());
-    }
-    var covered = std.AutoHashMap(u64, void).init(allocator);
-    defer covered.deinit();
-    for (trace_index.spans.items) |*span| {
-        if (texts_by_address.get(span.owner.address)) |text| {
-            if (span.owner.text.len == 0) span.owner.text = text;
-            try covered.put(span.owner.address, {});
-        }
-    }
-    const code_section: intersections.CodeSectionLookup = &elf.codeSectionAt;
-    for (immediate_matches) |*match| {
-        if (covered.contains(match.code_address)) continue;
-        try trace_index.collectMapped(
-            allocator,
-            executable,
-            match.code_address,
-            code_section,
-            .{ .address = match.code_address, .text = match.textSlice() },
-        );
-    }
-}
-
 /// Reports shared instruction ranges and indexes all participating strings.
 fn reportIntersections(
     allocator: std.mem.Allocator,
@@ -383,13 +258,20 @@ fn reportIntersections(
 ) !usize {
     var overlapping = try trace_index.intersections(allocator);
     defer overlapping.deinit();
+    var translated_owners = std.AutoHashMap(u64, bool).init(allocator);
+    defer translated_owners.deinit();
     var overlap_count: usize = 0;
     while (try overlapping.next()) |overlap| {
         var has_translation = false;
         for (overlap.owners) |owner| {
             try shared.put(owner.address, {});
-            if (skip_untranslated and !has_translation)
-                has_translation = (try dictionary.get(.{ .original_string = owner.text })) != null;
+            if (skip_untranslated and !has_translation) {
+                const cached = try translated_owners.getOrPut(owner.address);
+                if (!cached.found_existing) {
+                    cached.value_ptr.* = (try dictionary.get(.{ .original_string = owner.text })) != null;
+                }
+                has_translation = cached.value_ptr.*;
+            }
         }
         if (skip_untranslated and !has_translation) continue;
         overlap_count += 1;
@@ -408,14 +290,6 @@ const ReferenceDecision = enum {
     literal_patched_in_place,
     ambiguous_literal,
     pointer_table,
-    unsupported_reference,
-    shared_pointer_instruction,
-    overlapping_pointer_instruction,
-    alternate_pointer_entry,
-    alternate_length_entry,
-    shared_length_operand,
-    relocation_layout_unavailable,
-    no_verified_relocation,
 };
 
 /// Returns decisions shared by both formats before checking format-specific blockers.
@@ -439,25 +313,7 @@ fn plannedReferenceDecision(
     return null;
 }
 
-/// Marks RIP-relative instructions inside a replaced PE copy span as redirected for analysis reporting.
-fn recordRedirectedSpan(
-    executable: []const u8,
-    file_offset: usize,
-    address: u64,
-    span: usize,
-    redirects: *std.AutoHashMap(u64, void),
-) !void {
-    if (file_offset >= executable.len) return;
-    const code = executable[file_offset..@min(executable.len, file_offset + span)];
-    var cursor: usize = 0;
-    while (cursor < code.len) {
-        const step = decoder.decode(code[cursor..], address + cursor) catch break;
-        if (step.rip_relative_address != null) try redirects.put(address + cursor, {});
-        cursor += step.length;
-    }
-}
-
-/// Reports planned redirects first, then checks independently identifiable ELF blockers.
+/// Reports planned redirects first, then delegates ELF blocker classification to the relocation plan.
 fn elfReferenceDecision(
     executable: []const u8,
     context: LiteralContext,
@@ -465,43 +321,17 @@ fn elfReferenceDecision(
     ref: padding_patch.Reference,
     target_text: []const u8,
     translation_length: usize,
-) !ReferenceDecision {
-    if (plannedReferenceDecision(context, literal, ref)) |decision| return decision;
-    if (ref.pointer_table) return .pointer_table;
-    const width = x86.RIP_LEA_SIZE;
-    if (ref.kind != .rip_relative or ref.instruction_length != width or ref.code_remaining < width or
-        !decoder.isRipLea(executable[ref.file_offset..][0..width])) return .unsupported_reference;
-    const plan = context.elf_plan.?;
-    const shared_pointer = context.trace_index.touchesOtherOwner(ref.source, width, literal.address);
-    if (shared_pointer) {
-        switch (plan.sharedElfPointerBoundary(ref, context.trace_index)) {
-            .valid => {},
-            .overlapping_instruction => return .overlapping_pointer_instruction,
-            .alternate_entry => return .alternate_pointer_entry,
-        }
-    }
-
-    if (plan.elf_payload) |payload| {
-        const base = payload.data_only orelse return .relocation_layout_unavailable;
-        if (encoder.ripLeaDisplacement(ref.source, base) == null) return .relocation_layout_unavailable;
-    }
-    if (try padding_patch.elfReplaceLengthOperand(executable, ref, target_text.len, &.{})) |operand| {
-        if (try padding_patch.elfReplaceLengthOperand(executable, ref, target_text.len, plan.branches) == null)
-            return .alternate_length_entry;
-        if (translation_length != target_text.len and
-            context.trace_index.touchesOtherOwner(operand.address, @sizeOf(u32), literal.address))
-            return .shared_length_operand;
-    }
-    if (shared_pointer and try plan.sharedElfPointerLengths(
+) ![]const u8 {
+    if (plannedReferenceDecision(context, literal, ref)) |decision| return @tagName(decision);
+    const assessment = try context.elf_plan.?.assessElfReference(
         executable,
         ref,
         context.trace_index,
         literal.address,
         target_text.len,
         translation_length,
-        true,
-    ) == null) return .shared_pointer_instruction;
-    return .no_verified_relocation;
+    );
+    return @tagName(assessment);
 }
 
 /// Reports the plan outcome or the existing structural diagnosis for a PE reference.
@@ -534,6 +364,8 @@ fn reportLiterals(
     seen: *std.StringHashMap(void),
     totals: *Totals,
 ) !void {
+    var trace_arena = std.heap.ArenaAllocator.init(allocator);
+    defer trace_arena.deinit();
     var literals = LiteralIterator.init(input);
     while (literals.next()) |literal| {
         const text = literal.text;
@@ -561,12 +393,15 @@ fn reportLiterals(
                 translation,
             );
         }
+        var last_target: u64 = address;
+        var last_target_translation: ?[]const u8 = translation;
         for (literal.references) |ref| {
             const target_text = text[@intCast(ref.target - address)..];
-            const target_translation = if (ref.target == address)
-                translation
-            else
-                try context.dictionary.get(.{ .original_string = target_text });
+            if (ref.target != last_target) {
+                last_target = ref.target;
+                last_target_translation = try context.dictionary.get(.{ .original_string = target_text });
+            }
+            const target_translation = last_target_translation;
             if (!include_parent and target_translation == null) continue;
             try emit(writer, .{
                 .kind = "reference",
@@ -574,14 +409,14 @@ fn reportLiterals(
                 .target_text = target_text,
                 .reference_kind = ref.kind,
                 .elf_relocation = if (input.is_elf and target_translation != null)
-                    @tagName(try elfReferenceDecision(
+                    try elfReferenceDecision(
                         input.executable,
                         context,
                         literal,
                         ref,
                         target_text,
                         target_translation.?.len,
-                    ))
+                    )
                 else
                     null,
                 .pe_reference_decision = if (!input.is_elf and target_translation != null)
@@ -608,8 +443,9 @@ fn reportLiterals(
                 .instruction_length = ref.instruction_length,
             });
             if (ref.kind == .rip_relative) {
+                defer _ = trace_arena.reset(.retain_capacity);
                 try emitTrace(
-                    allocator,
+                    trace_arena.allocator(),
                     writer,
                     input.executable[ref.file_offset..][0..ref.code_remaining],
                     ref.source,
@@ -755,6 +591,8 @@ fn reportImmediateStrings(
     seen: *std.StringHashMap(void),
     totals: *Totals,
 ) !void {
+    var trace_arena = std.heap.ArenaAllocator.init(allocator);
+    defer trace_arena.deinit();
     for (immediate_matches) |*match| {
         const text = match.textSlice();
         const entry = dictionary.entries.getEntry(.{ .original_string = text });
@@ -772,8 +610,9 @@ fn reportImmediateStrings(
             .code_size = match.code_size,
             .fragments = match.fragmentSlice(),
         });
+        defer _ = trace_arena.reset(.retain_capacity);
         try emitStackTrace(
-            allocator,
+            trace_arena.allocator(),
             writer,
             executable[match.code_file_offset..][0..match.code_bytes_remaining],
             match.code_address,

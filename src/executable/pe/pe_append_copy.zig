@@ -153,6 +153,13 @@ pub const Edit = struct {
     pub fn needsStub(self: Edit) bool {
         return self.code_size > self.span;
     }
+
+    /// Returns the analysis strategy label for this edit.
+    pub fn strategyName(self: Edit) []const u8 {
+        if (self.needsStub()) return "stub";
+        if (self.payload != null) return "inline_load";
+        return "inline_stores";
+    }
 };
 
 /// Discovers bounded append chains and stages only replacements that fit each original path.
