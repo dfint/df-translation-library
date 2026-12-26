@@ -46,10 +46,18 @@ const PRE_CMOV_SPAN = PRE_CMOV_PREFIX + PRE_CMOV_AFTER_RDX;
 const MOV_REG_IMM32_SIZE = 1 + @sizeOf(u32);
 const PRE_CMOV_STUB_SIZE = pe.R8D_LOAD_SIZE + MOV_REG_IMM32_SIZE + PRE_CMOV_SPAN + NEAR_JUMP_SIZE;
 
+const EARLY_RDX_LEN_CMOV_OFFSET = x86.RIP_LEA_SIZE + MOV_REG_IMM32_SIZE + pe.R8D_LOAD_SIZE;
+const EARLY_RDX_ALT_PTR_OFFSET = EARLY_RDX_LEN_CMOV_OFFSET + CMOV_SIZE;
+const EARLY_RDX_PTR_CMOV_OFFSET = EARLY_RDX_ALT_PTR_OFFSET + x86.RIP_LEA_SIZE;
+const EARLY_RDX_SPAN = EARLY_RDX_PTR_CMOV_OFFSET + CMOV_SIZE;
+const EARLY_RDX_STUB_SIZE = pe.R8D_LOAD_SIZE + MOV_REG_IMM32_SIZE + CMOV_SIZE +
+    x86.RIP_LEA_SIZE + x86.RIP_LEA_SIZE + CMOV_SIZE + NEAR_JUMP_SIZE;
+
 pub const Kind = enum {
     paired,
     setcc,
     pre_cmov,
+    early_rdx,
 };
 
 pub const Candidate = struct {
@@ -78,6 +86,7 @@ pub const Candidate = struct {
             .paired => self.first.source + SELECTION_SIZE,
             .setcc => self.first.source + SETCC_SPAN,
             .pre_cmov => self.first.source + PRE_CMOV_AFTER_RDX,
+            .early_rdx => self.first.source + EARLY_RDX_SPAN,
         };
     }
 
@@ -87,6 +96,7 @@ pub const Candidate = struct {
             .paired => STUB_SIZE,
             .setcc => SETCC_STUB_SIZE,
             .pre_cmov => PRE_CMOV_STUB_SIZE,
+            .early_rdx => EARLY_RDX_STUB_SIZE,
         };
     }
 };
@@ -122,6 +132,7 @@ fn reachesConsumer(
         .paired => SELECTION_SIZE,
         .setcc => SETCC_SPAN,
         .pre_cmov => PRE_CMOV_AFTER_RDX,
+        .early_rdx => EARLY_RDX_SPAN,
     };
     var cursor: usize = start;
     var branch_followed = false;
@@ -285,10 +296,74 @@ fn recognizePreCmov(executable: []const u8, ref: padding.Reference, original_len
     };
 }
 
+/// Recognizes `lea rdx` followed by immediate length loads, `cmovCC r8d`, `lea alt`, and `cmovCC rdx`.
+fn recognizeEarlyRdx(executable: []const u8, ref: padding.Reference, original_length: usize) !?Candidate {
+    if (ref.code_remaining < EARLY_RDX_SPAN or ref.instruction_length != x86.RIP_LEA_SIZE) return null;
+    const code = executable[ref.file_offset..][0..ref.code_remaining];
+    if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx))) return null;
+
+    const len_cmov = code[EARLY_RDX_LEN_CMOV_OFFSET..];
+    if (!std.mem.startsWith(u8, len_cmov, x86.REX_R_0F_PREFIX)) return null;
+    const condition = len_cmov[x86.REX_R_0F_PREFIX.len];
+    if (condition & 0xf0 != 0x40) return null;
+    const alt_len_modrm = len_cmov[CMOV_SIZE - 1];
+    const alt_len_opcode: u8 = switch (alt_len_modrm) {
+        x86.CMOV_R8D_EAX_MODRM => x86.MOV_EAX_IMM32_OPCODE,
+        x86.CMOV_R8D_ECX_MODRM => x86.MOV_ECX_IMM32_OPCODE,
+        else => return null,
+    };
+    const expected_lea_prefix = if (alt_len_modrm == x86.CMOV_R8D_EAX_MODRM)
+        encoder.leaRipPrefix(.rax)
+    else
+        encoder.leaRipPrefix(.rcx);
+    const ptr_modrm: u8 = if (alt_len_modrm == x86.CMOV_R8D_EAX_MODRM)
+        x86.CMOV_RDX_RAX_MODRM
+    else
+        x86.CMOV_RDX_RCX_MODRM;
+
+    const lea_alt = code[EARLY_RDX_ALT_PTR_OFFSET..];
+    const rdx_cmov = code[EARLY_RDX_PTR_CMOV_OFFSET..];
+    if (!std.mem.startsWith(u8, lea_alt, expected_lea_prefix) or
+        !std.mem.startsWith(u8, rdx_cmov, x86.REX_W_0F_PREFIX) or
+        rdx_cmov[x86.REX_W_0F_PREFIX.len] != condition or
+        rdx_cmov[CMOV_SIZE - 1] != ptr_modrm) return null;
+
+    var r8d_len: ?u32 = null;
+    var alt_len: ?u32 = null;
+    var cursor: usize = x86.RIP_LEA_SIZE;
+    while (cursor < EARLY_RDX_LEN_CMOV_OFFSET) {
+        const step = decoder.decode(code[cursor..EARLY_RDX_LEN_CMOV_OFFSET], ref.source + cursor) catch return null;
+        if (step.flow != .next) return null;
+        if (step.length == pe.R8D_LOAD_SIZE and
+            std.mem.startsWith(u8, code[cursor..], pe.R8D_LOAD_PREFIX))
+        {
+            r8d_len = std.mem.readInt(u32, code[cursor + pe.R8D_LOAD_PREFIX.len ..][0..4], .little);
+        } else if (step.length == MOV_REG_IMM32_SIZE and code[cursor] == alt_len_opcode) {
+            alt_len = std.mem.readInt(u32, code[cursor + 1 ..][0..4], .little);
+        } else return null;
+        cursor += step.length;
+    }
+    if (cursor != EARLY_RDX_LEN_CMOV_OFFSET) return null;
+    if ((r8d_len orelse return null) != original_length) return null;
+    const alternate_length = alt_len orelse return null;
+    if (!try reachesConsumer(executable, code, ref.source, .early_rdx)) return null;
+    const pointer = decoder.decode(lea_alt, ref.source + EARLY_RDX_ALT_PTR_OFFSET) catch return null;
+    return .{
+        .first = ref,
+        .alternate_source = ref.source + EARLY_RDX_ALT_PTR_OFFSET,
+        .alternate_target = pointer.rip_relative_address orelse return null,
+        .alternate_length = alternate_length,
+        .prelude = ref.source,
+        .kind = .early_rdx,
+        .alt_len_opcode = alt_len_opcode,
+    };
+}
+
 /// Recognizes two same-condition CMOVs selecting a pointer and its byte count.
 pub fn recognize(executable: []const u8, ref: padding.Reference, original_length: usize) !?Candidate {
     if (ref.code_remaining < SELECTION_SIZE or ref.instruction_length != x86.RIP_LEA_SIZE) {
-        return recognizePreCmov(executable, ref, original_length);
+        return (try recognizePreCmov(executable, ref, original_length)) orelse
+            try recognizeEarlyRdx(executable, ref, original_length);
     }
     const code = executable[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx)) or
@@ -301,11 +376,13 @@ pub fn recognize(executable: []const u8, ref: padding.Reference, original_length
         !std.mem.startsWith(u8, code[SELECT_POINTER..], x86.REX_W_0F_PREFIX) or
         code[SELECT_POINTER + CMOV_SIZE - 1] != x86.CMOV_RDX_RCX_MODRM)
     {
-        return recognizePreCmov(executable, ref, original_length);
+        return (try recognizePreCmov(executable, ref, original_length)) orelse
+            try recognizeEarlyRdx(executable, ref, original_length);
     }
     const condition = code[SELECT_LENGTH + x86.REX_R_0F_PREFIX.len];
     if (condition & 0xf0 != 0x40 or code[SELECT_POINTER + x86.REX_W_0F_PREFIX.len] != condition) {
-        return recognizePreCmov(executable, ref, original_length);
+        return (try recognizePreCmov(executable, ref, original_length)) orelse
+            try recognizeEarlyRdx(executable, ref, original_length);
     }
     const prelude = defaultPrelude(executable, ref, original_length) orelse return null;
     if (!try reachesConsumer(executable, code, ref.source, .paired)) return null;
@@ -341,6 +418,53 @@ pub fn recognizeSetcc(executable: []const u8, ref: padding.Reference) !?Candidat
         .prelude = ref.source,
         .kind = .setcc,
     };
+}
+
+/// Emits length loads, `cmovCC r8d`, pointer LEAs, and `cmovCC rdx` for an early-`lea rdx` selection.
+fn writeEarlyRdxStub(
+    bytes: []u8,
+    candidate: Candidate,
+    targets: [2]u64,
+    lengths: [2]u32,
+    stub: layout.Section,
+) !void {
+    const original = bytes[candidate.first.file_offset..][0..EARLY_RDX_SPAN];
+    const block = bytes[stub.offset..][0..EARLY_RDX_STUB_SIZE];
+
+    var pos: usize = 0;
+    @memcpy(block[pos..][0..pe.R8D_LOAD_PREFIX.len], pe.R8D_LOAD_PREFIX);
+    std.mem.writeInt(u32, block[pos + pe.R8D_LOAD_PREFIX.len ..][0..4], lengths[0], .little);
+    pos += pe.R8D_LOAD_SIZE;
+
+    block[pos] = candidate.alt_len_opcode;
+    std.mem.writeInt(u32, block[pos + 1 ..][0..4], lengths[1], .little);
+    pos += MOV_REG_IMM32_SIZE;
+
+    @memcpy(block[pos..][0..CMOV_SIZE], original[EARLY_RDX_LEN_CMOV_OFFSET..][0..CMOV_SIZE]);
+    pos += CMOV_SIZE;
+
+    const lea0_disp = encoder.ripLeaDisplacement(stub.address + pos, targets[0]) orelse
+        return error.InvalidStringReference;
+    @memcpy(block[pos..][0..x86.RIP_LEA_SIZE], original[0..x86.RIP_LEA_SIZE]);
+    std.mem.writeInt(i32, block[pos + x86.RIP_LEA_DISPLACEMENT_OFFSET ..][0..4], lea0_disp, .little);
+    pos += x86.RIP_LEA_SIZE;
+
+    const lea1_disp = encoder.ripLeaDisplacement(stub.address + pos, targets[1]) orelse
+        return error.InvalidStringReference;
+    @memcpy(block[pos..][0..x86.RIP_LEA_SIZE], original[EARLY_RDX_ALT_PTR_OFFSET..][0..x86.RIP_LEA_SIZE]);
+    std.mem.writeInt(i32, block[pos + x86.RIP_LEA_DISPLACEMENT_OFFSET ..][0..4], lea1_disp, .little);
+    pos += x86.RIP_LEA_SIZE;
+
+    @memcpy(block[pos..][0..CMOV_SIZE], original[EARLY_RDX_PTR_CMOV_OFFSET..][0..CMOV_SIZE]);
+    pos += CMOV_SIZE;
+
+    try encoder.writeNearJump(
+        block[pos..][0..NEAR_JUMP_SIZE],
+        stub.address + pos,
+        candidate.first.source + EARLY_RDX_SPAN,
+    );
+    try encoder.writeNearJump(original[0..NEAR_JUMP_SIZE], candidate.first.source, stub.address);
+    @memset(original[NEAR_JUMP_SIZE..], x86.NOP_OPCODE);
 }
 
 /// Emits pre-selected CMOVcc length loads, pointer LEAs, and conditional moves.
@@ -444,6 +568,13 @@ pub fn writeStub(
             stub,
         ),
         .pre_cmov => return writePreCmovStub(
+            bytes,
+            candidate,
+            targets,
+            lengths,
+            stub,
+        ),
+        .early_rdx => return writeEarlyRdxStub(
             bytes,
             candidate,
             targets,
@@ -558,6 +689,36 @@ test "pe_cmov_length: translates pre-selected CMOVcc length and pointer pairs" {
         "\x48\x8d\x0d" ++ rcx_disp ++ // lea rcx, [rip+...] -> "Else"
         "\x48\x8d\x15" ++ rdx_disp ++ // lea rdx, [rip+...] -> "Hello"
         "\x48\x0f\x44\xd1"; // cmove rdx, rcx
+    @memcpy(bytes[start..691], sequence);
+
+    const csv = "Hello,A longer greeting\nElse,A different answer";
+    const result = try patch_executable.patchWithRelocation(allocator, &bytes, csv);
+    defer if (result.expanded_image) |image| allocator.free(image);
+    try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
+}
+
+test "pe_cmov_length: translates early lea rdx before CMOVcc length and pointer pairs" {
+    const fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../patch_executable.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [768]u8 = undefined;
+    try fixture.buildCmovLengthCall(&bytes, pe.STRING_APPEND_PREFIX);
+    // Replace 640..691 with NOPs + our 33-byte early_rdx sequence ending at 691 (before mov rcx, r14; call).
+    const start: usize = 691 - 33;
+    @memset(bytes[640..start], x86.NOP_OPCODE);
+    const rdx_rva: i32 = 0x1000 + @as(i32, @intCast(start - 640));
+    const rcx_rva: i32 = rdx_rva + 22;
+    var rcx_disp: [4]u8 = undefined;
+    var rdx_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &rdx_disp, 0x2000 - (rdx_rva + 7), .little);
+    std.mem.writeInt(i32, &rcx_disp, 0x200c - (rcx_rva + 7), .little);
+    const sequence =
+        "\x48\x8d\x15" ++ rdx_disp ++ // lea rdx, [rip+...] -> "Hello"
+        "\xb9\x04\x00\x00\x00" ++ // mov ecx, 4 ("Else")
+        "\x41\xb8\x05\x00\x00\x00" ++ // mov r8d, 5 ("Hello")
+        "\x44\x0f\x45\xc1" ++ // cmovne r8d, ecx
+        "\x48\x8d\x0d" ++ rcx_disp ++ // lea rcx, [rip+...] -> "Else"
+        "\x48\x0f\x45\xd1"; // cmovne rdx, rcx
     @memcpy(bytes[start..691], sequence);
 
     const csv = "Hello,A longer greeting\nElse,A different answer";
