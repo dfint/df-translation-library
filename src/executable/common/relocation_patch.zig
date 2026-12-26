@@ -1467,6 +1467,15 @@ pub fn assessPeTargetCached(
         if (index.touchesDifferentInstruction(ref.source, x86_constants.RIP_LEA_SIZE) or
             branch_index.hasInteriorEntry(branches, ref.source, ref.source + x86_constants.RIP_LEA_SIZE))
             return .shared_pointer_instruction;
+        if (ref.preceding_r8d_distance == pe.R8D_LOAD_SIZE) {
+            if (try padding.peLengthOperand(executable, ref, old_length)) |operand| {
+                const load_start = ref.source - pe.R8D_LOAD_SIZE;
+                if (operand.address == load_start + pe.R8D_LOAD_PREFIX.len and
+                    !index.touchesDifferentInstruction(load_start, pe.R8D_LOAD_SIZE) and
+                    !branch_index.hasInteriorEntry(branches, load_start, ref.source))
+                    return .{ .supported = .{ .argument = operand.file_offset } };
+            }
+        }
         return switch (try pe.classifyCStringPathCached(cache, allocator, executable, ref.source, code)) {
             .recognized => .{ .supported = .{} },
             else => .shared_pointer_instruction,

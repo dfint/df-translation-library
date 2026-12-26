@@ -25,6 +25,7 @@ const pe_inline = @import("pe/pe_inline_copy.zig");
 const pe_menu = @import("pe/pe_menu_copy.zig");
 const pe_pair = @import("pe/pe_paired_length.zig");
 const switch_length = @import("pe/pe_switch_length.zig");
+const x86_constants = @import("x86/x86_constants.zig");
 
 const LiteralIterator = @import("common/LiteralIterator.zig");
 
@@ -1463,7 +1464,15 @@ fn planShortening(
         else
             try padding_patch.peLengthOperand(executable, ref, old_length);
         if (operand) |edit| {
-            if (index.touchesOtherOwner(edit.address, 4, address)) return false;
+            const load_start = ref.source -| pe.R8D_LOAD_SIZE;
+            const exclusive_adjacent_r8d = !is_elf and
+                ref.preceding_r8d_distance == pe.R8D_LOAD_SIZE and
+                edit.address == load_start + pe.R8D_LOAD_PREFIX.len and
+                !index.touchesDifferentInstruction(ref.source, x86_constants.RIP_LEA_SIZE) and
+                !branch_index.hasInteriorEntry(branches, ref.source, ref.source + x86_constants.RIP_LEA_SIZE) and
+                !index.touchesDifferentInstruction(load_start, pe.R8D_LOAD_SIZE) and
+                !branch_index.hasInteriorEntry(branches, load_start, ref.source);
+            if (!exclusive_adjacent_r8d and index.touchesOtherOwner(edit.address, 4, address)) return false;
             try edits.append(allocator, .{ .fields = .{ .argument = edit.file_offset }, .length = new_length });
         } else if (!try usesNullTerminatorCached(
             pe_cache,
