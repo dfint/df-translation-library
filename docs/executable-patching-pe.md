@@ -90,8 +90,8 @@ Measured on DF 53.18 win64 with `df_53_17_win/dfint-data/dictionary.csv` (`25,76
 
 ### Next steps for larger coverage gains
 
-- **`shared_pointer_instruction` on `std::string::append` / `std::string::assign` branch merges (`~110` rejections):** Split merged branches and rewrite per-arm string pointer (`rdx`/`rcx`) and length (`r8d`) arguments via out-of-line stubs (analogous to `elf_branch_mutation.zig`).
-- **EH-handled `pe_inline_copy` growth (when `span < heapSetupSize`):** Support heap-string growth in EH-handled functions without relaxing `.pdata` unwind safety.
+- **`shared_pointer_instruction` on `std::string::append` / `std::string::assign` branch merges (`~110`–`160` rejections, `pe_branch_mutation`):** Split merged `if-else` / `switch` / `cmov` branches and rewrite per-arm string pointer (`rdx`/`rcx`) and length (`r8d`) arguments via out-of-line `.dfcp` stubs (analogous to `elf_branch_mutation.zig`).
+- **`.pdata` EH/unwind metadata for `.dfcp` stubs (`pe_inline_copy`, `pe_cmov_length`):** Generate valid chained `.pdata` unwind/EH metadata for `.dfcp` stubs so heap-string growth (when `span < heapSetupSize`) and conditional selection stubs can run inside EH-handled functions without relaxing unwind safety.
 
 ### Recent additions (`feat/pe-coverage-improvements`, DF 53.18 win64)
 
