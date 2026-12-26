@@ -145,6 +145,7 @@ pub fn recognize(
         }
         if (step.flow != .next) return null;
         if (step.rip_relative_address != null) return null;
+        for (step.immediates) |imm| if (imm != null and imm.?.bit_size == 64) return null;
         if ((step.effects.registers_written & Gpr.rsp.mask()) != 0) return null;
 
         if (ptr_slot != Gpr.rdx.slot() and isMovRdxFromSlot(step, ptr_slot)) {
@@ -314,6 +315,16 @@ test "pe_branch_mutation: splits a merged assign/append branch via .dfcp stub" {
     var partial_r8_bytes = bytes;
     @memcpy(partial_r8_bytes[640..][0..partial_r8_arm.len], partial_r8_arm);
     try std.testing.expect((try recognize(&partial_r8_bytes, ref, 5, &.{}, &index)) == null);
+
+    // 64-bit immediate (`movabs rcx, imm64`) that could carry a DIR64 base relocation must be rejected.
+    const movabs_arm =
+        encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00" ++ // lea rdx, [rip+0]
+        "\x41\xb8\x05\x00\x00\x00" ++ // mov r8d, 5
+        "\x48\xb9\x00\x20\x00\x40\x01\x00\x00\x00" ++ // movabs rcx, 0x140002000
+        "\xe8" ++ call_disp_bytes; // call consumer
+    var movabs_bytes = bytes;
+    @memcpy(movabs_bytes[640..][0..movabs_arm.len], movabs_arm);
+    try std.testing.expect((try recognize(&movabs_bytes, ref, 5, &.{}, &index)) == null);
 
     // End-to-end writeStub verification: patches the 7-byte `lea` to `jmp stub` and emits `lea rdx` + `mov r8d, 12`.
     try writeStub(&bytes, candidate, 0x2000, 12, .{
