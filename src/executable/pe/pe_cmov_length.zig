@@ -456,7 +456,13 @@ fn recognizeSetccLeaR8(executable: []const u8, ref: padding.Reference, original_
     if (original_length != rdx_expected_len) return null;
 
     const after_rdx = executable[ref.file_offset..][0..ref.code_remaining];
-    if (!try reachesConsumer(executable, after_rdx, ref.source, .setcc_lea_r8, true)) return null;
+    if (!try reachesConsumer(
+        executable,
+        after_rdx,
+        ref.source,
+        .setcc_lea_r8,
+        true,
+    )) return null;
     const pointer = decoder.decode(block, span_source) catch return null;
     return .{
         .first = ref,
@@ -498,7 +504,13 @@ pub fn recognize(executable: []const u8, ref: padding.Reference, original_length
             try recognizeSetccLeaR8(executable, ref, original_length);
     }
     const prelude = defaultPrelude(executable, ref, original_length) orelse return null;
-    if (!try reachesConsumer(executable, code, ref.source, .paired, true)) return null;
+    if (!try reachesConsumer(
+        executable,
+        code,
+        ref.source,
+        .paired,
+        true,
+    )) return null;
     const pointer = decoder.decode(code[ALTERNATE_POINTER..], ref.source + ALTERNATE_POINTER) catch return null;
     return .{
         .first = ref,
@@ -521,7 +533,13 @@ pub fn recognizeSetcc(executable: []const u8, ref: padding.Reference) !?Candidat
         !std.mem.startsWith(u8, code[SETCC_ARITHMETIC..], ORIGINAL_SETCC_LENGTH_PREFIX)) return null;
     const alternate_length: u32 = code[SETCC_SPAN - 1];
     if (alternate_length == 0 or alternate_length >= 128) return null;
-    if (!try reachesConsumer(executable, code, ref.source, .setcc, true)) return null;
+    if (!try reachesConsumer(
+        executable,
+        code,
+        ref.source,
+        .setcc,
+        true,
+    )) return null;
     const pointer = decoder.decode(code[SETCC_ALT_POINTER..], ref.source + SETCC_ALT_POINTER) catch return null;
     return .{
         .first = ref,

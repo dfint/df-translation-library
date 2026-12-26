@@ -472,8 +472,18 @@ pub fn isPeLengthConsumer(body: []const u8) bool {
     return std.mem.startsWith(u8, body, PE_CONSUMER) or std.mem.startsWith(u8, body, PE_APPEND_CONSUMER);
 }
 
+/// Returns true if `step` writes to memory that may overlap `[base + disp .. base + disp + 16)`.
+fn writesOverlapPair(step: decoder.Instruction, base: u8, disp: i64) bool {
+    if (!step.effects.writes_memory) return false;
+    if (step.effects.memory_base != base or step.effects.memory_width == 0) return true;
+    const w_start = step.effects.displacement;
+    const w_end = w_start + @as(i64, step.effects.memory_width);
+    return w_start < disp + 16 and w_end > disp;
+}
+
 /// Recognizes a stack-allocated `(ptr, len)` string-view pair packed into an XMM register.
 fn peStackStringViewOperand(
+    bytes: []const u8,
     code: []const u8,
     ref: Reference,
     lea_size: usize,
@@ -578,21 +588,17 @@ fn peStackStringViewOperand(
                 ptr_reg_mask = 0;
             }
         }
-        if (step.effects.writes_memory) {
-            if (step.effects.memory_base != base or step.effects.memory_width == 0) return null;
-            const w_start = step.effects.displacement;
-            const w_end = w_start + @as(i64, step.effects.memory_width);
-            if (w_start < disp + 16 and w_end > disp) return null;
-        }
+        if (writesOverlapPair(step, base, disp)) return null;
         cursor += step.length;
     }
     if (!found_vector_load) return null;
 
-    // Verify the packed XMM pair reaches a non-comparison consumer and any live length/pointer register dies.
+    // Verify the packed XMM pair reaches a verified non-comparison consumer without pair/base overwrites.
     var verified_consumer = false;
     for (0..8) |_| {
         if (cursor >= code.len) return null;
         const step = decoder.decode(code[cursor..], ref.source + cursor) catch return null;
+        if (step.effects.registers_written & base_reg_mask != 0) return null;
         if (ptr_reg_mask != 0) {
             if (step.effects.registers_read & ptr_reg_mask != 0) return null;
             if (step.effects.registers_fully_written & ptr_reg_mask != 0) ptr_reg_mask = 0;
@@ -604,23 +610,14 @@ fn peStackStringViewOperand(
         if (step.flow == .call) {
             if (ptr_slot == Gpr.rax.slot()) ptr_reg_mask = 0;
             if (len_reg_mask != 0 or ptr_reg_mask != 0) return null;
-            const after = cursor + step.length;
-            if (after < code.len) {
-                const next_after = decoder.decode(code[after..], ref.source + after) catch return null;
-                if (next_after.flow == .next and next_after.effects.registers_read & Gpr.rax.mask() != 0 and
-                    after + next_after.length < code.len)
-                {
-                    const branch_after = decoder.decode(
-                        code[after + next_after.length ..],
-                        ref.source + after + next_after.length,
-                    ) catch return null;
-                    if (branch_after.flow == .conditional) return null;
-                }
-            }
+            const target = step.branch_target orelse return null;
+            const body = (pe.codeAt(bytes, target) catch return null) orelse return null;
+            if (!isPeLengthConsumer(body)) return null;
             verified_consumer = true;
             break;
         }
         if (step.flow != .next) return null;
+        if (writesOverlapPair(step, base, disp)) return null;
         cursor += step.length;
     }
     if (!verified_consumer or len_reg_mask != 0 or ptr_reg_mask != 0) return null;
@@ -641,7 +638,7 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
     var pc: u64 = ref.source;
     var operand = beforePeLength(bytes, ref, old_length);
     if (operand == null) {
-        if (peStackStringViewOperand(code, ref, lea_size, ptr_slot, old_length)) |view_edit| {
+        if (peStackStringViewOperand(bytes, code, ref, lea_size, ptr_slot, old_length)) |view_edit| {
             return view_edit;
         }
     }
@@ -1608,13 +1605,20 @@ test "padding_patch: recognizes ELF _M_replace with length loaded after lea rcx"
     try std.testing.expectEqual(@as(usize, 544 + 9), edit.file_offset);
 }
 
-test "padding_patch: rejects PE stack string-view when base register is modified" {
-    const valid_code =
+test "padding_patch: rejects PE stack string-view when base register, pair, or call target is unsafe" {
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    var bytes: [768]u8 = undefined;
+    const consumer_offset = try pe_fixture.buildPaddingCandidate(&bytes, PE_CONSUMER, false);
+    const consumer_addr: i64 = @intCast(0x1000 + (consumer_offset - 640));
+
+    const valid_prefix =
         "\x48\x8d\x05\x00\x00\x00\x00" ++ // lea rax, [rip+0] (7)
         "\x48\x89\x45\x40" ++ // mov [rbp+0x40], rax (4)
         "\x48\xc7\x45\x48\x05\x00\x00\x00" ++ // mov qword ptr [rbp+0x48], 5 (8)
-        "\x0f\x10\x45\x40" ++ // movups xmm0, [rbp+0x40] (4)
-        "\xe8\x00\x00\x00\x00"; // call rel32 (5)
+        "\x0f\x10\x45\x40"; // movups xmm0, [rbp+0x40] (4)
+    var valid_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &valid_disp, @intCast(consumer_addr - @as(i64, 0x1000 + valid_prefix.len + 5)), .little);
+    const valid_code = valid_prefix ++ "\xe8" ++ valid_disp;
     const valid_ref: Reference = .{
         .kind = .rip_relative,
         .source = 0x1000,
@@ -1624,20 +1628,22 @@ test "padding_patch: rejects PE stack string-view when base register is modified
         .code_remaining = valid_code.len,
         .next_entry_distance = valid_code.len,
     };
-    const edit = peStackStringViewOperand(valid_code, valid_ref, 7, Gpr.rax.slot(), 5).?;
+    const edit = peStackStringViewOperand(&bytes, valid_code, valid_ref, 7, Gpr.rax.slot(), 5).?;
     try std.testing.expectEqual(@as(usize, 15), edit.file_offset);
 
     // Modifying rbp between the pair stores and the XMM load must reject the sequence,
     // because [rbp+0x30] after `add rbp, 0x10` aliases the original [rbp+0x40] slot.
-    const modified_base_code =
+    const modified_base_prefix =
         "\x48\x8d\x05\x00\x00\x00\x00" ++ // lea rax, [rip+0] (7)
         "\x48\x89\x45\x40" ++ // mov [rbp+0x40], rax (4)
         "\x48\xc7\x45\x48\x05\x00\x00\x00" ++ // mov qword ptr [rbp+0x48], 5 (8)
         "\x48\x83\xc5\x10" ++ // add rbp, 0x10 (4)
         "\x48\x89\x7d\x30" ++ // mov [rbp+0x30], rdi (4)
         "\x48\x83\xed\x10" ++ // sub rbp, 0x10 (4)
-        "\x0f\x10\x45\x40" ++ // movups xmm0, [rbp+0x40] (4)
-        "\xe8\x00\x00\x00\x00"; // call rel32 (5)
+        "\x0f\x10\x45\x40"; // movups xmm0, [rbp+0x40] (4)
+    var mod_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &mod_disp, @intCast(consumer_addr - @as(i64, 0x1000 + modified_base_prefix.len + 5)), .little);
+    const modified_base_code = modified_base_prefix ++ "\xe8" ++ mod_disp;
     const modified_base_ref: Reference = .{
         .kind = .rip_relative,
         .source = 0x1000,
@@ -1647,5 +1653,58 @@ test "padding_patch: rejects PE stack string-view when base register is modified
         .code_remaining = modified_base_code.len,
         .next_entry_distance = modified_base_code.len,
     };
-    try std.testing.expect(peStackStringViewOperand(modified_base_code, modified_base_ref, 7, Gpr.rax.slot(), 5) == null);
+    try std.testing.expect(peStackStringViewOperand(
+        &bytes,
+        modified_base_code,
+        modified_base_ref,
+        7,
+        Gpr.rax.slot(),
+        5,
+    ) == null);
+
+    // Overwriting the pair after `movups` must also reject the sequence.
+    const pair_overwrite_prefix =
+        valid_prefix ++
+        "\x48\xc7\x45\x48\x05\x00\x00\x00"; // mov qword ptr [rbp+0x48], 5 (8)
+    var ov_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &ov_disp, @intCast(consumer_addr - @as(i64, 0x1000 + pair_overwrite_prefix.len + 5)), .little);
+    const pair_overwrite_code = pair_overwrite_prefix ++ "\xe8" ++ ov_disp;
+    const pair_overwrite_ref: Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 0,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = pair_overwrite_code.len,
+        .next_entry_distance = pair_overwrite_code.len,
+    };
+    try std.testing.expect(peStackStringViewOperand(
+        &bytes,
+        pair_overwrite_code,
+        pair_overwrite_ref,
+        7,
+        Gpr.rax.slot(),
+        5,
+    ) == null);
+
+    // An unverified call target (even without an immediate conditional branch) must be rejected.
+    bytes[consumer_offset] = x86_constants.RET_NEAR_OPCODE;
+    const unverified_call_code = valid_code ++ "\x89\xc3\x85\xdb\x75\x00"; // mov ebx, eax; test ebx, ebx; jne +0
+    const unverified_call_ref: Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 0,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = unverified_call_code.len,
+        .next_entry_distance = unverified_call_code.len,
+    };
+    try std.testing.expect(peStackStringViewOperand(
+        &bytes,
+        unverified_call_code,
+        unverified_call_ref,
+        7,
+        Gpr.rax.slot(),
+        5,
+    ) == null);
 }
