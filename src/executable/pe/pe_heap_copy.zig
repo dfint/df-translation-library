@@ -45,6 +45,9 @@ const loads = [_]LoadShape{
     .{ .opcode_prefix = encoder.movzxRipPrefix(.rax, 2), .byte_width = 2 },
     .{ .opcode_prefix = encoder.movzxRipPrefix(.rax, 1), .byte_width = 1 },
     .{ .opcode_prefix = encoder.movzxRipPrefix(.rcx, 1), .byte_width = 1, .scalar_register = .rcx },
+    .{ .opcode_prefix = x86.MOV_EDX_RIP_PREFIX, .byte_width = 4, .scalar_register = .rdx },
+    .{ .opcode_prefix = encoder.movzxRipPrefix(.rdx, 2), .byte_width = 2, .scalar_register = .rdx },
+    .{ .opcode_prefix = encoder.movzxRipPrefix(.rdx, 1), .byte_width = 1, .scalar_register = .rdx },
 };
 
 pub const Candidate = struct {
@@ -84,6 +87,7 @@ const Object = struct {
     copy: usize,
     fields: usize = 0,
     consumer: Consumer,
+    pointer_stored_after: bool = false,
 };
 
 /// Verifies that the allocator request and MSVC string fields describe the same heap buffer.
@@ -115,13 +119,17 @@ fn readObject(
         !try pe.isHeapStringAllocator(executable, call.branch_target orelse return null)) return null;
 
     const pointer = decoder.decode(code[pointer_offset..], address + pointer_offset) catch return null;
-    const pointer_base = pointer.effects.memory_base;
-    if ((pointer_base != Gpr.rbp.slot() and pointer_base != Gpr.rsp.slot()) or
-        pointer.effects.memory_width != 8 or pointer.effects.source_register != Gpr.rax.slot()) return null;
-    const slot = pointer.effects.displacement;
-    var cursor = pointer_offset + pointer.length;
-    if (consumer != .append_string and pointer_base != Gpr.rbp.slot()) return null;
-    if (consumer == .render_packed) {
+    const immediate_ptr = (pointer.effects.memory_base == Gpr.rbp.slot() or
+        pointer.effects.memory_base == Gpr.rsp.slot()) and
+        pointer.effects.memory_width == 8 and
+        pointer.effects.source_register == Gpr.rax.slot();
+    if (!immediate_ptr and consumer != .render_immediate) return null;
+    var pointer_base: u8 = if (immediate_ptr) pointer.effects.memory_base else Gpr.rbp.slot();
+    var slot: i64 = if (immediate_ptr) pointer.effects.displacement else 0;
+    var cursor = pointer_offset + if (immediate_ptr) pointer.length else @as(usize, 0);
+    if (consumer == .render_packed and pointer_base == Gpr.rbp.slot() and
+        std.mem.startsWith(u8, code[cursor..], x86.MOVDQA_XMM0_RIP_PREFIX))
+    {
         return readRenderObject(
             executable,
             code[cursor..],
@@ -141,7 +149,9 @@ fn readObject(
         );
     }
     const fields = cursor;
-    if (std.mem.startsWith(u8, code[cursor..], x86.MOVDQA_XMM0_RIP_PREFIX)) {
+    if (immediate_ptr and pointer_base == Gpr.rbp.slot() and
+        std.mem.startsWith(u8, code[cursor..], x86.MOVDQA_XMM0_RIP_PREFIX))
+    {
         return readRenderObject(
             executable,
             code[cursor..],
@@ -178,7 +188,7 @@ fn readObject(
         } else {
             field_base = base;
         }
-        if (base == pointer_base) {
+        if (immediate_ptr and base == pointer_base) {
             if (store.effects.displacement == slot + 16 and size_operand == 0 and
                 immediate.value >= 16 and immediate.value < allocation)
             {
@@ -202,7 +212,12 @@ fn readObject(
         cursor += store.length;
     }
     if (size_operand == 0 or capacity_operand == 0) return null;
-    if (field_base.? != pointer_base) {
+    if (!immediate_ptr) {
+        if ((field_base.? != Gpr.rbp.slot() and field_base.? != Gpr.rsp.slot()) or
+            capacity_displacement != size_displacement + 8) return null;
+        pointer_base = field_base.?;
+        slot = size_displacement - 16;
+    } else if (field_base.? != pointer_base) {
         const frame_offset = (try pe.framePointerOffset(executable, address)) orelse return null;
         const pointer_rsp = if (pointer_base == Gpr.rsp.slot()) slot else slot + frame_offset;
         const size_rsp = if (field_base.? == Gpr.rsp.slot()) size_displacement else size_displacement + frame_offset;
@@ -222,6 +237,7 @@ fn readObject(
         .copy = cursor,
         .fields = fields,
         .consumer = consumer,
+        .pointer_stored_after = !immediate_ptr,
     };
 }
 
@@ -302,10 +318,22 @@ fn verifiesInlineTidy(code: []const u8, address: u64, pointer_base: u8, slot: i6
 
     var saw_ptr_load = false;
     var saw_size_update = false;
+    var saw_lt_0x1000 = false;
     for (0..8) |_| {
         if (cursor >= code.len or address + cursor >= done) return false;
         const step = decoder.decode(code[cursor..], address + cursor) catch return false;
         if (step.flow == .call) return saw_ptr_load and saw_size_update;
+        if (step.flow == .conditional) {
+            const target = step.branch_target orelse return false;
+            if (saw_lt_0x1000 and code[cursor] == 0x72 and target > address + cursor and target < done) {
+                cursor = @intCast(target - address);
+                saw_lt_0x1000 = false;
+                continue;
+            }
+            return false;
+        }
+        saw_lt_0x1000 = step.length == 7 and
+            std.mem.startsWith(u8, code[cursor..], "\x48\x81\xfa\x00\x10\x00\x00");
         if (step.effects.registers_written & Gpr.rdx.mask() != 0) {
             if (step.effects.registers_read & Gpr.rdx.mask() == 0) return false;
             saw_size_update = true;
@@ -327,6 +355,134 @@ fn verifiesInlineTidy(code: []const u8, address: u64, pointer_base: u8, slot: i6
     return false;
 }
 
+/// Returns whether `code` is `xor r32, r32` or `mov r32, 0` zeroing `reg_slot`.
+fn isZeroingRegInstruction(code: []const u8, reg_slot: u8) ?usize {
+    if (reg_slot == 0) return null;
+    const enc = reg_slot - 1;
+    const low = enc & 7;
+    if (enc >= 8) {
+        if (code.len >= 3 and code[0] == 0x45 and (code[1] == 0x31 or code[1] == 0x33) and
+            code[2] == (@as(u8, 0xc0) | (low << 3) | low))
+        {
+            return 3;
+        }
+        if (code.len >= 6 and code[0] == 0x41 and code[1] == (@as(u8, 0xb8) + low) and
+            std.mem.readInt(u32, code[2..6], .little) == 0)
+        {
+            return 6;
+        }
+        return null;
+    }
+    const cursor: usize = if (code.len >= 2 and code[0] == 0x40) 1 else 0;
+    if (code.len >= cursor + 2 and (code[cursor] == 0x31 or code[cursor] == 0x33) and
+        code[cursor + 1] == (@as(u8, 0xc0) | (low << 3) | low))
+    {
+        return cursor + 2;
+    }
+    if (code.len >= cursor + 5 and code[cursor] == (@as(u8, 0xb8) + low) and
+        std.mem.readInt(u32, code[cursor + 1 ..][0..4], .little) == 0)
+    {
+        return cursor + 5;
+    }
+    return null;
+}
+
+/// Verifies `reg_slot` is zeroed at a decoded function instruction boundary within 256 bytes before `copy_offset`.
+fn isZeroedRegisterBefore(
+    allocator: std.mem.Allocator,
+    index: *branches.BranchIndex,
+    executable: []const u8,
+    text_offset: usize,
+    copy_offset: usize,
+    copy_address: u64,
+    reg_slot: u8,
+) !bool {
+    if (reg_slot == 0) return false;
+    const reg_mask = registers.registerBit(reg_slot);
+    if (reg_mask & (Gpr.rax.mask() | Gpr.rcx.mask()) != 0) return false;
+    const func_entry = (try pe.functionStart(executable, copy_address)) orelse return false;
+    if (copy_address < func_entry) return false;
+    const func_dist = std.math.cast(usize, copy_address - func_entry) orelse return false;
+    if (copy_offset < text_offset + func_dist) return false;
+
+    var cursor = copy_offset - func_dist;
+    var zero_start_off: ?usize = null;
+    var zero_end_off: ?usize = null;
+    while (cursor < copy_offset) {
+        const addr = copy_address - (copy_offset - cursor);
+        const step = decoder.decode(executable[cursor..copy_offset], addr) catch return false;
+        const call_ok = step.flow == .call and (reg_mask & pe.CALLEE_SAVED_MASK) != 0;
+        if (!call_ok and step.flow != .next) {
+            zero_start_off = null;
+            zero_end_off = null;
+        } else if (isZeroingRegInstruction(executable[cursor..copy_offset], reg_slot)) |len| {
+            if (len == step.length) {
+                zero_start_off = cursor;
+                zero_end_off = cursor + len;
+            } else if (step.effects.registers_written & reg_mask != 0) {
+                zero_start_off = null;
+                zero_end_off = null;
+            }
+        } else if (step.effects.registers_written & reg_mask != 0) {
+            zero_start_off = null;
+            zero_end_off = null;
+        }
+        cursor += step.length;
+    }
+    if (cursor != copy_offset) return false;
+    const zero_start = zero_start_off orelse return false;
+    const zero_end = zero_end_off orelse return false;
+    if (copy_offset - zero_end > 256) return false;
+    const zero_bypass_addr = copy_address - (copy_offset - zero_start) + 1;
+    return !try index.hasOutsideEntry(allocator, executable, zero_bypass_addr, copy_address + 1);
+}
+
+/// Returns the XMM register mask if `code` is `xorps xmmN, xmmN` or `pxor xmmN, xmmN` (zeroing without reading).
+fn xmmSelfZeroMask(code: []const u8) u32 {
+    if (code.len >= 3 and code[0] == 0x0f and code[1] == 0x57 and (code[2] & 0xc0) == 0xc0) {
+        const dst = (code[2] >> 3) & 7;
+        const src = code[2] & 7;
+        if (dst == src) return @as(u32, 1) << @intCast(dst);
+    }
+    if (code.len >= 4 and code[0] == 0x66 and code[1] == 0x0f and code[2] == 0xef and (code[3] & 0xc0) == 0xc0) {
+        const dst = (code[3] >> 3) & 7;
+        const src = code[3] & 7;
+        if (dst == src) return @as(u32, 1) << @intCast(dst);
+    }
+    return 0;
+}
+
+/// Conservatively reports whether `target_address` may read any register in `pending_gprs` or `pending_xmms`.
+fn calleeReadsPending(
+    executable: []const u8,
+    target_address: u64,
+    initial_gprs: u16,
+    initial_xmms: u32,
+) !bool {
+    const text = (try pe.namedCodeSection(executable, ".text")) orelse return true;
+    if (target_address < text.address or target_address >= text.address + text.size) return true;
+    const rel = std.math.cast(usize, target_address - text.address) orelse return true;
+    const code = executable[text.offset + rel .. text.offset + text.size];
+
+    var pending_gprs = initial_gprs;
+    var pending_xmms = initial_xmms;
+    var cursor: usize = 0;
+    for (0..16) |_| {
+        if (pending_gprs == 0 and pending_xmms == 0) return false;
+        if (cursor >= code.len) return true;
+        const step = decoder.decode(code[cursor..], target_address + cursor) catch return true;
+        if (step.effects.registers_read & pending_gprs != 0) return true;
+        const self_zero_xmm = xmmSelfZeroMask(code[cursor..]);
+        if ((step.vector.read & ~self_zero_xmm) & pending_xmms != 0) return true;
+        pending_gprs &= ~step.effects.registers_fully_written;
+        pending_xmms &= ~(step.vector.fully_written | self_zero_xmm);
+        if (step.flow == .ret) return pending_gprs != 0 or pending_xmms != 0;
+        if (step.flow != .next) return true;
+        cursor += step.length;
+    }
+    return pending_gprs != 0 or pending_xmms != 0;
+}
+
 /// Confirms the tail passes the local string to a widget consumer and frees it with std::string's destructor.
 fn reachesWidgetWithCleanup(
     executable: []const u8,
@@ -334,40 +490,66 @@ fn reachesWidgetWithCleanup(
     address: u64,
     pointer_base: u8,
     slot: i64,
+    clobbered_gprs: u16,
+    clobbered_xmms: u32,
 ) !bool {
+    var pending_gprs = clobbered_gprs;
+    var pending_xmms = clobbered_xmms;
     var cursor: usize = 0;
-    var found_arg = false;
-    for (0..4) |_| {
+    var arg_mask: u16 = 0;
+    var saw_rcx = false;
+    var widget_target: ?u64 = null;
+    for (0..6) |_| {
         if (cursor >= tail.len) return false;
         const step = decoder.decode(tail[cursor..], address + cursor) catch return false;
-        if (step.flow != .next or step.effects.writes_memory) return false;
-        if (step.effects.base_address) |arg_base| {
-            if (step.effects.destination_register == Gpr.rdx.slot() and
-                arg_base.register == pointer_base and
-                arg_base.displacement == slot)
-            {
-                cursor += step.length;
-                found_arg = true;
-                break;
-            }
+        if (saw_rcx and step.flow == .call) {
+            if (step.branch_target == null) return false;
+            widget_target = step.branch_target;
+            cursor += step.length;
+            break;
         }
-        if (step.effects.registers_written & Gpr.maskOf(&.{ .rdx, .rbp, .rsp }) != 0 or
+        if (step.flow != .next or step.effects.writes_memory) return false;
+        if (step.effects.registers_read & pending_gprs != 0) return false;
+        const self_zero_xmm = xmmSelfZeroMask(tail[cursor..]);
+        if ((step.vector.read & ~self_zero_xmm) & pending_xmms != 0) return false;
+        pending_gprs &= ~step.effects.registers_fully_written;
+        pending_xmms &= ~(step.vector.fully_written | self_zero_xmm);
+        if (arg_mask == 0) {
+            if (step.effects.base_address) |arg_base| {
+                if ((step.effects.destination_register == Gpr.rdx.slot() or
+                    step.effects.destination_register == Gpr.r8.slot() or
+                    step.effects.destination_register == Gpr.r9.slot()) and
+                    arg_base.register == pointer_base and
+                    arg_base.displacement == slot)
+                {
+                    arg_mask = registers.registerBit(step.effects.destination_register);
+                    cursor += step.length;
+                    continue;
+                }
+            }
+            if (step.effects.registers_written & Gpr.maskOf(&.{ .rdx, .rbp, .rsp }) != 0 or
+                step.effects.registers_read & Gpr.maskOf(&.{ .rcx, .r10, .r11 }) != 0) return false;
+            cursor += step.length;
+            continue;
+        }
+        if (!saw_rcx and step.effects.destination_register == Gpr.rcx.slot() and
+            step.effects.registers_written & arg_mask == 0 and
+            step.effects.registers_read & Gpr.maskOf(&.{ .rcx, .r10, .r11 }) == 0)
+        {
+            saw_rcx = true;
+            cursor += step.length;
+            continue;
+        }
+        if (step.effects.registers_written & (arg_mask | Gpr.maskOf(&.{ .rbp, .rsp }) | (if (saw_rcx) Gpr.rcx.mask() else 0)) != 0 or
             step.effects.registers_read & Gpr.maskOf(&.{ .rcx, .r10, .r11 }) != 0) return false;
         cursor += step.length;
+    } else return false;
+
+    const unresolved_gprs = pending_gprs & ~Gpr.maskOf(&.{ .r10, .r11, .rax });
+    if (unresolved_gprs != 0 or pending_xmms != 0) {
+        const target = widget_target orelse return false;
+        if (try calleeReadsPending(executable, target, unresolved_gprs, pending_xmms)) return false;
     }
-    if (!found_arg or cursor >= tail.len) return false;
-
-    const this_load = decoder.decode(tail[cursor..], address + cursor) catch return false;
-    if (this_load.flow != .next or
-        this_load.effects.writes_memory or
-        this_load.effects.destination_register != Gpr.rcx.slot() or
-        this_load.effects.registers_read & Gpr.maskOf(&.{ .rcx, .r10, .r11 }) != 0) return false;
-    cursor += this_load.length;
-    if (cursor >= tail.len) return false;
-
-    const widget_call = decoder.decode(tail[cursor..], address + cursor) catch return false;
-    if (widget_call.flow != .call) return false;
-    cursor += widget_call.length;
     if (cursor < tail.len and tail[cursor] == x86.NOP_OPCODE) cursor += 1;
     if (cursor >= tail.len) return false;
 
@@ -389,10 +571,12 @@ fn reachesWidgetWithCleanup(
 /// Collects a complete chain of consecutive constant loads and writes.
 fn match(
     allocator: std.mem.Allocator,
+    index: *branches.BranchIndex,
     executable: []const u8,
     code: []const u8,
     address: u64,
     file_offset: usize,
+    text_offset: usize,
     strings: layout.Section,
     dictionary: ?*const Dictionary,
 ) !?Candidate {
@@ -402,6 +586,8 @@ fn match(
     var text: [MAX_LENGTH]u8 = undefined;
     var vectors: usize = 0;
     var buffer_in_rax = true;
+    var clobbered_gprs: u16 = 0;
+    var clobbered_xmms: u32 = 0;
     while (count < object.length) {
         if (cursor >= code.len) return null;
         var matched = false;
@@ -419,6 +605,7 @@ fn match(
                 if (store.effects.memory_width != width or store.effects.displacement != count) return null;
                 if (shape.vector_register) |register| {
                     if (store.effects.memory_base != Gpr.rax.slot() or !buffer_in_rax) return null;
+                    clobbered_xmms |= register.mask();
                     if (width == 16) {
                         if (store.vector.store_register != register.slot()) return null;
                         vectors += 1;
@@ -433,6 +620,9 @@ fn match(
                     };
                     if (store.effects.memory_base != base.slot() or
                         store.effects.source_register != source_register.slot()) return null;
+                    if (source_register != .rax or !buffer_in_rax) {
+                        clobbered_gprs |= source_register.mask();
+                    }
                 }
                 const source: usize = strings.offset + @as(usize, @intCast(target - strings.address));
                 @memcpy(text[count..][0..width], executable[source..][0..width]);
@@ -447,23 +637,49 @@ fn match(
     const zero = decoder.decode(code[cursor..], address + cursor) catch return null;
     if (zero.effects.memory_width != 1 or zero.effects.displacement != count) return null;
     cursor += zero.length;
+    const copy_end = cursor;
+    if (object.pointer_stored_after) {
+        if (cursor >= code.len) return null;
+        const ptr_store = decoder.decode(code[cursor..], address + cursor) catch return null;
+        if (ptr_store.flow != .next or
+            ptr_store.effects.memory_base != object.pointer_base or
+            ptr_store.effects.displacement != object.slot or
+            ptr_store.effects.memory_width != 8 or
+            ptr_store.effects.source_register != Gpr.rax.slot()) return null;
+        cursor += ptr_store.length;
+    }
     var widget_cleanup = false;
     var render_consumer = false;
     if (object.consumer != .append_string) {
         const base = if (object.consumer == .render_packed) Gpr.rdx else Gpr.rax;
-        if (zero.effects.memory_base != base.slot() or !zero.effects.immediate_source or
-            zero.immediates[0] == null or zero.immediates[0].?.value != 0) return null;
-        if (try inline_copy.verifyConsumer(executable, code[cursor..], address + cursor, object.slot)) {
-            render_consumer = true;
-        } else if (object.consumer == .render_immediate and
-            try reachesWidgetWithCleanup(
+        if (zero.effects.memory_base != base.slot()) return null;
+        const imm_zero = zero.effects.immediate_source and
+            zero.immediates[0] != null and
+            zero.immediates[0].?.value == 0;
+        const reg_zero = !zero.effects.immediate_source and
+            try isZeroedRegisterBefore(
+                allocator,
+                index,
                 executable,
-                code[cursor..],
-                address + cursor,
-                object.pointer_base,
-                object.slot,
-            ))
+                text_offset,
+                file_offset + object.copy,
+                address + object.copy,
+                zero.effects.source_register,
+            );
+        if (!imm_zero and !reg_zero) return null;
+        if (object.pointer_base == Gpr.rbp.slot() and
+            try inline_copy.verifyConsumer(executable, code[cursor..], address + cursor, object.slot))
         {
+            render_consumer = true;
+        } else if (try reachesWidgetWithCleanup(
+            executable,
+            code[cursor..],
+            address + cursor,
+            object.pointer_base,
+            object.slot,
+            clobbered_gprs,
+            clobbered_xmms,
+        )) {
             widget_cleanup = true;
         } else if (object.consumer == .render_immediate and
             object.pointer_base == Gpr.rbp.slot() and
@@ -488,6 +704,8 @@ fn match(
                 address + cursor,
                 object.pointer_base,
                 object.slot,
+                clobbered_gprs,
+                clobbered_xmms,
             )) return null;
             widget_cleanup = true;
         } else {
@@ -505,6 +723,7 @@ fn match(
     else
         widget_cleanup;
     const inline_render: ?InlineRender = if (render_consumer and
+        !object.pointer_stored_after and
         cursor - object.fields >= 2 * WRITE_LENGTH_SIZE + STUB_SIZE - JMP_REL32_SIZE)
         .{
             .address = address + object.fields,
@@ -519,7 +738,7 @@ fn match(
     return .{
         .block = address,
         .address = address + object.copy,
-        .span = cursor - object.copy,
+        .span = copy_end - object.copy,
         .file_offset = file_offset + object.copy,
         .allocation = file_offset + x86.MOV_ECX_IMM32_PREFIX.len,
         .size = file_offset + object.size_operand,
@@ -533,7 +752,8 @@ fn match(
         .can_grow = can_grow,
         .original = if (entry) |item| item.key_ptr.original_string else try allocator.dupe(u8, text[0..count]),
         .inline_render = inline_render,
-        .inline_copy = widget_cleanup and cursor - object.copy >= min_inline_copy,
+        .inline_copy = widget_cleanup and
+            copy_end - object.copy >= min_inline_copy,
     };
 }
 
@@ -555,11 +775,13 @@ pub fn find(
         cursor = start + x86.MOV_ECX_IMM32_PREFIX.len;
         const candidate = (try match(
             allocator,
+            index,
             executable,
             code[start..],
             text.address +
                 start,
             text.offset + start,
+            text.offset,
             strings,
             dictionary,
         )) orelse continue;
@@ -584,7 +806,7 @@ pub fn stubSize(candidate: Candidate) usize {
 
 /// Reports whether the replacement can reuse the original frame and cleanup.
 pub fn canWriteInline(candidate: Candidate, length: usize) bool {
-    if (candidate.inline_copy) return length <= 4079;
+    if (candidate.inline_copy) return length <= 4079 and (candidate.can_grow or length <= candidate.original_capacity);
     const render = candidate.inline_render orelse return false;
     return length <= candidate.original_capacity or (render.can_grow and length <= 4079);
 }
@@ -643,8 +865,9 @@ pub fn write(
     length: u32,
     stub: layout.Section,
 ) !void {
-    if (candidate.render_slot != null and (!candidate.packed_fields or !candidate.can_grow) and
-        length > candidate.original_capacity)
+    if (length > 4079 or (!candidate.can_grow and length > candidate.original_capacity) or
+        (candidate.render_slot != null and (!candidate.packed_fields or !candidate.can_grow) and
+            length > candidate.original_capacity))
         return error.InvalidStringReference;
     const capacity = @max(length | 15, candidate.original_capacity);
     const displacement = encoder.ripLeaDisplacement(stub.address, target) orelse return error.InvalidStringReference;
@@ -820,8 +1043,8 @@ test "pe_heap_copy: finds rsp-backed heap string passed to widget with destructo
     @memcpy(bytes[text_base + 0x40 ..][0..dtor_code.len], dtor_code);
     bytes[text_base + 0x40 + dtor_code.len + 24] = x86.CALL_REL32_OPCODE;
 
-    // Widget dummy ret.
-    bytes[text_base + 0xb0] = 0xc3;
+    // Widget stub overwriting volatile XMM0/XMM1 before returning.
+    bytes[text_base + 0xb0 ..][0..7].* = "\x0f\x57\xc0\x0f\x57\xc9\xc3".*; // xorps xmm0, xmm0; xorps xmm1, xmm1; ret
 
     // Call site at RVA 0x10c0 (file offset 544 + 0xc0 = 736):
     var pos: usize = text_base + 0xc0;
@@ -965,7 +1188,7 @@ test "pe_heap_copy: matches packed header, inline tidy destructor, and byte ECX 
         "\x48\x81\xf9\x00\x10\x00\x00\x72\x10\x48\x8d\x41\x27\x48\x3b\xc1\x76\x07\x48\x8b\xc8\xe8\x00\x00\x00\x00";
     @memcpy(bytes[text_base..][0..alloc_code.len], alloc_code);
     bytes[text_base + 0x40] = 0xc3;
-    bytes[text_base + 0xb0] = 0xc3;
+    bytes[text_base + 0xb0 ..][0..4].* = "\x0f\x57\xc0\xc3".*; // xorps xmm0, xmm0; ret
 
     const site_start: usize = text_base + 0xc0;
     var pos: usize = site_start;
@@ -1079,7 +1302,13 @@ test "pe_heap_copy: matches packed header, inline tidy destructor, and byte ECX 
     }.empty;
     var branches_index: branches.BranchIndex = .{ .collect = collect };
     defer branches_index.deinit(allocator);
-    const found = try find(allocator, &branches_index, &bytes, strings, null);
+    const found = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
     defer {
         for (found) |item| allocator.free(item.original);
         allocator.free(found);
@@ -1091,7 +1320,7 @@ test "pe_heap_copy: matches packed header, inline tidy destructor, and byte ECX 
     try std.testing.expectEqual(@as(u32, 31), found[0].original_capacity);
     try std.testing.expect(found[0].can_grow);
 
-    // Fixed-size / unrelated RDX write before the deallocator call must reject cleanup.
+    // Fixed-size / unrelated RDX write before the deallocator call must reject growth cleanup.
     bytes[size_update_offset..][0..4].* = "\x89\xca\x90\x90".*;
     const rejected = try find(allocator, &branches_index, &bytes, strings, null);
     defer {
@@ -1099,4 +1328,590 @@ test "pe_heap_copy: matches packed header, inline tidy destructor, and byte ECX 
         allocator.free(rejected);
     }
     try std.testing.expectEqual(@as(usize, 0), rejected.len);
+}
+
+test "pe_heap_copy: accepts callee-saved zeroed NUL, R8 widget arg, and jb inline tidy" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [1024]u8 = @splat(0);
+    try pe_fixture.buildWithReferences(&bytes);
+
+    const original = "HelloWorld123456";
+    @memcpy(bytes[512..][0..original.len], original);
+    bytes[512 + original.len] = 0;
+    std.mem.writeInt(u64, bytes[544..552], 16, .little);
+    std.mem.writeInt(u64, bytes[552..560], 31, .little);
+
+    const alloc_rva: u32 = 0x1000;
+    const free_rva: u32 = 0x1040;
+    const widget_rva: u32 = 0x10b0;
+    const site_rva: u32 = 0x10c0;
+    const text_base: usize = 576;
+
+    const alloc_code =
+        "\x48\x83\xec\x28\x48\x85\xc9\x75\x07\x33\xc0\x48\x83\xc4\x28\xc3" ++
+        "\x48\x81\xf9\x00\x10\x00\x00\x72\x10\x48\x8d\x41\x27\x48\x3b\xc1\x76\x07\x48\x8b\xc8\xe8\x00\x00\x00\x00";
+    @memcpy(bytes[text_base..][0..alloc_code.len], alloc_code);
+    bytes[text_base + 0x40] = 0xc3;
+    bytes[text_base + 0xb0 ..][0..4].* = "\x0f\x57\xc0\xc3".*; // xorps xmm0, xmm0; ret
+
+    const site_start: usize = text_base + 0xc0;
+    var pos: usize = site_start;
+
+    // 1. xor ebx, ebx + 3 NOPs (5-byte prefix so boundary replacement preserves allocator setup)
+    bytes[pos..][0..5].* = "\x33\xdb\x90\x90\x90".*;
+    pos += 5;
+
+    // 2. mov ecx, 0x20; call alloc_rva
+    bytes[pos..][0..5].* = "\xb9\x20\x00\x00\x00".*;
+    pos += 5;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const alloc_disp: i32 = @as(i32, @intCast(alloc_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], alloc_disp, .little);
+    pos += 5;
+
+    // 3. mov [rbp - 0x40], rax
+    bytes[pos..][0..4].* = "\x48\x89\x45\xc0".*;
+    pos += 4;
+
+    // 4. movdqa xmm0, [rip + disp] -> RVA 0x2020; movdqu [rbp - 0x30], xmm0
+    bytes[pos..][0..4].* = "\x66\x0f\x6f\x05".*;
+    const xmm_disp: i32 = @as(i32, 0x2020) - @as(i32, @intCast(site_rva + (pos - site_start) + 8));
+    std.mem.writeInt(i32, bytes[pos + 4 ..][0..4], xmm_disp, .little);
+    pos += 8;
+    bytes[pos..][0..5].* = "\xf3\x0f\x7f\x45\xd0".*;
+    pos += 5;
+
+    // 5. movups xmm0, [rip + disp] -> RVA 0x2000; movups [rax], xmm0
+    bytes[pos..][0..3].* = "\x0f\x10\x05".*;
+    const str_xmm_disp: i32 = @as(i32, 0x2000) - @as(i32, @intCast(site_rva + (pos - site_start) + 7));
+    std.mem.writeInt(i32, bytes[pos + 3 ..][0..4], str_xmm_disp, .little);
+    pos += 7;
+    bytes[pos..][0..3].* = "\x0f\x11\x00".*;
+    pos += 3;
+
+    // 6. mov byte ptr [rax + 16], bl
+    bytes[pos..][0..3].* = "\x88\x58\x10".*;
+    pos += 3;
+
+    // 7. lea r8, [rbp - 0x40]; lea rdx, [rbp - 0x20]; mov rcx, rdi; call widget_rva
+    bytes[pos..][0..4].* = "\x4c\x8d\x45\xc0".*;
+    pos += 4;
+    bytes[pos..][0..4].* = "\x48\x8d\x55\xe0".*;
+    pos += 4;
+    bytes[pos..][0..3].* = "\x48\x8b\xcf".*;
+    pos += 3;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const widget_disp: i32 = @as(i32, @intCast(widget_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], widget_disp, .little);
+    pos += 5;
+
+    // 8. Inline tidy with jb over large-allocation adjustment:
+    // mov rdx, [rbp - 0x28]; cmp rdx, 15; jbe +23; inc rdx; mov rcx, [rbp - 0x40];
+    // cmp rdx, 0x1000; jb +4; add rdx, 0x27; call free_rva; ret
+    bytes[pos..][0..4].* = "\x48\x8b\x55\xd8".*;
+    pos += 4;
+    bytes[pos..][0..4].* = "\x48\x83\xfa\x0f".*;
+    pos += 4;
+    bytes[pos..][0..2].* = "\x76\x17".*;
+    pos += 2;
+    bytes[pos..][0..3].* = "\x48\xff\xc2".*;
+    pos += 3;
+    bytes[pos..][0..4].* = "\x48\x8b\x4d\xc0".*;
+    pos += 4;
+    bytes[pos..][0..7].* = "\x48\x81\xfa\x00\x10\x00\x00".*;
+    pos += 7;
+    bytes[pos..][0..2].* = "\x72\x04".*;
+    pos += 2;
+    bytes[pos..][0..4].* = "\x48\x83\xc2\x27".*;
+    pos += 4;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const free_disp: i32 = @as(i32, @intCast(free_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], free_disp, .little);
+    pos += 5;
+    bytes[pos] = 0xc3;
+    pos += 1;
+
+    const rdata_hdr = std.mem.indexOf(u8, bytes[0..512], ".rdata\x00\x00").?;
+    std.mem.writeInt(u32, bytes[rdata_hdr + 8 ..][0..4], 64, .little);
+    std.mem.writeInt(u32, bytes[rdata_hdr + 16 ..][0..4], 64, .little);
+    // Add a .pdata RUNTIME_FUNCTION entry at RVA 0x2030 (offset 560) for site_rva..site_rva+0x100.
+    std.mem.writeInt(u32, bytes[560..564], site_rva, .little);
+    std.mem.writeInt(u32, bytes[564..568], site_rva + 0x100, .little);
+    std.mem.writeInt(u32, bytes[568..572], 0x203c, .little);
+    const dir_off = 64 + 4 + 20 + 112;
+    std.mem.writeInt(u32, bytes[dir_off + 3 * 8 ..][0..4], 0x2030, .little);
+    std.mem.writeInt(u32, bytes[dir_off + 3 * 8 + 4 ..][0..4], 12, .little);
+    const text_hdr = std.mem.indexOf(u8, bytes[0..512], ".text\x00\x00\x00").?;
+    std.mem.writeInt(u32, bytes[text_hdr + 8 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 16 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 20 ..][0..4], text_base, .little);
+
+    const strings = layout.Section{ .address = 0x2000, .offset = 512, .size = 64 };
+    const collect = struct {
+        fn empty(_: std.mem.Allocator, _: []const u8, _: *std.ArrayList(branches.DirectBranch)) !void {}
+    }.empty;
+    var branches_index: branches.BranchIndex = .{ .collect = collect };
+    defer branches_index.deinit(allocator);
+    const found = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
+    defer {
+        for (found) |item| allocator.free(item.original);
+        allocator.free(found);
+    }
+    try std.testing.expectEqual(@as(usize, 1), found.len);
+    try std.testing.expectEqualStrings(original, found[0].original);
+    try std.testing.expect(found[0].can_grow);
+
+    // Mixed-register XOR (`41 31 f6` = `xor r14d, esi`) must not count as zeroing r14d.
+    try std.testing.expectEqual(@as(?usize, null), isZeroingRegInstruction("\x41\x31\xf6", Gpr.r14.slot()));
+    try std.testing.expectEqual(@as(?usize, 3), isZeroingRegInstruction("\x45\x31\xf6", Gpr.r14.slot()));
+
+    // Immediate bytes `33 db` inside `mov esi, 0xdb330000` must not count as `xor ebx, ebx`.
+    bytes[site_start..][0..5].* = "\xbe\x00\x00\x33\xdb".*;
+    const bad_boundary = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
+    defer {
+        for (bad_boundary) |item| allocator.free(item.original);
+        allocator.free(bad_boundary);
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad_boundary.len);
+}
+
+test "pe_heap_copy: accepts render_packed with explicit fields and widget cleanup" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [1024]u8 = @splat(0);
+    try pe_fixture.buildWithReferences(&bytes);
+
+    const original = "HelloWorld1234567";
+    @memcpy(bytes[512..][0..original.len], original);
+    bytes[512 + original.len] = 0;
+
+    const alloc_rva: u32 = 0x1000;
+    const helper_rva: u32 = 0x10b0;
+    const site_rva: u32 = 0x10c0;
+    const text_base: usize = 576;
+
+    const alloc_code =
+        "\x48\x83\xec\x28\x48\x85\xc9\x75\x07\x33\xc0\x48\x83\xc4\x28\xc3" ++
+        "\x48\x81\xf9\x00\x10\x00\x00\x72\x10\x48\x8d\x41\x27\x48\x3b\xc1\x76\x07\x48\x8b\xc8\xe8\x00\x00\x00\x00";
+    @memcpy(bytes[text_base..][0..alloc_code.len], alloc_code);
+    bytes[text_base + 0xb0 ..][0..4].* = "\x0f\x57\xc0\xc3".*; // xorps xmm0, xmm0; ret
+
+    const site_start: usize = text_base + 0xc0;
+    var pos: usize = site_start;
+
+    // 1. mov ecx, 0x20; call alloc_rva
+    bytes[pos..][0..5].* = "\xb9\x20\x00\x00\x00".*;
+    pos += 5;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const alloc_disp: i32 = @as(i32, @intCast(alloc_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], alloc_disp, .little);
+    pos += 5;
+
+    // 2. mov rdx, rax; mov [rbp - 0x40], rax; mov qword [rbp - 0x30], 17; mov qword [rbp - 0x28], 31
+    bytes[pos..][0..3].* = "\x48\x8b\xd0".*;
+    pos += 3;
+    bytes[pos..][0..4].* = "\x48\x89\x45\xc0".*;
+    pos += 4;
+    bytes[pos..][0..8].* = "\x48\xc7\x45\xd0\x11\x00\x00\x00".*;
+    pos += 8;
+    bytes[pos..][0..8].* = "\x48\xc7\x45\xd8\x1f\x00\x00\x00".*;
+    pos += 8;
+
+    // 3. movups xmm0, [rip + disp] -> RVA 0x2000; movups [rax], xmm0
+    bytes[pos..][0..3].* = "\x0f\x10\x05".*;
+    const str_xmm_disp: i32 = @as(i32, 0x2000) - @as(i32, @intCast(site_rva + (pos - site_start) + 7));
+    std.mem.writeInt(i32, bytes[pos + 3 ..][0..4], str_xmm_disp, .little);
+    pos += 7;
+    bytes[pos..][0..3].* = "\x0f\x11\x00".*;
+    pos += 3;
+
+    // 4. movzx eax, byte ptr [rip + disp] -> RVA 0x2010; mov byte ptr [rdx + 16], al; mov byte ptr [rdx + 17], 0
+    bytes[pos..][0..3].* = "\x0f\xb6\x05".*;
+    const byte_disp: i32 = @as(i32, 0x2010) - @as(i32, @intCast(site_rva + (pos - site_start) + 7));
+    std.mem.writeInt(i32, bytes[pos + 3 ..][0..4], byte_disp, .little);
+    pos += 7;
+    bytes[pos..][0..3].* = "\x88\x42\x10".*;
+    pos += 3;
+    bytes[pos..][0..4].* = "\xc6\x42\x11\x00".*;
+    pos += 4;
+
+    // 5. lea r8, [rbp - 0x40]; mov rcx, rbx; xorps xmm0, xmm0; call helper_rva; inline tidy cleanup; ret
+    bytes[pos..][0..4].* = "\x4c\x8d\x45\xc0".*;
+    pos += 4;
+    bytes[pos..][0..3].* = "\x48\x8b\xcb".*;
+    pos += 3;
+    bytes[pos..][0..3].* = "\x0f\x57\xc0".*;
+    pos += 3;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const helper_disp: i32 = @as(i32, @intCast(helper_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], helper_disp, .little);
+    pos += 5;
+    // Inline tidy: mov rdx, [rbp - 0x28]; cmp rdx, 15; jbe +23; inc rdx; mov rcx, [rbp - 0x40];
+    // cmp rdx, 0x1000; jb +4; add rdx, 0x27; call helper_rva; ret
+    bytes[pos..][0..4].* = "\x48\x8b\x55\xd8".*;
+    pos += 4;
+    bytes[pos..][0..4].* = "\x48\x83\xfa\x0f".*;
+    pos += 4;
+    bytes[pos..][0..2].* = "\x76\x17".*;
+    pos += 2;
+    bytes[pos..][0..3].* = "\x48\xff\xc2".*;
+    pos += 3;
+    bytes[pos..][0..4].* = "\x48\x8b\x4d\xc0".*;
+    pos += 4;
+    bytes[pos..][0..7].* = "\x48\x81\xfa\x00\x10\x00\x00".*;
+    pos += 7;
+    bytes[pos..][0..2].* = "\x72\x04".*;
+    pos += 2;
+    bytes[pos..][0..4].* = "\x48\x83\xc2\x27".*;
+    pos += 4;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const free_disp: i32 = @as(i32, @intCast(helper_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], free_disp, .little);
+    pos += 5;
+    bytes[pos] = 0xc3;
+    pos += 1;
+
+    const rdata_hdr = std.mem.indexOf(u8, bytes[0..512], ".rdata\x00\x00").?;
+    std.mem.writeInt(u32, bytes[rdata_hdr + 8 ..][0..4], 64, .little);
+    std.mem.writeInt(u32, bytes[rdata_hdr + 16 ..][0..4], 64, .little);
+    const text_hdr = std.mem.indexOf(u8, bytes[0..512], ".text\x00\x00\x00").?;
+    std.mem.writeInt(u32, bytes[text_hdr + 8 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 16 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 20 ..][0..4], text_base, .little);
+
+    const strings = layout.Section{ .address = 0x2000, .offset = 512, .size = 64 };
+    const collect = struct {
+        fn empty(_: std.mem.Allocator, _: []const u8, _: *std.ArrayList(branches.DirectBranch)) !void {}
+    }.empty;
+    var branches_index: branches.BranchIndex = .{ .collect = collect };
+    defer branches_index.deinit(allocator);
+    const found = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
+    defer {
+        for (found) |item| allocator.free(item.original);
+        allocator.free(found);
+    }
+    try std.testing.expectEqual(@as(usize, 1), found.len);
+    try std.testing.expectEqualStrings(original, found[0].original);
+    try std.testing.expect(found[0].can_grow);
+}
+
+test "pe_heap_copy: rejects unverified counted consumer even when scratch registers are dead" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [1024]u8 = @splat(0);
+    try pe_fixture.buildWithReferences(&bytes);
+
+    const original = "HelloWorld123456";
+    @memcpy(bytes[512..][0..original.len], original);
+    bytes[512 + original.len] = 0;
+
+    const alloc_rva: u32 = 0x1000;
+    const helper_rva: u32 = 0x10b0;
+    const site_rva: u32 = 0x10c0;
+    const text_base: usize = 576;
+
+    const alloc_code =
+        "\x48\x83\xec\x28\x48\x85\xc9\x75\x07\x33\xc0\x48\x83\xc4\x28\xc3" ++
+        "\x48\x81\xf9\x00\x10\x00\x00\x72\x10\x48\x8d\x41\x27\x48\x3b\xc1\x76\x07\x48\x8b\xc8\xe8\x00\x00\x00\x00";
+    @memcpy(bytes[text_base..][0..alloc_code.len], alloc_code);
+    bytes[text_base + 0xb0 ..][0..4].* = "\x0f\x57\xc0\xc3".*; // xorps xmm0, xmm0; ret
+
+    const site_start: usize = text_base + 0xc0;
+    var pos: usize = site_start;
+
+    // 1. mov ecx, 0x20; call alloc_rva
+    bytes[pos..][0..5].* = "\xb9\x20\x00\x00\x00".*;
+    pos += 5;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const alloc_disp: i32 = @as(i32, @intCast(alloc_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], alloc_disp, .little);
+    pos += 5;
+
+    // 2. mov [rsp + 0x30], rax; mov qword [rsp + 0x40], 16; mov qword [rsp + 0x48], 31
+    bytes[pos..][0..5].* = "\x48\x89\x44\x24\x30".*;
+    pos += 5;
+    bytes[pos..][0..9].* = "\x48\xc7\x44\x24\x40\x10\x00\x00\x00".*;
+    pos += 9;
+    bytes[pos..][0..9].* = "\x48\xc7\x44\x24\x48\x1f\x00\x00\x00".*;
+    pos += 9;
+
+    // 3. movups xmm0, [rip + disp] -> RVA 0x2000; movups [rax], xmm0; mov byte ptr [rax + 16], 0
+    bytes[pos..][0..3].* = "\x0f\x10\x05".*;
+    const str_xmm_disp: i32 = @as(i32, 0x2000) - @as(i32, @intCast(site_rva + (pos - site_start) + 7));
+    std.mem.writeInt(i32, bytes[pos + 3 ..][0..4], str_xmm_disp, .little);
+    pos += 7;
+    bytes[pos..][0..3].* = "\x0f\x11\x00".*;
+    pos += 3;
+    bytes[pos..][0..4].* = "\xc6\x40\x10\x00".*;
+    pos += 4;
+
+    // 4. Fixed-count consumer (`mov r8d, 16; mov rdx, rax; lea rcx, [rsp + 0x50]; xorps xmm0, xmm0; call helper_rva`)
+    bytes[pos..][0..6].* = "\x41\xb8\x10\x00\x00\x00".*;
+    pos += 6;
+    bytes[pos..][0..3].* = "\x48\x8b\xd0".*;
+    pos += 3;
+    bytes[pos..][0..5].* = "\x48\x8d\x4c\x24\x50".*;
+    pos += 5;
+    bytes[pos..][0..3].* = "\x0f\x57\xc0".*;
+    pos += 3;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const helper_disp: i32 = @as(i32, @intCast(helper_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], helper_disp, .little);
+    pos += 5;
+    bytes[pos] = 0xc3;
+    pos += 1;
+
+    const rdata_hdr = std.mem.indexOf(u8, bytes[0..512], ".rdata\x00\x00").?;
+    std.mem.writeInt(u32, bytes[rdata_hdr + 8 ..][0..4], 64, .little);
+    std.mem.writeInt(u32, bytes[rdata_hdr + 16 ..][0..4], 64, .little);
+    const text_hdr = std.mem.indexOf(u8, bytes[0..512], ".text\x00\x00\x00").?;
+    std.mem.writeInt(u32, bytes[text_hdr + 8 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 16 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 20 ..][0..4], text_base, .little);
+
+    const strings = layout.Section{ .address = 0x2000, .offset = 512, .size = 64 };
+    const collect = struct {
+        fn empty(_: std.mem.Allocator, _: []const u8, _: *std.ArrayList(branches.DirectBranch)) !void {}
+    }.empty;
+    var branches_index: branches.BranchIndex = .{ .collect = collect };
+    defer branches_index.deinit(allocator);
+    const found = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
+    defer {
+        for (found) |item| allocator.free(item.original);
+        allocator.free(found);
+    }
+    try std.testing.expectEqual(@as(usize, 0), found.len);
+}
+
+test "pe_heap_copy: accepts EDX scalar load, deferred RBP pointer store, and widget cleanup" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [1024]u8 = @splat(0);
+    try pe_fixture.buildWithReferences(&bytes);
+
+    const original = "HelloWorld1234567";
+    @memcpy(bytes[512..][0..original.len], original);
+    bytes[512 + original.len] = 0;
+
+    const alloc_rva: u32 = 0x1000;
+    const helper_rva: u32 = 0x10b0;
+    const site_rva: u32 = 0x10c0;
+    const text_base: usize = 576;
+
+    const alloc_code =
+        "\x48\x83\xec\x28\x48\x85\xc9\x75\x07\x33\xc0\x48\x83\xc4\x28\xc3" ++
+        "\x48\x81\xf9\x00\x10\x00\x00\x72\x10\x48\x8d\x41\x27\x48\x3b\xc1\x76\x07\x48\x8b\xc8\xe8\x00\x00\x00\x00";
+    @memcpy(bytes[text_base..][0..alloc_code.len], alloc_code);
+    bytes[text_base + 0xb0 ..][0..4].* = "\x0f\x57\xc0\xc3".*; // xorps xmm0, xmm0; ret
+
+    const site_start: usize = text_base + 0xc0;
+    var pos: usize = site_start;
+
+    // 1. mov ecx, 0x20; call alloc_rva
+    bytes[pos..][0..5].* = "\xb9\x20\x00\x00\x00".*;
+    pos += 5;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const alloc_disp: i32 = @as(i32, @intCast(alloc_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], alloc_disp, .little);
+    pos += 5;
+
+    // 2. mov qword [rbp - 0x30], 17; mov qword [rbp - 0x28], 31 (before mov [rbp - 0x40], rax)
+    bytes[pos..][0..8].* = "\x48\xc7\x45\xd0\x11\x00\x00\x00".*;
+    pos += 8;
+    bytes[pos..][0..8].* = "\x48\xc7\x45\xd8\x1f\x00\x00\x00".*;
+    pos += 8;
+
+    // 3. movups xmm0, [rip + disp] -> RVA 0x2000; movups [rax], xmm0
+    bytes[pos..][0..3].* = "\x0f\x10\x05".*;
+    const str_xmm_disp: i32 = @as(i32, 0x2000) - @as(i32, @intCast(site_rva + (pos - site_start) + 7));
+    std.mem.writeInt(i32, bytes[pos + 3 ..][0..4], str_xmm_disp, .little);
+    pos += 7;
+    bytes[pos..][0..3].* = "\x0f\x11\x00".*;
+    pos += 3;
+
+    // 4. movzx edx, byte ptr [rip + disp] -> RVA 0x2010; mov byte ptr [rax + 16], dl; mov byte ptr [rax + 17], 0
+    bytes[pos..][0..3].* = "\x0f\xb6\x15".*;
+    const byte_disp: i32 = @as(i32, 0x2010) - @as(i32, @intCast(site_rva + (pos - site_start) + 7));
+    std.mem.writeInt(i32, bytes[pos + 3 ..][0..4], byte_disp, .little);
+    pos += 7;
+    bytes[pos..][0..3].* = "\x88\x50\x10".*;
+    pos += 3;
+    bytes[pos..][0..4].* = "\xc6\x40\x11\x00".*;
+    pos += 4;
+
+    // 5. Deferred mov [rbp - 0x40], rax
+    bytes[pos..][0..4].* = "\x48\x89\x45\xc0".*;
+    pos += 4;
+
+    // 6. lea rdx, [rbp - 0x40]; mov rcx, rbx; xorps xmm0, xmm0; call helper_rva; inline tidy cleanup; ret
+    const arg_pos = pos;
+    bytes[pos..][0..4].* = "\x48\x8d\x55\xc0".*;
+    pos += 4;
+    bytes[pos..][0..3].* = "\x48\x8b\xcb".*;
+    pos += 3;
+    const call_pos = pos;
+    bytes[pos..][0..3].* = "\x0f\x57\xc0".*;
+    pos += 3;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const helper_disp: i32 = @as(i32, @intCast(helper_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], helper_disp, .little);
+    pos += 5;
+    // Inline tidy: mov rdx, [rbp - 0x28]; cmp rdx, 15; jbe +23; inc rdx; mov rcx, [rbp - 0x40];
+    // cmp rdx, 0x1000; jb +4; add rdx, 0x27; call helper_rva; ret
+    bytes[pos..][0..4].* = "\x48\x8b\x55\xd8".*;
+    pos += 4;
+    bytes[pos..][0..4].* = "\x48\x83\xfa\x0f".*;
+    pos += 4;
+    bytes[pos..][0..2].* = "\x76\x17".*;
+    pos += 2;
+    bytes[pos..][0..3].* = "\x48\xff\xc2".*;
+    pos += 3;
+    bytes[pos..][0..4].* = "\x48\x8b\x4d\xc0".*;
+    pos += 4;
+    bytes[pos..][0..7].* = "\x48\x81\xfa\x00\x10\x00\x00".*;
+    pos += 7;
+    bytes[pos..][0..2].* = "\x72\x04".*;
+    pos += 2;
+    bytes[pos..][0..4].* = "\x48\x83\xc2\x27".*;
+    pos += 4;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const free_disp: i32 = @as(i32, @intCast(helper_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], free_disp, .little);
+    pos += 5;
+    bytes[pos] = 0xc3;
+    pos += 1;
+
+    const rdata_hdr = std.mem.indexOf(u8, bytes[0..512], ".rdata\x00\x00").?;
+    std.mem.writeInt(u32, bytes[rdata_hdr + 8 ..][0..4], 64, .little);
+    std.mem.writeInt(u32, bytes[rdata_hdr + 16 ..][0..4], 64, .little);
+    const text_hdr = std.mem.indexOf(u8, bytes[0..512], ".text\x00\x00\x00").?;
+    std.mem.writeInt(u32, bytes[text_hdr + 8 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 16 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 20 ..][0..4], text_base, .little);
+
+    const strings = layout.Section{ .address = 0x2000, .offset = 512, .size = 64 };
+    const collect = struct {
+        fn empty(_: std.mem.Allocator, _: []const u8, _: *std.ArrayList(branches.DirectBranch)) !void {}
+    }.empty;
+    var branches_index: branches.BranchIndex = .{ .collect = collect };
+    defer branches_index.deinit(allocator);
+    const found = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
+    defer {
+        for (found) |item| allocator.free(item.original);
+        allocator.free(found);
+    }
+    try std.testing.expectEqual(@as(usize, 1), found.len);
+    try std.testing.expectEqualStrings(original, found[0].original);
+    try std.testing.expect(found[0].can_grow);
+
+    // Reading XMM0 before overwriting it must reject reachesWidgetWithCleanup.
+    bytes[call_pos..][0..3].* = "\x0f\x28\xc8".*; // movaps xmm1, xmm0
+    const xmm_live = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
+    defer {
+        for (xmm_live) |item| allocator.free(item.original);
+        allocator.free(xmm_live);
+    }
+    try std.testing.expectEqual(@as(usize, 0), xmm_live.len);
+
+    // Full register-to-register XMM overwrite (`movaps xmm0, xmm2`) clears pending XMM0.
+    bytes[call_pos..][0..3].* = "\x0f\x28\xc2".*; // movaps xmm0, xmm2
+    const xmm_overwritten = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
+    defer {
+        for (xmm_overwritten) |item| allocator.free(item.original);
+        allocator.free(xmm_overwritten);
+    }
+    try std.testing.expectEqual(@as(usize, 1), xmm_overwritten.len);
+
+    // Passing object in R8 leaves removed EDX scalar load unresolved at widget call that reads RDX.
+    bytes[text_base + 0xb0 ..][0..4].* = "\x48\x8b\xc2\xc3".*; // mov rax, rdx; ret
+    bytes[arg_pos..][0..4].* = "\x4c\x8d\x45\xc0".*; // lea r8, [rbp - 0x40]
+    const pending_rdx = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
+    defer {
+        for (pending_rdx) |item| allocator.free(item.original);
+        allocator.free(pending_rdx);
+    }
+    try std.testing.expectEqual(@as(usize, 0), pending_rdx.len);
+
+    // Indirect widget calls (`call r10`) cannot be validated and may depend on R10 clobbered by writeCopy.
+    bytes[arg_pos..][0..4].* = "\x48\x8d\x55\xc0".*; // lea rdx, [rbp - 0x40]
+    bytes[call_pos + 3 ..][0..5].* = "\x41\xff\xd2\x90\x90".*; // call r10; nop; nop
+    const indirect_call = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
+    defer {
+        for (indirect_call) |item| allocator.free(item.original);
+        allocator.free(indirect_call);
+    }
+    try std.testing.expectEqual(@as(usize, 0), indirect_call.len);
+
+    // Leaving XMM0 unresolved when widget_rva returns without overwriting it must be rejected.
+    bytes[text_base + 0xb0] = 0xc3; // ret
+    bytes[call_pos..][0..3].* = "\x90\x90\x90".*; // nop; nop; nop
+    bytes[call_pos + 3] = x86.CALL_REL32_OPCODE;
+    std.mem.writeInt(i32, bytes[call_pos + 4 ..][0..4], helper_disp, .little);
+    const unresolved_xmm_at_ret = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
+    defer {
+        for (unresolved_xmm_at_ret) |item| allocator.free(item.original);
+        allocator.free(unresolved_xmm_at_ret);
+    }
+    try std.testing.expectEqual(@as(usize, 0), unresolved_xmm_at_ret.len);
 }

@@ -117,6 +117,7 @@ pub const MOV_EDI_IMM32_PREFIX = &[_]u8{MOV_EDI_IMM32_OPCODE};
 pub const MOV_BYTE_RAX_RBX_DISP8_IMM8_PREFIX = "\xc6\x44\x18";
 pub const MOVSD_XMM0_RIP_PREFIX = "\xf2\x0f\x10\x05";
 pub const MOV_EAX_RIP_PREFIX = "\x8b\x05";
+pub const MOV_EDX_RIP_PREFIX = "\x8b\x15";
 pub const MOV_RCX_RIP_PREFIX = "\x48\x8b\x0d";
 pub const MOV_CX_RIP_PREFIX = "\x66\x8b\x0d";
 pub const MOV_CL_RIP_PREFIX = "\x8a\x0d";
