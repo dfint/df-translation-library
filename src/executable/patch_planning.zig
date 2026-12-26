@@ -146,11 +146,13 @@ pub const AnalysisData = struct {
     refs: []const padding_patch.Reference = &.{},
     trace_index: trace_intersections.Index = .{},
     imports: CStringImports = .{},
+    immediate_matches: []const elf.ImmediateString = &.{},
 
     /// Releases retained analysis buffers.
     pub fn deinit(self: *AnalysisData, allocator: std.mem.Allocator) void {
         allocator.free(self.refs);
         self.trace_index.deinit(allocator);
+        allocator.free(self.immediate_matches);
     }
 };
 
@@ -555,7 +557,15 @@ fn planLiteralEdits(
             out.refs = refs;
             out.imports = try findCStringImports(executable);
             keep_refs = true;
-            try collectPaddingTraces(allocator, executable, section, is_elf, refs, &out.trace_index);
+            try collectPaddingTraces(
+                allocator,
+                executable,
+                section,
+                is_elf,
+                refs,
+                &out.trace_index,
+                &out.immediate_matches,
+            );
         }
         return 0;
     }
@@ -585,7 +595,15 @@ fn planLiteralEdits(
             out.refs = refs;
             out.imports = imports;
             keep_refs = true;
-            try collectPaddingTraces(allocator, executable, section, is_elf, refs, &out.trace_index);
+            try collectPaddingTraces(
+                allocator,
+                executable,
+                section,
+                is_elf,
+                refs,
+                &out.trace_index,
+                &out.immediate_matches,
+            );
         }
         return 0;
     }
@@ -615,6 +633,7 @@ fn planLiteralEdits(
         is_elf,
         refs,
         &index,
+        if (analysis_data) |out| &out.immediate_matches else null,
     );
     if (timings) |profile| profile.traces = started.durationTo(timestamp(timings));
     started = timestamp(timings);
@@ -1846,6 +1865,7 @@ fn collectPaddingTraces(
     is_elf: bool,
     refs: []const padding_patch.Reference,
     index: *trace_intersections.Index,
+    immediate_matches_out: ?*[]const elf.ImmediateString,
 ) !void {
     const code_section: trace_intersections.CodeSectionLookup = if (is_elf) &elf.codeSectionAt else &pe.codeSectionAt;
     const data = executable[section.offset..][0..section.size];
@@ -1869,15 +1889,23 @@ fn collectPaddingTraces(
     }
     if (is_elf) {
         const matches = try elf.findImmediateStrings(allocator, executable);
-        defer allocator.free(matches);
+        errdefer allocator.free(matches);
         for (matches) |*match| {
             try index.collectMapped(
                 allocator,
                 executable,
                 match.code_address,
                 code_section,
-                .{ .address = match.code_address, .text = &.{} },
+                .{
+                    .address = match.code_address,
+                    .text = if (immediate_matches_out != null) match.textSlice() else &.{},
+                },
             );
+        }
+        if (immediate_matches_out) |out| {
+            out.* = matches;
+        } else {
+            allocator.free(matches);
         }
     }
 }

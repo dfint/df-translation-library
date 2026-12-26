@@ -149,27 +149,7 @@ pub fn writeReport(
     const data = executable[section.offset..][0..section.size];
     _ = std.math.add(u64, section.address, section.size) catch return error.InvalidExecutable;
 
-    const immediate_matches = if (is_elf) try elf.findImmediateStrings(allocator, executable) else &.{};
-    defer if (is_elf) allocator.free(immediate_matches);
-    const initial_spans_len = analysis_data.trace_index.spans.items.len;
-    const initial_max_span = analysis_data.trace_index.max_span_length;
-    defer {
-        if (immediate_matches.len != 0) {
-            const matches_start = @intFromPtr(immediate_matches.ptr);
-            const matches_end = @intFromPtr(immediate_matches.ptr + immediate_matches.len);
-            for (analysis_data.trace_index.spans.items) |*span| {
-                if (span.owner.text.len == 0) continue;
-                const text_addr = @intFromPtr(span.owner.text.ptr);
-                if (text_addr >= matches_start and text_addr < matches_end) {
-                    span.owner.text = &.{};
-                }
-            }
-        }
-        analysis_data.trace_index.spans.shrinkRetainingCapacity(
-            @min(initial_spans_len, analysis_data.trace_index.spans.items.len),
-        );
-        analysis_data.trace_index.max_span_length = initial_max_span;
-    }
+    const immediate_matches = analysis_data.immediate_matches;
     const input: Input = .{
         .executable = executable,
         .section = section,
@@ -177,7 +157,6 @@ pub fn writeReport(
         .refs = analysis_data.refs,
         .is_elf = is_elf,
     };
-    try collectImmediateTraces(allocator, executable, is_elf, immediate_matches, &analysis_data.trace_index);
 
     try emit(writer, .{
         .kind = "header",
@@ -266,41 +245,6 @@ pub fn writeReport(
         overlap_count,
         prepared.stats(),
     );
-}
-
-/// Adds immediate stack-string instruction ranges before intersection reporting.
-fn collectImmediateTraces(
-    allocator: std.mem.Allocator,
-    executable: []const u8,
-    is_elf: bool,
-    immediate_matches: []const elf.ImmediateString,
-    trace_index: *intersections.Index,
-) !void {
-    if (!is_elf or immediate_matches.len == 0) return;
-    var texts_by_address = std.AutoHashMap(u64, []const u8).init(allocator);
-    defer texts_by_address.deinit();
-    for (immediate_matches) |*match| {
-        try texts_by_address.put(match.code_address, match.textSlice());
-    }
-    var covered = std.AutoHashMap(u64, void).init(allocator);
-    defer covered.deinit();
-    for (trace_index.spans.items) |*span| {
-        if (texts_by_address.get(span.owner.address)) |text| {
-            if (span.owner.text.len == 0) span.owner.text = text;
-            try covered.put(span.owner.address, {});
-        }
-    }
-    const code_section: intersections.CodeSectionLookup = &elf.codeSectionAt;
-    for (immediate_matches) |*match| {
-        if (covered.contains(match.code_address)) continue;
-        try trace_index.collectMapped(
-            allocator,
-            executable,
-            match.code_address,
-            code_section,
-            .{ .address = match.code_address, .text = match.textSlice() },
-        );
-    }
 }
 
 /// Reports shared instruction ranges and indexes all participating strings.
