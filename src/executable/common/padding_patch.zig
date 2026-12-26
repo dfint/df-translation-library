@@ -490,12 +490,14 @@ fn peStackStringViewOperand(
     const base = store_ptr.effects.memory_base;
     if (base != Gpr.rsp.slot() and base != Gpr.rbp.slot()) return null;
     const disp = store_ptr.effects.displacement;
+    const base_reg_mask = registers.registerBit(base);
 
     var cursor = lea_size + store_ptr.length;
     if (cursor >= code.len) return null;
     const next_step = decoder.decode(code[cursor..], ref.source + cursor) catch return null;
     if (cursor + next_step.length > ref.next_entry_distance) return null;
     if (next_step.flow != .next) return null;
+    if (next_step.effects.registers_written & base_reg_mask != 0) return null;
 
     var edit: ?Edit = null;
     var len_reg_mask: u16 = 0;
@@ -537,6 +539,7 @@ fn peStackStringViewOperand(
             store_len.effects.displacement != disp + 8 or
             store_len.effects.source_register != len_reg) return null;
         if (store_len.effects.registers_read & ptr_reg_mask != 0) return null;
+        if (store_len.effects.registers_written & base_reg_mask != 0) return null;
         edit = .{ .file_offset = ref.file_offset + imm_off, .address = ref.source + imm_off };
         cursor += store_len.length;
     } else {
@@ -548,6 +551,7 @@ fn peStackStringViewOperand(
         if (cursor >= code.len) return null;
         const step = decoder.decode(code[cursor..], ref.source + cursor) catch return null;
         if (cursor + step.length > ref.next_entry_distance) return null;
+        if (step.effects.registers_written & base_reg_mask != 0) return null;
         if (step.effects.memory_read) |read| {
             if (read.base == base and
                 read.displacement == disp and
@@ -1602,4 +1606,46 @@ test "padding_patch: recognizes ELF _M_replace with length loaded after lea rcx"
     };
     const edit = (try elfReplaceLengthOperand(&bytes, ref, 5, &.{})).?;
     try std.testing.expectEqual(@as(usize, 544 + 9), edit.file_offset);
+}
+
+test "padding_patch: rejects PE stack string-view when base register is modified" {
+    const valid_code =
+        "\x48\x8d\x05\x00\x00\x00\x00" ++ // lea rax, [rip+0] (7)
+        "\x48\x89\x45\x40" ++ // mov [rbp+0x40], rax (4)
+        "\x48\xc7\x45\x48\x05\x00\x00\x00" ++ // mov qword ptr [rbp+0x48], 5 (8)
+        "\x0f\x10\x45\x40" ++ // movups xmm0, [rbp+0x40] (4)
+        "\xe8\x00\x00\x00\x00"; // call rel32 (5)
+    const valid_ref: Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 0,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = valid_code.len,
+        .next_entry_distance = valid_code.len,
+    };
+    const edit = peStackStringViewOperand(valid_code, valid_ref, 7, Gpr.rax.slot(), 5).?;
+    try std.testing.expectEqual(@as(usize, 15), edit.file_offset);
+
+    // Modifying rbp between the pair stores and the XMM load must reject the sequence,
+    // because [rbp+0x30] after `add rbp, 0x10` aliases the original [rbp+0x40] slot.
+    const modified_base_code =
+        "\x48\x8d\x05\x00\x00\x00\x00" ++ // lea rax, [rip+0] (7)
+        "\x48\x89\x45\x40" ++ // mov [rbp+0x40], rax (4)
+        "\x48\xc7\x45\x48\x05\x00\x00\x00" ++ // mov qword ptr [rbp+0x48], 5 (8)
+        "\x48\x83\xc5\x10" ++ // add rbp, 0x10 (4)
+        "\x48\x89\x7d\x30" ++ // mov [rbp+0x30], rdi (4)
+        "\x48\x83\xed\x10" ++ // sub rbp, 0x10 (4)
+        "\x0f\x10\x45\x40" ++ // movups xmm0, [rbp+0x40] (4)
+        "\xe8\x00\x00\x00\x00"; // call rel32 (5)
+    const modified_base_ref: Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 0,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = modified_base_code.len,
+        .next_entry_distance = modified_base_code.len,
+    };
+    try std.testing.expect(peStackStringViewOperand(modified_base_code, modified_base_ref, 7, Gpr.rax.slot(), 5) == null);
 }
