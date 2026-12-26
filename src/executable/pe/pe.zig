@@ -1864,15 +1864,36 @@ const R8_TREE_LABEL_COPY =
 /// Recognizes an R8 UI label wrapper that scans NUL into R8 and constructs `[rsp+0x40]`.
 fn isR8StringTreeLabelWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
     const mov_rbp_r8 = "\x49\x8b\xe8"; // mov rbp, r8
-    const xor_eax = "\x33\xc0\x0f\x57\xc0\x0f\x11\x44\x24\x40"; // xor eax, eax; xorps xmm0, xmm0; movups [rsp+0x40], xmm0
+    const xor_eax_eax = "\x33\xc0"; // xor eax, eax
     if (body.len < 0x80) return false;
-    const rbp_pos = std.mem.indexOf(u8, body[0..0x38], mov_rbp_r8) orelse return false;
-    const xor_pos = std.mem.indexOfPos(u8, body[0..0x50], rbp_pos, xor_eax) orelse return false;
-    const copy_pos = std.mem.indexOfPos(u8, body[0..0x78], xor_pos, R8_TREE_LABEL_COPY) orelse return false;
-    const call_pos = copy_pos + R8_TREE_LABEL_COPY.len;
-    if (call_pos + DIRECT_CALL_SIZE > body.len or body[call_pos] != x86_constants.CALL_REL32_OPCODE) return false;
-    const ctor_target = directCallTarget(body, address, call_pos) orelse return false;
-    return try isLengthConstructor(bytes, ctor_target);
+    var cursor: usize = 0;
+    var rbp_has_r8 = false;
+    var al_is_zero = false;
+    while (cursor < 0x78 and cursor < body.len) {
+        if (rbp_has_r8 and al_is_zero and
+            cursor + R8_TREE_LABEL_COPY.len + DIRECT_CALL_SIZE <= body.len and
+            std.mem.startsWith(u8, body[cursor..], R8_TREE_LABEL_COPY))
+        {
+            const call_pos = cursor + R8_TREE_LABEL_COPY.len;
+            if (body[call_pos] != x86_constants.CALL_REL32_OPCODE) return false;
+            const ctor_target = directCallTarget(body, address, call_pos) orelse return false;
+            return try isLengthConstructor(bytes, ctor_target);
+        }
+        const step = decoder.decode(body[cursor..], address + cursor) catch return false;
+        if (step.flow != .next) return false;
+        if (step.length == mov_rbp_r8.len and std.mem.eql(u8, body[cursor..][0..mov_rbp_r8.len], mov_rbp_r8)) {
+            rbp_has_r8 = true;
+        } else if (step.effects.registers_written & Gpr.rbp.mask() != 0) {
+            rbp_has_r8 = false;
+        }
+        if (step.length == xor_eax_eax.len and std.mem.eql(u8, body[cursor..][0..xor_eax_eax.len], xor_eax_eax)) {
+            al_is_zero = true;
+        } else if (step.effects.registers_written & Gpr.rax.mask() != 0) {
+            al_is_zero = false;
+        }
+        cursor += step.length;
+    }
+    return false;
 }
 
 /// Recognizes a `jmp QWORD PTR [rip+disp32]` IAT thunk to `VCRUNTIME140.dll!memcmp`.

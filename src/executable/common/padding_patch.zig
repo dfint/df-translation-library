@@ -482,6 +482,7 @@ fn peStackStringViewOperand(
 ) ?Edit {
     if (lea_size >= code.len) return null;
     const store_ptr = decoder.decode(code[lea_size..], ref.source + lea_size) catch return null;
+    if (lea_size + store_ptr.length > ref.next_entry_distance) return null;
     if (store_ptr.flow != .next or
         !store_ptr.effects.writes_memory or
         store_ptr.effects.memory_width != 8 or
@@ -493,9 +494,11 @@ fn peStackStringViewOperand(
     var cursor = lea_size + store_ptr.length;
     if (cursor >= code.len) return null;
     const next_step = decoder.decode(code[cursor..], ref.source + cursor) catch return null;
+    if (cursor + next_step.length > ref.next_entry_distance) return null;
     if (next_step.flow != .next) return null;
 
     var edit: ?Edit = null;
+    var len_reg_mask: u16 = 0;
     if (next_step.effects.writes_memory and
         next_step.effects.memory_width == 8 and
         next_step.effects.memory_base == base and
@@ -516,10 +519,12 @@ fn peStackStringViewOperand(
         next_step.immediates[0].?.value == old_length)
     {
         const len_reg = next_step.effects.destination_register;
+        len_reg_mask = registers.registerBit(len_reg);
         const imm_off = cursor + 1;
         cursor += next_step.length;
         if (cursor >= code.len) return null;
         const store_len = decoder.decode(code[cursor..], ref.source + cursor) catch return null;
+        if (cursor + store_len.length > ref.next_entry_distance) return null;
         if (store_len.flow != .next or
             !store_len.effects.writes_memory or
             store_len.effects.memory_width != 8 or
@@ -532,23 +537,48 @@ fn peStackStringViewOperand(
         return null;
     }
 
+    var found_vector_load = false;
     for (0..4) |_| {
         if (cursor >= code.len) return null;
         const step = decoder.decode(code[cursor..], ref.source + cursor) catch return null;
-        if (step.effects.memory_base == base and
-            step.effects.displacement == disp and
-            !step.effects.writes_memory and
-            step.vector.written != 0)
-        {
-            return edit;
+        if (cursor + step.length > ref.next_entry_distance) return null;
+        if (step.effects.memory_read) |read| {
+            if (read.base == base and
+                read.displacement == disp and
+                read.width == 16 and
+                step.vector.written != 0)
+            {
+                found_vector_load = true;
+                cursor += step.length;
+                break;
+            }
         }
         if (step.flow != .next and step.flow != .call) return null;
+        if (len_reg_mask != 0) {
+            if (step.flow == .call or step.effects.registers_read & len_reg_mask != 0) return null;
+            if (step.effects.registers_fully_written & len_reg_mask != 0) len_reg_mask = 0;
+        }
         if (step.effects.writes_memory and
             step.effects.memory_base == base and
             (step.effects.displacement == disp or step.effects.displacement == disp + 8)) return null;
         cursor += step.length;
     }
-    return null;
+    if (!found_vector_load) return null;
+    if (len_reg_mask != 0) {
+        for (0..6) |_| {
+            if (cursor >= code.len) return null;
+            const step = decoder.decode(code[cursor..], ref.source + cursor) catch return null;
+            if (step.effects.registers_read & len_reg_mask != 0) return null;
+            if (step.effects.registers_fully_written & len_reg_mask != 0) {
+                len_reg_mask = 0;
+                break;
+            }
+            if (step.flow != .next) return null;
+            cursor += step.length;
+        }
+        if (len_reg_mask != 0) return null;
+    }
+    return edit;
 }
 
 /// Finds an R8D immediate load whose value reaches a recognized Win64 consumer.
