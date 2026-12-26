@@ -503,6 +503,7 @@ fn reachesWidgetWithCleanup(
         if (cursor >= tail.len) return false;
         const step = decoder.decode(tail[cursor..], address + cursor) catch return false;
         if (saw_rcx and step.flow == .call) {
+            if (step.branch_target == null) return false;
             widget_target = step.branch_target;
             cursor += step.length;
             break;
@@ -1301,7 +1302,13 @@ test "pe_heap_copy: matches packed header, inline tidy destructor, and byte ECX 
     }.empty;
     var branches_index: branches.BranchIndex = .{ .collect = collect };
     defer branches_index.deinit(allocator);
-    const found = try find(allocator, &branches_index, &bytes, strings, null);
+    const found = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
     defer {
         for (found) |item| allocator.free(item.original);
         allocator.free(found);
@@ -1446,7 +1453,13 @@ test "pe_heap_copy: accepts callee-saved zeroed NUL, R8 widget arg, and jb inlin
     }.empty;
     var branches_index: branches.BranchIndex = .{ .collect = collect };
     defer branches_index.deinit(allocator);
-    const found = try find(allocator, &branches_index, &bytes, strings, null);
+    const found = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
     defer {
         for (found) |item| allocator.free(item.original);
         allocator.free(found);
@@ -1461,7 +1474,13 @@ test "pe_heap_copy: accepts callee-saved zeroed NUL, R8 widget arg, and jb inlin
 
     // Immediate bytes `33 db` inside `mov esi, 0xdb330000` must not count as `xor ebx, ebx`.
     bytes[site_start..][0..5].* = "\xbe\x00\x00\x33\xdb".*;
-    const bad_boundary = try find(allocator, &branches_index, &bytes, strings, null);
+    const bad_boundary = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
     defer {
         for (bad_boundary) |item| allocator.free(item.original);
         allocator.free(bad_boundary);
@@ -1579,7 +1598,13 @@ test "pe_heap_copy: accepts render_packed with explicit fields and widget cleanu
     }.empty;
     var branches_index: branches.BranchIndex = .{ .collect = collect };
     defer branches_index.deinit(allocator);
-    const found = try find(allocator, &branches_index, &bytes, strings, null);
+    const found = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
     defer {
         for (found) |item| allocator.free(item.original);
         allocator.free(found);
@@ -1669,7 +1694,13 @@ test "pe_heap_copy: rejects unverified counted consumer even when scratch regist
     }.empty;
     var branches_index: branches.BranchIndex = .{ .collect = collect };
     defer branches_index.deinit(allocator);
-    const found = try find(allocator, &branches_index, &bytes, strings, null);
+    const found = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
     defer {
         for (found) |item| allocator.free(item.original);
         allocator.free(found);
@@ -1789,7 +1820,13 @@ test "pe_heap_copy: accepts EDX scalar load, deferred RBP pointer store, and wid
     }.empty;
     var branches_index: branches.BranchIndex = .{ .collect = collect };
     defer branches_index.deinit(allocator);
-    const found = try find(allocator, &branches_index, &bytes, strings, null);
+    const found = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
     defer {
         for (found) |item| allocator.free(item.original);
         allocator.free(found);
@@ -1800,7 +1837,13 @@ test "pe_heap_copy: accepts EDX scalar load, deferred RBP pointer store, and wid
 
     // Reading XMM0 before overwriting it must reject reachesWidgetWithCleanup.
     bytes[call_pos..][0..3].* = "\x0f\x28\xc8".*; // movaps xmm1, xmm0
-    const xmm_live = try find(allocator, &branches_index, &bytes, strings, null);
+    const xmm_live = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
     defer {
         for (xmm_live) |item| allocator.free(item.original);
         allocator.free(xmm_live);
@@ -1809,7 +1852,13 @@ test "pe_heap_copy: accepts EDX scalar load, deferred RBP pointer store, and wid
 
     // Full register-to-register XMM overwrite (`movaps xmm0, xmm2`) clears pending XMM0.
     bytes[call_pos..][0..3].* = "\x0f\x28\xc2".*; // movaps xmm0, xmm2
-    const xmm_overwritten = try find(allocator, &branches_index, &bytes, strings, null);
+    const xmm_overwritten = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
     defer {
         for (xmm_overwritten) |item| allocator.free(item.original);
         allocator.free(xmm_overwritten);
@@ -1819,10 +1868,32 @@ test "pe_heap_copy: accepts EDX scalar load, deferred RBP pointer store, and wid
     // Passing object in R8 leaves removed EDX scalar load unresolved at widget call that reads RDX.
     bytes[text_base + 0xb0 ..][0..4].* = "\x48\x8b\xc2\xc3".*; // mov rax, rdx; ret
     bytes[arg_pos..][0..4].* = "\x4c\x8d\x45\xc0".*; // lea r8, [rbp - 0x40]
-    const pending_rdx = try find(allocator, &branches_index, &bytes, strings, null);
+    const pending_rdx = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
     defer {
         for (pending_rdx) |item| allocator.free(item.original);
         allocator.free(pending_rdx);
     }
     try std.testing.expectEqual(@as(usize, 0), pending_rdx.len);
+
+    // Indirect widget calls (`call r10`) cannot be validated and may depend on R10 clobbered by writeCopy.
+    bytes[arg_pos..][0..4].* = "\x48\x8d\x55\xc0".*; // lea rdx, [rbp - 0x40]
+    bytes[call_pos + 3 ..][0..5].* = "\x41\xff\xd2\x90\x90".*; // call r10; nop; nop
+    const indirect_call = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
+    defer {
+        for (indirect_call) |item| allocator.free(item.original);
+        allocator.free(indirect_call);
+    }
+    try std.testing.expectEqual(@as(usize, 0), indirect_call.len);
 }
