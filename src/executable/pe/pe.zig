@@ -1234,6 +1234,12 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
                 }
                 if (step.flow != .jump) return .{ .terminal = .unsupported_pointer };
             } else {
+                if (step.flow == .call and isRdxMemcmpThunk(explorer.bytes, target, body)) {
+                    return .{ .terminal = .comparison_lookup };
+                }
+                if (step.flow == .call and isRdxZlibErrorHandler(body)) {
+                    return .{ .terminal = .protected_consumer };
+                }
                 if (try isRdxCStringCallee(
                     explorer.bytes,
                     target,
@@ -1372,6 +1378,7 @@ fn classifyR8Callee(
     else if (try isR8CStringAppendWrapper(bytes, target, body) or
         try isR8CStringConstructorWrapper(bytes, target, body) or
         try isR8UiLabelWrapper(bytes, target, body) or
+        try isR8StringTreeLabelWrapper(bytes, target, body) or
         try isR8CStringConcatWrapper(bytes, target, body))
         .recognized
     else
@@ -1845,6 +1852,49 @@ fn isCStringStream(body: []const u8, address: u64) bool {
         }
     }
     return found_write;
+}
+
+const R8_TREE_LABEL_COPY =
+    "\x49\xff\xc0" ++ // inc r8
+    "\x41\x38\x04\x28" ++ // cmp BYTE PTR [r8 + rbp], al
+    "\x75\xf7" ++ // jne -9
+    "\x48\x8b\xd5" ++ // mov rdx, rbp
+    "\x48\x8d\x4c\x24\x40"; // lea rcx, [rsp+0x40]
+
+/// Recognizes an R8 UI label wrapper that scans NUL into R8 and constructs `[rsp+0x40]`.
+fn isR8StringTreeLabelWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
+    const mov_rbp_r8 = "\x49\x8b\xe8"; // mov rbp, r8
+    const xor_eax = "\x33\xc0\x0f\x57\xc0\x0f\x11\x44\x24\x40"; // xor eax, eax; xorps xmm0, xmm0; movups [rsp+0x40], xmm0
+    if (body.len < 0x80) return false;
+    const rbp_pos = std.mem.indexOf(u8, body[0..0x38], mov_rbp_r8) orelse return false;
+    const xor_pos = std.mem.indexOfPos(u8, body[0..0x50], rbp_pos, xor_eax) orelse return false;
+    const copy_pos = std.mem.indexOfPos(u8, body[0..0x78], xor_pos, R8_TREE_LABEL_COPY) orelse return false;
+    const call_pos = copy_pos + R8_TREE_LABEL_COPY.len;
+    if (call_pos + DIRECT_CALL_SIZE > body.len or body[call_pos] != x86_constants.CALL_REL32_OPCODE) return false;
+    const ctor_target = directCallTarget(body, address, call_pos) orelse return false;
+    return try isLengthConstructor(bytes, ctor_target);
+}
+
+/// Recognizes a `jmp QWORD PTR [rip+disp32]` IAT thunk to `VCRUNTIME140.dll!memcmp`.
+fn isRdxMemcmpThunk(bytes: []const u8, address: u64, body: []const u8) bool {
+    if (body.len < 6 or body[0] != 0xff or body[1] != 0x25) return false;
+    const disp = std.mem.readInt(i32, body[2..6], .little);
+    const slot_u64: u64 = @bitCast(@as(i64, @intCast(address + 6)) + disp);
+    const slot = std.math.cast(u32, slot_u64) orelse return false;
+    return isNamedImport(bytes, slot, "VCRUNTIME140.dll", "memcmp");
+}
+
+const ZLIB_ERROR_SWITCH =
+    "\x48\x8b\xfa" ++ // mov rdi, rdx
+    "\x8b\xd1" ++ // mov edx, ecx
+    "\x8d\x41\x06" ++ // lea eax, [rcx+0x6]
+    "\x83\xf8\x08" ++ // cmp eax, 0x8
+    "\x77"; // ja rel8
+
+/// Recognizes the zlib status-code error handler taking a fallback literal in RDX.
+fn isRdxZlibErrorHandler(body: []const u8) bool {
+    if (body.len < 0x38) return false;
+    return std.mem.indexOf(u8, body[0..0x38], ZLIB_ERROR_SWITCH) != null;
 }
 
 const STRING_INSERT_PREFIX =
