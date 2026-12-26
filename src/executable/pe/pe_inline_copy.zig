@@ -474,6 +474,34 @@ fn startsAtInstruction(code: []const u8, address: u64, target: u64) bool {
     return offset == distance;
 }
 
+/// Checks whether a ModR/M memory operand at `modrm_offset` addresses `[base_register + expected_disp]`.
+fn matchesBaseSlotMemory(
+    code: []const u8,
+    modrm_offset: usize,
+    base_register: u8,
+    expected_disp: i64,
+    expected_reg: u8,
+) bool {
+    if (modrm_offset >= code.len) return false;
+    const modrm = code[modrm_offset];
+    const mod_bits = (modrm >> 6) & 3;
+    if ((modrm >> 3) & 7 != expected_reg) return false;
+    const rm = modrm & 7;
+    var disp_offset = modrm_offset + 1;
+    if (base_register == Gpr.rsp.slot()) {
+        if (rm != 4 or disp_offset >= code.len or code[disp_offset] != 0x24) return false;
+        disp_offset += 1;
+    } else if (base_register == Gpr.rbp.slot()) {
+        if (rm != 5) return false;
+    } else return false;
+    const disp: i64 = switch (mod_bits) {
+        1 => if (disp_offset < code.len) @as(i8, @bitCast(code[disp_offset])) else return false,
+        2 => if (disp_offset + 4 <= code.len) std.mem.readInt(i32, code[disp_offset..][0..4], .little) else return false,
+        else => return false,
+    };
+    return disp == expected_disp;
+}
+
 /// Confirms a join block reads the stack object via `cmp [base+slot+24], 15; cmova rdx, [base+slot]; mov r8, [base+slot+16]`
 /// after overwriting any clobbered `clobbered_gprs` and `clobbered_xmms`.
 fn reachesCmovaStringAssign(
@@ -537,12 +565,14 @@ fn reachesCmovaStringAssign(
         }
         if (step.length >= 6 and tail[cursor] == 0x48 and tail[cursor + 1] == 0x83 and
             (tail[cursor + 2] & 0x38) == 0x38 and step.immediates[0] != null and
-            step.immediates[0].?.value == PAYLOAD_SIZE - 1)
+            step.immediates[0].?.value == PAYLOAD_SIZE - 1 and
+            matchesBaseSlotMemory(tail[cursor..][0..step.length], 2, base_register, slot + PAYLOAD_SIZE + @sizeOf(u64), 7))
         {
             saw_cmp = true;
         } else if (saw_cmp and !saw_cmova and step.length >= 6 and tail[cursor] == 0x48 and
             tail[cursor + 1] == 0x0f and tail[cursor + 2] == 0x47 and
-            step.effects.destination_register == Gpr.rdx.slot())
+            step.effects.destination_register == Gpr.rdx.slot() and
+            matchesBaseSlotMemory(tail[cursor..][0..step.length], 3, base_register, slot, 2))
         {
             saw_cmova = true;
             recognized_rdx_write = true;
