@@ -461,7 +461,9 @@ fn calleeReadsPending(
     if (target_address < text.address or target_address >= text.address + text.size) return true;
     const rel = std.math.cast(usize, target_address - text.address) orelse return true;
     const code = executable[text.offset + rel .. text.offset + text.size];
-    if (initial_gprs == 0 and inline_copy.isTextConsumer(code)) return false;
+    if (initial_gprs == 0 and (initial_xmms & ~@as(u32, 0x3f)) == 0 and inline_copy.isTextConsumer(code)) {
+        return false;
+    }
 
     var pending_gprs = initial_gprs;
     var pending_xmms = initial_xmms;

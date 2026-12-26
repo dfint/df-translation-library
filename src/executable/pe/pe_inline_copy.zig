@@ -45,6 +45,7 @@ pub const Candidate = struct {
     capacity_field_len: usize,
     heap_constructor: ?u64 = null,
     hoisted_header: bool = false,
+    packed_header: bool = false,
     preserve_r8: bool = true,
     zero_xmm0: bool = true,
     blocked: bool = false,
@@ -133,10 +134,44 @@ fn matchHoistedHeader(code: []const u8, address: u64, file_offset: usize) ?Candi
     return candidate;
 }
 
+/// Encodes `mov qword [base + disp], imm32` into `buf` and returns the slice length.
+fn encodeQwordImm32Store(base_register: u8, disp_i64: i64, imm: u32, buf: *[12]u8) ?usize {
+    const disp = std.math.cast(i32, disp_i64) orelse return null;
+    if (std.math.cast(i8, disp)) |d8| {
+        if (base_register == Gpr.rsp.slot()) {
+            const inst = encoder.movImmediate(.rsp, d8, imm);
+            @memcpy(buf[0..inst.len], &inst);
+            return inst.len;
+        }
+        const inst = encoder.movImmediate(.rbp, d8, imm);
+        @memcpy(buf[0..inst.len], &inst);
+        return inst.len;
+    }
+    if (base_register == Gpr.rsp.slot()) {
+        const inst = encoder.movImmediate(.rsp, disp, imm);
+        @memcpy(buf[0..inst.len], &inst);
+        return inst.len;
+    }
+    const inst = encoder.movImmediate(.rbp, disp, imm);
+    @memcpy(buf[0..inst.len], &inst);
+    return inst.len;
+}
+
 /// Matches the inline MSVC string object and recovers its four- or eight-byte contents.
-fn matchHeader(code: []const u8, address: u64, file_offset: usize) ?Candidate {
-    if (!std.mem.startsWith(u8, code, x86_constants.XORPS_XMM0_XMM0)) return null;
-    var cursor = x86_constants.XORPS_XMM0_XMM0.len;
+fn matchHeader(
+    code: []const u8,
+    address: u64,
+    file_offset: usize,
+    data: []const u8,
+    data_address: u64,
+) ?struct { candidate: Candidate, clobbered_xmms: u32 } {
+    var cursor: usize = if (code.len >= 4 and code[0] == 0x40 and
+        std.mem.startsWith(u8, code[1..], x86_constants.XORPS_XMM0_XMM0))
+        4
+    else if (std.mem.startsWith(u8, code, x86_constants.XORPS_XMM0_XMM0))
+        x86_constants.XORPS_XMM0_XMM0.len
+    else
+        return null;
     if (cursor >= code.len) return null;
     const storage = decoder.decode(code[cursor..], address + cursor) catch return null;
     if (storage.flow != .next or !storage.effects.writes_memory or
@@ -161,6 +196,44 @@ fn matchHeader(code: []const u8, address: u64, file_offset: usize) ?Candidate {
     };
     @memcpy(candidate.store[0..storage.length], code[cursor..][0..storage.length]);
     cursor += storage.length;
+    if (cursor >= code.len) return null;
+
+    const first = decoder.decode(code[cursor..], address + cursor) catch return null;
+    if (first.flow == .next and first.rip_relative_address != null and first.vector.load_register != 0) {
+        const target = first.rip_relative_address.?;
+        if (target < data_address or target - data_address > data.len or
+            16 > data.len - (target - data_address)) return null;
+        const header_off: usize = @intCast(target - data_address);
+        const size = std.mem.readInt(u64, data[header_off..][0..8], .little);
+        const cap = std.mem.readInt(u64, data[header_off + 8 ..][0..8], .little);
+        if (size == 0 or size >= PAYLOAD_SIZE or cap != PAYLOAD_SIZE - 1) return null;
+        cursor += first.length;
+        if (cursor >= code.len) return null;
+        const store = decoder.decode(code[cursor..], address + cursor) catch return null;
+        if (store.flow != .next or !store.effects.writes_memory or
+            store.effects.memory_base != candidate.base_register or
+            store.effects.displacement != candidate.slot + PAYLOAD_SIZE or
+            store.effects.memory_width != PAYLOAD_SIZE or
+            store.vector.store_register != first.vector.load_register) return null;
+        cursor += store.length;
+        candidate.original_len = @intCast(size);
+        candidate.packed_header = true;
+        candidate.size_field_len = encodeQwordImm32Store(
+            candidate.base_register,
+            candidate.slot + PAYLOAD_SIZE,
+            @intCast(size),
+            &candidate.size_field,
+        ) orelse return null;
+        candidate.capacity_field_len = encodeQwordImm32Store(
+            candidate.base_register,
+            candidate.slot + PAYLOAD_SIZE + @sizeOf(u64),
+            PAYLOAD_SIZE - 1,
+            &candidate.capacity_field,
+        ) orelse return null;
+        candidate.span = cursor;
+        return .{ .candidate = candidate, .clobbered_xmms = Xmm.xmm0.mask() | first.vector.written };
+    }
+
     for (0..2) |_| {
         if (cursor >= code.len) return null;
         const field = decoder.decode(code[cursor..], address + cursor) catch return null;
@@ -187,7 +260,7 @@ fn matchHeader(code: []const u8, address: u64, file_offset: usize) ?Candidate {
     }
     if (candidate.original_len == 0 or candidate.capacity_field_len == 0) return null;
     candidate.span = cursor;
-    return candidate;
+    return .{ .candidate = candidate, .clobbered_xmms = Xmm.xmm0.mask() };
 }
 
 /// Returns the minimum byte span needed to rewrite an inline copy.
@@ -198,7 +271,8 @@ fn minInlineSpan(candidate: Candidate) usize {
 
 /// Decodes the original immediate-only string forms.
 fn match(code: []const u8, address: u64, file_offset: usize) ?Candidate {
-    var candidate = matchHeader(code, address, file_offset) orelse return null;
+    const header = matchHeader(code, address, file_offset, &.{}, 0) orelse return null;
+    var candidate = header.candidate;
     var cursor = candidate.span;
     if (candidate.original_len == 4) {
         if (cursor >= code.len) return null;
@@ -287,11 +361,16 @@ fn matchFragments(
 ) !?struct {
     candidate: Candidate,
     clobbered_gprs: u16,
+    clobbered_xmms: u32,
 } {
-    var candidate = (if (hoisted)
-        matchHoistedHeader(code, address, file_offset)
-    else
-        matchHeader(code, address, file_offset)) orelse return null;
+    var clobbered_xmms: u32 = Xmm.xmm0.mask();
+    var candidate = if (hoisted)
+        matchHoistedHeader(code, address, file_offset) orelse return null
+    else blk: {
+        const header = matchHeader(code, address, file_offset, scan.data, scan.data_address) orelse return null;
+        clobbered_xmms = header.clobbered_xmms;
+        break :blk header.candidate;
+    };
     var clobbered_gprs: u16 = 0;
     const end = fragmentEnd(code, address, candidate, &clobbered_gprs) orelse return null;
     if (end < minInlineSpan(candidate)) return null;
@@ -315,7 +394,7 @@ fn matchFragments(
     }
     if (!matched) return null;
     candidate.span = end;
-    return .{ .candidate = candidate, .clobbered_gprs = clobbered_gprs };
+    return .{ .candidate = candidate, .clobbered_gprs = clobbered_gprs, .clobbered_xmms = clobbered_xmms };
 }
 
 /// Confirms the same stack object is passed to the recognized Win64 text consumer.
@@ -493,7 +572,9 @@ pub fn find(
     var searched_constructor = false;
     var cursor: usize = 0;
     while (cursor < code.len) {
-        const is_xorps = std.mem.startsWith(u8, code[cursor..], x86_constants.XORPS_XMM0_XMM0);
+        const is_xorps = std.mem.startsWith(u8, code[cursor..], x86_constants.XORPS_XMM0_XMM0) or
+            (cursor + 4 <= code.len and code[cursor] == 0x40 and
+                std.mem.startsWith(u8, code[cursor + 1 ..], x86_constants.XORPS_XMM0_XMM0));
         const is_hoisted = !is_xorps and
             ((cursor + 8 <= code.len and code[cursor] == 0x48 and code[cursor + 1] == 0xc7 and (code[cursor + 2] & 0x38) == 0) or
                 (cursor + 7 <= code.len and code[cursor] == 0xc7 and (code[cursor + 1] & 0x38) == 0));
@@ -505,16 +586,19 @@ pub fn find(
         const address = text.address + offset;
         const file_offset = text.offset + offset;
         var clobbered_gprs: u16 = 0;
+        var clobbered_xmms: u32 = Xmm.xmm0.mask();
         var candidate = if (is_xorps) (if (match(code[offset..], address, file_offset)) |matched_imm|
             matched_imm
         else if (try matchFragments(code[offset..], address, file_offset, scan, false)) |matched_frag| blk: {
             clobbered_gprs = matched_frag.clobbered_gprs;
+            clobbered_xmms = matched_frag.clobbered_xmms;
             break :blk matched_frag.candidate;
         } else {
             cursor += 1;
             continue;
         }) else if (try matchFragments(code[offset..], address, file_offset, scan, true)) |matched_frag| blk: {
             clobbered_gprs = matched_frag.clobbered_gprs;
+            clobbered_xmms = matched_frag.clobbered_xmms;
             break :blk matched_frag.candidate;
         } else {
             cursor += 1;
@@ -525,6 +609,7 @@ pub fn find(
         const raw_tail_addr = candidate.address + candidate.span;
         var verified_cleanup = false;
         if (!candidate.hoisted_header and candidate.base_register == Gpr.rbp.slot() and
+            clobbered_xmms == Xmm.xmm0.mask() and
             try verifyConsumer(executable, raw_tail, raw_tail_addr, candidate.slot))
         {
             if (candidate.span < minInlineSpan(candidate)) {
@@ -543,7 +628,7 @@ pub fn find(
                 candidate.base_register,
                 candidate.slot,
                 clobbered_gprs,
-                Xmm.xmm0.mask(),
+                clobbered_xmms,
             )) {
                 candidate.preserve_r8 = false;
                 candidate.zero_xmm0 = false;
@@ -554,7 +639,7 @@ pub fn find(
                 candidate.base_register,
                 candidate.slot,
                 clobbered_gprs,
-                Xmm.xmm0.mask(),
+                clobbered_xmms,
             )) {
                 candidate.preserve_r8 = false;
                 candidate.zero_xmm0 = false;
@@ -897,4 +982,49 @@ test "pe_inline_copy: accepts 32-bit mov dword length store in SSO header" {
     var output = sample.*;
     try write(&output, candidate, 0x2000, 7);
     try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, output[14..18], .little));
+}
+
+test "pe_inline_copy: accepts rex xorps and packed XMM header" {
+    const load_csv = @import("../../dictionary/load_csv_dictionary.zig");
+    var data: [64]u8 = @splat(0);
+    @memcpy(data[0..11], "Set worship");
+    std.mem.writeInt(u64, data[32..40], 11, .little);
+    std.mem.writeInt(u64, data[40..48], 15, .little);
+
+    const sample =
+        "\x40\x0f\x57\xc0" ++ // rex xorps xmm0, xmm0
+        "\x0f\x11\x45\x60" ++ // movups [rbp+0x60], xmm0
+        "\x66\x0f\x6f\x0d\x00\x00\x00\x00" ++ // movdqa xmm1, [rip+disp]
+        "\xf3\x0f\x7f\x4d\x70" ++ // movdqu [rbp+0x70], xmm1
+        "\xf2\x0f\x10\x05\x00\x00\x00\x00" ++ // movsd xmm0, [rip+disp]
+        "\xf2\x0f\x11\x45\x60" ++ // movsd [rbp+0x60], xmm0
+        "\x0f\xb7\x05\x00\x00\x00\x00" ++ // movzx eax, word [rip+disp]
+        "\x66\x89\x45\x68" ++ // mov [rbp+0x68], ax
+        "\x0f\xb6\x05\x00\x00\x00\x00" ++ // movzx eax, byte [rip+disp]
+        "\x88\x45\x6a" ++ // mov [rbp+0x6a], al
+        "\xc6\x45\x6b\x00"; // mov byte [rbp+0x6b], 0
+    var code: [sample.len]u8 = sample.*;
+    const base_addr: u64 = 0x1000;
+    const data_addr: u64 = 0x2000;
+    std.mem.writeInt(i32, code[12..16], @intCast(@as(i64, @intCast(data_addr + 32)) - @as(i64, @intCast(base_addr + 16))), .little);
+    std.mem.writeInt(i32, code[25..29], @intCast(@as(i64, @intCast(data_addr)) - @as(i64, @intCast(base_addr + 29))), .little);
+    std.mem.writeInt(i32, code[37..41], @intCast(@as(i64, @intCast(data_addr + 8)) - @as(i64, @intCast(base_addr + 41))), .little);
+    std.mem.writeInt(i32, code[48..52], @intCast(@as(i64, @intCast(data_addr + 10)) - @as(i64, @intCast(base_addr + 52))), .little);
+
+    var dictionary = try load_csv.loadFromBytes(std.testing.allocator, "Set worship,New\n", .context_free);
+    defer dictionary.deinit();
+    var matches: std.ArrayList(assembled.Match) = .empty;
+    defer matches.deinit(std.testing.allocator);
+    const matched = (try matchFragments(&code, base_addr, 0, .{
+        .allocator = std.testing.allocator,
+        .data = &data,
+        .data_address = data_addr,
+        .dictionary = &dictionary,
+        .matches = &matches,
+    }, false)).?;
+    try std.testing.expect(matched.candidate.packed_header);
+    try std.testing.expectEqualStrings("Set worship", matched.candidate.original[0..matched.candidate.original_len]);
+    try write(&code, matched.candidate, 0x2100, 3);
+    const load = try decoder.decode(&code, base_addr);
+    try std.testing.expectEqual(@as(?u64, 0x2100), load.rip_relative_address);
 }

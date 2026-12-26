@@ -131,6 +131,7 @@ bool zb_decode_x86_64(const uint8_t *bytes, size_t size, uint64_t address,
     case ZYDIS_MNEMONIC_MOVDQU:
     case ZYDIS_MNEMONIC_MOVD:
     case ZYDIS_MNEMONIC_MOVQ:
+    case ZYDIS_MNEMONIC_MOVSD:
         result->opcode = ZB_OPCODE_VECTOR_MOV; break;
     case ZYDIS_MNEMONIC_XOR: result->opcode = ZB_OPCODE_XOR; break;
     case ZYDIS_MNEMONIC_ADD: result->opcode = ZB_OPCODE_ADD; break;
