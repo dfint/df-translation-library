@@ -1536,6 +1536,10 @@ fn classifyLookupReferencesCached(
                     result.comparison = true;
                     continue;
                 }
+                if (try elf_relocation.isProtectedConsumer(executable, ref, imports)) {
+                    result.protected_consumer = true;
+                    continue;
+                }
             } else {
                 const code = executable[ref.file_offset..][0..ref.code_remaining];
                 switch (try pe.classifyCStringPathCached(
