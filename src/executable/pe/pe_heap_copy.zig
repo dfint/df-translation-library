@@ -452,37 +452,35 @@ fn xmmSelfZeroMask(code: []const u8) u32 {
     return 0;
 }
 
-/// Confirms scratch registers clobbered by `writeCopy` and values from removed `loads` are dead after `copy`.
-fn scratchRegistersDead(
-    tail: []const u8,
-    address: u64,
-    clobbered_gprs: u16,
-    clobbered_xmms: u32,
-) bool {
-    var pending_gprs = clobbered_gprs | Gpr.maskOf(&.{ .rcx, .r10, .r11 });
-    var pending_xmms = clobbered_xmms;
+/// Conservatively reports whether `target_address` may read any register in `pending_gprs` or `pending_xmms`.
+fn calleeReadsPending(
+    executable: []const u8,
+    target_address: u64,
+    initial_gprs: u16,
+    initial_xmms: u32,
+) !bool {
+    const text = (try pe.namedCodeSection(executable, ".text")) orelse return true;
+    if (target_address < text.address or target_address >= text.address + text.size) return true;
+    const rel = std.math.cast(usize, target_address - text.address) orelse return true;
+    const code = executable[text.offset + rel .. text.offset + text.size];
+
+    var pending_gprs = initial_gprs;
+    var pending_xmms = initial_xmms;
     var cursor: usize = 0;
     for (0..16) |_| {
-        if (pending_gprs == 0 and pending_xmms == 0) return true;
-        if (cursor >= tail.len) return false;
-        const step = decoder.decode(tail[cursor..], address + cursor) catch return false;
-        if (step.effects.registers_read & pending_gprs != 0) return false;
-        const self_zero_xmm = xmmSelfZeroMask(tail[cursor..]);
-        if ((step.vector.read & ~self_zero_xmm) & pending_xmms != 0) return false;
+        if (pending_gprs == 0 and pending_xmms == 0) return false;
+        if (cursor >= code.len) return true;
+        const step = decoder.decode(code[cursor..], target_address + cursor) catch return true;
+        if (step.effects.registers_read & pending_gprs != 0) return true;
+        const self_zero_xmm = xmmSelfZeroMask(code[cursor..]);
+        if ((step.vector.read & ~self_zero_xmm) & pending_xmms != 0) return true;
         pending_gprs &= ~step.effects.registers_fully_written;
         pending_xmms &= ~(step.vector.fully_written | self_zero_xmm);
-        if (step.flow == .call) {
-            pending_gprs &= ~Gpr.maskOf(&.{ .r10, .r11, .rax });
-            return pending_gprs == 0 and pending_xmms == 0;
-        }
-        if (step.flow == .ret) {
-            pending_gprs &= ~Gpr.maskOf(&.{ .rcx, .rdx, .r10, .r11 });
-            return pending_gprs == 0 and pending_xmms == 0;
-        }
-        if (step.flow != .next) return false;
+        if (step.flow == .ret) return false;
+        if (step.flow != .next) return true;
         cursor += step.length;
     }
-    return false;
+    return pending_gprs != 0 or pending_xmms != 0;
 }
 
 /// Confirms the tail passes the local string to a widget consumer and frees it with std::string's destructor.
@@ -499,9 +497,16 @@ fn reachesWidgetWithCleanup(
     var pending_xmms = clobbered_xmms;
     var cursor: usize = 0;
     var arg_mask: u16 = 0;
-    for (0..5) |_| {
+    var saw_rcx = false;
+    var widget_target: ?u64 = null;
+    for (0..6) |_| {
         if (cursor >= tail.len) return false;
         const step = decoder.decode(tail[cursor..], address + cursor) catch return false;
+        if (saw_rcx and step.flow == .call) {
+            widget_target = step.branch_target;
+            cursor += step.length;
+            break;
+        }
         if (step.flow != .next or step.effects.writes_memory) return false;
         if (step.effects.registers_read & pending_gprs != 0) return false;
         const self_zero_xmm = xmmSelfZeroMask(tail[cursor..]);
@@ -526,22 +531,24 @@ fn reachesWidgetWithCleanup(
             cursor += step.length;
             continue;
         }
-        if (step.effects.destination_register == Gpr.rcx.slot() and
+        if (!saw_rcx and step.effects.destination_register == Gpr.rcx.slot() and
             step.effects.registers_written & arg_mask == 0 and
             step.effects.registers_read & Gpr.maskOf(&.{ .rcx, .r10, .r11 }) == 0)
         {
+            saw_rcx = true;
             cursor += step.length;
-            break;
+            continue;
         }
-        if (step.effects.registers_written & (arg_mask | Gpr.maskOf(&.{ .rbp, .rsp })) != 0 or
+        if (step.effects.registers_written & (arg_mask | Gpr.maskOf(&.{ .rbp, .rsp }) | (if (saw_rcx) Gpr.rcx.mask() else 0)) != 0 or
             step.effects.registers_read & Gpr.maskOf(&.{ .rcx, .r10, .r11 }) != 0) return false;
         cursor += step.length;
     } else return false;
-    if (cursor >= tail.len) return false;
 
-    const widget_call = decoder.decode(tail[cursor..], address + cursor) catch return false;
-    if (widget_call.flow != .call) return false;
-    cursor += widget_call.length;
+    const unresolved_gprs = pending_gprs & ~Gpr.maskOf(&.{ .r10, .r11, .rax });
+    if (unresolved_gprs != 0 or pending_xmms != 0) {
+        const target = widget_target orelse return false;
+        if (try calleeReadsPending(executable, target, unresolved_gprs, pending_xmms)) return false;
+    }
     if (cursor < tail.len and tail[cursor] == x86.NOP_OPCODE) cursor += 1;
     if (cursor >= tail.len) return false;
 
@@ -642,7 +649,6 @@ fn match(
     }
     var widget_cleanup = false;
     var render_consumer = false;
-    var scratch_dead = false;
     if (object.consumer != .append_string) {
         const base = if (object.consumer == .render_packed) Gpr.rdx else Gpr.rax;
         if (zero.effects.memory_base != base.slot()) return null;
@@ -664,27 +670,21 @@ fn match(
             try inline_copy.verifyConsumer(executable, code[cursor..], address + cursor, object.slot))
         {
             render_consumer = true;
-        } else if (object.consumer == .render_immediate and
-            try reachesWidgetWithCleanup(
-                executable,
-                code[cursor..],
-                address + cursor,
-                object.pointer_base,
-                object.slot,
-                clobbered_gprs,
-                clobbered_xmms,
-            ))
-        {
+        } else if (try reachesWidgetWithCleanup(
+            executable,
+            code[cursor..],
+            address + cursor,
+            object.pointer_base,
+            object.slot,
+            clobbered_gprs,
+            clobbered_xmms,
+        )) {
             widget_cleanup = true;
         } else if (object.consumer == .render_immediate and
             object.pointer_base == Gpr.rbp.slot() and
             try reachesAppend(executable, code[cursor..], address + cursor, object.slot))
         {
             // Explicit-length append after an inline copy without mov rcx, rax.
-        } else if (object.consumer != .append_string and
-            scratchRegistersDead(code[cursor..], address + cursor, clobbered_gprs, clobbered_xmms))
-        {
-            scratch_dead = true;
         } else {
             return null;
         }
@@ -751,7 +751,7 @@ fn match(
         .can_grow = can_grow,
         .original = if (entry) |item| item.key_ptr.original_string else try allocator.dupe(u8, text[0..count]),
         .inline_render = inline_render,
-        .inline_copy = (widget_cleanup or (scratch_dead and !packed_fields)) and
+        .inline_copy = widget_cleanup and
             copy_end - object.copy >= min_inline_copy,
     };
 }
@@ -1469,7 +1469,7 @@ test "pe_heap_copy: accepts callee-saved zeroed NUL, R8 widget arg, and jb inlin
     try std.testing.expectEqual(@as(usize, 0), bad_boundary.len);
 }
 
-test "pe_heap_copy: accepts render_packed with explicit fields and scratchRegistersDead" {
+test "pe_heap_copy: accepts render_packed with explicit fields and widget cleanup" {
     const pe_fixture = @import("pe_fixture.zig");
     const allocator = std.testing.allocator;
     var bytes: [1024]u8 = @splat(0);
@@ -1529,7 +1529,9 @@ test "pe_heap_copy: accepts render_packed with explicit fields and scratchRegist
     bytes[pos..][0..4].* = "\xc6\x42\x11\x00".*;
     pos += 4;
 
-    // 5. mov rcx, rbx; xorps xmm0, xmm0; call helper_rva; ret
+    // 5. lea r8, [rbp - 0x40]; mov rcx, rbx; xorps xmm0, xmm0; call helper_rva; inline tidy cleanup; ret
+    bytes[pos..][0..4].* = "\x4c\x8d\x45\xc0".*;
+    pos += 4;
     bytes[pos..][0..3].* = "\x48\x8b\xcb".*;
     pos += 3;
     bytes[pos..][0..3].* = "\x0f\x57\xc0".*;
@@ -1537,6 +1539,28 @@ test "pe_heap_copy: accepts render_packed with explicit fields and scratchRegist
     bytes[pos] = x86.CALL_REL32_OPCODE;
     const helper_disp: i32 = @as(i32, @intCast(helper_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
     std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], helper_disp, .little);
+    pos += 5;
+    // Inline tidy: mov rdx, [rbp - 0x28]; cmp rdx, 15; jbe +23; inc rdx; mov rcx, [rbp - 0x40];
+    // cmp rdx, 0x1000; jb +4; add rdx, 0x27; call helper_rva; ret
+    bytes[pos..][0..4].* = "\x48\x8b\x55\xd8".*;
+    pos += 4;
+    bytes[pos..][0..4].* = "\x48\x83\xfa\x0f".*;
+    pos += 4;
+    bytes[pos..][0..2].* = "\x76\x17".*;
+    pos += 2;
+    bytes[pos..][0..3].* = "\x48\xff\xc2".*;
+    pos += 3;
+    bytes[pos..][0..4].* = "\x48\x8b\x4d\xc0".*;
+    pos += 4;
+    bytes[pos..][0..7].* = "\x48\x81\xfa\x00\x10\x00\x00".*;
+    pos += 7;
+    bytes[pos..][0..2].* = "\x72\x04".*;
+    pos += 2;
+    bytes[pos..][0..4].* = "\x48\x83\xc2\x27".*;
+    pos += 4;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const free_disp: i32 = @as(i32, @intCast(helper_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], free_disp, .little);
     pos += 5;
     bytes[pos] = 0xc3;
     pos += 1;
@@ -1562,10 +1586,10 @@ test "pe_heap_copy: accepts render_packed with explicit fields and scratchRegist
     }
     try std.testing.expectEqual(@as(usize, 1), found.len);
     try std.testing.expectEqualStrings(original, found[0].original);
-    try std.testing.expect(!found[0].can_grow);
+    try std.testing.expect(found[0].can_grow);
 }
 
-test "pe_heap_copy: accepts explicit-field heap copy when scratch registers are dead" {
+test "pe_heap_copy: rejects unverified counted consumer even when scratch registers are dead" {
     const pe_fixture = @import("pe_fixture.zig");
     const allocator = std.testing.allocator;
     var bytes: [1024]u8 = @splat(0);
@@ -1597,13 +1621,13 @@ test "pe_heap_copy: accepts explicit-field heap copy when scratch registers are 
     std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], alloc_disp, .little);
     pos += 5;
 
-    // 2. mov [rbp - 0x40], rax; mov qword [rbp - 0x30], 16; mov qword [rbp - 0x28], 31
-    bytes[pos..][0..4].* = "\x48\x89\x45\xc0".*;
-    pos += 4;
-    bytes[pos..][0..8].* = "\x48\xc7\x45\xd0\x10\x00\x00\x00".*;
-    pos += 8;
-    bytes[pos..][0..8].* = "\x48\xc7\x45\xd8\x1f\x00\x00\x00".*;
-    pos += 8;
+    // 2. mov [rsp + 0x30], rax; mov qword [rsp + 0x40], 16; mov qword [rsp + 0x48], 31
+    bytes[pos..][0..5].* = "\x48\x89\x44\x24\x30".*;
+    pos += 5;
+    bytes[pos..][0..9].* = "\x48\xc7\x44\x24\x40\x10\x00\x00\x00".*;
+    pos += 9;
+    bytes[pos..][0..9].* = "\x48\xc7\x44\x24\x48\x1f\x00\x00\x00".*;
+    pos += 9;
 
     // 3. movups xmm0, [rip + disp] -> RVA 0x2000; movups [rax], xmm0; mov byte ptr [rax + 16], 0
     bytes[pos..][0..3].* = "\x0f\x10\x05".*;
@@ -1615,12 +1639,14 @@ test "pe_heap_copy: accepts explicit-field heap copy when scratch registers are 
     bytes[pos..][0..4].* = "\xc6\x40\x10\x00".*;
     pos += 4;
 
-    // 4. Unrelated work overwriting RCX and XMM0 before call helper_rva
-    bytes[pos..][0..2].* = "\x8b\xd6".*; // mov edx, esi
-    pos += 2;
-    bytes[pos..][0..3].* = "\x48\x8b\xcb".*; // mov rcx, rbx
+    // 4. Fixed-count consumer (`mov r8d, 16; mov rdx, rax; lea rcx, [rsp + 0x50]; xorps xmm0, xmm0; call helper_rva`)
+    bytes[pos..][0..6].* = "\x41\xb8\x10\x00\x00\x00".*;
+    pos += 6;
+    bytes[pos..][0..3].* = "\x48\x8b\xd0".*;
     pos += 3;
-    bytes[pos..][0..3].* = "\x0f\x57\xc0".*; // xorps xmm0, xmm0
+    bytes[pos..][0..5].* = "\x48\x8d\x4c\x24\x50".*;
+    pos += 5;
+    bytes[pos..][0..3].* = "\x0f\x57\xc0".*;
     pos += 3;
     bytes[pos] = x86.CALL_REL32_OPCODE;
     const helper_disp: i32 = @as(i32, @intCast(helper_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
@@ -1648,12 +1674,10 @@ test "pe_heap_copy: accepts explicit-field heap copy when scratch registers are 
         for (found) |item| allocator.free(item.original);
         allocator.free(found);
     }
-    try std.testing.expectEqual(@as(usize, 1), found.len);
-    try std.testing.expectEqualStrings(original, found[0].original);
-    try std.testing.expect(!found[0].can_grow);
+    try std.testing.expectEqual(@as(usize, 0), found.len);
 }
 
-test "pe_heap_copy: accepts EDX scalar load and deferred RBP pointer store" {
+test "pe_heap_copy: accepts EDX scalar load, deferred RBP pointer store, and widget cleanup" {
     const pe_fixture = @import("pe_fixture.zig");
     const allocator = std.testing.allocator;
     var bytes: [1024]u8 = @splat(0);
@@ -1713,7 +1737,8 @@ test "pe_heap_copy: accepts EDX scalar load and deferred RBP pointer store" {
     bytes[pos..][0..4].* = "\x48\x89\x45\xc0".*;
     pos += 4;
 
-    // 6. lea rdx, [rbp - 0x40]; mov rcx, rbx; xorps xmm0, xmm0; call helper_rva; ret
+    // 6. lea rdx, [rbp - 0x40]; mov rcx, rbx; xorps xmm0, xmm0; call helper_rva; inline tidy cleanup; ret
+    const arg_pos = pos;
     bytes[pos..][0..4].* = "\x48\x8d\x55\xc0".*;
     pos += 4;
     bytes[pos..][0..3].* = "\x48\x8b\xcb".*;
@@ -1724,6 +1749,28 @@ test "pe_heap_copy: accepts EDX scalar load and deferred RBP pointer store" {
     bytes[pos] = x86.CALL_REL32_OPCODE;
     const helper_disp: i32 = @as(i32, @intCast(helper_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
     std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], helper_disp, .little);
+    pos += 5;
+    // Inline tidy: mov rdx, [rbp - 0x28]; cmp rdx, 15; jbe +23; inc rdx; mov rcx, [rbp - 0x40];
+    // cmp rdx, 0x1000; jb +4; add rdx, 0x27; call helper_rva; ret
+    bytes[pos..][0..4].* = "\x48\x8b\x55\xd8".*;
+    pos += 4;
+    bytes[pos..][0..4].* = "\x48\x83\xfa\x0f".*;
+    pos += 4;
+    bytes[pos..][0..2].* = "\x76\x17".*;
+    pos += 2;
+    bytes[pos..][0..3].* = "\x48\xff\xc2".*;
+    pos += 3;
+    bytes[pos..][0..4].* = "\x48\x8b\x4d\xc0".*;
+    pos += 4;
+    bytes[pos..][0..7].* = "\x48\x81\xfa\x00\x10\x00\x00".*;
+    pos += 7;
+    bytes[pos..][0..2].* = "\x72\x04".*;
+    pos += 2;
+    bytes[pos..][0..4].* = "\x48\x83\xc2\x27".*;
+    pos += 4;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const free_disp: i32 = @as(i32, @intCast(helper_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], free_disp, .little);
     pos += 5;
     bytes[pos] = 0xc3;
     pos += 1;
@@ -1749,9 +1796,9 @@ test "pe_heap_copy: accepts EDX scalar load and deferred RBP pointer store" {
     }
     try std.testing.expectEqual(@as(usize, 1), found.len);
     try std.testing.expectEqualStrings(original, found[0].original);
-    try std.testing.expect(!found[0].can_grow);
+    try std.testing.expect(found[0].can_grow);
 
-    // Reading XMM0 before overwriting it must reject the scratchRegistersDead fallback.
+    // Reading XMM0 before overwriting it must reject reachesWidgetWithCleanup.
     bytes[call_pos..][0..3].* = "\x0f\x28\xc8".*; // movaps xmm1, xmm0
     const xmm_live = try find(allocator, &branches_index, &bytes, strings, null);
     defer {
@@ -1768,4 +1815,14 @@ test "pe_heap_copy: accepts EDX scalar load and deferred RBP pointer store" {
         allocator.free(xmm_overwritten);
     }
     try std.testing.expectEqual(@as(usize, 1), xmm_overwritten.len);
+
+    // Passing object in R8 leaves removed EDX scalar load unresolved at widget call that reads RDX.
+    bytes[text_base + 0xb0 ..][0..4].* = "\x48\x8b\xc2\xc3".*; // mov rax, rdx; ret
+    bytes[arg_pos..][0..4].* = "\x4c\x8d\x45\xc0".*; // lea r8, [rbp - 0x40]
+    const pending_rdx = try find(allocator, &branches_index, &bytes, strings, null);
+    defer {
+        for (pending_rdx) |item| allocator.free(item.original);
+        allocator.free(pending_rdx);
+    }
+    try std.testing.expectEqual(@as(usize, 0), pending_rdx.len);
 }
