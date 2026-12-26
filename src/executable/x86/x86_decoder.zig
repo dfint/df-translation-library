@@ -68,6 +68,7 @@ pub const Instruction = struct {
 pub const VectorEffects = struct {
     read: u32 = 0,
     written: u32 = 0,
+    /// Vector slots whose 128-bit XMM value is unconditionally overwritten without reading.
     fully_written: u32 = 0,
     accessed: u32 = 0,
     load_register: u8 = 0,
@@ -85,7 +86,8 @@ fn decodeVectorEffects(decoded: *const c.ZbDecodedInstruction) VectorEffects {
         if (operand.reads) result.read |= bit;
         if (operand.writes) {
             result.written |= bit;
-            if (!operand.reads and operand.bit_size >= 128) result.fully_written |= bit;
+            if (operand.unconditional_write and !operand.reads and operand.bit_size >= 128)
+                result.fully_written |= bit;
         }
     }
     if (decoded.opcode != c.ZB_OPCODE_VECTOR_MOV or decoded.visible_operand_count != 2)
@@ -135,6 +137,8 @@ test "x86_decoder: register slots agree with decoded instruction operands" {
     try std.testing.expectEqual(Xmm.xmm0.mask(), vec_full.vector.fully_written);
     const vec_partial = try decode("\xf2\x0f\x10\xc1", 0); // movsd xmm0, xmm1
     try std.testing.expectEqual(@as(u32, 0), vec_partial.vector.fully_written);
+    const vec_masked = try decode("\x62\xf1\x7c\x09\x10\xc1", 0); // vmovups xmm0{k1}, xmm1
+    try std.testing.expectEqual(@as(u32, 0), vec_masked.vector.fully_written);
 }
 
 test "x86_decoder: address scan agrees with full decoding" {
