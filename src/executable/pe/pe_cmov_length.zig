@@ -393,8 +393,8 @@ fn recognizeSetccLeaR8(executable: []const u8, ref: padding.Reference, original_
     // Match `setCC reg8; lea r8, [reg64 + disp8]` immediately preceding `lea rax/rcx`.
     const lea_r8_start = span_start - 4;
     const lea_r8 = executable[lea_r8_start..][0..4];
-    // lea r8, [reg + disp8]: 49 8d 40+rm disp8  or  4d 8d 40+rm disp8
-    if ((lea_r8[0] != 0x49 and lea_r8[0] != 0x4d) or lea_r8[1] != 0x8d or (lea_r8[2] & 0xf8) != 0x40) {
+    // lea r8, [reg + disp8]: 4c 8d 40+rm disp8  or  4d 8d 40+rm disp8
+    if ((lea_r8[0] != 0x4c and lea_r8[0] != 0x4d) or lea_r8[1] != 0x8d or (lea_r8[2] & 0xf8) != 0x40) {
         return null;
     }
     const lea_base_reg: u8 = ((lea_r8[0] & 0x01) << 3) | (lea_r8[2] & 0x07);

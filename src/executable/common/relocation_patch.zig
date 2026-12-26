@@ -912,15 +912,20 @@ pub const Plan = struct {
         const offset = self.payload.items.len;
         const needs_stub = translation.len >= pe_inline.PAYLOAD_SIZE and
             candidate.span < pe_inline.heapSetupSize(candidate);
-        if (needs_stub and (!layout.has_code_header or candidate.span < pe_inline.JMP_REL32_SIZE)) return false;
+        if (needs_stub) {
+            if (!layout.has_code_header or candidate.span < pe_inline.JMP_REL32_SIZE) return false;
+            if (!try self.canRecordPeStub(candidate.address, null, true)) return false;
+            const payload_addr = @as(u64, layout.address) + offset;
+            const approx_stub = payload_addr + self.inline_code_size;
+            if (!pe_inline.canWriteStub(candidate, payload_addr, approx_stub)) return false;
+        } else if (encoder.ripLeaDisplacement(candidate.address, @as(u64, layout.address) + offset) == null) {
+            return false;
+        }
         const stub_offset: ?usize = if (needs_stub) self.inline_code_size else null;
         const next_code_size = if (needs_stub)
             try std.math.add(usize, self.inline_code_size, pe_inline.stubSize(candidate))
         else
             self.inline_code_size;
-        if (!needs_stub and encoder.ripLeaDisplacement(candidate.address, @as(u64, layout.address) + offset) == null) {
-            return false;
-        }
         const width = @max(pe_inline.PAYLOAD_SIZE, translation.len + 1);
         try self.payload.ensureUnusedCapacity(self.allocator, width);
         try self.pe_inline_copies.ensureUnusedCapacity(self.allocator, 1);

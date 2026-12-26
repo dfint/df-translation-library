@@ -837,6 +837,7 @@ pub fn find(
         }
         // Check hoisted `mov ecx, allocation` followed by up to 6 instructions before `call alloc`.
         var scan_pos = imm_end;
+        var matched_fallthrough = false;
         var cond_target: ?usize = null;
         for (0..6) |_| {
             if (scan_pos >= code.len) break;
@@ -857,6 +858,7 @@ pub fn find(
                     true,
                 )) |candidate| {
                     try candidates.append(allocator, candidate);
+                    matched_fallthrough = true;
                 }
                 break;
             }
@@ -874,21 +876,23 @@ pub fn find(
             scan_pos += step.length;
         }
         if (cond_target) |arm_start| {
-            if (try match(
-                allocator,
-                index,
-                executable,
-                code[arm_start..],
-                text.address + arm_start,
-                text.offset + arm_start,
-                text.offset,
-                strings,
-                dictionary,
-                allocation,
-                0,
-                true,
-            )) |candidate| {
-                try candidates.append(allocator, candidate);
+            if (!(matched_fallthrough and scan_pos == arm_start)) {
+                if (try match(
+                    allocator,
+                    index,
+                    executable,
+                    code[arm_start..],
+                    text.address + arm_start,
+                    text.offset + arm_start,
+                    text.offset,
+                    strings,
+                    dictionary,
+                    allocation,
+                    0,
+                    true,
+                )) |candidate| {
+                    try candidates.append(allocator, candidate);
+                }
             }
         }
     }

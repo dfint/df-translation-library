@@ -514,17 +514,25 @@ fn reachesCmovaStringAssign(
                 const body = (try pe.codeAt(executable, target)) orelse return false;
                 return std.mem.startsWith(u8, body, pe.STRING_ASSIGN_PREFIX);
             }
+            if ((pending_gprs & ~Gpr.maskOf(&.{ .r10, .r11, .rax })) != 0 or pending_xmms != 0 or
+                saw_lea or saw_cmova or saw_len)
+            {
+                return false;
+            }
             pending_gprs &= ~Gpr.maskOf(&.{ .r10, .r11, .rax });
             cursor += step.length;
             continue;
         }
         if (step.flow != .next) return false;
 
+        var recognized_rdx_write = false;
+        var recognized_r8_write = false;
         if (step.effects.base_address) |base_addr| {
             if (step.effects.destination_register == Gpr.rdx.slot() and
                 base_addr.register == base_register and base_addr.displacement == slot)
             {
                 saw_lea = true;
+                recognized_rdx_write = true;
             }
         }
         if (step.length >= 6 and tail[cursor] == 0x48 and tail[cursor + 1] == 0x83 and
@@ -532,19 +540,25 @@ fn reachesCmovaStringAssign(
             step.immediates[0].?.value == PAYLOAD_SIZE - 1)
         {
             saw_cmp = true;
-        } else if (saw_cmp and step.length >= 6 and tail[cursor] == 0x48 and
+        } else if (saw_cmp and !saw_cmova and step.length >= 6 and tail[cursor] == 0x48 and
             tail[cursor + 1] == 0x0f and tail[cursor + 2] == 0x47 and
             step.effects.destination_register == Gpr.rdx.slot())
         {
             saw_cmova = true;
+            recognized_rdx_write = true;
         } else if (step.effects.source_memory) |mem| {
             if (mem.base == base_register and mem.width == 8 and
                 mem.displacement == slot + PAYLOAD_SIZE and
                 step.effects.destination_register == Gpr.r8.slot())
             {
                 saw_len = true;
+                recognized_r8_write = true;
             }
         }
+        if (!recognized_rdx_write and (saw_lea or saw_cmova) and
+            step.effects.registers_written & Gpr.rdx.mask() != 0) return false;
+        if (!recognized_r8_write and saw_len and
+            step.effects.registers_written & Gpr.r8.mask() != 0) return false;
         cursor += step.length;
     }
     return false;
@@ -790,6 +804,19 @@ fn writeHeap(executable: []u8, candidate: Candidate, target: u64, length: u32) !
     const body_len = try writeHeapBody(&scratch, candidate.address, candidate, target, length);
     @memset(code, x86_constants.NOP_OPCODE);
     @memcpy(code[0..body_len], scratch[0..body_len]);
+}
+
+/// Checks whether `writeStub` can encode its detour, payload load, constructor call, and return jump.
+pub fn canWriteStub(candidate: Candidate, target: u64, stub_address: u64) bool {
+    const constructor = candidate.heap_constructor orelse return false;
+    if (candidate.span < JMP_REL32_SIZE) return false;
+    var jump: [JMP_REL32_SIZE]u8 = undefined;
+    encoder.writeNearJump(&jump, candidate.address, stub_address) catch return false;
+    const body_len = heapSetupSize(candidate);
+    if (encoder.ripLeaDisplacement(stub_address, target) == null) return false;
+    encoder.writeNearCall(&jump, stub_address + body_len - JMP_REL32_SIZE, constructor) catch return false;
+    encoder.writeNearJump(&jump, stub_address + body_len, candidate.address + candidate.span) catch return false;
+    return true;
 }
 
 /// Detours an inline SSO initializer to an out-of-line heap-constructor stub.
