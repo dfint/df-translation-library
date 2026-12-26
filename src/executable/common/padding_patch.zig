@@ -593,8 +593,11 @@ fn peStackStringViewOperand(
     }
     if (!found_vector_load) return null;
 
-    // Verify the packed XMM pair reaches a verified non-comparison consumer without pair/base overwrites.
+    // Verify the packed XMM pair reaches a verified non-comparison consumer without pair/base overwrites,
+    // and both RDX (pointer) and R8 (length) are loaded from the pair before the call.
     var verified_consumer = false;
+    var rdx_from_pair = false;
+    var r8_from_pair = false;
     for (0..8) |_| {
         if (cursor >= code.len) return null;
         const step = decoder.decode(code[cursor..], ref.source + cursor) catch return null;
@@ -610,6 +613,7 @@ fn peStackStringViewOperand(
         if (step.flow == .call) {
             if (ptr_slot == Gpr.rax.slot()) ptr_reg_mask = 0;
             if (len_reg_mask != 0 or ptr_reg_mask != 0) return null;
+            if (!rdx_from_pair or !r8_from_pair) return null;
             const target = step.branch_target orelse return null;
             const body = (pe.codeAt(bytes, target) catch return null) orelse return null;
             if (!isPeLengthConsumer(body)) return null;
@@ -618,6 +622,30 @@ fn peStackStringViewOperand(
         }
         if (step.flow != .next) return null;
         if (writesOverlapPair(step, base, disp)) return null;
+        var loaded_rdx = false;
+        var loaded_r8 = false;
+        if (step.effects.memory_read) |read| {
+            if (read.base == base and read.displacement == disp and read.width == 8 and
+                step.effects.destination_register == Gpr.rdx.slot())
+            {
+                loaded_rdx = true;
+            } else if (read.base == base and read.displacement == disp + 8 and
+                (read.width == 8 or read.width == 4) and
+                step.effects.destination_register == Gpr.r8.slot())
+            {
+                loaded_r8 = true;
+            }
+        }
+        if (loaded_rdx) {
+            rdx_from_pair = true;
+        } else if (step.effects.registers_written & Gpr.rdx.mask() != 0) {
+            rdx_from_pair = false;
+        }
+        if (loaded_r8) {
+            r8_from_pair = true;
+        } else if (step.effects.registers_written & Gpr.r8.mask() != 0) {
+            r8_from_pair = false;
+        }
         cursor += step.length;
     }
     if (!verified_consumer or len_reg_mask != 0 or ptr_reg_mask != 0) return null;
@@ -1615,7 +1643,9 @@ test "padding_patch: rejects PE stack string-view when base register, pair, or c
         "\x48\x8d\x05\x00\x00\x00\x00" ++ // lea rax, [rip+0] (7)
         "\x48\x89\x45\x40" ++ // mov [rbp+0x40], rax (4)
         "\x48\xc7\x45\x48\x05\x00\x00\x00" ++ // mov qword ptr [rbp+0x48], 5 (8)
-        "\x0f\x10\x45\x40"; // movups xmm0, [rbp+0x40] (4)
+        "\x0f\x10\x45\x40" ++ // movups xmm0, [rbp+0x40] (4)
+        "\x48\x8b\x55\x40" ++ // mov rdx, [rbp+0x40] (4)
+        "\x4c\x8b\x45\x48"; // mov r8, [rbp+0x48] (4)
     var valid_disp: [4]u8 = undefined;
     std.mem.writeInt(i32, &valid_disp, @intCast(consumer_addr - @as(i64, 0x1000 + valid_prefix.len + 5)), .little);
     const valid_code = valid_prefix ++ "\xe8" ++ valid_disp;
@@ -1682,6 +1712,35 @@ test "padding_patch: rejects PE stack string-view when base register, pair, or c
         &bytes,
         pair_overwrite_code,
         pair_overwrite_ref,
+        7,
+        Gpr.rax.slot(),
+        5,
+    ) == null);
+
+    // An independent scalar R8 length (`mov r8d, 5`) instead of loading from the pair must be rejected.
+    const scalar_r8_prefix =
+        "\x48\x8d\x05\x00\x00\x00\x00" ++ // lea rax, [rip+0] (7)
+        "\x48\x89\x45\x40" ++ // mov [rbp+0x40], rax (4)
+        "\x48\xc7\x45\x48\x05\x00\x00\x00" ++ // mov qword ptr [rbp+0x48], 5 (8)
+        "\x0f\x10\x45\x40" ++ // movups xmm0, [rbp+0x40] (4)
+        "\x48\x8b\x55\x40" ++ // mov rdx, [rbp+0x40] (4)
+        "\x41\xb8\x05\x00\x00\x00"; // mov r8d, 5 (6)
+    var scalar_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &scalar_disp, @intCast(consumer_addr - @as(i64, 0x1000 + scalar_r8_prefix.len + 5)), .little);
+    const scalar_r8_code = scalar_r8_prefix ++ "\xe8" ++ scalar_disp;
+    const scalar_r8_ref: Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 0,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = scalar_r8_code.len,
+        .next_entry_distance = scalar_r8_code.len,
+    };
+    try std.testing.expect(peStackStringViewOperand(
+        &bytes,
+        scalar_r8_code,
+        scalar_r8_ref,
         7,
         Gpr.rax.slot(),
         5,

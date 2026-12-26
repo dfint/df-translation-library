@@ -1890,7 +1890,12 @@ fn isR8StringTreeLabelWrapper(bytes: []const u8, address: u64, body: []const u8)
         if (step.flow != .next) return false;
         const slice = body[cursor..][0..step.length];
 
-        if (r8_has_incoming and slice.len == mov_rbp_r8.len and std.mem.eql(u8, slice, mov_rbp_r8)) {
+        const is_mov_rbp_r8 = r8_has_incoming and !rbp_has_r8 and
+            slice.len == mov_rbp_r8.len and std.mem.eql(u8, slice, mov_rbp_r8);
+        if (rbp_has_r8 and step.effects.registers_read & Gpr.rbp.mask() != 0) return false;
+        if (r8_has_incoming and !is_mov_rbp_r8 and step.effects.registers_read & Gpr.r8.mask() != 0) return false;
+
+        if (is_mov_rbp_r8) {
             rbp_has_r8 = true;
         } else if (step.effects.registers_written & Gpr.rbp.mask() != 0) {
             rbp_has_r8 = false;
