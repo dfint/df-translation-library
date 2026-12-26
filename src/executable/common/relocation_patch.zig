@@ -1517,6 +1517,7 @@ pub const Plan = struct {
             );
         }
         for (self.switch_arms.items) |arm| try redirects.put(arm.candidate.ref.source, {});
+        for (self.pe_branch_mutations.items) |entry| try redirects.put(entry.candidate.source, {});
         for (self.pe_pair_stubs.items) |pair| {
             switch (pair.selection) {
                 .branch => |candidate| {

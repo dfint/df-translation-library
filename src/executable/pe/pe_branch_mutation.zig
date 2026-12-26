@@ -323,7 +323,7 @@ pub fn writeStub(
 test "pe_branch_mutation: splits a merged assign/append branch via .dfcp stub" {
     const pe_fixture = @import("pe_fixture.zig");
     var bytes: [768]u8 = undefined;
-    const consumer_offset = try pe_fixture.buildPaddingCandidate(&bytes, pe.STRING_APPEND_PREFIX, false);
+    const consumer_offset = try pe_fixture.buildPaddingCandidate(&bytes, pe.STRING_APPEND_PREFIX, true);
     const consumer_addr: u64 = 0x1000 + (consumer_offset - 640);
 
     // Arm at 0x1000 (offset 640): lea rdx, [rip+0] (7); mov eax, 5 (5); jmp 0x1010 (2)
@@ -363,13 +363,15 @@ test "pe_branch_mutation: splits a merged assign/append branch via .dfcp stub" {
     bytes[648] = 5;
 
     // Reading the original pointer register after transfer (`mov rdx, rcx; mov [rbp+0x40], rcx`) must be rejected.
+    var alias_call_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &alias_call_disp, @intCast(@as(i64, @intCast(consumer_addr)) - @as(i64, 0x101d)), .little);
     const alias_arm =
         encoder.leaRipPrefix(.rcx) ++ "\x00\x00\x00\x00" ++ // lea rcx, [rip+0]
         "\x48\x89\xca" ++ // mov rdx, rcx
         "\x48\x89\x4d\x40" ++ // mov [rbp+0x40], rcx
         "\x41\xb8\x05\x00\x00\x00" ++ // mov r8d, 5
         "\x48\x8d\x4d\x00" ++ // lea rcx, [rbp+0x0]
-        "\xe8" ++ call_disp_bytes; // call consumer
+        "\xe8" ++ alias_call_disp; // call consumer
     var alias_bytes = bytes;
     @memcpy(alias_bytes[640..][0..alias_arm.len], alias_arm);
     try std.testing.expect((try recognize(&alias_bytes, ref, 5, &.{}, &index)) == null);
@@ -381,17 +383,19 @@ test "pe_branch_mutation: splits a merged assign/append branch via .dfcp stub" {
         "\x48\x89\xca" ++ // mov rdx, rcx
         "\x41\xb8\x05\x00\x00\x00" ++ // mov r8d, 5
         "\x48\x8d\x4d\x00" ++ // lea rcx, [rbp+0x0]
-        "\xe8" ++ call_disp_bytes; // call consumer
+        "\xe8" ++ alias_call_disp; // call consumer
     var overwrite_bytes = bytes;
     @memcpy(overwrite_bytes[640..][0..overwrite_arm.len], overwrite_arm);
     try std.testing.expect((try recognize(&overwrite_bytes, ref, 5, &.{}, &index)) == null);
 
     // Partial-register immediate load (`mov r8b, 5`) must not establish the full length.
+    var partial_call_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &partial_call_disp, @intCast(@as(i64, @intCast(consumer_addr)) - @as(i64, 0x1013)), .little);
     const partial_r8_arm =
         encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00" ++ // lea rdx, [rip+0]
         "\x41\xb0\x05" ++ // mov r8b, 5
         "\x48\x8d\x4d\x00" ++ // lea rcx, [rbp+0x0]
-        "\xe8" ++ call_disp_bytes; // call consumer
+        "\xe8" ++ partial_call_disp; // call consumer
     var partial_r8_bytes = bytes;
     @memcpy(partial_r8_bytes[640..][0..partial_r8_arm.len], partial_r8_arm);
     try std.testing.expect((try recognize(&partial_r8_bytes, ref, 5, &.{}, &index)) == null);
@@ -440,4 +444,65 @@ test "pe_branch_mutation: splits a merged assign/append branch via .dfcp stub" {
     try std.testing.expectEqual(x86.NOP_OPCODE, bytes[645]);
     try std.testing.expectEqual(x86.NOP_OPCODE, bytes[646]);
     try std.testing.expectEqual(@as(u32, 12), std.mem.readInt(u32, bytes[700 + x86.RIP_LEA_SIZE + 2 ..][0..4], .little));
+}
+
+test "pe_branch_mutation: PreparedPlan and analysis report record the split redirect" {
+    const load_csv_dictionary = @import("../../dictionary/load_csv_dictionary.zig");
+    const patch_planning = @import("../patch_planning.zig");
+    const pe_fixture = @import("pe_fixture.zig");
+    const allocator = std.testing.allocator;
+
+    var bytes: [768]u8 = undefined;
+    try pe_fixture.buildPairedLengthCall(&bytes, pe.STRING_APPEND_PREFIX);
+    const consumer_offset = std.mem.indexOf(u8, bytes[640..], pe.STRING_APPEND_PREFIX).? + 640;
+    const consumer_addr: u64 = 0x1000 + (consumer_offset - 640);
+
+    // Arm at 0x1000 (offset 640): lea rdx, [rip -> 0x2000] (7); mov eax, 5 (5); jmp 0x1010 (2)
+    // Tail at 0x1010 (offset 656): mov r8, rax (3); lea rcx, [rbp+0x0] (4); call consumer (5)
+    @memset(bytes[640..consumer_offset], x86.NOP_OPCODE);
+    const lea_disp: i32 = @intCast(@as(i64, 0x2000) - @as(i64, 0x1007));
+    var lea_disp_bytes: [4]u8 = undefined;
+    std.mem.writeInt(i32, &lea_disp_bytes, lea_disp, .little);
+    const arm =
+        encoder.leaRipPrefix(.rdx) ++ lea_disp_bytes ++ // lea rdx, [rip+...] -> "Hello"
+        "\xb8\x05\x00\x00\x00" ++ // mov eax, 5
+        "\xeb\x02"; // jmp +2 (0x1010)
+    @memcpy(bytes[640..][0..arm.len], arm);
+
+    var call_disp_bytes: [4]u8 = undefined;
+    std.mem.writeInt(i32, &call_disp_bytes, @intCast(@as(i64, @intCast(consumer_addr)) - @as(i64, 0x101c)), .little);
+    const tail =
+        "\x4c\x8b\xc0" ++ // mov r8, rax
+        "\x48\x8d\x4d\x00" ++ // lea rcx, [rbp+0x0]
+        "\xe8" ++ call_disp_bytes; // call consumer
+    @memcpy(bytes[656..][0..tail.len], tail);
+
+    var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "Hello,Hello much longer\n", .context_free);
+    defer dictionary.deinit();
+
+    const section = try pe.stringSection(&bytes);
+    var analysis = patch_planning.AnalysisData{};
+    defer analysis.deinit(allocator);
+    var plan = try patch_planning.PreparedPlan.initWithAnalysis(
+        allocator,
+        &bytes,
+        section,
+        &dictionary,
+        true,
+        null,
+        null,
+        &analysis,
+    );
+    defer plan.deinit();
+
+    const stats = plan.stats();
+    try std.testing.expectEqual(@as(usize, 1), stats.patched);
+    try std.testing.expectEqual(@as(usize, 1), stats.relocated);
+
+    var redirects: std.AutoHashMap(u64, void) = .init(allocator);
+    defer redirects.deinit();
+    var allocated_originals: std.AutoHashMap(u64, []const u8) = .init(allocator);
+    defer allocated_originals.deinit();
+    try plan.relocation_plan.collectAnalysisRedirects(&bytes, &redirects, &allocated_originals);
+    try std.testing.expect(redirects.contains(0x1000));
 }
