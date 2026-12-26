@@ -470,9 +470,7 @@ fn scratchRegistersDead(
         const self_zero_xmm = xmmSelfZeroMask(tail[cursor..]);
         if ((step.vector.read & ~self_zero_xmm) & pending_xmms != 0) return false;
         pending_gprs &= ~step.effects.registers_fully_written;
-        if (step.vector.width >= 16 or self_zero_xmm != 0) {
-            pending_xmms &= ~(step.vector.written | self_zero_xmm);
-        }
+        pending_xmms &= ~(step.vector.fully_written | self_zero_xmm);
         if (step.flow == .call) {
             pending_gprs &= ~Gpr.maskOf(&.{ .r10, .r11, .rax });
             return pending_gprs == 0 and pending_xmms == 0;
@@ -509,9 +507,7 @@ fn reachesWidgetWithCleanup(
         const self_zero_xmm = xmmSelfZeroMask(tail[cursor..]);
         if ((step.vector.read & ~self_zero_xmm) & pending_xmms != 0) return false;
         pending_gprs &= ~step.effects.registers_fully_written;
-        if (step.vector.width >= 16 or self_zero_xmm != 0) {
-            pending_xmms &= ~(step.vector.written | self_zero_xmm);
-        }
+        pending_xmms &= ~(step.vector.fully_written | self_zero_xmm);
         if (arg_mask == 0) {
             if (step.effects.base_address) |arg_base| {
                 if ((step.effects.destination_register == Gpr.rdx.slot() or
@@ -1763,4 +1759,13 @@ test "pe_heap_copy: accepts EDX scalar load and deferred RBP pointer store" {
         allocator.free(xmm_live);
     }
     try std.testing.expectEqual(@as(usize, 0), xmm_live.len);
+
+    // Full register-to-register XMM overwrite (`movaps xmm0, xmm2`) clears pending XMM0.
+    bytes[call_pos..][0..3].* = "\x0f\x28\xc2".*; // movaps xmm0, xmm2
+    const xmm_overwritten = try find(allocator, &branches_index, &bytes, strings, null);
+    defer {
+        for (xmm_overwritten) |item| allocator.free(item.original);
+        allocator.free(xmm_overwritten);
+    }
+    try std.testing.expectEqual(@as(usize, 1), xmm_overwritten.len);
 }

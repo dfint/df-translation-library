@@ -68,6 +68,7 @@ pub const Instruction = struct {
 pub const VectorEffects = struct {
     read: u32 = 0,
     written: u32 = 0,
+    fully_written: u32 = 0,
     accessed: u32 = 0,
     load_register: u8 = 0,
     store_register: u8 = 0,
@@ -82,7 +83,10 @@ fn decodeVectorEffects(decoded: *const c.ZbDecodedInstruction) VectorEffects {
         const bit = @as(u32, 1) << @intCast(operand.vector_slot - 1);
         result.accessed |= bit;
         if (operand.reads) result.read |= bit;
-        if (operand.writes) result.written |= bit;
+        if (operand.writes) {
+            result.written |= bit;
+            if (!operand.reads and operand.bit_size >= 128) result.fully_written |= bit;
+        }
     }
     if (decoded.opcode != c.ZB_OPCODE_VECTOR_MOV or decoded.visible_operand_count != 2)
         return result;
@@ -126,6 +130,11 @@ test "x86_decoder: register slots agree with decoded instruction operands" {
     const store = try decode("\x0f\x11\x08", 0);
     try std.testing.expectEqual(Xmm.xmm1.slot(), store.vector.store_register);
     try std.testing.expectEqual(Xmm.xmm1.mask(), store.vector.accessed);
+
+    const vec_full = try decode("\x0f\x28\xc2", 0); // movaps xmm0, xmm2
+    try std.testing.expectEqual(Xmm.xmm0.mask(), vec_full.vector.fully_written);
+    const vec_partial = try decode("\xf2\x0f\x10\xc1", 0); // movsd xmm0, xmm1
+    try std.testing.expectEqual(@as(u32, 0), vec_partial.vector.fully_written);
 }
 
 test "x86_decoder: address scan agrees with full decoding" {
