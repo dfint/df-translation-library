@@ -1720,7 +1720,21 @@ fn isStringCompareWrapper(executable: []const u8, target: u64, imports: CStringI
     const disp = std.mem.readInt(i32, body[call_offset + 1 ..][0..4], .little);
     const strlen_target: u64 = @bitCast(@as(i64, @intCast(target + call_offset + 5)) + disp);
     const strlen_slot = imports.strlen orelse return false;
-    return try elf.isImportThunk(executable, strlen_target, strlen_slot);
+    if (!try elf.isImportThunk(executable, strlen_target, strlen_slot)) return false;
+    const memcmp_slot = imports.memcmp orelse return false;
+
+    var cursor: usize = call_offset + 5;
+    for (0..10) |_| {
+        if (cursor >= body.len) return false;
+        const step = decoder.decode(body[cursor..], target + cursor) catch return false;
+        if (step.flow == .call) {
+            const cmp_target = step.branch_target orelse return false;
+            return try elf.isImportThunk(executable, cmp_target, memcmp_slot);
+        }
+        if (step.flow != .next and step.flow != .conditional) return false;
+        cursor += step.length;
+    }
+    return false;
 }
 
 /// Checks whether a reference passes its literal to `strcmp`, `memcmp`, or `std::string::compare`.
@@ -2862,6 +2876,45 @@ test "elf_relocation_patch: isComparisonLookup matches strcmp and memcmp" {
         try std.testing.expect(try isComparisonLookup(&bytes, ref, imports));
         try std.testing.expect(!try isComparisonLookup(&bytes, ref, .{}));
     }
+}
+
+test "elf_relocation_patch: isComparisonLookup rejects STRING_COMPARE_PREFIX without memcmp continuation" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const thunk = x86.ENDBR64 ++ x86.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00";
+    const strlen_slot: u64 = 0x4020;
+    const memcmp_slot: u64 = 0x4028;
+
+    var bytes: [1024]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, "\xc3", false, false);
+    const thunk_offset: usize = 564;
+    const thunk_address: u64 = 0x1014;
+    @memcpy(bytes[thunk_offset..][0..thunk.len], thunk);
+    std.mem.writeInt(i32, bytes[thunk_offset + 6 ..][0..4], @intCast(strlen_slot - thunk_address - thunk.len), .little);
+
+    const wrapper_offset: usize = 600;
+    const wrapper_address: u64 = 0x1038;
+    const strlen_disp: i32 = @intCast(@as(i64, thunk_address) -
+        @as(i64, wrapper_address + STRING_COMPARE_PREFIX.len + 5));
+    var strlen_disp_bytes: [4]u8 = undefined;
+    std.mem.writeInt(i32, &strlen_disp_bytes, strlen_disp, .little);
+    const wrapper = STRING_COMPARE_PREFIX ++ "\xe8" ++ strlen_disp_bytes ++ "\xc3";
+    @memcpy(bytes[wrapper_offset..][0..wrapper.len], wrapper);
+
+    const call_disp: i32 = @intCast(@as(i64, wrapper_address) - @as(i64, 0x1000 + 12));
+    var disp_bytes: [4]u8 = undefined;
+    std.mem.writeInt(i32, &disp_bytes, call_disp, .little);
+    const caller = encoder.leaRipPrefix(.rsi) ++ "\x00\x00\x00\x00" ++ "\xe8" ++ disp_bytes;
+    @memcpy(bytes[544..][0..caller.len], caller);
+
+    const ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 544,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = caller.len,
+    };
+    try std.testing.expect(!try isComparisonLookup(&bytes, ref, .{ .strlen = strlen_slot, .memcmp = memcmp_slot }));
 }
 
 test "elf_relocation_patch: structurally recognizes strlen std::string wrappers and errorlog_string" {

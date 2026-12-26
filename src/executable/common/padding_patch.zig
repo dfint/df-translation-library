@@ -499,6 +499,7 @@ fn peStackStringViewOperand(
 
     var edit: ?Edit = null;
     var len_reg_mask: u16 = 0;
+    var ptr_reg_mask: u16 = registers.registerBit(ptr_slot);
     if (next_step.effects.writes_memory and
         next_step.effects.memory_width == 8 and
         next_step.effects.memory_base == base and
@@ -508,6 +509,8 @@ fn peStackStringViewOperand(
         next_step.immediates[0].?.value == old_length and
         next_step.length >= 4)
     {
+        if (next_step.effects.registers_read & ptr_reg_mask != 0) return null;
+        if (next_step.effects.registers_fully_written & ptr_reg_mask != 0) ptr_reg_mask = 0;
         const imm_off = cursor + next_step.length - 4;
         edit = .{ .file_offset = ref.file_offset + imm_off, .address = ref.source + imm_off };
         cursor += next_step.length;
@@ -520,6 +523,8 @@ fn peStackStringViewOperand(
     {
         const len_reg = next_step.effects.destination_register;
         len_reg_mask = registers.registerBit(len_reg);
+        if (next_step.effects.registers_read & ptr_reg_mask != 0) return null;
+        if (next_step.effects.registers_fully_written & ptr_reg_mask != 0) ptr_reg_mask = 0;
         const imm_off = cursor + 1;
         cursor += next_step.length;
         if (cursor >= code.len) return null;
@@ -531,6 +536,7 @@ fn peStackStringViewOperand(
             store_len.effects.memory_base != base or
             store_len.effects.displacement != disp + 8 or
             store_len.effects.source_register != len_reg) return null;
+        if (store_len.effects.registers_read & ptr_reg_mask != 0) return null;
         edit = .{ .file_offset = ref.file_offset + imm_off, .address = ref.source + imm_off };
         cursor += store_len.length;
     } else {
@@ -558,6 +564,16 @@ fn peStackStringViewOperand(
             if (step.flow == .call or step.effects.registers_read & len_reg_mask != 0) return null;
             if (step.effects.registers_fully_written & len_reg_mask != 0) len_reg_mask = 0;
         }
+        if (ptr_reg_mask != 0) {
+            if (step.effects.registers_read & ptr_reg_mask != 0) return null;
+            if (step.flow == .call and ptr_slot == Gpr.rax.slot()) {
+                ptr_reg_mask = 0;
+            } else if (step.flow == .call) {
+                return null;
+            } else if (step.effects.registers_fully_written & ptr_reg_mask != 0) {
+                ptr_reg_mask = 0;
+            }
+        }
         if (step.effects.writes_memory) {
             if (step.effects.memory_base != base or step.effects.memory_width == 0) return null;
             const w_start = step.effects.displacement;
@@ -567,20 +583,43 @@ fn peStackStringViewOperand(
         cursor += step.length;
     }
     if (!found_vector_load) return null;
-    if (len_reg_mask != 0) {
-        for (0..6) |_| {
-            if (cursor >= code.len) return null;
-            const step = decoder.decode(code[cursor..], ref.source + cursor) catch return null;
-            if (step.effects.registers_read & len_reg_mask != 0) return null;
-            if (step.effects.registers_fully_written & len_reg_mask != 0) {
-                len_reg_mask = 0;
-                break;
-            }
-            if (step.flow != .next) return null;
-            cursor += step.length;
+
+    // Verify the packed XMM pair reaches a non-comparison consumer and any live length/pointer register dies.
+    var verified_consumer = false;
+    for (0..8) |_| {
+        if (cursor >= code.len) return null;
+        const step = decoder.decode(code[cursor..], ref.source + cursor) catch return null;
+        if (ptr_reg_mask != 0) {
+            if (step.effects.registers_read & ptr_reg_mask != 0) return null;
+            if (step.effects.registers_fully_written & ptr_reg_mask != 0) ptr_reg_mask = 0;
         }
-        if (len_reg_mask != 0) return null;
+        if (len_reg_mask != 0) {
+            if (step.effects.registers_read & len_reg_mask != 0) return null;
+            if (step.effects.registers_fully_written & len_reg_mask != 0) len_reg_mask = 0;
+        }
+        if (step.flow == .call) {
+            if (ptr_slot == Gpr.rax.slot()) ptr_reg_mask = 0;
+            if (len_reg_mask != 0 or ptr_reg_mask != 0) return null;
+            const after = cursor + step.length;
+            if (after < code.len) {
+                const next_after = decoder.decode(code[after..], ref.source + after) catch return null;
+                if (next_after.flow == .next and next_after.effects.registers_read & Gpr.rax.mask() != 0 and
+                    after + next_after.length < code.len)
+                {
+                    const branch_after = decoder.decode(
+                        code[after + next_after.length ..],
+                        ref.source + after + next_after.length,
+                    ) catch return null;
+                    if (branch_after.flow == .conditional) return null;
+                }
+            }
+            verified_consumer = true;
+            break;
+        }
+        if (step.flow != .next) return null;
+        cursor += step.length;
     }
+    if (!verified_consumer or len_reg_mask != 0 or ptr_reg_mask != 0) return null;
     return edit;
 }
 
