@@ -104,9 +104,9 @@ Measured on DF 53.18 win64 with `df_53_17_win/dfint-data/dictionary.csv` (`25,76
 
 ### PE branch mutation and targeted patterns (`feat/pe-branch-pdata-patterns`, DF 53.18 win64)
 
-Measured on DF 53.18 win64 with `df_53_17_win/dfint-data/dictionary.csv` (`25,763` matched strings): **`24,946`** patched (**96.83%**, `12,269` relocated, `404` padded, `257` inline copies, `145` out-of-line copies), **`552`** `too_long` (down from `575`):
+Measured on DF 53.18 win64 with `df_53_17_win/dfint-data/dictionary.csv` (`25,763` matched strings): **`24,954`** patched (**96.86%**, `12,277` relocated, `404` padded, `257` inline copies, `145` out-of-line copies), **`544`** `too_long` (down from `575`):
 
-- **PE merged-branch splitting (`pe_branch_mutation.zig`)**: Splits merged `std::string::assign` / `std::string::append` arms (such as `lea rdx/rcx; ...; jmp merge` with a verified `old_length` load into `r8`) by redirecting the `lea` to a non-calling `.dfcp` stub (with chained `.pdata` unwind support via `allow_handlers = true`) that loads the translated pointer and length, replays non-RIP-relative setup instructions, and jumps to the `call` in `.text`.
+- **PE merged-branch splitting (`pe_branch_mutation.zig`)**: Splits merged `std::string::assign` / `std::string::append` arms (such as `lea rdx/rcx; ...; jmp merge` with a verified `old_length` load into `r8` before or after `lea`) by redirecting the `lea` to a non-calling `.dfcp` stub (with chained `.pdata` unwind support via `allow_handlers = true` for non-faulting replays) that loads the translated pointer and length, replays non-RIP-relative setup instructions, and jumps to the `call` in `.text`.
 - **Targeted length/cmov patterns**: Widened `LENGTH_SETUP_WINDOW` (`48 -> 96`) and `peLengthOperand` (`16 -> 24` steps), decoupled length/pointer registers in `pe_cmov_length.zig` (`recognizePreCmov`) with liveness checks on the length register, and allowed isolated post-LEA `peLengthOperand` matches when `touchesOtherOwner` is true on `lea` (`relocation_patch.zig`).
 
 ### Investigated remaining blockers (DF 53.18 win64)

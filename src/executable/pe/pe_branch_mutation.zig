@@ -77,6 +77,85 @@ fn isMovRdxFromSlot(step: decoder.Instruction, ptr_slot: u8) bool {
         step.effects.source_register == ptr_slot;
 }
 
+/// Finds a verified `old_length` immediate loaded into `r8` or a temporary register before `ref.source`.
+fn precedingLengthState(
+    bytes: []const u8,
+    ref: padding.Reference,
+    old_length: usize,
+    branches: []const branch_index.DirectBranch,
+) !struct { r8_verified: bool, len_slot: u8 } {
+    if (ref.preceding_r8d_distance != 0 and ref.source >= ref.preceding_r8d_distance and
+        ref.file_offset >= ref.preceding_r8d_distance)
+    {
+        const load_rva = ref.source - ref.preceding_r8d_distance;
+        const load_off = ref.file_offset - ref.preceding_r8d_distance;
+        const step = decoder.decode(bytes[load_off..], load_rva) catch null;
+        if (step) |loaded| {
+            if (isImmediateLengthLoad(loaded, Gpr.r8.slot(), old_length) and
+                !branch_index.hasInteriorEntry(branches, load_rva, ref.source))
+            {
+                return .{ .r8_verified = true, .len_slot = 0 };
+            }
+        }
+    }
+    const bounds = (try pe.runtimeFunctionBounds(bytes, ref.source)) orelse
+        return .{ .r8_verified = false, .len_slot = 0 };
+    if (ref.source <= bounds.begin or ref.source - bounds.begin > 4096) {
+        return .{ .r8_verified = false, .len_slot = 0 };
+    }
+    const span = ref.source - bounds.begin;
+    if (ref.file_offset < span) return .{ .r8_verified = false, .len_slot = 0 };
+
+    var pc = bounds.begin;
+    var off = ref.file_offset - span;
+    var len_slot: u8 = 0;
+    var len_mask: u16 = 0;
+    var r8_verified = false;
+    while (pc < ref.source) {
+        if (branch_index.hasInteriorEntry(branches, pc - 1, pc + 1)) {
+            len_slot = 0;
+            len_mask = 0;
+            r8_verified = false;
+        }
+        const step = decoder.decode(bytes[off..], pc) catch {
+            len_slot = 0;
+            len_mask = 0;
+            r8_verified = false;
+            pc += 1;
+            off += 1;
+            continue;
+        };
+        if (step.flow != .next) {
+            len_slot = 0;
+            len_mask = 0;
+            r8_verified = false;
+        } else {
+            if ((step.effects.registers_written & Gpr.r8.mask()) != 0) r8_verified = false;
+            if (len_mask != 0 and (step.effects.registers_written & len_mask) != 0) {
+                len_slot = 0;
+                len_mask = 0;
+            }
+            const dst = step.effects.destination_register;
+            if (dst != 0 and dst != Gpr.rdx.slot() and dst != Gpr.rsp.slot() and
+                isImmediateLengthLoad(step, dst, old_length))
+            {
+                if (dst == Gpr.r8.slot()) {
+                    r8_verified = true;
+                } else {
+                    len_slot = dst;
+                    len_mask = registers.registerBit(dst);
+                }
+            }
+        }
+        pc += step.length;
+        off += step.length;
+    }
+    if (pc != ref.source or branch_index.hasInteriorEntry(branches, ref.source - 1, ref.source + 1)) {
+        return .{ .r8_verified = false, .len_slot = 0 };
+    }
+    return .{ .r8_verified = r8_verified, .len_slot = len_slot };
+}
+
 /// Recognizes a merged Win64 `assign`/`append` branch that can be split via a `.dfcp` stub.
 pub fn recognize(
     bytes: []const u8,
@@ -101,13 +180,14 @@ pub fn recognize(
     const orig_ptr_mask = ptr_mask;
     var orig_ptr_dead = ptr_slot == Gpr.rdx.slot();
 
+    const pre_len = try precedingLengthState(bytes, ref, old_length, branches);
     var pc: u64 = ref.source + x86.RIP_LEA_SIZE;
     var file_off: usize = ref.file_offset + x86.RIP_LEA_SIZE;
     var cursor: usize = x86.RIP_LEA_SIZE;
     var followed_jump = false;
-    var verified_r8_length = false;
-    var len_reg_slot: u8 = 0;
-    var len_reg_mask: u16 = 0;
+    var verified_r8_length = pre_len.r8_verified;
+    var len_reg_slot: u8 = pre_len.len_slot;
+    var len_reg_mask: u16 = if (pre_len.len_slot != 0) registers.registerBit(pre_len.len_slot) else 0;
     var may_fault = false;
     var replay_bytes: [MAX_REPLAY_BYTES]u8 = @splat(0);
     var replay_len: usize = 0;
@@ -325,6 +405,28 @@ test "pe_branch_mutation: splits a merged assign/append branch via .dfcp stub" {
     var movabs_bytes = bytes;
     @memcpy(movabs_bytes[640..][0..movabs_arm.len], movabs_arm);
     try std.testing.expect((try recognize(&movabs_bytes, ref, 5, &.{}, &index)) == null);
+
+    // Pre-LEA `mov r8d, 5` (`preceding_r8d_distance = 6`) followed by `lea rdx` and `call` is accepted.
+    var pre_r8_call_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &pre_r8_call_disp, @intCast(@as(i64, @intCast(consumer_addr)) - @as(i64, 0x1000 + 22)), .little);
+    const pre_r8_arm =
+        pe.R8D_LOAD_PREFIX ++ "\x05\x00\x00\x00" ++ // mov r8d, 5 (6)
+        encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00" ++ // lea rdx, [rip+0] (7)
+        "\x48\x8d\x4d\x00" ++ // lea rcx, [rbp+0x0] (4)
+        "\xe8" ++ pre_r8_call_disp; // call consumer (5)
+    var pre_r8_bytes = bytes;
+    @memcpy(pre_r8_bytes[640..][0..pre_r8_arm.len], pre_r8_arm);
+    const pre_r8_ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1006,
+        .file_offset = 646,
+        .target = 0,
+        .instruction_length = 7,
+        .preceding_r8d_distance = 6,
+        .code_remaining = pre_r8_bytes.len - 646,
+    };
+    const pre_r8_candidate = (try recognize(&pre_r8_bytes, pre_r8_ref, 5, &.{}, &index)).?;
+    try std.testing.expectEqual(@as(u64, 0x1011), pre_r8_candidate.tail_address);
 
     // End-to-end writeStub verification: patches the 7-byte `lea` to `jmp stub` and emits `lea rdx` + `mov r8d, 12`.
     try writeStub(&bytes, candidate, 0x2000, 12, .{
