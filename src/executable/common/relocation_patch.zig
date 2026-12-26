@@ -661,7 +661,7 @@ pub const Plan = struct {
             self.branches,
             index,
         )) orelse return false;
-        if (!try self.canRecordPeStub(candidate.source, null, true)) return false;
+        if (!try self.canRecordPeStub(candidate.source, null, !candidate.has_memory_access)) return false;
         const code_size = try std.math.add(usize, self.inline_code_size, candidate.stubSize());
         try self.pe_branch_mutations.append(self.allocator, .{
             .candidate = candidate,
@@ -1218,7 +1218,7 @@ pub const Plan = struct {
                 .origin = entry.candidate.source,
                 .offset = entry.stub_offset,
                 .size = entry.candidate.stubSize(),
-                .allow_handlers = true,
+                .allow_handlers = !entry.candidate.has_memory_access,
             });
         }
         std.mem.sort(pe.StubRange, stubs.items, {}, pe.StubRange.lessThan);

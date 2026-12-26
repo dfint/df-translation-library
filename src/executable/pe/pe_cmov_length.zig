@@ -992,6 +992,6 @@ test "pe_cmov_length: recognizes decoupled pre_cmov eax length with r9 pointer" 
     try std.testing.expectEqual(x86.MOV_EAX_IMM32_OPCODE, candidate.alt_len_opcode);
 
     // An independent read of eax before the call (`mov [rbp+0x40], eax`) must be rejected.
-    @memcpy(bytes[691..695], "\x89\x45\x40\x90"); // mov [rbp+0x40], eax; nop (replaces mov rcx, r14; ...)
+    @memcpy(bytes[691..694], "\x89\x45\x40"); // mov [rbp+0x40], eax (replaces 3-byte mov rcx, r14, preserving call)
     try std.testing.expect((try recognize(&bytes, ref, 5)) == null);
 }

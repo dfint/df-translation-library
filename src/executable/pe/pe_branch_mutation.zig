@@ -21,6 +21,7 @@ pub const Candidate = struct {
     file_offset: usize,
     tail_address: u64,
     replay_len: u8,
+    has_memory_access: bool = false,
     replay_bytes: [MAX_REPLAY_BYTES]u8,
 
     /// Returns the `.dfcp` stub byte size for this candidate.
@@ -92,6 +93,7 @@ pub fn recognize(
     var verified_r8_length = false;
     var len_reg_slot: u8 = 0;
     var len_reg_mask: u16 = 0;
+    var has_memory_access = false;
     var replay_bytes: [MAX_REPLAY_BYTES]u8 = @splat(0);
     var replay_len: usize = 0;
 
@@ -111,6 +113,7 @@ pub fn recognize(
                 .file_offset = ref.file_offset,
                 .tail_address = pc,
                 .replay_len = @intCast(replay_len),
+                .has_memory_access = has_memory_access,
                 .replay_bytes = replay_bytes,
             };
         }
@@ -153,7 +156,8 @@ pub fn recognize(
         }
         const live_ptr_mask = ptr_mask | (if (!orig_ptr_dead) orig_ptr_mask else 0);
         if ((step.effects.registers_read & (live_ptr_mask | Gpr.rdx.mask() | Gpr.r8.mask())) != 0) return null;
-        if ((step.effects.registers_written & (Gpr.rdx.mask() | Gpr.r8.mask())) != 0) return null;
+        if ((step.effects.registers_written & (ptr_mask | Gpr.rdx.mask() | Gpr.r8.mask())) != 0) return null;
+        if (step.effects.reads_memory or step.effects.writes_memory) has_memory_access = true;
         if (len_reg_mask != 0 and (step.effects.registers_written & len_reg_mask) != 0) {
             len_reg_slot = 0;
             len_reg_mask = 0;
@@ -273,6 +277,18 @@ test "pe_branch_mutation: splits a merged assign/append branch via .dfcp stub" {
     var alias_bytes = bytes;
     @memcpy(alias_bytes[640..][0..alias_arm.len], alias_arm);
     try std.testing.expect((try recognize(&alias_bytes, ref, 5, &.{}, &index)) == null);
+
+    // Overwriting the tracked pointer register before transfer (`lea rcx, [rbp+0x40]`) must be rejected.
+    const overwrite_arm =
+        encoder.leaRipPrefix(.rcx) ++ "\x00\x00\x00\x00" ++ // lea rcx, [rip+0]
+        "\x48\x8d\x4d\x40" ++ // lea rcx, [rbp+0x40]
+        "\x48\x89\xca" ++ // mov rdx, rcx
+        "\x41\xb8\x05\x00\x00\x00" ++ // mov r8d, 5
+        "\x48\x8d\x4d\x00" ++ // lea rcx, [rbp+0x0]
+        "\xe8" ++ call_disp_bytes; // call consumer
+    var overwrite_bytes = bytes;
+    @memcpy(overwrite_bytes[640..][0..overwrite_arm.len], overwrite_arm);
+    try std.testing.expect((try recognize(&overwrite_bytes, ref, 5, &.{}, &index)) == null);
 
     // End-to-end writeStub verification: patches the 7-byte `lea` to `jmp stub` and emits `lea rdx` + `mov r8d, 12`.
     try writeStub(&bytes, candidate, 0x2000, 12, .{
