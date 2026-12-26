@@ -53,11 +53,17 @@ const EARLY_RDX_SPAN = EARLY_RDX_PTR_CMOV_OFFSET + CMOV_SIZE;
 const EARLY_RDX_STUB_SIZE = pe.R8D_LOAD_SIZE + MOV_REG_IMM32_SIZE + CMOV_SIZE +
     x86.RIP_LEA_SIZE + x86.RIP_LEA_SIZE + CMOV_SIZE + NEAR_JUMP_SIZE;
 
+const SETCC_LEA_R8_AFTER_RDX = x86.RIP_LEA_SIZE + CMOV_SIZE;
+const SETCC_LEA_R8_SPAN = x86.RIP_LEA_SIZE + SETCC_LEA_R8_AFTER_RDX;
+const SETCC_LEA_R8_STUB_SIZE = pe.R8D_LOAD_SIZE + MOV_REG_IMM32_SIZE + CMOV_SIZE +
+    SETCC_LEA_R8_SPAN + NEAR_JUMP_SIZE;
+
 pub const Kind = enum {
     paired,
     setcc,
     pre_cmov,
     early_rdx,
+    setcc_lea_r8,
 };
 
 pub const Candidate = struct {
@@ -87,6 +93,7 @@ pub const Candidate = struct {
             .setcc => self.first.source + SETCC_SPAN,
             .pre_cmov => self.first.source + PRE_CMOV_AFTER_RDX,
             .early_rdx => self.first.source + EARLY_RDX_SPAN,
+            .setcc_lea_r8 => self.first.source + SETCC_LEA_R8_AFTER_RDX,
         };
     }
 
@@ -97,6 +104,7 @@ pub const Candidate = struct {
             .setcc => SETCC_STUB_SIZE,
             .pre_cmov => PRE_CMOV_STUB_SIZE,
             .early_rdx => EARLY_RDX_STUB_SIZE,
+            .setcc_lea_r8 => SETCC_LEA_R8_STUB_SIZE,
         };
     }
 };
@@ -133,6 +141,7 @@ fn reachesConsumer(
         .setcc => SETCC_SPAN,
         .pre_cmov => PRE_CMOV_AFTER_RDX,
         .early_rdx => EARLY_RDX_SPAN,
+        .setcc_lea_r8 => SETCC_LEA_R8_AFTER_RDX,
     };
     var cursor: usize = start;
     var branch_followed = false;
@@ -359,11 +368,79 @@ fn recognizeEarlyRdx(executable: []const u8, ref: padding.Reference, original_le
     };
 }
 
+/// Recognizes `setCC reg8; lea r8, [reg64+imm]; lea rax/rcx; lea rdx; cmovCC rdx, rax/rcx`.
+fn recognizeSetccLeaR8(executable: []const u8, ref: padding.Reference, original_length: usize) !?Candidate {
+    if (ref.file_offset < x86.RIP_LEA_SIZE + 8 or
+        ref.source < x86.RIP_LEA_SIZE + 8 or
+        ref.code_remaining < SETCC_LEA_R8_AFTER_RDX or
+        ref.instruction_length != x86.RIP_LEA_SIZE) return null;
+
+    const span_start = ref.file_offset - x86.RIP_LEA_SIZE;
+    const span_source = ref.source - x86.RIP_LEA_SIZE;
+    const block = executable[span_start..][0..SETCC_LEA_R8_SPAN];
+    const alt_is_rax = std.mem.startsWith(u8, block, encoder.leaRipPrefix(.rax));
+    const alt_is_rcx = !alt_is_rax and std.mem.startsWith(u8, block, encoder.leaRipPrefix(.rcx));
+    if (!alt_is_rax and !alt_is_rcx) return null;
+    if (!std.mem.startsWith(u8, block[x86.RIP_LEA_SIZE..], encoder.leaRipPrefix(.rdx))) return null;
+
+    const rdx_cmov = block[x86.RIP_LEA_SIZE * 2 ..];
+    if (!std.mem.startsWith(u8, rdx_cmov, x86.REX_W_0F_PREFIX)) return null;
+    const condition = rdx_cmov[x86.REX_W_0F_PREFIX.len];
+    if (condition & 0xf0 != 0x40) return null;
+    const expected_modrm: u8 = if (alt_is_rax) x86.CMOV_RDX_RAX_MODRM else x86.CMOV_RDX_RCX_MODRM;
+    if (rdx_cmov[CMOV_SIZE - 1] != expected_modrm) return null;
+
+    // Match `setCC reg8; lea r8, [reg64 + disp8]` immediately preceding `lea rax/rcx`.
+    const lea_r8_start = span_start - 4;
+    const lea_r8 = executable[lea_r8_start..][0..4];
+    // lea r8, [reg + disp8]: 49 8d 40+rm disp8  or  4d 8d 40+rm disp8
+    if ((lea_r8[0] != 0x49 and lea_r8[0] != 0x4d) or lea_r8[1] != 0x8d or (lea_r8[2] & 0xf8) != 0x40) {
+        return null;
+    }
+    const base_imm: i8 = @bitCast(lea_r8[3]);
+    if (base_imm <= 0) return null;
+    const base_len: u32 = @intCast(base_imm);
+
+    // Match 3-byte (`0f 9x c0+rm`) or 4-byte (`40..4f 0f 9x c0+rm`) setCC.
+    var set_cc: u8 = 0;
+    if (lea_r8_start >= 4 and (executable[lea_r8_start - 4] & 0xf0) == 0x40 and
+        executable[lea_r8_start - 3] == 0x0f and (executable[lea_r8_start - 2] & 0xf0) == 0x90 and
+        (executable[lea_r8_start - 1] & 0xf8) == 0xc0)
+    {
+        set_cc = executable[lea_r8_start - 2];
+    } else if (lea_r8_start >= 3 and executable[lea_r8_start - 3] == 0x0f and
+        (executable[lea_r8_start - 2] & 0xf0) == 0x90 and
+        (executable[lea_r8_start - 1] & 0xf8) == 0xc0)
+    {
+        set_cc = executable[lea_r8_start - 2];
+    } else return null;
+
+    const same_polarity = (set_cc & 0x0f) == (condition & 0x0f);
+    if (!same_polarity and ((set_cc ^ condition) & 0x0e) != 0) return null;
+    const rdx_expected_len: u32 = if (same_polarity) base_len else base_len + 1;
+    const alt_expected_len: u32 = if (same_polarity) base_len + 1 else base_len;
+    if (original_length != rdx_expected_len) return null;
+
+    const after_rdx = executable[ref.file_offset..][0..ref.code_remaining];
+    if (!try reachesConsumer(executable, after_rdx, ref.source, .setcc_lea_r8)) return null;
+    const pointer = decoder.decode(block, span_source) catch return null;
+    return .{
+        .first = ref,
+        .alternate_source = span_source,
+        .alternate_target = pointer.rip_relative_address orelse return null,
+        .alternate_length = alt_expected_len,
+        .prelude = span_source,
+        .kind = .setcc_lea_r8,
+        .alt_len_opcode = x86.MOV_ECX_IMM32_OPCODE,
+    };
+}
+
 /// Recognizes two same-condition CMOVs selecting a pointer and its byte count.
 pub fn recognize(executable: []const u8, ref: padding.Reference, original_length: usize) !?Candidate {
     if (ref.code_remaining < SELECTION_SIZE or ref.instruction_length != x86.RIP_LEA_SIZE) {
         return (try recognizePreCmov(executable, ref, original_length)) orelse
-            try recognizeEarlyRdx(executable, ref, original_length);
+            (try recognizeEarlyRdx(executable, ref, original_length)) orelse
+            try recognizeSetccLeaR8(executable, ref, original_length);
     }
     const code = executable[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx)) or
@@ -377,12 +454,14 @@ pub fn recognize(executable: []const u8, ref: padding.Reference, original_length
         code[SELECT_POINTER + CMOV_SIZE - 1] != x86.CMOV_RDX_RCX_MODRM)
     {
         return (try recognizePreCmov(executable, ref, original_length)) orelse
-            try recognizeEarlyRdx(executable, ref, original_length);
+            (try recognizeEarlyRdx(executable, ref, original_length)) orelse
+            try recognizeSetccLeaR8(executable, ref, original_length);
     }
     const condition = code[SELECT_LENGTH + x86.REX_R_0F_PREFIX.len];
     if (condition & 0xf0 != 0x40 or code[SELECT_POINTER + x86.REX_W_0F_PREFIX.len] != condition) {
         return (try recognizePreCmov(executable, ref, original_length)) orelse
-            try recognizeEarlyRdx(executable, ref, original_length);
+            (try recognizeEarlyRdx(executable, ref, original_length)) orelse
+            try recognizeSetccLeaR8(executable, ref, original_length);
     }
     const prelude = defaultPrelude(executable, ref, original_length) orelse return null;
     if (!try reachesConsumer(executable, code, ref.source, .paired)) return null;
@@ -418,6 +497,51 @@ pub fn recognizeSetcc(executable: []const u8, ref: padding.Reference) !?Candidat
         .prelude = ref.source,
         .kind = .setcc,
     };
+}
+
+/// Emits explicit length selection + pointer LEAs and `cmovCC rdx, alt` for a `setCC; lea r8` site.
+fn writeSetccLeaR8Stub(
+    bytes: []u8,
+    candidate: Candidate,
+    targets: [2]u64,
+    lengths: [2]u32,
+    stub: layout.Section,
+) !void {
+    const span_start = candidate.first.file_offset - x86.RIP_LEA_SIZE;
+    const span_source = candidate.first.source - x86.RIP_LEA_SIZE;
+    const original = bytes[span_start..][0..SETCC_LEA_R8_SPAN];
+    const block = bytes[stub.offset..][0..SETCC_LEA_R8_STUB_SIZE];
+
+    var pos: usize = 0;
+    @memcpy(block[pos..][0..pe.R8D_LOAD_PREFIX.len], pe.R8D_LOAD_PREFIX);
+    std.mem.writeInt(u32, block[pos + pe.R8D_LOAD_PREFIX.len ..][0..4], lengths[0], .little);
+    pos += pe.R8D_LOAD_SIZE;
+
+    block[pos] = x86.MOV_ECX_IMM32_OPCODE;
+    std.mem.writeInt(u32, block[pos + 1 ..][0..4], lengths[1], .little);
+    pos += MOV_REG_IMM32_SIZE;
+
+    const condition = original[x86.RIP_LEA_SIZE * 2 + x86.REX_W_0F_PREFIX.len];
+    @memcpy(block[pos..][0..x86.REX_R_0F_PREFIX.len], x86.REX_R_0F_PREFIX);
+    block[pos + x86.REX_R_0F_PREFIX.len] = condition;
+    block[pos + CMOV_SIZE - 1] = x86.CMOV_R8D_ECX_MODRM;
+    pos += CMOV_SIZE;
+
+    @memcpy(block[pos..][0..SETCC_LEA_R8_SPAN], original);
+    for ([_]usize{ x86.RIP_LEA_SIZE, 0 }, targets) |offset, target| {
+        const displacement = encoder.ripLeaDisplacement(stub.address + pos + offset, target) orelse
+            return error.InvalidStringReference;
+        std.mem.writeInt(i32, block[pos + offset + x86.RIP_LEA_DISPLACEMENT_OFFSET ..][0..4], displacement, .little);
+    }
+    pos += SETCC_LEA_R8_SPAN;
+
+    try encoder.writeNearJump(
+        block[pos..][0..NEAR_JUMP_SIZE],
+        stub.address + pos,
+        span_source + SETCC_LEA_R8_SPAN,
+    );
+    try encoder.writeNearJump(original[0..NEAR_JUMP_SIZE], span_source, stub.address);
+    @memset(original[NEAR_JUMP_SIZE..], x86.NOP_OPCODE);
 }
 
 /// Emits length loads, `cmovCC r8d`, pointer LEAs, and `cmovCC rdx` for an early-`lea rdx` selection.
@@ -581,6 +705,13 @@ pub fn writeStub(
             lengths,
             stub,
         ),
+        .setcc_lea_r8 => return writeSetccLeaR8Stub(
+            bytes,
+            candidate,
+            targets,
+            lengths,
+            stub,
+        ),
     }
     const original = bytes[candidate.first.file_offset..][0..SELECTION_SIZE];
     const block = bytes[stub.offset..][0..STUB_SIZE];
@@ -719,6 +850,35 @@ test "pe_cmov_length: translates early lea rdx before CMOVcc length and pointer 
         "\x44\x0f\x45\xc1" ++ // cmovne r8d, ecx
         "\x48\x8d\x0d" ++ rcx_disp ++ // lea rcx, [rip+...] -> "Else"
         "\x48\x0f\x45\xd1"; // cmovne rdx, rcx
+    @memcpy(bytes[start..691], sequence);
+
+    const csv = "Hello,A longer greeting\nElse,A different answer";
+    const result = try patch_executable.patchWithRelocation(allocator, &bytes, csv);
+    defer if (result.expanded_image) |image| allocator.free(image);
+    try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
+}
+
+test "pe_cmov_length: translates sete and lea r8 with CMOVcc pointer selection" {
+    const fixture = @import("pe_fixture.zig");
+    const patch_executable = @import("../patch_executable.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [768]u8 = undefined;
+    try fixture.buildCmovLengthCall(&bytes, pe.STRING_APPEND_PREFIX);
+    // Replace 640..691 with NOPs + 26-byte `sete r14b; lea r8, [r14+4]; lea rax; lea rdx; cmovne rdx, rax`.
+    const start: usize = 691 - 26;
+    @memset(bytes[640..start], x86.NOP_OPCODE);
+    const rax_rva: i32 = 0x1000 + @as(i32, @intCast(start - 640)) + 8;
+    const rdx_rva: i32 = rax_rva + 7;
+    var rax_disp: [4]u8 = undefined;
+    var rdx_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &rax_disp, 0x200c - (rax_rva + 7), .little);
+    std.mem.writeInt(i32, &rdx_disp, 0x2000 - (rdx_rva + 7), .little);
+    const sequence =
+        "\x41\x0f\x94\xc6" ++ // sete r14b
+        "\x4d\x8d\x46\x04" ++ // lea r8, [r14+4]
+        "\x48\x8d\x05" ++ rax_disp ++ // lea rax, [rip+...] -> "Else" (4)
+        "\x48\x8d\x15" ++ rdx_disp ++ // lea rdx, [rip+...] -> "Hello" (5)
+        "\x48\x0f\x45\xd0"; // cmovne rdx, rax
     @memcpy(bytes[start..691], sequence);
 
     const csv = "Hello,A longer greeting\nElse,A different answer";
