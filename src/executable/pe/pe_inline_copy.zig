@@ -96,13 +96,15 @@ fn encodeXmm0Store(base_register: u8, slot: i64, buf: *[8]u8) ?usize {
     return 7;
 }
 
-/// Matches a hoisted-header SSO arm starting directly with `mov qword [base+slot+16], len`.
+/// Matches a hoisted-header SSO arm starting directly with `mov qword/dword [base+slot+16], len`.
 fn matchHoistedHeader(code: []const u8, address: u64, file_offset: usize) ?Candidate {
-    if (code.len < 8 or code[0] != 0x48 or code[1] != 0xc7 or (code[2] & 0x38) != 0) return null;
+    const is_qword = code.len >= 8 and code[0] == 0x48 and code[1] == 0xc7 and (code[2] & 0x38) == 0;
+    const is_dword = code.len >= 7 and code[0] == 0xc7 and (code[1] & 0x38) == 0;
+    if (!is_qword and !is_dword) return null;
     const field = decoder.decode(code, address) catch return null;
     if (field.flow != .next or !field.effects.writes_memory or
         (field.effects.memory_base != Gpr.rbp.slot() and field.effects.memory_base != Gpr.rsp.slot()) or
-        field.effects.memory_width != @sizeOf(u64) or
+        (field.effects.memory_width != @sizeOf(u64) and field.effects.memory_width != @sizeOf(u32)) or
         !field.effects.immediate_source or field.immediates[0] == null or
         field.length > 12) return null;
     const value = field.immediates[0].?.value;
@@ -164,7 +166,7 @@ fn matchHeader(code: []const u8, address: u64, file_offset: usize) ?Candidate {
         const field = decoder.decode(code[cursor..], address + cursor) catch return null;
         if (field.flow != .next or !field.effects.writes_memory or
             field.effects.memory_base != candidate.base_register or
-            field.effects.memory_width != @sizeOf(u64) or
+            (field.effects.memory_width != @sizeOf(u64) and field.effects.memory_width != @sizeOf(u32)) or
             !field.effects.immediate_source or field.immediates[0] == null or
             field.length > candidate.size_field.len) return null;
         const value = field.immediates[0].?.value;
@@ -175,6 +177,7 @@ fn matchHeader(code: []const u8, address: u64, file_offset: usize) ?Candidate {
             candidate.size_field_len = field.length;
             @memcpy(candidate.size_field[0..field.length], code[cursor..][0..field.length]);
         } else if (field.effects.displacement == candidate.slot + PAYLOAD_SIZE + @sizeOf(u64) and
+            field.effects.memory_width == @sizeOf(u64) and
             value == PAYLOAD_SIZE - 1 and candidate.capacity_field_len == 0)
         {
             candidate.capacity_field_len = field.length;
@@ -491,8 +494,9 @@ pub fn find(
     var cursor: usize = 0;
     while (cursor < code.len) {
         const is_xorps = std.mem.startsWith(u8, code[cursor..], x86_constants.XORPS_XMM0_XMM0);
-        const is_hoisted = !is_xorps and cursor + 8 <= code.len and
-            code[cursor] == 0x48 and code[cursor + 1] == 0xc7 and (code[cursor + 2] & 0x38) == 0;
+        const is_hoisted = !is_xorps and
+            ((cursor + 8 <= code.len and code[cursor] == 0x48 and code[cursor + 1] == 0xc7 and (code[cursor + 2] & 0x38) == 0) or
+                (cursor + 7 <= code.len and code[cursor] == 0xc7 and (code[cursor + 1] & 0x38) == 0));
         if (!is_xorps and !is_hoisted) {
             cursor += 1;
             continue;
@@ -882,4 +886,15 @@ test "pe_inline_copy: writeStub detours short SSO initializer to out-of-line hea
     const back_jump = try decoder.decode(image[back_jump_pos..], 0x1040 + heapSetupSize(candidate));
     try std.testing.expectEqual(decoder.Flow.jump, back_jump.flow);
     try std.testing.expectEqual(@as(?u64, 0x1000 + candidate.span), back_jump.branch_target);
+}
+
+test "pe_inline_copy: accepts 32-bit mov dword length store in SSO header" {
+    const sample = x86_constants.XORPS_XMM0_XMM0 ++ "\x0f\x11\x45\xd8" ++
+        "\xc7\x45\xe8\x04\x00\x00\x00\x48\xc7\x45\xf0\x0f\x00\x00\x00" ++
+        "\xc7\x45\xd8Test\xc6\x45\xdc\x00";
+    const candidate = match(sample, 0x1000, 0).?;
+    try std.testing.expectEqualStrings("Test", candidate.original[0..candidate.original_len]);
+    var output = sample.*;
+    try write(&output, candidate, 0x2000, 7);
+    try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, output[14..18], .little));
 }

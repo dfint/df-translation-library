@@ -36,6 +36,8 @@ const LoadShape = struct {
 const loads = [_]LoadShape{
     .{ .opcode_prefix = encoder.movXmmRipPrefix(.xmm0, false), .byte_width = 16, .vector_register = .xmm0 },
     .{ .opcode_prefix = encoder.movXmmRipPrefix(.xmm1, false), .byte_width = 16, .vector_register = .xmm1 },
+    .{ .opcode_prefix = "\x0f\x28\x05", .byte_width = 16, .vector_register = .xmm0 },
+    .{ .opcode_prefix = "\x0f\x28\x0d", .byte_width = 16, .vector_register = .xmm1 },
     .{ .opcode_prefix = x86.MOV_ECX_RIP_PREFIX, .byte_width = 4, .scalar_register = .rcx },
     .{ .opcode_prefix = encoder.movzxRipPrefix(.rcx, 2), .byte_width = 2, .scalar_register = .rcx },
     .{ .opcode_prefix = encoder.movXmmRipPrefix(.xmm0, true), .byte_width = 16, .vector_register = .xmm0 },
@@ -181,7 +183,8 @@ fn readObject(
         const store = decoder.decode(code[cursor..], address + cursor) catch return null;
         const immediate = store.immediates[0] orelse return null;
         const base = store.effects.memory_base;
-        if (!store.effects.immediate_source or immediate.bit_size != 32 or store.effects.memory_width != 8 or
+        if (!store.effects.immediate_source or immediate.bit_size != 32 or
+            (store.effects.memory_width != 8 and store.effects.memory_width != 4) or
             (base != Gpr.rbp.slot() and base != Gpr.rsp.slot())) return null;
         if (field_base) |expected| {
             if (base != expected) return null;
@@ -195,7 +198,7 @@ fn readObject(
                 length = @intCast(immediate.value);
                 size_operand = cursor + immediate.byte_offset;
             } else if (store.effects.displacement == slot + 24 and capacity_operand == 0 and
-                immediate.value == allocation - 1)
+                store.effects.memory_width == 8 and immediate.value == allocation - 1)
             {
                 capacity_operand = cursor + immediate.byte_offset;
             } else return null;
@@ -204,7 +207,9 @@ fn readObject(
                 length = @intCast(immediate.value);
                 size_operand = cursor + immediate.byte_offset;
                 size_displacement = store.effects.displacement;
-            } else if (capacity_operand == 0 and immediate.value == allocation - 1) {
+            } else if (capacity_operand == 0 and store.effects.memory_width == 8 and
+                immediate.value == allocation - 1)
+            {
                 capacity_operand = cursor + immediate.byte_offset;
                 capacity_displacement = store.effects.displacement;
             } else return null;
@@ -2123,4 +2128,144 @@ test "pe_heap_copy: accepts hoisted mov ecx, 0x20 before conditional branch with
     try std.testing.expectEqual(@as(usize, 1), found.len);
     try std.testing.expectEqualStrings(original, found[0].original);
     try std.testing.expect(!found[0].can_grow);
+}
+
+test "pe_heap_copy: accepts 32-bit mov dword size field and movaps xmm0/xmm1 loads" {
+    const pe_fixture = @import("pe_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [1024]u8 = @splat(0);
+    try pe_fixture.buildWithReferences(&bytes);
+
+    const original = "Only a fool would travel alone at night!.";
+    @memcpy(bytes[512..][0..original.len], original);
+    bytes[512 + original.len] = 0;
+
+    const alloc_rva: u32 = 0x1000;
+    const helper_rva: u32 = 0x10b0;
+    const site_rva: u32 = 0x10c0;
+    const text_base: usize = 576;
+
+    const alloc_code =
+        "\x48\x83\xec\x28\x48\x85\xc9\x75\x07\x33\xc0\x48\x83\xc4\x28\xc3" ++
+        "\x48\x81\xf9\x00\x10\x00\x00\x72\x10\x48\x8d\x41\x27\x48\x3b\xc1\x76\x07\x48\x8b\xc8\xe8\x00\x00\x00\x00";
+    @memcpy(bytes[text_base..][0..alloc_code.len], alloc_code);
+    bytes[text_base + 0xb0 ..][0..7].* = "\x0f\x57\xc0\x0f\x57\xc9\xc3".*; // xorps xmm0, xmm0; xorps xmm1, xmm1; ret
+
+    const site_start: usize = text_base + 0xc0;
+    var pos: usize = site_start;
+
+    // 1. mov ecx, 0x30; call alloc_rva
+    bytes[pos..][0..5].* = "\xb9\x30\x00\x00\x00".*;
+    pos += 5;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const alloc_disp: i32 = @as(i32, @intCast(alloc_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], alloc_disp, .little);
+    pos += 5;
+
+    // 2. mov [rbp - 0x40], rax; mov dword [rbp - 0x30], 41; mov qword [rbp - 0x28], 47
+    bytes[pos..][0..4].* = "\x48\x89\x45\xc0".*;
+    pos += 4;
+    bytes[pos..][0..7].* = "\xc7\x45\xd0\x29\x00\x00\x00".*;
+    pos += 7;
+    bytes[pos..][0..8].* = "\x48\xc7\x45\xd8\x2f\x00\x00\x00".*;
+    pos += 8;
+
+    // 3. movaps xmm0, [rip + disp]; movups [rax], xmm0
+    bytes[pos..][0..3].* = "\x0f\x28\x05".*;
+    const xmm0_disp: i32 = @as(i32, 0x2000) - @as(i32, @intCast(site_rva + (pos - site_start) + 7));
+    std.mem.writeInt(i32, bytes[pos + 3 ..][0..4], xmm0_disp, .little);
+    pos += 7;
+    bytes[pos..][0..3].* = "\x0f\x11\x00".*;
+    pos += 3;
+
+    // 4. movaps xmm1, [rip + disp]; movups [rax + 16], xmm1
+    bytes[pos..][0..3].* = "\x0f\x28\x0d".*;
+    const xmm1_disp: i32 = @as(i32, 0x2010) - @as(i32, @intCast(site_rva + (pos - site_start) + 7));
+    std.mem.writeInt(i32, bytes[pos + 3 ..][0..4], xmm1_disp, .little);
+    pos += 7;
+    bytes[pos..][0..4].* = "\x0f\x11\x48\x10".*;
+    pos += 4;
+
+    // 5. mov rcx, [rip + disp] / qword tail: mov rax, [rip]; mov [rax+32]... wait: use mov rax, [rip] -> 8 bytes + byte + nul
+    // mov eax, [rip+0x2020]; mov [rcx+32], eax -> no, buffer_in_rax is true, so mov ecx, [rip]; mov [rax+32], ecx; mov eax, [rip]; mov [rax+36], eax; movzx ecx, byte [rip]; mov [rax+40], cl; mov byte [rax+41], 0
+    bytes[pos..][0..2].* = "\x8b\x0d".*;
+    const d1_disp: i32 = @as(i32, 0x2020) - @as(i32, @intCast(site_rva + (pos - site_start) + 6));
+    std.mem.writeInt(i32, bytes[pos + 2 ..][0..4], d1_disp, .little);
+    pos += 6;
+    bytes[pos..][0..3].* = "\x89\x48\x20".*;
+    pos += 3;
+    bytes[pos..][0..2].* = "\x8b\x0d".*;
+    const d2_disp: i32 = @as(i32, 0x2024) - @as(i32, @intCast(site_rva + (pos - site_start) + 6));
+    std.mem.writeInt(i32, bytes[pos + 2 ..][0..4], d2_disp, .little);
+    pos += 6;
+    bytes[pos..][0..3].* = "\x89\x48\x24".*;
+    pos += 3;
+    bytes[pos..][0..3].* = "\x0f\xb6\x0d".*;
+    const b_disp: i32 = @as(i32, 0x2028) - @as(i32, @intCast(site_rva + (pos - site_start) + 7));
+    std.mem.writeInt(i32, bytes[pos + 3 ..][0..4], b_disp, .little);
+    pos += 7;
+    bytes[pos..][0..3].* = "\x88\x48\x28".*;
+    pos += 3;
+    bytes[pos..][0..4].* = "\xc6\x40\x29\x00".*;
+    pos += 4;
+
+    // 6. lea rdx, [rbp - 0x40]; mov rcx, rbx; call helper_rva; inline tidy; ret
+    bytes[pos..][0..4].* = "\x48\x8d\x55\xc0".*;
+    pos += 4;
+    bytes[pos..][0..3].* = "\x48\x8b\xcb".*;
+    pos += 3;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const helper_disp: i32 = @as(i32, @intCast(helper_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], helper_disp, .little);
+    pos += 5;
+    bytes[pos..][0..4].* = "\x48\x8b\x55\xd8".*;
+    pos += 4;
+    bytes[pos..][0..4].* = "\x48\x83\xfa\x0f".*;
+    pos += 4;
+    bytes[pos..][0..2].* = "\x76\x17".*;
+    pos += 2;
+    bytes[pos..][0..3].* = "\x48\xff\xc2".*;
+    pos += 3;
+    bytes[pos..][0..4].* = "\x48\x8b\x4d\xc0".*;
+    pos += 4;
+    bytes[pos..][0..7].* = "\x48\x81\xfa\x00\x10\x00\x00".*;
+    pos += 7;
+    bytes[pos..][0..2].* = "\x72\x04".*;
+    pos += 2;
+    bytes[pos..][0..4].* = "\x48\x83\xc2\x27".*;
+    pos += 4;
+    bytes[pos] = x86.CALL_REL32_OPCODE;
+    const free_disp: i32 = @as(i32, @intCast(helper_rva)) - @as(i32, @intCast(site_rva + (pos - site_start) + 5));
+    std.mem.writeInt(i32, bytes[pos + 1 ..][0..4], free_disp, .little);
+    pos += 5;
+    bytes[pos] = 0xc3;
+    pos += 1;
+
+    const rdata_hdr = std.mem.indexOf(u8, bytes[0..512], ".rdata\x00\x00").?;
+    std.mem.writeInt(u32, bytes[rdata_hdr + 8 ..][0..4], 64, .little);
+    std.mem.writeInt(u32, bytes[rdata_hdr + 16 ..][0..4], 64, .little);
+    const text_hdr = std.mem.indexOf(u8, bytes[0..512], ".text\x00\x00\x00").?;
+    std.mem.writeInt(u32, bytes[text_hdr + 8 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 16 ..][0..4], @intCast(pos - text_base), .little);
+    std.mem.writeInt(u32, bytes[text_hdr + 20 ..][0..4], text_base, .little);
+
+    const strings = layout.Section{ .address = 0x2000, .offset = 512, .size = 64 };
+    const collect = struct {
+        fn empty(_: std.mem.Allocator, _: []const u8, _: *std.ArrayList(branches.DirectBranch)) !void {}
+    }.empty;
+    var branches_index: branches.BranchIndex = .{ .collect = collect };
+    defer branches_index.deinit(allocator);
+    const found = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
+    defer {
+        for (found) |item| allocator.free(item.original);
+        allocator.free(found);
+    }
+    try std.testing.expectEqual(@as(usize, 1), found.len);
+    try std.testing.expectEqualStrings(original, found[0].original);
 }
