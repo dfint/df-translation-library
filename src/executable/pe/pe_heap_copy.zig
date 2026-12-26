@@ -460,28 +460,72 @@ fn calleeReadsPending(
     const text = (try pe.namedCodeSection(executable, ".text")) orelse return true;
     if (target_address < text.address or target_address >= text.address + text.size) return true;
     const rel = std.math.cast(usize, target_address - text.address) orelse return true;
-    const code = executable[text.offset + rel .. text.offset + text.size];
-    if (initial_gprs == 0 and (initial_xmms & ~@as(u32, 0x3f)) == 0 and inline_copy.isTextConsumer(code)) {
+    const start_code = executable[text.offset + rel .. text.offset + text.size];
+    if (initial_gprs == 0 and (initial_xmms & ~@as(u32, 0x3f)) == 0 and inline_copy.isTextConsumer(start_code)) {
         return false;
     }
 
-    var pending_gprs = initial_gprs;
-    var pending_xmms = initial_xmms;
-    var cursor: usize = 0;
-    for (0..16) |_| {
-        if (pending_gprs == 0 and pending_xmms == 0) return false;
-        if (cursor >= code.len) return true;
-        const step = decoder.decode(code[cursor..], target_address + cursor) catch return true;
-        if (step.effects.registers_read & pending_gprs != 0) return true;
-        const self_zero_xmm = xmmSelfZeroMask(code[cursor..]);
-        if ((step.vector.read & ~self_zero_xmm) & pending_xmms != 0) return true;
-        pending_gprs &= ~step.effects.registers_fully_written;
-        pending_xmms &= ~(step.vector.fully_written | self_zero_xmm);
-        if (step.flow == .ret) return pending_gprs != 0 or pending_xmms != 0;
-        if (step.flow != .next) return true;
-        cursor += step.length;
+    const State = struct {
+        address: u64,
+        gprs: u16,
+        xmms: u32,
+    };
+    const bounds = try pe.runtimeFunctionBounds(executable, target_address);
+    var worklist: [16]State = undefined;
+    var work_len: usize = 1;
+    worklist[0] = .{
+        .address = target_address,
+        .gprs = initial_gprs,
+        .xmms = initial_xmms,
+    };
+    var steps: usize = 0;
+    while (work_len > 0) {
+        work_len -= 1;
+        var state = worklist[work_len];
+        while (true) {
+            if (state.gprs == 0 and state.xmms == 0) break;
+            if (steps >= 64) return true;
+            steps += 1;
+            if (state.address < text.address or state.address >= text.address + text.size) return true;
+            if (bounds) |b| {
+                if (state.address < b.begin or state.address >= b.end) return true;
+            }
+            const offset = std.math.cast(usize, state.address - text.address) orelse return true;
+            const code = executable[text.offset + offset .. text.offset + text.size];
+            const step = decoder.decode(code, state.address) catch return true;
+            if (step.effects.registers_read & state.gprs != 0) return true;
+            const self_zero_xmm = xmmSelfZeroMask(code);
+            if ((step.vector.read & ~self_zero_xmm) & state.xmms != 0) return true;
+            state.gprs &= ~step.effects.registers_fully_written;
+            state.xmms &= ~(step.vector.fully_written | self_zero_xmm);
+            switch (step.flow) {
+                .next => state.address += step.length,
+                .ret => {
+                    if (state.gprs != 0 or state.xmms != 0) return true;
+                    break;
+                },
+                .jump => {
+                    state.address = step.branch_target orelse return true;
+                },
+                .conditional => {
+                    const target = step.branch_target orelse return true;
+                    if (work_len >= worklist.len) return true;
+                    worklist[work_len] = .{
+                        .address = target,
+                        .gprs = state.gprs,
+                        .xmms = state.xmms,
+                    };
+                    work_len += 1;
+                    state.address += step.length;
+                },
+                .call, .stop => {
+                    if (state.gprs != 0 or state.xmms != 0) return true;
+                    break;
+                },
+            }
+        }
     }
-    return pending_gprs != 0 or pending_xmms != 0;
+    return false;
 }
 
 /// Confirms the tail passes the local string to a widget consumer and frees it with std::string's destructor.
