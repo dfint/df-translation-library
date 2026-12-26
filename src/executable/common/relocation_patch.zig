@@ -661,6 +661,10 @@ pub const Plan = struct {
             self.branches,
             index,
         )) orelse return false;
+        const approx_stub = try std.math.add(u64, layout.address, offset);
+        if (encoder.nearJumpDisplacement(candidate.source, approx_stub) == null or
+            encoder.nearJumpDisplacement(approx_stub, candidate.tail_address) == null)
+            return false;
         if (!try self.canRecordPeStub(candidate.source, null, !candidate.may_fault)) return false;
         const code_size = try std.math.add(usize, self.inline_code_size, candidate.stubSize());
         try self.pe_branch_mutations.append(self.allocator, .{
