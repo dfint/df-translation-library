@@ -497,7 +497,8 @@ pub fn reachesWidgetWithCleanup(
 ) !bool {
     var pending_gprs = clobbered_gprs;
     var pending_xmms = clobbered_xmms;
-    var written_gprs: u16 = 0;
+    var read_before_write_gprs: u16 = 0;
+    var written_before_read_gprs: u16 = 0;
     var cursor: usize = 0;
     var arg_mask: u16 = 0;
     var saw_rcx = false;
@@ -517,7 +518,8 @@ pub fn reachesWidgetWithCleanup(
         if ((step.vector.read & ~self_zero_xmm) & pending_xmms != 0) return false;
         pending_gprs &= ~step.effects.registers_fully_written;
         pending_xmms &= ~(step.vector.fully_written | self_zero_xmm);
-        written_gprs |= step.effects.registers_fully_written;
+        read_before_write_gprs |= step.effects.registers_read & ~written_before_read_gprs;
+        written_before_read_gprs |= step.effects.registers_fully_written & ~read_before_write_gprs;
         if (arg_mask == 0) {
             if (step.effects.base_address) |arg_base| {
                 if ((step.effects.destination_register == Gpr.rdx.slot() or
@@ -558,7 +560,7 @@ pub fn reachesWidgetWithCleanup(
     if (cursor >= tail.len) return false;
 
     if (verifiesInlineTidy(tail[cursor..], address + cursor, pointer_base, slot)) {
-        if (overwritten_gprs) |out| out.* = written_gprs;
+        if (overwritten_gprs) |out| out.* = written_before_read_gprs;
         return true;
     }
 
@@ -575,7 +577,7 @@ pub fn reachesWidgetWithCleanup(
     if (!try inline_copy.isStringDestructor(executable, destructor_call.branch_target orelse return false)) {
         return false;
     }
-    if (overwritten_gprs) |out| out.* = written_gprs;
+    if (overwritten_gprs) |out| out.* = written_before_read_gprs;
     return true;
 }
 

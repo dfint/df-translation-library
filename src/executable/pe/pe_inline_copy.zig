@@ -270,10 +270,14 @@ fn minInlineSpan(candidate: Candidate) usize {
 }
 
 /// Decodes the original immediate-only string forms.
-fn match(code: []const u8, address: u64, file_offset: usize) ?Candidate {
+fn match(code: []const u8, address: u64, file_offset: usize) ?struct {
+    candidate: Candidate,
+    clobbered_gprs: u16,
+} {
     const header = matchHeader(code, address, file_offset, &.{}, 0) orelse return null;
     var candidate = header.candidate;
     var cursor = candidate.span;
+    var clobbered_gprs: u16 = 0;
     if (candidate.original_len == 4) {
         if (cursor >= code.len) return null;
         const store = decoder.decode(code[cursor..], address + cursor) catch return null;
@@ -289,6 +293,7 @@ fn match(code: []const u8, address: u64, file_offset: usize) ?Candidate {
         const load = decoder.decode(code[cursor..], address + cursor) catch return null;
         if (load.flow != .next or load.effects.destination_register != Gpr.rax.slot() or
             !load.effects.immediate_source or load.immediates[0] == null or load.length != 10) return null;
+        clobbered_gprs |= Gpr.rax.mask();
         std.mem.writeInt(u64, candidate.original[0..8], @bitCast(load.immediates[0].?.value), .little);
         cursor += load.length;
         if (cursor >= code.len) return null;
@@ -309,7 +314,7 @@ fn match(code: []const u8, address: u64, file_offset: usize) ?Candidate {
     candidate.span = cursor + nul.length;
     if (candidate.span < minInlineSpan(candidate)) return null;
     if (std.mem.indexOfScalar(u8, candidate.original[0..candidate.original_len], 0) != null) return null;
-    return candidate;
+    return .{ .candidate = candidate, .clobbered_gprs = clobbered_gprs };
 }
 
 const FragmentScan = struct {
@@ -586,9 +591,10 @@ pub fn find(
         const file_offset = text.offset + offset;
         var clobbered_gprs: u16 = 0;
         var clobbered_xmms: u32 = Xmm.xmm0.mask();
-        var candidate = if (is_xorps) (if (match(code[offset..], address, file_offset)) |matched_imm|
-            matched_imm
-        else if (try matchFragments(code[offset..], address, file_offset, scan, false)) |matched_frag| blk: {
+        var candidate = if (is_xorps) (if (match(code[offset..], address, file_offset)) |matched_imm| blk: {
+            clobbered_gprs = matched_imm.clobbered_gprs;
+            break :blk matched_imm.candidate;
+        } else if (try matchFragments(code[offset..], address, file_offset, scan, false)) |matched_frag| blk: {
             clobbered_gprs = matched_frag.clobbered_gprs;
             clobbered_xmms = matched_frag.clobbered_xmms;
             break :blk matched_frag.candidate;
@@ -633,7 +639,20 @@ pub fn find(
             )) {
                 candidate.preserve_r8 = (tail_written_gprs & Gpr.r8.mask()) == 0;
                 candidate.zero_xmm0 = false;
-                verified_cleanup = (tail_written_gprs & Gpr.r9.mask()) != 0;
+                const growth_gprs = clobbered_gprs |
+                    Gpr.maskOf(&.{ .rax, .rcx, .rdx, .r9, .r10, .r11 }) |
+                    (if (candidate.preserve_r8) @as(u16, 0) else Gpr.r8.mask());
+                const growth_xmms = clobbered_xmms | 0x3f;
+                verified_cleanup = try pe_heap_copy.reachesWidgetWithCleanup(
+                    executable,
+                    joined.code,
+                    joined.address,
+                    candidate.base_register,
+                    candidate.slot,
+                    growth_gprs,
+                    growth_xmms,
+                    null,
+                );
             } else if (try reachesCmovaStringAssign(
                 executable,
                 joined.code,
@@ -825,7 +844,7 @@ test "pe_inline_copy: matches an inline object and checks its size and capacity 
     const sample = x86_constants.XORPS_XMM0_XMM0 ++ "\x0f\x11\x45\xd8" ++
         "\x48\xc7\x45\xe8\x04\x00\x00\x00\x48\xc7\x45\xf0\x0f\x00\x00\x00" ++
         "\xc7\x45\xd8Test\xc6\x45\xdc\x00";
-    const candidate = match(sample, 0x1000, 0).?;
+    const candidate = match(sample, 0x1000, 0).?.candidate;
     try std.testing.expectEqualSlices(u8, "Test", candidate.original[0..candidate.original_len]);
     var output = sample.*;
     try write(&output, candidate, 0x2000, 7);
@@ -872,7 +891,7 @@ test "pe_inline_copy: constructs a grown string with a native call and restores 
     const sample = x86_constants.XORPS_XMM0_XMM0 ++ "\x0f\x11\x45\xd8" ++
         "\x48\xc7\x45\xe8\x04\x00\x00\x00\x48\xc7\x45\xf0\x0f\x00\x00\x00" ++
         "\xc7\x45\xd8Test\xc6\x45\xdc\x00";
-    var candidate = match(sample, 0x1000, 0).?;
+    var candidate = match(sample, 0x1000, 0).?.candidate;
     var output = sample.*;
     try std.testing.expectError(error.InvalidStringReference, write(&output, candidate, 0x2000, 28));
     try std.testing.expectEqualSlices(u8, sample, &output);
@@ -957,7 +976,7 @@ test "pe_inline_copy: writeHeap omits R8 spill when preserve_r8 is false" {
             "\xc7\x45\xd8Test\xc6\x45\xdc\x00",
         0x1000,
         0,
-    ).?;
+    ).?.candidate;
     candidate.preserve_r8 = false;
     candidate.heap_constructor = 0x3000;
     var output: [36]u8 = @splat(0);
@@ -974,7 +993,7 @@ test "pe_inline_copy: writeStub detours short SSO initializer to out-of-line hea
             "\xc7\x45\xd8Test\xc6\x45\xdc\x00",
         0x1000,
         0,
-    ).?;
+    ).?.candidate;
     candidate.span = JMP_REL32_SIZE;
     candidate.heap_constructor = 0x3000;
     var image: [128]u8 = @splat(0);
@@ -998,7 +1017,7 @@ test "pe_inline_copy: accepts 32-bit mov dword length store in SSO header" {
     const sample = x86_constants.XORPS_XMM0_XMM0 ++ "\x0f\x11\x45\xd8" ++
         "\xc7\x45\xe8\x04\x00\x00\x00\x48\xc7\x45\xf0\x0f\x00\x00\x00" ++
         "\xc7\x45\xd8Test\xc6\x45\xdc\x00";
-    const candidate = match(sample, 0x1000, 0).?;
+    const candidate = match(sample, 0x1000, 0).?.candidate;
     try std.testing.expectEqualStrings("Test", candidate.original[0..candidate.original_len]);
     var output = sample.*;
     try write(&output, candidate, 0x2000, 7);
@@ -1048,4 +1067,51 @@ test "pe_inline_copy: accepts rex xorps and packed XMM header" {
     try write(&code, matched.candidate, 0x2100, 3);
     const load = try decoder.decode(&code, base_addr);
     try std.testing.expectEqual(@as(?u64, 0x2100), load.rip_relative_address);
+}
+
+test "pe_inline_copy: 8-byte immediate match records RAX clobber and widget tail preserves R8 read before write" {
+    const sample8 = x86_constants.XORPS_XMM0_XMM0 ++ "\x0f\x11\x45\xd8" ++
+        "\x48\xc7\x45\xe8\x08\x00\x00\x00\x48\xc7\x45\xf0\x0f\x00\x00\x00" ++
+        "\x48\xb8" ++ "12345678" ++ // movabs rax, ...
+        "\x48\x89\x45\xd8" ++ // mov [rbp-0x28], rax
+        "\xc6\x45\xe0\x00"; // mov byte [rbp-0x20], 0
+    const matched8 = match(sample8, 0x1000, 0).?;
+    try std.testing.expectEqual(Gpr.rax.mask(), matched8.clobbered_gprs);
+
+    const pe_fixture = @import("pe_fixture.zig");
+    var pe_bytes: [0x800]u8 = @splat(0);
+    try pe_fixture.buildWithReferences(&pe_bytes);
+    const text_hdr = std.mem.indexOf(u8, pe_bytes[0..512], ".text\x00\x00\x00").?;
+    const text_off = std.mem.readInt(u32, pe_bytes[text_hdr + 20 ..][0..4], .little);
+    std.mem.writeInt(u32, pe_bytes[text_hdr + 8 ..][0..4], 0x400, .little);
+    std.mem.writeInt(u32, pe_bytes[text_hdr + 16 ..][0..4], 0x400, .little);
+    // Widget at 0x1300 returns immediately without reading pending args.
+    pe_bytes[text_off + 0x300] = x86_constants.RET_NEAR_OPCODE;
+
+    const tail =
+        "\x4d\x89\xc1" ++ // mov r9, r8 (reads R8 before R8 is written)
+        "\x4c\x8d\x45\xd8" ++ // lea r8, [rbp-0x28]
+        "\x48\x8b\xcf" ++ // mov rcx, rdi
+        "\xe8\x00\x00\x00\x00" ++ // call widget (0x1300)
+        "\x48\x8b\x55\xf0" ++ // mov rdx, [rbp-0x10]
+        "\x48\x83\xfa\x0f" ++ // cmp rdx, 15
+        "\x76\x0c" ++ // jbe done
+        "\x48\xff\xc2" ++ // inc rdx
+        "\x48\x8b\x4d\xd8" ++ // mov rcx, [rbp-0x28]
+        "\xe8\x00\x00\x00\x00"; // call free
+    var tail_bytes: [tail.len]u8 = tail.*;
+    std.mem.writeInt(i32, tail_bytes[11..15], @intCast(@as(i64, 0x1300) - @as(i64, 0x1200 + 15)), .little);
+
+    var written_before_read: u16 = 0;
+    try std.testing.expect(try pe_heap_copy.reachesWidgetWithCleanup(
+        &pe_bytes,
+        &tail_bytes,
+        0x1200,
+        Gpr.rbp.slot(),
+        -0x28,
+        0,
+        0,
+        &written_before_read,
+    ));
+    try std.testing.expectEqual(@as(u16, 0), written_before_read & Gpr.r8.mask());
 }

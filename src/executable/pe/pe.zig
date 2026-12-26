@@ -1586,9 +1586,9 @@ const R8_CONCAT_SECOND_MEMCPY_OFFSET = 0xca;
 fn isR8CStringConcatWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
     if (body.len < R8_CONCAT_SECOND_MEMCPY_OFFSET + 5 or
         !std.mem.startsWith(u8, body, R8_CONCAT_PREFIX) or
-        !std.mem.startsWith(u8, body[R8_CONCAT_ALLOC_OFFSET - 4 ..], R8_CONCAT_ALLOC_SETUP) or
-        !std.mem.startsWith(u8, body[R8_CONCAT_FIRST_MEMCPY_OFFSET - 16 ..], R8_CONCAT_FIRST_MEMCPY_SETUP) or
-        !std.mem.startsWith(u8, body[R8_CONCAT_SECOND_MEMCPY_OFFSET - 10 ..], R8_CONCAT_SECOND_MEMCPY_SETUP))
+        !std.mem.startsWith(u8, body[R8_CONCAT_ALLOC_OFFSET - (R8_CONCAT_ALLOC_SETUP.len - 1) ..], R8_CONCAT_ALLOC_SETUP) or
+        !std.mem.startsWith(u8, body[R8_CONCAT_FIRST_MEMCPY_OFFSET - (R8_CONCAT_FIRST_MEMCPY_SETUP.len - 1) ..], R8_CONCAT_FIRST_MEMCPY_SETUP) or
+        !std.mem.startsWith(u8, body[R8_CONCAT_SECOND_MEMCPY_OFFSET - (R8_CONCAT_SECOND_MEMCPY_SETUP.len - 1) ..], R8_CONCAT_SECOND_MEMCPY_SETUP))
     {
         return false;
     }
@@ -2977,4 +2977,24 @@ test "pe: recognizes cmovCC rdx from extended registers" {
         CStringPath.recognized,
         try classifyCStringPath(&bytes, lea_rva, bytes[lea_offset..][0..caller.len]),
     );
+}
+
+test "pe: isR8CStringConcatWrapper setups align with directCallTarget offsets" {
+    var wrapper: [R8_CONCAT_SECOND_MEMCPY_OFFSET + 16]u8 = @splat(x86_constants.NOP_OPCODE);
+    @memcpy(wrapper[0..R8_CONCAT_PREFIX.len], R8_CONCAT_PREFIX);
+    @memcpy(wrapper[R8_CONCAT_ALLOC_OFFSET - (R8_CONCAT_ALLOC_SETUP.len - 1) ..][0..R8_CONCAT_ALLOC_SETUP.len], R8_CONCAT_ALLOC_SETUP);
+    @memcpy(wrapper[R8_CONCAT_FIRST_MEMCPY_OFFSET - (R8_CONCAT_FIRST_MEMCPY_SETUP.len - 1) ..][0..R8_CONCAT_FIRST_MEMCPY_SETUP.len], R8_CONCAT_FIRST_MEMCPY_SETUP);
+    @memcpy(wrapper[R8_CONCAT_SECOND_MEMCPY_OFFSET - (R8_CONCAT_SECOND_MEMCPY_SETUP.len - 1) ..][0..R8_CONCAT_SECOND_MEMCPY_SETUP.len], R8_CONCAT_SECOND_MEMCPY_SETUP);
+
+    const base_rva: u64 = 0x1100;
+    std.mem.writeInt(i32, wrapper[R8_CONCAT_ALLOC_OFFSET + 1 ..][0..4], @intCast(@as(i64, 0x1300) - @as(i64, @intCast(base_rva + R8_CONCAT_ALLOC_OFFSET + 5))), .little);
+    std.mem.writeInt(i32, wrapper[R8_CONCAT_FIRST_MEMCPY_OFFSET + 1 ..][0..4], @intCast(@as(i64, 0x1380) - @as(i64, @intCast(base_rva + R8_CONCAT_FIRST_MEMCPY_OFFSET + 5))), .little);
+    std.mem.writeInt(i32, wrapper[R8_CONCAT_SECOND_MEMCPY_OFFSET + 1 ..][0..4], @intCast(@as(i64, 0x1380) - @as(i64, @intCast(base_rva + R8_CONCAT_SECOND_MEMCPY_OFFSET + 5))), .little);
+
+    try std.testing.expectEqual(@as(?u64, 0x1300), directCallTarget(&wrapper, base_rva, R8_CONCAT_ALLOC_OFFSET));
+    try std.testing.expectEqual(@as(?u64, 0x1380), directCallTarget(&wrapper, base_rva, R8_CONCAT_FIRST_MEMCPY_OFFSET));
+    try std.testing.expectEqual(@as(?u64, 0x1380), directCallTarget(&wrapper, base_rva, R8_CONCAT_SECOND_MEMCPY_OFFSET));
+    try std.testing.expect(std.mem.startsWith(u8, wrapper[R8_CONCAT_ALLOC_OFFSET - (R8_CONCAT_ALLOC_SETUP.len - 1) ..], R8_CONCAT_ALLOC_SETUP));
+    try std.testing.expect(std.mem.startsWith(u8, wrapper[R8_CONCAT_FIRST_MEMCPY_OFFSET - (R8_CONCAT_FIRST_MEMCPY_SETUP.len - 1) ..], R8_CONCAT_FIRST_MEMCPY_SETUP));
+    try std.testing.expect(std.mem.startsWith(u8, wrapper[R8_CONCAT_SECOND_MEMCPY_OFFSET - (R8_CONCAT_SECOND_MEMCPY_SETUP.len - 1) ..], R8_CONCAT_SECOND_MEMCPY_SETUP));
 }
