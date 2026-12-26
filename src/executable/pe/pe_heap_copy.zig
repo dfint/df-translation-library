@@ -57,7 +57,7 @@ pub const Candidate = struct {
     address: u64,
     span: usize,
     file_offset: usize,
-    allocation: usize,
+    allocation: ?usize,
     size: usize,
     capacity: usize,
     original_capacity: u32,
@@ -493,9 +493,11 @@ pub fn reachesWidgetWithCleanup(
     slot: i64,
     clobbered_gprs: u16,
     clobbered_xmms: u32,
+    overwritten_gprs: ?*u16,
 ) !bool {
     var pending_gprs = clobbered_gprs;
     var pending_xmms = clobbered_xmms;
+    var written_gprs: u16 = 0;
     var cursor: usize = 0;
     var arg_mask: u16 = 0;
     var saw_rcx = false;
@@ -515,6 +517,7 @@ pub fn reachesWidgetWithCleanup(
         if ((step.vector.read & ~self_zero_xmm) & pending_xmms != 0) return false;
         pending_gprs &= ~step.effects.registers_fully_written;
         pending_xmms &= ~(step.vector.fully_written | self_zero_xmm);
+        written_gprs |= step.effects.registers_fully_written;
         if (arg_mask == 0) {
             if (step.effects.base_address) |arg_base| {
                 if ((step.effects.destination_register == Gpr.rdx.slot() or
@@ -554,7 +557,10 @@ pub fn reachesWidgetWithCleanup(
     if (cursor < tail.len and tail[cursor] == x86.NOP_OPCODE) cursor += 1;
     if (cursor >= tail.len) return false;
 
-    if (verifiesInlineTidy(tail[cursor..], address + cursor, pointer_base, slot)) return true;
+    if (verifiesInlineTidy(tail[cursor..], address + cursor, pointer_base, slot)) {
+        if (overwritten_gprs) |out| out.* = written_gprs;
+        return true;
+    }
 
     const cleanup_lea = decoder.decode(tail[cursor..], address + cursor) catch return false;
     const cleanup_base = cleanup_lea.effects.base_address orelse return false;
@@ -566,7 +572,11 @@ pub fn reachesWidgetWithCleanup(
 
     const destructor_call = decoder.decode(tail[cursor..], address + cursor) catch return false;
     if (destructor_call.flow != .call) return false;
-    return inline_copy.isStringDestructor(executable, destructor_call.branch_target orelse return false);
+    if (!try inline_copy.isStringDestructor(executable, destructor_call.branch_target orelse return false)) {
+        return false;
+    }
+    if (overwritten_gprs) |out| out.* = written_gprs;
+    return true;
 }
 
 /// Resolves a single unconditional jump to an in-section join block when present.
@@ -701,6 +711,7 @@ fn match(
                 object.slot,
                 clobbered_gprs,
                 clobbered_xmms,
+                null,
             );
         }) {
             widget_cleanup = true;
@@ -729,6 +740,7 @@ fn match(
                 object.slot,
                 clobbered_gprs,
                 clobbered_xmms,
+                null,
             )) return null;
             widget_cleanup = true;
         } else {
@@ -765,7 +777,7 @@ fn match(
         .address = address + object.copy,
         .span = copy_end - object.copy,
         .file_offset = file_offset + object.copy,
-        .allocation = file_offset + x86.MOV_ECX_IMM32_PREFIX.len,
+        .allocation = if (hoisted_alloc) null else file_offset + x86.MOV_ECX_IMM32_PREFIX.len,
         .size = file_offset + object.size_operand,
         .capacity = file_offset + object.capacity_operand,
         .original_capacity = object.capacity,
@@ -923,7 +935,9 @@ pub fn writeInline(bytes: []u8, candidate: Candidate, target: u64, length: u32) 
             std.mem.writeInt(u32, bytes[candidate.size..][0..4], length, .little);
             std.mem.writeInt(u32, bytes[candidate.capacity..][0..4], capacity, .little);
         }
-        std.mem.writeInt(u32, bytes[candidate.allocation..][0..4], capacity + 1, .little);
+        if (candidate.allocation) |alloc_off| {
+            std.mem.writeInt(u32, bytes[alloc_off..][0..4], capacity + 1, .little);
+        }
         return;
     }
     const render = candidate.inline_render.?;
@@ -936,7 +950,9 @@ pub fn writeInline(bytes: []u8, candidate: Candidate, target: u64, length: u32) 
     writeRenderField(code, slot, length);
     writeRenderField(code[WRITE_LENGTH_SIZE..], slot + 8, capacity);
     _ = writeCopy(code[2 * WRITE_LENGTH_SIZE ..], displacement, length);
-    std.mem.writeInt(u32, bytes[candidate.allocation..][0..4], capacity + 1, .little);
+    if (candidate.allocation) |alloc_off| {
+        std.mem.writeInt(u32, bytes[alloc_off..][0..4], capacity + 1, .little);
+    }
 }
 
 /// Writes one MSVC string field relative to the original frame pointer.
@@ -977,9 +993,13 @@ pub fn write(
     try encoder.writeNearJump(original[0..JMP_REL32_SIZE], candidate.address, stub.address);
     @memset(original[JMP_REL32_SIZE..], x86.NOP_OPCODE);
     if (candidate.packed_fields) {
-        std.mem.writeInt(u32, bytes[candidate.allocation..][0..4], capacity + 1, .little);
+        if (candidate.allocation) |alloc_off| {
+            std.mem.writeInt(u32, bytes[alloc_off..][0..4], capacity + 1, .little);
+        }
     } else if (candidate.render_slot == null) {
-        std.mem.writeInt(u32, bytes[candidate.allocation..][0..4], capacity + 1, .little);
+        if (candidate.allocation) |alloc_off| {
+            std.mem.writeInt(u32, bytes[alloc_off..][0..4], capacity + 1, .little);
+        }
         std.mem.writeInt(u32, bytes[candidate.size..][0..4], length, .little);
         std.mem.writeInt(u32, bytes[candidate.capacity..][0..4], capacity, .little);
     }
@@ -1248,7 +1268,7 @@ test "pe_heap_copy: finds rsp-backed heap string passed to widget with destructo
     bytes[unwind_pos + 3] = (14 << 4) | Gpr.rbp.slot();
 
     try writeInline(&bytes, found[0], 0x2000, 48);
-    try std.testing.expectEqual(@as(u32, 64), std.mem.readInt(u32, bytes[found[0].allocation..][0..4], .little));
+    try std.testing.expectEqual(@as(u32, 64), std.mem.readInt(u32, bytes[found[0].allocation.?..][0..4], .little));
     try std.testing.expectEqual(@as(u32, 48), std.mem.readInt(u32, bytes[found[0].size..][0..4], .little));
     try std.testing.expectEqual(@as(u32, 63), std.mem.readInt(u32, bytes[found[0].capacity..][0..4], .little));
 }
@@ -2130,6 +2150,7 @@ test "pe_heap_copy: accepts hoisted mov ecx, 0x20 before conditional branch with
     try std.testing.expectEqual(@as(usize, 1), found.len);
     try std.testing.expectEqualStrings(original, found[0].original);
     try std.testing.expect(!found[0].can_grow);
+    try std.testing.expectEqual(@as(?usize, null), found[0].allocation);
 }
 
 test "pe_heap_copy: accepts 32-bit mov dword size field and movaps xmm0/xmm1 loads" {

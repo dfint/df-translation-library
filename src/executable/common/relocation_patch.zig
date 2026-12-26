@@ -912,7 +912,7 @@ pub const Plan = struct {
         const offset = self.payload.items.len;
         const needs_stub = translation.len >= pe_inline.PAYLOAD_SIZE and
             candidate.span < pe_inline.heapSetupSize(candidate);
-        if (needs_stub and candidate.span < pe_inline.JMP_REL32_SIZE) return false;
+        if (needs_stub and (!layout.has_code_header or candidate.span < pe_inline.JMP_REL32_SIZE)) return false;
         const stub_offset: ?usize = if (needs_stub) self.inline_code_size else null;
         const next_code_size = if (needs_stub)
             try std.math.add(usize, self.inline_code_size, pe_inline.stubSize(candidate))

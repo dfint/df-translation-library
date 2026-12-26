@@ -1563,6 +1563,21 @@ const R8_CONCAT_PREFIX =
     "\x48\xff\xc3" ++ // inc rbx
     "\x41\x38\x14\x18" ++ // cmp byte [r8+rbx], dl
     "\x75\xf7"; // jne -9
+const R8_CONCAT_ALLOC_SETUP =
+    "\x48\x8d\x4f\x01" ++ // lea rcx, [rdi+0x1]
+    "\xe8"; // call alloc
+const R8_CONCAT_FIRST_MEMCPY_SETUP =
+    "\x4d\x8b\xc5" ++ // mov r8, r13
+    "\x49\x89\x6f\x10" ++ // mov [r15+0x10], rbp
+    "\x49\x8b\xd6" ++ // mov rdx, r14
+    "\x49\x89\x7f\x18" ++ // mov [r15+0x18], rdi
+    "\x49\x8b\xcc" ++ // mov rcx, r12
+    "\xe8"; // call memcpy
+const R8_CONCAT_SECOND_MEMCPY_SETUP =
+    "\x4b\x8d\x0c\x2c" ++ // lea rcx, [r12+r13]
+    "\x4c\x8b\xc3" ++ // mov r8, rbx
+    "\x48\x8b\xd6" ++ // mov rdx, rsi
+    "\xe8"; // call memcpy
 const R8_CONCAT_ALLOC_OFFSET = 0x9f;
 const R8_CONCAT_FIRST_MEMCPY_OFFSET = 0xbb;
 const R8_CONCAT_SECOND_MEMCPY_OFFSET = 0xca;
@@ -1570,7 +1585,13 @@ const R8_CONCAT_SECOND_MEMCPY_OFFSET = 0xca;
 /// Recognizes `operator+(std::string&, const char*)` scanning R8 until NUL and copying via memcpy.
 fn isR8CStringConcatWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
     if (body.len < R8_CONCAT_SECOND_MEMCPY_OFFSET + 5 or
-        !std.mem.startsWith(u8, body, R8_CONCAT_PREFIX)) return false;
+        !std.mem.startsWith(u8, body, R8_CONCAT_PREFIX) or
+        !std.mem.startsWith(u8, body[R8_CONCAT_ALLOC_OFFSET - 4 ..], R8_CONCAT_ALLOC_SETUP) or
+        !std.mem.startsWith(u8, body[R8_CONCAT_FIRST_MEMCPY_OFFSET - 16 ..], R8_CONCAT_FIRST_MEMCPY_SETUP) or
+        !std.mem.startsWith(u8, body[R8_CONCAT_SECOND_MEMCPY_OFFSET - 10 ..], R8_CONCAT_SECOND_MEMCPY_SETUP))
+    {
+        return false;
+    }
     const alloc_target = directCallTarget(body, address, R8_CONCAT_ALLOC_OFFSET) orelse return false;
     if (!try isHeapStringAllocator(bytes, alloc_target)) return false;
     const first = directCallTarget(body, address, R8_CONCAT_FIRST_MEMCPY_OFFSET) orelse return false;

@@ -472,13 +472,14 @@ fn startsAtInstruction(code: []const u8, address: u64, target: u64) bool {
 /// Confirms a join block reads the stack object via `cmp [base+slot+24], 15; cmova rdx, [base+slot]; mov r8, [base+slot+16]`
 /// after overwriting any clobbered `clobbered_gprs` and `clobbered_xmms`.
 fn reachesCmovaStringAssign(
+    executable: []const u8,
     tail: []const u8,
     address: u64,
     base_register: u8,
     slot: i64,
     clobbered_gprs: u16,
     clobbered_xmms: u32,
-) bool {
+) !bool {
     var pending_gprs = clobbered_gprs;
     var pending_xmms = clobbered_xmms;
     var cursor: usize = 0;
@@ -504,13 +505,11 @@ fn reachesCmovaStringAssign(
             if (saw_lea and saw_cmp and saw_cmova and saw_len and
                 (pending_gprs & ~Gpr.maskOf(&.{ .r10, .r11, .rax })) == 0 and pending_xmms == 0)
             {
-                return true;
+                const target = step.branch_target orelse return false;
+                const body = (try pe.codeAt(executable, target)) orelse return false;
+                return std.mem.startsWith(u8, body, pe.STRING_ASSIGN_PREFIX);
             }
             pending_gprs &= ~Gpr.maskOf(&.{ .r10, .r11, .rax });
-            cursor += step.length;
-            continue;
-        }
-        if (step.flow == .conditional) {
             cursor += step.length;
             continue;
         }
@@ -621,6 +620,7 @@ pub fn find(
             verified_cleanup = try verifiesHeapCleanup(executable, raw_tail, raw_tail_addr, candidate.slot);
         } else {
             const joined = try pe_heap_copy.followJoinJump(executable, raw_tail, raw_tail_addr);
+            var tail_written_gprs: u16 = 0;
             if (try pe_heap_copy.reachesWidgetWithCleanup(
                 executable,
                 joined.code,
@@ -629,11 +629,13 @@ pub fn find(
                 candidate.slot,
                 clobbered_gprs,
                 clobbered_xmms,
+                &tail_written_gprs,
             )) {
-                candidate.preserve_r8 = false;
+                candidate.preserve_r8 = (tail_written_gprs & Gpr.r8.mask()) == 0;
                 candidate.zero_xmm0 = false;
-                verified_cleanup = true;
-            } else if (reachesCmovaStringAssign(
+                verified_cleanup = (tail_written_gprs & Gpr.r9.mask()) != 0;
+            } else if (try reachesCmovaStringAssign(
+                executable,
                 joined.code,
                 joined.address,
                 candidate.base_register,
@@ -918,6 +920,7 @@ test "pe_inline_copy: matches rsp-backed hoisted SSO header and cmova join block
     const load = try decoder.decode(&output, 0x1000);
     try std.testing.expectEqual(@as(?u64, 0x2000), load.rip_relative_address);
 
+    const assign_addr: u64 = 0x1300;
     const join =
         "\x0f\x57\xc0" ++ // xorps xmm0, xmm0
         "\x48\x8d\x54\x24\x58" ++ // lea rdx, [rsp+0x58]
@@ -926,7 +929,25 @@ test "pe_inline_copy: matches rsp-backed hoisted SSO header and cmova join block
         "\x4c\x8b\x44\x24\x68" ++ // mov r8, [rsp+0x68]
         "\x48\x8b\xcf" ++ // mov rcx, rdi
         "\xe8\x00\x00\x00\x00"; // call assign
-    try std.testing.expect(reachesCmovaStringAssign(join, 0x1200, Gpr.rsp.slot(), 0x58, matched.clobbered_gprs, Xmm.xmm0.mask()));
+    var join_bytes: [join.len]u8 = join.*;
+    std.mem.writeInt(i32, join_bytes[join_bytes.len - 4 ..][0..4], @intCast(@as(i64, @intCast(assign_addr)) - @as(i64, @intCast(0x1200 + join.len))), .little);
+    const pe_fixture = @import("pe_fixture.zig");
+    var pe_bytes: [0x800]u8 = @splat(0);
+    try pe_fixture.buildWithReferences(&pe_bytes);
+    const text_hdr = std.mem.indexOf(u8, pe_bytes[0..512], ".text\x00\x00\x00").?;
+    const text_off = std.mem.readInt(u32, pe_bytes[text_hdr + 20 ..][0..4], .little);
+    std.mem.writeInt(u32, pe_bytes[text_hdr + 8 ..][0..4], 0x400, .little);
+    std.mem.writeInt(u32, pe_bytes[text_hdr + 16 ..][0..4], 0x400, .little);
+    @memcpy(pe_bytes[text_off + 0x300 ..][0..pe.STRING_ASSIGN_PREFIX.len], pe.STRING_ASSIGN_PREFIX);
+    try std.testing.expect(try reachesCmovaStringAssign(
+        &pe_bytes,
+        &join_bytes,
+        0x1200,
+        Gpr.rsp.slot(),
+        0x58,
+        matched.clobbered_gprs,
+        Xmm.xmm0.mask(),
+    ));
 }
 
 test "pe_inline_copy: writeHeap omits R8 spill when preserve_r8 is false" {

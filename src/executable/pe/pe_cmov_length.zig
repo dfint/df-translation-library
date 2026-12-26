@@ -397,23 +397,28 @@ fn recognizeSetccLeaR8(executable: []const u8, ref: padding.Reference, original_
     if ((lea_r8[0] != 0x49 and lea_r8[0] != 0x4d) or lea_r8[1] != 0x8d or (lea_r8[2] & 0xf8) != 0x40) {
         return null;
     }
+    const lea_base_reg: u8 = ((lea_r8[0] & 0x01) << 3) | (lea_r8[2] & 0x07);
     const base_imm: i8 = @bitCast(lea_r8[3]);
     if (base_imm <= 0) return null;
     const base_len: u32 = @intCast(base_imm);
 
-    // Match 3-byte (`0f 9x c0+rm`) or 4-byte (`40..4f 0f 9x c0+rm`) setCC.
+    // Match 3-byte (`0f 9x c0+rm`) or 4-byte (`40..4f 0f 9x c0+rm`) setCC targeting the same register.
     var set_cc: u8 = 0;
+    var set_reg: u8 = 0;
     if (lea_r8_start >= 4 and (executable[lea_r8_start - 4] & 0xf0) == 0x40 and
         executable[lea_r8_start - 3] == 0x0f and (executable[lea_r8_start - 2] & 0xf0) == 0x90 and
         (executable[lea_r8_start - 1] & 0xf8) == 0xc0)
     {
         set_cc = executable[lea_r8_start - 2];
+        set_reg = ((executable[lea_r8_start - 4] & 0x01) << 3) | (executable[lea_r8_start - 1] & 0x07);
     } else if (lea_r8_start >= 3 and executable[lea_r8_start - 3] == 0x0f and
         (executable[lea_r8_start - 2] & 0xf0) == 0x90 and
         (executable[lea_r8_start - 1] & 0xf8) == 0xc0)
     {
         set_cc = executable[lea_r8_start - 2];
+        set_reg = executable[lea_r8_start - 1] & 0x07;
     } else return null;
+    if (set_reg != lea_base_reg) return null;
 
     const same_polarity = (set_cc & 0x0f) == (condition & 0x0f);
     if (!same_polarity and ((set_cc ^ condition) & 0x0e) != 0) return null;
