@@ -1231,7 +1231,10 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
                 }
                 if (step.flow != .jump) return .{ .terminal = .unsupported_pointer };
             } else {
-                if (step.flow == .call and isRdxMemcmpThunk(explorer.bytes, target, body)) {
+                if (step.flow == .call and
+                    (isRdxMemcmpThunk(explorer.bytes, target, body) or
+                        isRdxStringEquals(explorer.bytes, target, body)))
+                {
                     return .{ .terminal = .comparison_lookup };
                 }
                 if (step.flow == .call and isRdxZlibErrorHandler(body)) {
@@ -1879,6 +1882,29 @@ fn isRdxMemcmpThunk(bytes: []const u8, address: u64, body: []const u8) bool {
     const slot_u64: u64 = @bitCast(@as(i64, @intCast(address + 6)) + disp);
     const slot = std.math.cast(u32, slot_u64) orelse return false;
     return isNamedImport(bytes, slot, "VCRUNTIME140.dll", "memcmp");
+}
+
+const STRING_EQUALS_PREFIX =
+    "\x48\x83\xec\x28" ++ // sub rsp, 0x28
+    "\x48\xc7\xc0\xff\xff\xff\xff" ++ // mov rax, -1
+    "\x0f\x1f\x44\x00\x00" ++ // nop DWORD PTR [rax+rax*1+0x0]
+    "\x48\xff\xc0" ++ // inc rax
+    "\x80\x3c\x02\x00" ++ // cmp BYTE PTR [rdx+rax*1], 0x0
+    "\x75\xf7" ++ // jne -9
+    "\x48\x83\x79\x18\x0f" ++ // cmp QWORD PTR [rcx+0x18], 0xf
+    "\x4c\x8b\x41\x10" ++ // mov r8, QWORD PTR [rcx+0x10]
+    "\x76\x03" ++ // jbe +3
+    "\x48\x8b\x09" ++ // mov rcx, QWORD PTR [rcx]
+    "\x4c\x3b\xc0" ++ // cmp r8, rax
+    "\x75\x10"; // jne +16
+
+/// Recognizes MSVC `std::string::operator==(const std::string&, const char*)` taking RDX.
+fn isRdxStringEquals(bytes: []const u8, address: u64, body: []const u8) bool {
+    if (body.len < STRING_EQUALS_PREFIX.len + DIRECT_CALL_SIZE or
+        !std.mem.startsWith(u8, body, STRING_EQUALS_PREFIX)) return false;
+    const call_target = directCallTarget(body, address, STRING_EQUALS_PREFIX.len) orelse return false;
+    const thunk = (codeAt(bytes, call_target) catch return false) orelse return false;
+    return isRdxMemcmpThunk(bytes, call_target, thunk);
 }
 
 const ZLIB_ERROR_SWITCH =
