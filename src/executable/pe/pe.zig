@@ -1182,6 +1182,15 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
             const target = step.branch_target orelse return .{ .terminal = .control_flow };
             const body = (try codeAt(explorer.bytes, target)) orelse return .{ .terminal = .control_flow };
             if (state.pre_transfer) {
+                if (step.flow == .call and
+                    state.ptr_slot == Gpr.rcx.slot() and
+                    try isRcxCStringLogger(explorer.bytes, target, body))
+                {
+                    if (state.alt_register & CALLEE_SAVED_MASK != 0) {
+                        return .{ .terminal = .unsupported_pointer };
+                    }
+                    return .{ .terminal = .recognized };
+                }
                 if (step.flow != .jump) return .{ .terminal = .unsupported_pointer };
                 state.address = target;
                 state.steps_left -= 1;
@@ -1819,6 +1828,42 @@ fn isCStringStream(body: []const u8, address: u64) bool {
         }
     }
     return found_write;
+}
+
+/// Recognizes Win64 `errorlog_string(const char*)` taking a NUL-terminated pointer in RCX.
+fn isRcxCStringLogger(bytes: []const u8, address: u64, body: []const u8) !bool {
+    const test_rcx_je = "\x48\x85\xc9\x0f\x84"; // test rcx, rcx; je rel32
+    if (!std.mem.startsWith(u8, body, test_rcx_je)) return false;
+    const strings = stringSection(bytes) catch return false;
+    var cursor: usize = test_rcx_je.len + @sizeOf(i32);
+    var saw_rdi_copy = false;
+    var saw_errorlog = false;
+    for (0..32) |_| {
+        if (cursor >= body.len) break;
+        const step = decoder.decode(body[cursor..], address + cursor) catch break;
+        if (step.length == 3 and std.mem.eql(u8, body[cursor..][0..3], "\x48\x8b\xf9")) {
+            saw_rdi_copy = true;
+        }
+        if (step.rip_relative_address) |target| {
+            if (target >= strings.address and target - strings.address < strings.size) {
+                const offset = strings.offset + @as(usize, @intCast(target - strings.address));
+                const log_name = "errorlog.txt\x00";
+                if (offset + log_name.len <= bytes.len and
+                    std.mem.eql(u8, bytes[offset..][0..log_name.len], log_name))
+                {
+                    saw_errorlog = true;
+                }
+            }
+        }
+        if (step.flow == .ret or step.flow == .jump) break;
+        if (step.flow == .stop) {
+            // Skip past abort/int3 padding if aligned or followed by the continuation block.
+            cursor += step.length;
+            continue;
+        }
+        cursor += step.length;
+    }
+    return saw_rdi_copy and saw_errorlog;
 }
 
 /// Maps a forward jump target within the same code window to a file-relative cursor.

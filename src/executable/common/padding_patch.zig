@@ -472,6 +472,85 @@ pub fn isPeLengthConsumer(body: []const u8) bool {
     return std.mem.startsWith(u8, body, PE_CONSUMER) or std.mem.startsWith(u8, body, PE_APPEND_CONSUMER);
 }
 
+/// Recognizes a stack-allocated `(ptr, len)` string-view pair packed into an XMM register.
+fn peStackStringViewOperand(
+    code: []const u8,
+    ref: Reference,
+    lea_size: usize,
+    ptr_slot: u8,
+    old_length: usize,
+) ?Edit {
+    if (lea_size >= code.len) return null;
+    const store_ptr = decoder.decode(code[lea_size..], ref.source + lea_size) catch return null;
+    if (store_ptr.flow != .next or
+        !store_ptr.effects.writes_memory or
+        store_ptr.effects.memory_width != 8 or
+        store_ptr.effects.source_register != ptr_slot) return null;
+    const base = store_ptr.effects.memory_base;
+    if (base != Gpr.rsp.slot() and base != Gpr.rbp.slot()) return null;
+    const disp = store_ptr.effects.displacement;
+
+    var cursor = lea_size + store_ptr.length;
+    if (cursor >= code.len) return null;
+    const next_step = decoder.decode(code[cursor..], ref.source + cursor) catch return null;
+    if (next_step.flow != .next) return null;
+
+    var edit: ?Edit = null;
+    if (next_step.effects.writes_memory and
+        next_step.effects.memory_width == 8 and
+        next_step.effects.memory_base == base and
+        next_step.effects.displacement == disp + 8 and
+        next_step.effects.immediate_source and
+        next_step.immediates[0] != null and
+        next_step.immediates[0].?.value == old_length and
+        next_step.length >= 4)
+    {
+        const imm_off = cursor + next_step.length - 4;
+        edit = .{ .file_offset = ref.file_offset + imm_off, .address = ref.source + imm_off };
+        cursor += next_step.length;
+    } else if (!next_step.effects.writes_memory and
+        next_step.length == 5 and
+        code[cursor] >= x86_constants.MOV_EAX_IMM32_OPCODE and
+        code[cursor] <= x86_constants.MOV_EDI_IMM32_OPCODE and
+        next_step.immediates[0] != null and
+        next_step.immediates[0].?.value == old_length)
+    {
+        const len_reg = next_step.effects.destination_register;
+        const imm_off = cursor + 1;
+        cursor += next_step.length;
+        if (cursor >= code.len) return null;
+        const store_len = decoder.decode(code[cursor..], ref.source + cursor) catch return null;
+        if (store_len.flow != .next or
+            !store_len.effects.writes_memory or
+            store_len.effects.memory_width != 8 or
+            store_len.effects.memory_base != base or
+            store_len.effects.displacement != disp + 8 or
+            store_len.effects.source_register != len_reg) return null;
+        edit = .{ .file_offset = ref.file_offset + imm_off, .address = ref.source + imm_off };
+        cursor += store_len.length;
+    } else {
+        return null;
+    }
+
+    for (0..4) |_| {
+        if (cursor >= code.len) return null;
+        const step = decoder.decode(code[cursor..], ref.source + cursor) catch return null;
+        if (step.effects.memory_base == base and
+            step.effects.displacement == disp and
+            !step.effects.writes_memory and
+            step.vector.written != 0)
+        {
+            return edit;
+        }
+        if (step.flow != .next and step.flow != .call) return null;
+        if (step.effects.writes_memory and
+            step.effects.memory_base == base and
+            (step.effects.displacement == disp or step.effects.displacement == disp + 8)) return null;
+        cursor += step.length;
+    }
+    return null;
+}
+
 /// Finds an R8D immediate load whose value reaches a recognized Win64 consumer.
 pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?Edit {
     const lea_size = x86_constants.RIP_LEA_SIZE;
@@ -485,6 +564,11 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
 
     var pc: u64 = ref.source;
     var operand = beforePeLength(bytes, ref, old_length);
+    if (operand == null) {
+        if (peStackStringViewOperand(code, ref, lea_size, ptr_slot, old_length)) |view_edit| {
+            return view_edit;
+        }
+    }
     var cursor: usize = lea_size;
     var follows_jump = false;
     var temporary: u16 = 0;
