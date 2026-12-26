@@ -89,11 +89,27 @@ tools:
 - **Excluded (already patched)**: Entries whose final decision is `.in_place`, `.resized`, or `.relocated`.
 - **Excluded (Lua-protected strings)**: Entries marked `protected_lua` (such as Lua runtime, keyword, or internal API
   strings) are omitted unless `protected_lua_keyword` is also set (indicating a direct game-code reference).
+- **Excluded (comparison-protected strings)**: Entries marked `protected_comparison` (`strcmp`/`memcmp`,
+  `std::string::find`, `std::string::operator==`, `std::string::compare`) are omitted unless another non-protected
+  reference exists.
+- **Excluded (protected consumers)**: Entries marked `protected_consumer` are omitted unless another non-protected
+  reference exists (in which case those separate references are relocated out-of-line to `.dftr` while `.rdata`
+  stays intact). Current `protected_consumer` recognizers:
+  - **`errorlog_string` (PE & ELF)**: Writes diagnostic messages to `errorlog.txt`; kept untranslated (including
+    shorter translations) so error logs remain readable in English for bug reports.
+  - **MSVC `std::string::insert` (PE)**: In DF 53.18 win64 it is only used for internal/file-error prefixes
+    (`"Could not copy file "`, `"Failed to create directory "`, `"Save failed: "`, `"variant is: "`, etc.).
+    Marked `protected_consumer` rather than adding explicit `r9` length support; if a future DF build uses
+    `std::string::insert` for user-facing UI text that should be translated, move `isR8StringInsert` in
+    [`pe.zig`](../src/executable/pe/pe.zig) from `.protected_consumer` to a length-aware `.recognized` path.
+  - **zlib status-code error handler (PE)**: Only maps zlib return codes to internal labels such as `"deflate"` /
+    `"inflate"`.
 - **Excluded (technical pointer tables)**: Entries marked `technical_table` (targets of technical pointer tables) are
   omitted unless `technical_table_external_ref` is also set (indicating an external reference outside the technical
   table).
 - **Included**: Remaining skipped translatable entries with decisions `.too_long`, `.ambiguous`, `.pointer_table`
-  (non-technical or externally referenced), `.protected_interior`, or externally referenced `.protected_lua`.
+  (non-technical or externally referenced), `.protected_interior`, or externally referenced `.protected_lua`,
+  `.protected_comparison`, and `.protected_consumer`.
 
 ### Path checks and atomicity
 

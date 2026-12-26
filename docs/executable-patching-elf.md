@@ -13,8 +13,11 @@ bytes stay unchanged.
 ELF-specific relocation checks cover recognized C++ string operations, including constructors, assignment,
 `_M_replace` (including switch-tail jumps and post-LEA `mov r8d`), append (`countedLengthOperand` with
 linear `mov edx, imm32` lookback and up to two `jmp` hops), `strlen`-based wrappers (tracking pointer
-copies across registers and verifying callee-saved aliases die after the call), and stream output. Data
-pointer tables in `.data`/`.rodata` are also detected to avoid false relocations. The patcher can distinguish
+copies across registers and verifying callee-saved aliases die after the call), and stream output. Comparison
+lookups (`strcmp`, `memcmp`, and `std::string::compare(const char*)` via `isStringCompareWrapper`) are
+classified as `comparison_lookup`, and `_Z15errorlog_stringPKc` (`isProtectedConsumer`) is classified as
+`protected_consumer` so error-log diagnostics remain untranslated while separate UI references still relocate
+out-of-line. Data pointer tables in `.data`/`.rodata` are also detected to avoid false relocations. The patcher can distinguish
 consumers that use a NUL terminator from those that rely on an explicit length. A shorter replacement may use
 an earlier NUL only when all relevant consumers have been verified.
 

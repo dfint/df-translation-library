@@ -90,6 +90,14 @@ Measured on DF 53.18 win64 with `df_53_17_win/dfint-data/dictionary.csv` (`25,76
 
 ### Next steps for larger coverage gains
 
-- **`shared_pointer_instruction` on `std::string::append` / `std::string::assign` branch merges (`~142` rejections):** Split merged branches and rewrite per-arm string pointer (`rdx`/`rcx`) and length (`r8d`) arguments via out-of-line stubs (analogous to `elf_branch_mutation.zig`).
-- **`std::string::insert` (`0x4ffce0`, `6` sites):** Support explicit `r9` length with `r8` string pointer.
-- **EH-handled `pe_inline_copy` growth:** Support heap-string growth in EH-handled functions without relaxing `.pdata` unwind safety.
+- **`shared_pointer_instruction` on `std::string::append` / `std::string::assign` branch merges (`~110` rejections):** Split merged branches and rewrite per-arm string pointer (`rdx`/`rcx`) and length (`r8d`) arguments via out-of-line stubs (analogous to `elf_branch_mutation.zig`).
+- **EH-handled `pe_inline_copy` growth (when `span < heapSetupSize`):** Support heap-string growth in EH-handled functions without relaxing `.pdata` unwind safety.
+
+### Recent additions (`feat/pe-coverage-improvements`, DF 53.18 win64)
+
+Measured on DF 53.18 win64 with `df_53_17_win/dfint-data/dictionary.csv` (`25,763` matched strings): **`24,920`** patched (`12,248` relocated, `257` inline copies, `145` out-of-line copies), **`578`** `too_long`, **`122`** `protected_comparison`, **`62`** `protected_consumer`:
+
+- **Exclusive adjacent `mov r8d, imm32` + `lea rdx`** (`relocation_patch.zig`, `patch_planning.zig`): When another owner's trace merely passes through an adjacent `mov r8d, imm32; lea rdx` pair without instruction-boundary collisions or interior branch entries, the length operand is still updated safely.
+- **`pe_cmov_length.zig` & `pe_inline_copy.zig` / `pe_heap_copy.zig`**: Added `edx`/`r9` `pre_cmov` pairs and optional `rcx` overwrite in `reachesConsumer`; allowed inline EH heap growth in `pe_inline_copy.zig` when `span >= heapSetupSize`; and expanded `calleeReadsPending` in `pe_heap_copy.zig` to a bounded CFG walk.
+- **Additional recognized forms**: Added stack `(ptr, len)` `std::string_view` pairs (`peStackStringViewOperand` in `padding_patch.zig`) and `isR8StringTreeLabelWrapper` in `pe.zig` (`std::map` UI label lookups).
+- **Protected consumers & comparisons** (`pe.zig`): Protected `VCRUNTIME140.dll!memcmp` (`isRdxMemcmpThunk`) and `std::string::operator==` (`isRdxStringEquals`) as `comparison_lookup`, and protected `std::string::insert` (`isR8StringInsert`), `errorlog_string` (`isRcxCStringLogger`), and the zlib error handler (`isRdxZlibErrorHandler`) as `protected_consumer`. See [Protected consumers](executable-patching.md#filtering-of-technical-and-protected-strings) for rationale.
