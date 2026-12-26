@@ -731,9 +731,10 @@ pub fn find(
         const translation_value = if (dictionary) |keys| try keys.get(.{ .original_string = original }) else null;
         if (translation_value) |translation| {
             if (translation.len >= PAYLOAD_SIZE and
-                (candidate.span >= heapSetupSize(candidate) or candidate.span >= JMP_REL32_SIZE) and
                 verified_cleanup and
-                try pe.supportsStubFrame(executable, candidate.address, null))
+                (candidate.span >= heapSetupSize(candidate) or
+                    (candidate.span >= JMP_REL32_SIZE and
+                        try pe.supportsStubFrame(executable, candidate.address, null))))
             {
                 if (!searched_constructor) {
                     constructor = try pe.findLengthConstructor(executable, text);

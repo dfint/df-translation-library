@@ -74,7 +74,7 @@ pub fn stringSection(bytes: []const u8) executable_layout.FormatError!executable
 
 pub const R8D_LOAD_PREFIX = encoder.movImm32Prefix(.r8);
 pub const R8D_LOAD_SIZE = 6;
-pub const LENGTH_SETUP_WINDOW = 32;
+pub const LENGTH_SETUP_WINDOW = 48;
 pub const LENGTH_REGISTERS: u16 = Gpr.maskOf(&.{ .rdx, .r8 });
 
 pub const CrossReference = struct {
@@ -934,8 +934,10 @@ pub const CStringPath = enum {
     recognized,
     lua_field_lookup,
     comparison_lookup,
+    protected_consumer,
     mixed_lua_field_lookup,
     mixed_comparison_lookup,
+    mixed_protected_consumer,
     unsupported_pointer,
     unsupported_consumer,
     rdx_access,
@@ -997,6 +999,7 @@ const CStringMemoEntry = struct {
 
 const R8CalleeKind = enum {
     lua_field,
+    protected_consumer,
     recognized,
     other,
 };
@@ -1076,15 +1079,17 @@ fn isSuccessPath(path: CStringPath) bool {
         .recognized,
         .lua_field_lookup,
         .comparison_lookup,
+        .protected_consumer,
         .mixed_lua_field_lookup,
         .mixed_comparison_lookup,
+        .mixed_protected_consumer,
         => true,
         else => false,
     };
 }
 
 fn isPureLookupPath(path: CStringPath) bool {
-    return path == .lua_field_lookup or path == .comparison_lookup;
+    return path == .lua_field_lookup or path == .comparison_lookup or path == .protected_consumer;
 }
 
 fn pointerOverwriteFailure(ptr_slot: u8) CStringPath {
@@ -1115,6 +1120,13 @@ fn combineBranchOutcomes(left: CStringOutcome, right: CStringOutcome) CStringOut
                     if (isPureLookupPath(left_path) and isPureLookupPath(right_path))
                         break :blk .{ .terminal = .comparison_lookup };
                     break :blk .{ .terminal = .mixed_comparison_lookup };
+                }
+                if (left_path == .mixed_protected_consumer or right_path == .mixed_protected_consumer)
+                    break :blk .{ .terminal = .mixed_protected_consumer };
+                if (left_path == .protected_consumer or right_path == .protected_consumer) {
+                    if (isPureLookupPath(left_path) and isPureLookupPath(right_path))
+                        break :blk .{ .terminal = .protected_consumer };
+                    break :blk .{ .terminal = .mixed_protected_consumer };
                 }
                 if (!isSuccessPath(left_path)) break :blk left;
                 if (!isSuccessPath(right_path)) break :blk right;
@@ -1182,6 +1194,12 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
             const target = step.branch_target orelse return .{ .terminal = .control_flow };
             const body = (try codeAt(explorer.bytes, target)) orelse return .{ .terminal = .control_flow };
             if (state.pre_transfer) {
+                if (step.flow == .call and
+                    state.ptr_slot == Gpr.rcx.slot() and
+                    try isRcxCStringLogger(explorer.bytes, target, body))
+                {
+                    return .{ .terminal = .protected_consumer };
+                }
                 if (step.flow != .jump) return .{ .terminal = .unsupported_pointer };
                 state.address = target;
                 state.steps_left -= 1;
@@ -1198,6 +1216,9 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
                 if (kind == .lua_field) {
                     return .{ .terminal = .lua_field_lookup };
                 }
+                if (kind == .protected_consumer) {
+                    return .{ .terminal = .protected_consumer };
+                }
                 if (kind == .recognized) {
                     if (state.alt_register & CALLEE_SAVED_MASK != 0) {
                         return .{ .terminal = .unsupported_pointer };
@@ -1210,6 +1231,15 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
                 }
                 if (step.flow != .jump) return .{ .terminal = .unsupported_pointer };
             } else {
+                if (step.flow == .call and
+                    (isRdxMemcmpThunk(explorer.bytes, target, body) or
+                        isRdxStringEquals(explorer.bytes, target, body)))
+                {
+                    return .{ .terminal = .comparison_lookup };
+                }
+                if (step.flow == .call and isRdxZlibErrorHandler(body)) {
+                    return .{ .terminal = .protected_consumer };
+                }
                 if (try isRdxCStringCallee(
                     explorer.bytes,
                     target,
@@ -1343,9 +1373,12 @@ fn classifyR8Callee(
     }
     const kind: R8CalleeKind = if (try isR8LuaFieldWrapper(bytes, target, body))
         .lua_field
+    else if (isR8StringInsert(body))
+        .protected_consumer
     else if (try isR8CStringAppendWrapper(bytes, target, body) or
         try isR8CStringConstructorWrapper(bytes, target, body) or
         try isR8UiLabelWrapper(bytes, target, body) or
+        try isR8StringTreeLabelWrapper(bytes, target, body) or
         try isR8CStringConcatWrapper(bytes, target, body))
         .recognized
     else
@@ -1819,6 +1852,177 @@ fn isCStringStream(body: []const u8, address: u64) bool {
         }
     }
     return found_write;
+}
+
+const R8_TREE_LABEL_COPY =
+    "\x49\xff\xc0" ++ // inc r8
+    "\x41\x38\x04\x28" ++ // cmp BYTE PTR [r8 + rbp], al
+    "\x75\xf7" ++ // jne -9
+    "\x48\x8b\xd5" ++ // mov rdx, rbp
+    "\x48\x8d\x4c\x24\x40"; // lea rcx, [rsp+0x40]
+
+/// Recognizes an R8 UI label wrapper that scans NUL into R8 and constructs `[rsp+0x40]`.
+fn isR8StringTreeLabelWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
+    const mov_rbp_r8 = "\x49\x8b\xe8"; // mov rbp, r8
+    const xor_eax_eax = "\x33\xc0"; // xor eax, eax
+    const mov_rdi_neg1 = "\x48\xc7\xc7\xff\xff\xff\xff"; // mov rdi, -1
+    const mov_r8_rdi = "\x4c\x8b\xc7"; // mov r8, rdi
+    const mov_r8_neg1 = "\x49\xc7\xc0\xff\xff\xff\xff"; // mov r8, -1
+    const or_r8_neg1 = "\x49\x83\xc8\xff"; // or r8, -1
+    if (body.len < 0x80) return false;
+    var cursor: usize = 0;
+    var r8_has_incoming = true;
+    var rbp_has_r8 = false;
+    var al_is_zero = false;
+    var rdi_is_neg1 = false;
+    var r8_is_neg1 = false;
+    while (cursor < 0x78 and cursor < body.len) {
+        if (rbp_has_r8 and al_is_zero and r8_is_neg1 and
+            cursor + R8_TREE_LABEL_COPY.len + DIRECT_CALL_SIZE <= body.len and
+            std.mem.startsWith(u8, body[cursor..], R8_TREE_LABEL_COPY))
+        {
+            const call_pos = cursor + R8_TREE_LABEL_COPY.len;
+            if (body[call_pos] != x86_constants.CALL_REL32_OPCODE) return false;
+            const ctor_target = directCallTarget(body, address, call_pos) orelse return false;
+            return try isLengthConstructor(bytes, ctor_target);
+        }
+        const step = decoder.decode(body[cursor..], address + cursor) catch return false;
+        if (step.flow != .next) return false;
+        const slice = body[cursor..][0..step.length];
+
+        const is_mov_rbp_r8 = r8_has_incoming and !rbp_has_r8 and
+            slice.len == mov_rbp_r8.len and std.mem.eql(u8, slice, mov_rbp_r8);
+        if (rbp_has_r8 and step.effects.registers_read & Gpr.rbp.mask() != 0) return false;
+        if (r8_has_incoming and !is_mov_rbp_r8 and step.effects.registers_read & Gpr.r8.mask() != 0) return false;
+
+        if (is_mov_rbp_r8) {
+            rbp_has_r8 = true;
+        } else if (step.effects.registers_written & Gpr.rbp.mask() != 0) {
+            rbp_has_r8 = false;
+        }
+
+        if (slice.len == xor_eax_eax.len and std.mem.eql(u8, slice, xor_eax_eax)) {
+            al_is_zero = true;
+        } else if (step.effects.registers_written & Gpr.rax.mask() != 0) {
+            al_is_zero = false;
+        }
+
+        if (slice.len == mov_rdi_neg1.len and std.mem.eql(u8, slice, mov_rdi_neg1)) {
+            rdi_is_neg1 = true;
+        } else if (step.effects.registers_written & Gpr.rdi.mask() != 0) {
+            rdi_is_neg1 = false;
+        }
+
+        if ((rdi_is_neg1 and slice.len == mov_r8_rdi.len and std.mem.eql(u8, slice, mov_r8_rdi)) or
+            (slice.len == mov_r8_neg1.len and std.mem.eql(u8, slice, mov_r8_neg1)) or
+            (slice.len == or_r8_neg1.len and std.mem.eql(u8, slice, or_r8_neg1)))
+        {
+            r8_is_neg1 = true;
+            r8_has_incoming = false;
+        } else if (step.effects.registers_written & Gpr.r8.mask() != 0) {
+            r8_is_neg1 = false;
+            r8_has_incoming = false;
+        }
+        cursor += step.length;
+    }
+    return false;
+}
+
+/// Recognizes a `jmp QWORD PTR [rip+disp32]` IAT thunk to `VCRUNTIME140.dll!memcmp`.
+fn isRdxMemcmpThunk(bytes: []const u8, address: u64, body: []const u8) bool {
+    if (body.len < 6 or body[0] != 0xff or body[1] != 0x25) return false;
+    const disp = std.mem.readInt(i32, body[2..6], .little);
+    const slot_u64: u64 = @bitCast(@as(i64, @intCast(address + 6)) + disp);
+    const slot = std.math.cast(u32, slot_u64) orelse return false;
+    return isNamedImport(bytes, slot, "VCRUNTIME140.dll", "memcmp");
+}
+
+const STRING_EQUALS_PREFIX =
+    "\x48\x83\xec\x28" ++ // sub rsp, 0x28
+    "\x48\xc7\xc0\xff\xff\xff\xff" ++ // mov rax, -1
+    "\x0f\x1f\x44\x00\x00" ++ // nop DWORD PTR [rax+rax*1+0x0]
+    "\x48\xff\xc0" ++ // inc rax
+    "\x80\x3c\x02\x00" ++ // cmp BYTE PTR [rdx+rax*1], 0x0
+    "\x75\xf7" ++ // jne -9
+    "\x48\x83\x79\x18\x0f" ++ // cmp QWORD PTR [rcx+0x18], 0xf
+    "\x4c\x8b\x41\x10" ++ // mov r8, QWORD PTR [rcx+0x10]
+    "\x76\x03" ++ // jbe +3
+    "\x48\x8b\x09" ++ // mov rcx, QWORD PTR [rcx]
+    "\x4c\x3b\xc0" ++ // cmp r8, rax
+    "\x75\x10"; // jne +16
+
+/// Recognizes MSVC `std::string::operator==(const std::string&, const char*)` taking RDX.
+fn isRdxStringEquals(bytes: []const u8, address: u64, body: []const u8) bool {
+    if (body.len < STRING_EQUALS_PREFIX.len + DIRECT_CALL_SIZE or
+        !std.mem.startsWith(u8, body, STRING_EQUALS_PREFIX)) return false;
+    const call_target = directCallTarget(body, address, STRING_EQUALS_PREFIX.len) orelse return false;
+    const thunk = (codeAt(bytes, call_target) catch return false) orelse return false;
+    return isRdxMemcmpThunk(bytes, call_target, thunk);
+}
+
+const ZLIB_ERROR_SWITCH =
+    "\x48\x8b\xfa" ++ // mov rdi, rdx
+    "\x8b\xd1" ++ // mov edx, ecx
+    "\x8d\x41\x06" ++ // lea eax, [rcx+0x6]
+    "\x83\xf8\x08" ++ // cmp eax, 0x8
+    "\x77"; // ja rel8
+
+/// Recognizes the zlib status-code error handler taking a fallback literal in RDX.
+fn isRdxZlibErrorHandler(body: []const u8) bool {
+    if (body.len < 0x38) return false;
+    return std.mem.indexOf(u8, body[0..0x38], ZLIB_ERROR_SWITCH) != null;
+}
+
+const STRING_INSERT_PREFIX =
+    "\x48\x89\x5c\x24\x18" ++ // mov QWORD PTR [rsp+0x18], rbx
+    "\x48\x89\x74\x24\x20" ++ // mov QWORD PTR [rsp+0x20], rsi
+    "\x57" ++ // push rdi
+    "\x48\x83\xec\x30" ++ // sub rsp, 0x30
+    "\x49\x8b\xf0" ++ // mov rsi, r8
+    "\x49\x8b\xd9" ++ // mov rbx, r9
+    "\x4c\x8b\x41\x10" ++ // mov r8, QWORD PTR [rcx+0x10]
+    "\x48\x8b\xf9" ++ // mov rdi, rcx
+    "\x4c\x3b\xc2"; // cmp r8, rdx
+
+/// Recognizes MSVC `std::string::insert(pos, ptr, count)` taking the string pointer in R8.
+fn isR8StringInsert(body: []const u8) bool {
+    return std.mem.startsWith(u8, body, STRING_INSERT_PREFIX);
+}
+
+/// Recognizes Win64 `errorlog_string(const char*)` taking a NUL-terminated pointer in RCX.
+fn isRcxCStringLogger(bytes: []const u8, address: u64, body: []const u8) !bool {
+    const test_rcx_je = "\x48\x85\xc9\x0f\x84"; // test rcx, rcx; je rel32
+    if (!std.mem.startsWith(u8, body, test_rcx_je)) return false;
+    const strings = stringSection(bytes) catch return false;
+    var cursor: usize = test_rcx_je.len + @sizeOf(i32);
+    var saw_rdi_copy = false;
+    var saw_errorlog = false;
+    for (0..32) |_| {
+        if (cursor >= body.len) break;
+        const step = decoder.decode(body[cursor..], address + cursor) catch break;
+        if (step.length == 3 and std.mem.eql(u8, body[cursor..][0..3], "\x48\x8b\xf9")) {
+            saw_rdi_copy = true;
+        }
+        if (step.rip_relative_address) |target| {
+            if (target >= strings.address and target - strings.address < strings.size) {
+                const offset = strings.offset + @as(usize, @intCast(target - strings.address));
+                const log_name = "errorlog.txt\x00";
+                if (offset + log_name.len <= bytes.len and
+                    std.mem.eql(u8, bytes[offset..][0..log_name.len], log_name))
+                {
+                    saw_errorlog = true;
+                }
+            }
+        }
+        if (step.flow == .ret or step.flow == .jump) break;
+        if (step.flow == .stop) {
+            // Skip past abort/int3 padding if aligned or followed by the continuation block.
+            cursor += step.length;
+            continue;
+        }
+        cursor += step.length;
+    }
+    return saw_rdi_copy and saw_errorlog;
 }
 
 /// Maps a forward jump target within the same code window to a file-relative cursor.

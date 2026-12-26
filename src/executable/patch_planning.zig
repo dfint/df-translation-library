@@ -25,6 +25,7 @@ const pe_inline = @import("pe/pe_inline_copy.zig");
 const pe_menu = @import("pe/pe_menu_copy.zig");
 const pe_pair = @import("pe/pe_paired_length.zig");
 const switch_length = @import("pe/pe_switch_length.zig");
+const x86_constants = @import("x86/x86_constants.zig");
 
 const LiteralIterator = @import("common/LiteralIterator.zig");
 
@@ -35,6 +36,7 @@ pub const LiteralDecision = enum {
     protected_interior,
     protected_lua,
     protected_comparison,
+    protected_consumer,
     resized,
     too_long,
     in_place,
@@ -51,6 +53,7 @@ const Entry = struct {
     protected_interior: bool = false,
     protected_lua: bool = false,
     protected_comparison: bool = false,
+    protected_consumer: bool = false,
     protected_lua_keyword: bool = false,
     length_operand: ?usize = null,
     relocated: bool = false,
@@ -58,9 +61,9 @@ const Entry = struct {
     shorten_at_nul: bool = false,
     padding_operand_shared: bool = false,
 
-    /// Returns whether in-place rewriting is forbidden due to Lua or comparison protection.
+    /// Returns whether in-place rewriting is forbidden due to Lua, comparison, or consumer protection.
     pub fn isProtected(self: Entry) bool {
-        return self.protected_lua or self.protected_comparison;
+        return self.protected_lua or self.protected_comparison or self.protected_consumer;
     }
 
     /// Resolves the final action after all planning passes have updated this literal.
@@ -69,6 +72,7 @@ const Entry = struct {
         if (self.relocated) return .relocated;
         if (self.protected_lua) return if (self.copied_in_text) .relocated else .protected_lua;
         if (self.protected_comparison) return if (self.copied_in_text) .relocated else .protected_comparison;
+        if (self.protected_consumer) return if (self.copied_in_text) .relocated else .protected_consumer;
         if (self.technical_table) return if (self.copied_in_text) .relocated else .pointer_table;
         if (self.protected_interior) return if (self.copied_in_text) .relocated else .protected_interior;
         if (self.length_operand != null or self.shorten_at_nul) return .resized;
@@ -82,7 +86,14 @@ const Entry = struct {
     pub fn shouldReportUntranslated(self: Entry, size: usize) bool {
         switch (self.decision(size)) {
             .relocated, .resized, .in_place => return false,
-            .ambiguous, .pointer_table, .protected_interior, .protected_lua, .protected_comparison, .too_long => {},
+            .ambiguous,
+            .pointer_table,
+            .protected_interior,
+            .protected_lua,
+            .protected_comparison,
+            .protected_consumer,
+            .too_long,
+            => {},
         }
         if (self.isProtected() and !self.protected_lua_keyword) return false;
         if (self.technical_table and !self.technical_table_external_ref) return false;
@@ -274,6 +285,7 @@ pub const Stats = struct {
     protected_interior: usize = 0,
     protected_lua: usize = 0,
     protected_comparison: usize = 0,
+    protected_consumer: usize = 0,
 
     /// Counts final decisions for complete dictionary literals, including duplicate occurrences.
     pub fn fromLiterals(entries: *const Entries) Stats {
@@ -288,6 +300,7 @@ pub const Stats = struct {
                 .protected_interior => result.protected_interior += 1,
                 .protected_lua => result.protected_lua += 1,
                 .protected_comparison => result.protected_comparison += 1,
+                .protected_consumer => result.protected_consumer += 1,
                 .too_long => result.too_long += 1,
                 .relocated => {
                     if (!entry.copied_in_text or entry.relocated) {
@@ -312,7 +325,8 @@ pub const Stats = struct {
     /// Returns the number of matched originals that were skipped.
     pub fn skipped(self: Stats) usize {
         return self.too_long + self.ambiguous + self.pointer_table +
-            self.protected_interior + self.protected_lua + self.protected_comparison;
+            self.protected_interior + self.protected_lua + self.protected_comparison +
+            self.protected_consumer;
     }
 
     /// Returns the total number of patched and skipped positions.
@@ -1463,7 +1477,15 @@ fn planShortening(
         else
             try padding_patch.peLengthOperand(executable, ref, old_length);
         if (operand) |edit| {
-            if (index.touchesOtherOwner(edit.address, 4, address)) return false;
+            const load_start = ref.source -| pe.R8D_LOAD_SIZE;
+            const exclusive_adjacent_r8d = !is_elf and
+                ref.preceding_r8d_distance == pe.R8D_LOAD_SIZE and
+                edit.address == load_start + pe.R8D_LOAD_PREFIX.len and
+                !index.touchesDifferentInstruction(ref.source, x86_constants.RIP_LEA_SIZE) and
+                !branch_index.hasInteriorEntry(branches, ref.source, ref.source + x86_constants.RIP_LEA_SIZE) and
+                !index.touchesDifferentInstruction(load_start, pe.R8D_LOAD_SIZE) and
+                !branch_index.hasInteriorEntry(branches, load_start, ref.source);
+            if (!exclusive_adjacent_r8d and index.touchesOtherOwner(edit.address, 4, address)) return false;
             try edits.append(allocator, .{ .fields = .{ .argument = edit.file_offset }, .length = new_length });
         } else if (!try usesNullTerminatorCached(
             pe_cache,
@@ -1482,11 +1504,12 @@ fn planShortening(
 pub const LookupProtection = struct {
     lua_field: bool = false,
     comparison: bool = false,
+    protected_consumer: bool = false,
     other_ref: bool = false,
 
-    /// Returns whether references only protect the target for Lua field or comparison lookups.
+    /// Returns whether references only protect the target for Lua field, comparison, or protected consumer uses.
     pub fn isProtectedOnly(self: LookupProtection) bool {
-        return (self.lua_field or self.comparison) and !self.other_ref;
+        return (self.lua_field or self.comparison or self.protected_consumer) and !self.other_ref;
     }
 };
 
@@ -1513,6 +1536,10 @@ fn classifyLookupReferencesCached(
                     result.comparison = true;
                     continue;
                 }
+                if (try elf_relocation.isProtectedConsumer(executable, ref, imports)) {
+                    result.protected_consumer = true;
+                    continue;
+                }
             } else {
                 const code = executable[ref.file_offset..][0..ref.code_remaining];
                 switch (try pe.classifyCStringPathCached(
@@ -1530,6 +1557,10 @@ fn classifyLookupReferencesCached(
                         result.comparison = true;
                         continue;
                     },
+                    .protected_consumer => {
+                        result.protected_consumer = true;
+                        continue;
+                    },
                     .mixed_lua_field_lookup => {
                         result.lua_field = true;
                         result.other_ref = true;
@@ -1537,6 +1568,11 @@ fn classifyLookupReferencesCached(
                     },
                     .mixed_comparison_lookup => {
                         result.comparison = true;
+                        result.other_ref = true;
+                        continue;
+                    },
+                    .mixed_protected_consumer => {
+                        result.protected_consumer = true;
                         result.other_ref = true;
                         continue;
                     },
@@ -1595,8 +1631,13 @@ fn markLuaFieldLookups(
             full,
             address,
         );
-        if (!lookup.lua_field and !lookup.comparison) continue;
-        if (lookup.lua_field) entry.protected_lua = true else entry.protected_comparison = true;
+        if (!lookup.lua_field and !lookup.comparison and !lookup.protected_consumer) continue;
+        if (lookup.lua_field)
+            entry.protected_lua = true
+        else if (lookup.comparison)
+            entry.protected_comparison = true
+        else
+            entry.protected_consumer = true;
         if (lookup.other_ref) entry.protected_lua_keyword = true;
     }
 }

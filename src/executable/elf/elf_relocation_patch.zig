@@ -1670,16 +1670,100 @@ pub fn isLuaFieldLookup(executable: []const u8, ref: padding.Reference, imports:
     );
 }
 
-/// Checks whether a reference passes its literal to `strcmp` or `memcmp` in RDI or RSI.
+/// Checks whether a reference passes its literal as `RDI` to `errorlog_string`.
+pub fn isProtectedConsumer(executable: []const u8, ref: padding.Reference, imports: CStringImports) !bool {
+    const slot = imports.errorlog_string orelse return false;
+    const lea_size = x86.RIP_LEA_SIZE;
+    if (ref.code_remaining < lea_size) return false;
+    const initial_code = executable[ref.file_offset..][0..ref.code_remaining];
+    if (!std.mem.startsWith(u8, initial_code, encoder.leaRipPrefix(.rdi))) return false;
+    var address = ref.source + lea_size;
+    var current_code = initial_code[lea_size..];
+    var followed_jump = false;
+    for (0..12) |_| {
+        if (current_code.len == 0) return false;
+        const step = decoder.decode(current_code, address) catch return false;
+        if (step.flow == .call or step.flow == .jump) {
+            const target = step.branch_target orelse return false;
+            if (try elf.isImportThunk(executable, target, slot)) return true;
+            if (step.flow != .jump or followed_jump or target == address) return false;
+            current_code = (try elf.codeAt(executable, target)) orelse return false;
+            address = target;
+            followed_jump = true;
+            continue;
+        }
+        if (step.flow != .next or step.effects.registers_accessed & Gpr.rdi.mask() != 0) return false;
+        address += step.length;
+        current_code = current_code[step.length..];
+    }
+    return false;
+}
+
+const STRING_COMPARE_PREFIX =
+    "\xf3\x0f\x1e\xfa" ++ // endbr64
+    "\x41\x55" ++ // push r13
+    "\x49\x89\xf5" ++ // mov r13, rsi
+    "\x41\x54" ++ // push r12
+    "\x49\x89\xfc" ++ // mov r12, rdi
+    "\x55" ++ // push rbp
+    "\x53" ++ // push rbx
+    "\x48\x83\xec\x08" ++ // sub rsp, 0x8
+    "\x48\x8b\x5f\x08" ++ // mov rbx, QWORD PTR [rdi+0x8]
+    "\x48\x89\xf7"; // mov rdi, rsi
+
+/// Checks whether `target` is libstdc++ `std::string::compare(const char*)` taking C-string in RSI.
+fn isStringCompareWrapper(executable: []const u8, target: u64, imports: CStringImports) !bool {
+    const body = (try elf.codeAt(executable, target)) orelse return false;
+    const call_offset = STRING_COMPARE_PREFIX.len;
+    if (body.len < call_offset + 5 or !std.mem.startsWith(u8, body, STRING_COMPARE_PREFIX)) return false;
+    if (body[call_offset] != x86.CALL_REL32_OPCODE) return false;
+    const disp = std.mem.readInt(i32, body[call_offset + 1 ..][0..4], .little);
+    const strlen_target: u64 = @bitCast(@as(i64, @intCast(target + call_offset + 5)) + disp);
+    const strlen_slot = imports.strlen orelse return false;
+    if (!try elf.isImportThunk(executable, strlen_target, strlen_slot)) return false;
+    const memcmp_slot = imports.memcmp orelse return false;
+
+    var cursor: usize = call_offset + 5;
+    for (0..10) |_| {
+        if (cursor >= body.len) return false;
+        const step = decoder.decode(body[cursor..], target + cursor) catch return false;
+        if (step.flow == .call) {
+            const cmp_target = step.branch_target orelse return false;
+            return try elf.isImportThunk(executable, cmp_target, memcmp_slot);
+        }
+        if (step.flow != .next and step.flow != .conditional) return false;
+        cursor += step.length;
+    }
+    return false;
+}
+
+/// Checks whether a reference passes its literal to `strcmp`, `memcmp`, or `std::string::compare`.
 pub fn isComparisonLookup(executable: []const u8, ref: padding.Reference, imports: CStringImports) !bool {
-    return reachesImportLookup(
+    if (try reachesImportLookup(
         executable,
         ref,
         .rdi,
         .{ imports.strcmp, imports.memcmp },
         .rsi,
         .{ imports.strcmp, imports.memcmp },
-    );
+    )) return true;
+
+    const lea_size = x86.RIP_LEA_SIZE;
+    if (ref.code_remaining < lea_size) return false;
+    const code = executable[ref.file_offset..][0..ref.code_remaining];
+    if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rsi))) return false;
+    var offset: usize = lea_size;
+    for (0..12) |_| {
+        if (offset >= code.len) return false;
+        const step = decoder.decode(code[offset..], ref.source + offset) catch return false;
+        if (step.flow == .call) {
+            const target = step.branch_target orelse return false;
+            return try isStringCompareWrapper(executable, target, imports);
+        }
+        if (step.flow != .next or step.effects.registers_accessed & Gpr.rsi.mask() != 0) return false;
+        offset += step.length;
+    }
+    return false;
 }
 
 /// Checks for C-string consumers recognized directly by their implementation.
@@ -1764,73 +1848,64 @@ fn usesNullTerminatorWithImportsUncached(
             const target = step.branch_target orelse return false;
             const from_rsi = (tracked_mask & Gpr.rsi.mask()) != 0;
             const from_rdx = !from_rsi and (tracked_mask & Gpr.rdx.mask()) != 0;
-            const from_rdi = !from_rsi and !from_rdx and (tracked_mask & Gpr.rdi.mask()) != 0;
-            if (!from_rsi and !from_rdx and !from_rdi) return false;
+            if (!from_rsi and !from_rdx) return false;
             var recognized = false;
-            var arg_mask: u16 = 0;
-            if (from_rdi) {
-                arg_mask = Gpr.rdi.mask();
-                if (imports.errorlog_string) |slot| {
-                    if (try elf.isImportThunk(executable, target, slot)) recognized = true;
-                }
-            } else {
-                arg_mask = if (from_rsi) Gpr.rsi.mask() else Gpr.rdx.mask();
-                const callee_map = if (step.flow == .call)
-                    if (cache) |c|
-                        if (from_rdx) &c.rdx_callees else &c.other_callees
-                    else
-                        null
+            const arg_mask = if (from_rsi) Gpr.rsi.mask() else Gpr.rdx.mask();
+            const callee_map = if (step.flow == .call)
+                if (cache) |c|
+                    if (from_rdx) &c.rdx_callees else &c.other_callees
                 else
-                    null;
-                const callee_key: CStringCacheKey = .{ .address = target, .imports = imports };
-                var resolved_from_cache = false;
-                if (callee_map) |map| {
-                    if (map.get(callee_key)) |cached| {
-                        if (cached) {
-                            recognized = true;
-                            resolved_from_cache = true;
-                        } else {
-                            if (step.flow != .jump or target == current_address) return false;
-                            current_code = (try elf.codeAt(executable, target)) orelse return false;
-                            current_address = target;
-                            continue;
-                        }
+                    null
+            else
+                null;
+            const callee_key: CStringCacheKey = .{ .address = target, .imports = imports };
+            var resolved_from_cache = false;
+            if (callee_map) |map| {
+                if (map.get(callee_key)) |cached| {
+                    if (cached) {
+                        recognized = true;
+                        resolved_from_cache = true;
+                    } else {
+                        if (step.flow != .jump or target == current_address) return false;
+                        current_code = (try elf.codeAt(executable, target)) orelse return false;
+                        current_address = target;
+                        continue;
                     }
                 }
-                if (!resolved_from_cache) {
-                    const body = (try elf.codeAt(executable, target)) orelse return false;
-                    if (!from_rdx) {
-                        if (try isHealthDescriptionConsumer(executable, target, body, imports) or
-                            try isOrdersAppend(executable, target, body, imports) or
-                            try isCStringAssign(executable, target, body, imports) or
-                            (step.flow == .call and std.mem.startsWith(
-                                u8,
-                                body,
-                                elf_constants.C_STRING_CONSTRUCTOR_PREFIX,
-                            )))
-                        {
-                            recognized = true;
-                        } else if (imports.checked_append) |slot| {
+            }
+            if (!resolved_from_cache) {
+                const body = (try elf.codeAt(executable, target)) orelse return false;
+                if (!from_rdx) {
+                    if (try isHealthDescriptionConsumer(executable, target, body, imports) or
+                        try isOrdersAppend(executable, target, body, imports) or
+                        try isCStringAssign(executable, target, body, imports) or
+                        (step.flow == .call and std.mem.startsWith(
+                            u8,
+                            body,
+                            elf_constants.C_STRING_CONSTRUCTOR_PREFIX,
+                        )))
+                    {
+                        recognized = true;
+                    } else if (imports.checked_append) |slot| {
+                        if (try elf.isImportThunk(executable, target, slot)) recognized = true;
+                    }
+                    if (!recognized) {
+                        if (imports.ostream_insert) |slot| {
                             if (try elf.isImportThunk(executable, target, slot)) recognized = true;
                         }
-                        if (!recognized) {
-                            if (imports.ostream_insert) |slot| {
-                                if (try elf.isImportThunk(executable, target, slot)) recognized = true;
-                            }
-                        }
                     }
-                    if (!recognized and imports.strlen != null) {
-                        if (try measuresCString(
-                            executable,
-                            target,
-                            body,
-                            imports,
-                            from_rdx,
-                        )) recognized = true;
-                    }
-                    if (callee_map) |map| {
-                        if (allocator) |alloc| try map.put(alloc, callee_key, recognized);
-                    }
+                }
+                if (!recognized and imports.strlen != null) {
+                    if (try measuresCString(
+                        executable,
+                        target,
+                        body,
+                        imports,
+                        from_rdx,
+                    )) recognized = true;
+                }
+                if (callee_map) |map| {
+                    if (allocator) |alloc| try map.put(alloc, callee_key, recognized);
                 }
             }
             if (recognized) {
@@ -2803,6 +2878,45 @@ test "elf_relocation_patch: isComparisonLookup matches strcmp and memcmp" {
     }
 }
 
+test "elf_relocation_patch: isComparisonLookup rejects STRING_COMPARE_PREFIX without memcmp continuation" {
+    const elf_fixture = @import("elf_fixture.zig");
+    const thunk = x86.ENDBR64 ++ x86.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00";
+    const strlen_slot: u64 = 0x4020;
+    const memcmp_slot: u64 = 0x4028;
+
+    var bytes: [1024]u8 = undefined;
+    try elf_fixture.buildCStringCandidate(&bytes, "\xc3", false, false);
+    const thunk_offset: usize = 564;
+    const thunk_address: u64 = 0x1014;
+    @memcpy(bytes[thunk_offset..][0..thunk.len], thunk);
+    std.mem.writeInt(i32, bytes[thunk_offset + 6 ..][0..4], @intCast(strlen_slot - thunk_address - thunk.len), .little);
+
+    const wrapper_offset: usize = 600;
+    const wrapper_address: u64 = 0x1038;
+    const strlen_disp: i32 = @intCast(@as(i64, thunk_address) -
+        @as(i64, wrapper_address + STRING_COMPARE_PREFIX.len + 5));
+    var strlen_disp_bytes: [4]u8 = undefined;
+    std.mem.writeInt(i32, &strlen_disp_bytes, strlen_disp, .little);
+    const wrapper = STRING_COMPARE_PREFIX ++ "\xe8" ++ strlen_disp_bytes ++ "\xc3";
+    @memcpy(bytes[wrapper_offset..][0..wrapper.len], wrapper);
+
+    const call_disp: i32 = @intCast(@as(i64, wrapper_address) - @as(i64, 0x1000 + 12));
+    var disp_bytes: [4]u8 = undefined;
+    std.mem.writeInt(i32, &disp_bytes, call_disp, .little);
+    const caller = encoder.leaRipPrefix(.rsi) ++ "\x00\x00\x00\x00" ++ "\xe8" ++ disp_bytes;
+    @memcpy(bytes[544..][0..caller.len], caller);
+
+    const ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = 0x1000,
+        .file_offset = 544,
+        .target = 0,
+        .instruction_length = 7,
+        .code_remaining = caller.len,
+    };
+    try std.testing.expect(!try isComparisonLookup(&bytes, ref, .{ .strlen = strlen_slot, .memcmp = memcmp_slot }));
+}
+
 test "elf_relocation_patch: structurally recognizes strlen std::string wrappers and errorlog_string" {
     const elf_fixture = @import("elf_fixture.zig");
     const thunk = x86.ENDBR64 ++ x86.JMP_INDIRECT_RIP_PREFIX ++ "\x00\x00\x00\x00";
@@ -2891,12 +3005,17 @@ test "elf_relocation_patch: structurally recognizes strlen std::string wrappers 
             .instruction_length = 7,
             .code_remaining = caller.len,
         };
-        try std.testing.expect(try usesNullTerminatorWithImports(
+        try std.testing.expect(try isProtectedConsumer(
             &bytes,
             ref,
             .{ .errorlog_string = errorlog_slot },
         ));
-        try std.testing.expect(!try usesNullTerminatorWithImports(&bytes, ref, .{}));
+        try std.testing.expect(!try usesNullTerminatorWithImports(
+            &bytes,
+            ref,
+            .{ .errorlog_string = errorlog_slot },
+        ));
+        try std.testing.expect(!try isProtectedConsumer(&bytes, ref, .{}));
     }
 
     // 3. Backward jump to errorlog_string@plt.
@@ -2931,7 +3050,12 @@ test "elf_relocation_patch: structurally recognizes strlen std::string wrappers 
             .instruction_length = 7,
             .code_remaining = caller.len + 2,
         };
-        try std.testing.expect(try usesNullTerminatorWithImports(
+        try std.testing.expect(try isProtectedConsumer(
+            &bytes,
+            ref,
+            .{ .errorlog_string = errorlog_slot },
+        ));
+        try std.testing.expect(!try usesNullTerminatorWithImports(
             &bytes,
             ref,
             .{ .errorlog_string = errorlog_slot },

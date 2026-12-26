@@ -185,7 +185,14 @@ fn patchImage(
             const entry = item.value_ptr.*;
             switch (entry.decision(item.key_ptr.len)) {
                 .relocated, .resized, .in_place => try plan.recordKey(item.key_ptr.*),
-                .ambiguous, .pointer_table, .protected_interior, .protected_lua, .protected_comparison, .too_long => {},
+                .ambiguous,
+                .pointer_table,
+                .protected_interior,
+                .protected_lua,
+                .protected_comparison,
+                .protected_consumer,
+                .too_long,
+                => {},
             }
             if (untranslated_writer) |writer| {
                 if (entry.shouldReportUntranslated(item.key_ptr.len)) {
@@ -237,6 +244,7 @@ fn applyTranslations(executable: []u8, data: []u8, entries: *const Entries) void
             .protected_interior,
             .protected_lua,
             .protected_comparison,
+            .protected_consumer,
             .too_long,
             .relocated,
             => {},

@@ -127,12 +127,13 @@ fn defaultPrelude(executable: []const u8, ref: padding.Reference, length: usize)
     return null;
 }
 
-/// Confirms that both selected arguments reach a known consumer and RCX is replaced.
+/// Confirms that both selected arguments reach a known consumer and RCX is replaced when clobbered.
 fn reachesConsumer(
     executable: []const u8,
     original: []const u8,
     source: u64,
     kind: Kind,
+    requires_rcx_overwrite: bool,
 ) !bool {
     var code = original;
     var address = source;
@@ -151,7 +152,7 @@ fn reachesConsumer(
         const step = decoder.decode(code[cursor..], address + cursor) catch return false;
         switch (step.flow) {
             .call => {
-                if (!object_set) return false;
+                if (requires_rcx_overwrite and !object_set) return false;
                 const target = step.branch_target orelse return false;
                 return padding.isPeLengthConsumer((try pe.codeAt(executable, target)) orelse return false);
             },
@@ -178,7 +179,7 @@ fn reachesConsumer(
             },
             .next => {
                 if (step.effects.registers_accessed & pe.LENGTH_REGISTERS != 0) return false;
-                if (!object_set and step.effects.registers_read & ARGUMENT_RCX_MASK != 0) return false;
+                if (requires_rcx_overwrite and !object_set and step.effects.registers_read & ARGUMENT_RCX_MASK != 0) return false;
                 object_set = object_set or step.effects.registers_fully_written & ARGUMENT_RCX_MASK != 0;
             },
             else => return false,
@@ -260,39 +261,61 @@ fn recognizePreCmov(executable: []const u8, ref: padding.Reference, original_len
     const condition = block[x86.REX_R_0F_PREFIX.len];
     if (condition & 0xf0 != 0x40) return null;
     const alt_len_modrm = block[CMOV_SIZE - 1];
-    const alt_len_opcode: u8 = switch (alt_len_modrm) {
-        x86.CMOV_R8D_EAX_MODRM => x86.MOV_EAX_IMM32_OPCODE,
-        x86.CMOV_R8D_ECX_MODRM => x86.MOV_ECX_IMM32_OPCODE,
+    const PreCmovMapping = struct {
+        opcode: u8,
+        mask: u16,
+        lea_prefix: []const u8,
+        cmov_prefix: []const u8,
+        ptr_modrm: u8,
+    };
+    const mapping: PreCmovMapping = switch (alt_len_modrm) {
+        x86.CMOV_R8D_EAX_MODRM => .{
+            .opcode = x86.MOV_EAX_IMM32_OPCODE,
+            .mask = Gpr.rax.mask(),
+            .lea_prefix = encoder.leaRipPrefix(.rax),
+            .cmov_prefix = x86.REX_W_0F_PREFIX,
+            .ptr_modrm = x86.CMOV_RDX_RAX_MODRM,
+        },
+        x86.CMOV_R8D_ECX_MODRM => .{
+            .opcode = x86.MOV_ECX_IMM32_OPCODE,
+            .mask = Gpr.rcx.mask(),
+            .lea_prefix = encoder.leaRipPrefix(.rcx),
+            .cmov_prefix = x86.REX_W_0F_PREFIX,
+            .ptr_modrm = x86.CMOV_RDX_RCX_MODRM,
+        },
+        x86.CMOV_R8D_EDX_MODRM => .{
+            .opcode = x86.MOV_EDX_IMM32_OPCODE,
+            .mask = Gpr.rdx.mask(),
+            .lea_prefix = encoder.leaRipPrefix(.r9),
+            .cmov_prefix = x86.REX_WB_0F_PREFIX,
+            .ptr_modrm = x86.CMOV_RDX_R9_MODRM,
+        },
         else => return null,
     };
-    const alt_len_mask: u16 = if (alt_len_modrm == x86.CMOV_R8D_EAX_MODRM) Gpr.rax.mask() else Gpr.rcx.mask();
     const lea_alt = block[CMOV_SIZE..];
-    // Require the pointer LEA to overwrite the same register used for the alternate length so it is not left altered.
-    const expected_lea_prefix = if (alt_len_modrm == x86.CMOV_R8D_EAX_MODRM)
-        encoder.leaRipPrefix(.rax)
-    else
-        encoder.leaRipPrefix(.rcx);
-    if (!std.mem.startsWith(u8, lea_alt, expected_lea_prefix)) return null;
-    const ptr_modrm: u8 = if (alt_len_modrm == x86.CMOV_R8D_EAX_MODRM)
-        x86.CMOV_RDX_RAX_MODRM
-    else
-        x86.CMOV_RDX_RCX_MODRM;
+    if (!std.mem.startsWith(u8, lea_alt, mapping.lea_prefix)) return null;
     const rdx_cmov = block[PRE_CMOV_PREFIX + x86.RIP_LEA_SIZE ..];
     if (!std.mem.startsWith(u8, block[PRE_CMOV_PREFIX..], encoder.leaRipPrefix(.rdx)) or
-        !std.mem.startsWith(u8, rdx_cmov, x86.REX_W_0F_PREFIX) or
-        rdx_cmov[x86.REX_W_0F_PREFIX.len] != condition or
-        rdx_cmov[CMOV_SIZE - 1] != ptr_modrm) return null;
+        !std.mem.startsWith(u8, rdx_cmov, mapping.cmov_prefix) or
+        rdx_cmov[mapping.cmov_prefix.len] != condition or
+        rdx_cmov[CMOV_SIZE - 1] != mapping.ptr_modrm) return null;
 
     const pre = preCmovPrelude(
         executable,
         span_start,
         span_source,
         original_length,
-        alt_len_opcode,
-        alt_len_mask,
+        mapping.opcode,
+        mapping.mask,
     ) orelse return null;
     const after_rdx = executable[ref.file_offset..][0..ref.code_remaining];
-    if (!try reachesConsumer(executable, after_rdx, ref.source, .pre_cmov)) return null;
+    if (!try reachesConsumer(
+        executable,
+        after_rdx,
+        ref.source,
+        .pre_cmov,
+        mapping.opcode == x86.MOV_ECX_IMM32_OPCODE,
+    )) return null;
     const pointer = decoder.decode(lea_alt, span_source + CMOV_SIZE) catch return null;
     return .{
         .first = ref,
@@ -301,7 +324,7 @@ fn recognizePreCmov(executable: []const u8, ref: padding.Reference, original_len
         .alternate_length = pre.alternate_length,
         .prelude = pre.prelude,
         .kind = .pre_cmov,
-        .alt_len_opcode = alt_len_opcode,
+        .alt_len_opcode = mapping.opcode,
     };
 }
 
@@ -355,7 +378,13 @@ fn recognizeEarlyRdx(executable: []const u8, ref: padding.Reference, original_le
     if (cursor != EARLY_RDX_LEN_CMOV_OFFSET) return null;
     if ((r8d_len orelse return null) != original_length) return null;
     const alternate_length = alt_len orelse return null;
-    if (!try reachesConsumer(executable, code, ref.source, .early_rdx)) return null;
+    if (!try reachesConsumer(
+        executable,
+        code,
+        ref.source,
+        .early_rdx,
+        alt_len_opcode == x86.MOV_ECX_IMM32_OPCODE,
+    )) return null;
     const pointer = decoder.decode(lea_alt, ref.source + EARLY_RDX_ALT_PTR_OFFSET) catch return null;
     return .{
         .first = ref,
@@ -427,7 +456,13 @@ fn recognizeSetccLeaR8(executable: []const u8, ref: padding.Reference, original_
     if (original_length != rdx_expected_len) return null;
 
     const after_rdx = executable[ref.file_offset..][0..ref.code_remaining];
-    if (!try reachesConsumer(executable, after_rdx, ref.source, .setcc_lea_r8)) return null;
+    if (!try reachesConsumer(
+        executable,
+        after_rdx,
+        ref.source,
+        .setcc_lea_r8,
+        true,
+    )) return null;
     const pointer = decoder.decode(block, span_source) catch return null;
     return .{
         .first = ref,
@@ -469,7 +504,13 @@ pub fn recognize(executable: []const u8, ref: padding.Reference, original_length
             try recognizeSetccLeaR8(executable, ref, original_length);
     }
     const prelude = defaultPrelude(executable, ref, original_length) orelse return null;
-    if (!try reachesConsumer(executable, code, ref.source, .paired)) return null;
+    if (!try reachesConsumer(
+        executable,
+        code,
+        ref.source,
+        .paired,
+        true,
+    )) return null;
     const pointer = decoder.decode(code[ALTERNATE_POINTER..], ref.source + ALTERNATE_POINTER) catch return null;
     return .{
         .first = ref,
@@ -492,7 +533,13 @@ pub fn recognizeSetcc(executable: []const u8, ref: padding.Reference) !?Candidat
         !std.mem.startsWith(u8, code[SETCC_ARITHMETIC..], ORIGINAL_SETCC_LENGTH_PREFIX)) return null;
     const alternate_length: u32 = code[SETCC_SPAN - 1];
     if (alternate_length == 0 or alternate_length >= 128) return null;
-    if (!try reachesConsumer(executable, code, ref.source, .setcc)) return null;
+    if (!try reachesConsumer(
+        executable,
+        code,
+        ref.source,
+        .setcc,
+        true,
+    )) return null;
     const pointer = decoder.decode(code[SETCC_ALT_POINTER..], ref.source + SETCC_ALT_POINTER) catch return null;
     return .{
         .first = ref,
