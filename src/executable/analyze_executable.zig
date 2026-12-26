@@ -201,7 +201,7 @@ pub fn writeReport(
             .address = edit.address,
             .file_offset = edit.offset,
             .span = edit.span,
-            .strategy = if (edit.needsStub()) "stub" else if (edit.payload != null) "inline_load" else "inline_stores",
+            .strategy = edit.strategyName(),
         });
     }
 
@@ -218,75 +218,9 @@ pub fn writeReport(
     var redirects = std.AutoHashMap(u64, void).init(allocator);
     defer redirects.deinit();
     const relocation_plan = &prepared.relocation_plan;
-    for (relocation_plan.replacements.items) |replacement| {
-        for (replacement.edits) |edit| try redirects.put(edit.reference.source, {});
-    }
-    for (relocation_plan.mutation_copies.items) |copy| {
-        try redirects.put(copy.candidate.ref.source, {});
-    }
     var allocated_originals = std.AutoHashMap(u64, []const u8).init(allocator);
     defer allocated_originals.deinit();
-    for (relocation_plan.allocated_copies.items) |copy| {
-        if (copy.candidate.load_file_offset != 0) {
-            if (try elf.codeSectionAt(executable, copy.candidate.address)) |code_sec| {
-                if (copy.candidate.load_file_offset >= code_sec.offset and
-                    copy.candidate.load_file_offset - code_sec.offset < code_sec.size)
-                {
-                    const source_addr = code_sec.address + (copy.candidate.load_file_offset - code_sec.offset);
-                    try redirects.put(source_addr, {});
-                    if (copy.candidate.rep_copy or
-                        (copy.candidate.inline_paragraph == null and copy.candidate.inline_object == null))
-                    {
-                        if (decoder.decode(executable[copy.candidate.load_file_offset..], source_addr)) |step| {
-                            if (step.rip_relative_address) |target| {
-                                try allocated_originals.put(target, copy.candidate.original);
-                            }
-                        } else |_| {}
-                    }
-                }
-            }
-        }
-    }
-    for (relocation_plan.pe_heap_copies.items) |copy| {
-        try recordRedirectedSpan(
-            input.executable,
-            copy.candidate.file_offset,
-            copy.candidate.address,
-            copy.candidate.span,
-            &redirects,
-        );
-    }
-    for (relocation_plan.pe_inline_copies.items) |copy| {
-        try recordRedirectedSpan(
-            input.executable,
-            copy.candidate.file_offset,
-            copy.candidate.address,
-            copy.candidate.span,
-            &redirects,
-        );
-    }
-    for (relocation_plan.pe_menu_copies.items) |copy| {
-        try recordRedirectedSpan(
-            input.executable,
-            copy.candidate.file_offset,
-            copy.candidate.address,
-            copy.candidate.span,
-            &redirects,
-        );
-    }
-    for (relocation_plan.switch_arms.items) |arm| try redirects.put(arm.candidate.ref.source, {});
-    for (relocation_plan.pe_pair_stubs.items) |pair| {
-        switch (pair.selection) {
-            .branch => |candidate| {
-                try redirects.put(candidate.first.source, {});
-                try redirects.put(candidate.second.source, {});
-            },
-            .cmov => |candidate| {
-                try redirects.put(candidate.first.source, {});
-                try redirects.put(candidate.alternate_source, {});
-            },
-        }
-    }
+    try relocation_plan.collectAnalysisRedirects(executable, &redirects, &allocated_originals);
     var totals: Totals = .{};
     try reportLiterals(
         allocator,
@@ -437,24 +371,6 @@ fn plannedReferenceDecision(
         }
     }
     return null;
-}
-
-/// Marks RIP-relative instructions inside a replaced PE copy span as redirected for analysis reporting.
-fn recordRedirectedSpan(
-    executable: []const u8,
-    file_offset: usize,
-    address: u64,
-    span: usize,
-    redirects: *std.AutoHashMap(u64, void),
-) !void {
-    if (file_offset >= executable.len) return;
-    const code = executable[file_offset..@min(executable.len, file_offset + span)];
-    var cursor: usize = 0;
-    while (cursor < code.len) {
-        const step = decoder.decode(code[cursor..], address + cursor) catch break;
-        if (step.rip_relative_address != null) try redirects.put(address + cursor, {});
-        cursor += step.length;
-    }
 }
 
 /// Reports planned redirects first, then checks independently identifiable ELF blockers.
