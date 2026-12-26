@@ -69,7 +69,7 @@ Measured against the Russian `dictionary.csv` (~25,735 matched executable string
 
 ## Remaining gaps and investigation notes (DF 53.18 win64)
 
-Measured on DF 53.18 win64 with `autobuild` Russian `dfint_dictionary.csv` (`25,652` matched strings): after fixing `copied_in_text` accounting (`83` `.text`-copied literals removed from `too_long` and `--untranslated`), generalizing `isCmovRdx` in `pe.zig`, and expanding `pe_heap_copy.zig` (callee-saved zeroed NUL terminators, `r8`/`r9` widget arguments, `jb` in `verifiesInlineTidy`, `scratchRegistersDead` for fixed-capacity copies, `edx`/`rdx` scalar loads, deferred `mov [rbp/rsp+slot], rax`, explicit-field `render_packed`, and `[rsp+slot]` objects), **`24,822`** strings are patched (**96.76%**, `159` inline copies, `174` out-of-line copies), **`688`** remain `too_long` (`142` protected), and space-padded shortenings dropped to **`877`**.
+Measured on DF 53.18 win64 with `df_53_17_win/dfint-data/dictionary.csv` (`25,764` matched strings): after adding `MOVSD` vector decoding in `zydis_bridge.c`, generalizing `pe_inline_copy.zig` (`[rsp+disp]`, `reachesWidgetWithCleanup`, hoisted headers, `jmp` joins to `cmova` assign, out-of-line heap stubs, `rex xorps`, packed XMM headers, and 32-bit `mov dword` length stores), expanding `pe_heap_copy.zig` (hoisted `mov ecx, 0x20`, full-function `isZeroedRegisterBefore`, `isTextConsumer` volatile XMM check, `mov dword` size fields, and `movaps xmm0/xmm1`), and adding `.early_rdx` and `.setcc_lea_r8` to `pe_cmov_length.zig`, **`24,912`** strings are patched (**96.69%**, `256` inline copies, `145` out-of-line copies), **`700`** remain `too_long`, and space-padded shortenings are **`882`**.
 
 ### Approaches tested without coverage gain
 
