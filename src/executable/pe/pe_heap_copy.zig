@@ -476,7 +476,7 @@ fn calleeReadsPending(
         if ((step.vector.read & ~self_zero_xmm) & pending_xmms != 0) return true;
         pending_gprs &= ~step.effects.registers_fully_written;
         pending_xmms &= ~(step.vector.fully_written | self_zero_xmm);
-        if (step.flow == .ret) return false;
+        if (step.flow == .ret) return pending_gprs != 0 or pending_xmms != 0;
         if (step.flow != .next) return true;
         cursor += step.length;
     }
@@ -1043,8 +1043,8 @@ test "pe_heap_copy: finds rsp-backed heap string passed to widget with destructo
     @memcpy(bytes[text_base + 0x40 ..][0..dtor_code.len], dtor_code);
     bytes[text_base + 0x40 + dtor_code.len + 24] = x86.CALL_REL32_OPCODE;
 
-    // Widget dummy ret.
-    bytes[text_base + 0xb0] = 0xc3;
+    // Widget stub overwriting volatile XMM0/XMM1 before returning.
+    bytes[text_base + 0xb0 ..][0..7].* = "\x0f\x57\xc0\x0f\x57\xc9\xc3".*; // xorps xmm0, xmm0; xorps xmm1, xmm1; ret
 
     // Call site at RVA 0x10c0 (file offset 544 + 0xc0 = 736):
     var pos: usize = text_base + 0xc0;
@@ -1188,7 +1188,7 @@ test "pe_heap_copy: matches packed header, inline tidy destructor, and byte ECX 
         "\x48\x81\xf9\x00\x10\x00\x00\x72\x10\x48\x8d\x41\x27\x48\x3b\xc1\x76\x07\x48\x8b\xc8\xe8\x00\x00\x00\x00";
     @memcpy(bytes[text_base..][0..alloc_code.len], alloc_code);
     bytes[text_base + 0x40] = 0xc3;
-    bytes[text_base + 0xb0] = 0xc3;
+    bytes[text_base + 0xb0 ..][0..4].* = "\x0f\x57\xc0\xc3".*; // xorps xmm0, xmm0; ret
 
     const site_start: usize = text_base + 0xc0;
     var pos: usize = site_start;
@@ -1353,7 +1353,7 @@ test "pe_heap_copy: accepts callee-saved zeroed NUL, R8 widget arg, and jb inlin
         "\x48\x81\xf9\x00\x10\x00\x00\x72\x10\x48\x8d\x41\x27\x48\x3b\xc1\x76\x07\x48\x8b\xc8\xe8\x00\x00\x00\x00";
     @memcpy(bytes[text_base..][0..alloc_code.len], alloc_code);
     bytes[text_base + 0x40] = 0xc3;
-    bytes[text_base + 0xb0] = 0xc3;
+    bytes[text_base + 0xb0 ..][0..4].* = "\x0f\x57\xc0\xc3".*; // xorps xmm0, xmm0; ret
 
     const site_start: usize = text_base + 0xc0;
     var pos: usize = site_start;
@@ -1507,7 +1507,7 @@ test "pe_heap_copy: accepts render_packed with explicit fields and widget cleanu
         "\x48\x83\xec\x28\x48\x85\xc9\x75\x07\x33\xc0\x48\x83\xc4\x28\xc3" ++
         "\x48\x81\xf9\x00\x10\x00\x00\x72\x10\x48\x8d\x41\x27\x48\x3b\xc1\x76\x07\x48\x8b\xc8\xe8\x00\x00\x00\x00";
     @memcpy(bytes[text_base..][0..alloc_code.len], alloc_code);
-    bytes[text_base + 0xb0] = 0xc3;
+    bytes[text_base + 0xb0 ..][0..4].* = "\x0f\x57\xc0\xc3".*; // xorps xmm0, xmm0; ret
 
     const site_start: usize = text_base + 0xc0;
     var pos: usize = site_start;
@@ -1633,7 +1633,7 @@ test "pe_heap_copy: rejects unverified counted consumer even when scratch regist
         "\x48\x83\xec\x28\x48\x85\xc9\x75\x07\x33\xc0\x48\x83\xc4\x28\xc3" ++
         "\x48\x81\xf9\x00\x10\x00\x00\x72\x10\x48\x8d\x41\x27\x48\x3b\xc1\x76\x07\x48\x8b\xc8\xe8\x00\x00\x00\x00";
     @memcpy(bytes[text_base..][0..alloc_code.len], alloc_code);
-    bytes[text_base + 0xb0] = 0xc3;
+    bytes[text_base + 0xb0 ..][0..4].* = "\x0f\x57\xc0\xc3".*; // xorps xmm0, xmm0; ret
 
     const site_start: usize = text_base + 0xc0;
     var pos: usize = site_start;
@@ -1727,7 +1727,7 @@ test "pe_heap_copy: accepts EDX scalar load, deferred RBP pointer store, and wid
         "\x48\x83\xec\x28\x48\x85\xc9\x75\x07\x33\xc0\x48\x83\xc4\x28\xc3" ++
         "\x48\x81\xf9\x00\x10\x00\x00\x72\x10\x48\x8d\x41\x27\x48\x3b\xc1\x76\x07\x48\x8b\xc8\xe8\x00\x00\x00\x00";
     @memcpy(bytes[text_base..][0..alloc_code.len], alloc_code);
-    bytes[text_base + 0xb0] = 0xc3;
+    bytes[text_base + 0xb0 ..][0..4].* = "\x0f\x57\xc0\xc3".*; // xorps xmm0, xmm0; ret
 
     const site_start: usize = text_base + 0xc0;
     var pos: usize = site_start;
@@ -1896,4 +1896,22 @@ test "pe_heap_copy: accepts EDX scalar load, deferred RBP pointer store, and wid
         allocator.free(indirect_call);
     }
     try std.testing.expectEqual(@as(usize, 0), indirect_call.len);
+
+    // Leaving XMM0 unresolved when widget_rva returns without overwriting it must be rejected.
+    bytes[text_base + 0xb0] = 0xc3; // ret
+    bytes[call_pos..][0..3].* = "\x90\x90\x90".*; // nop; nop; nop
+    bytes[call_pos + 3] = x86.CALL_REL32_OPCODE;
+    std.mem.writeInt(i32, bytes[call_pos + 4 ..][0..4], helper_disp, .little);
+    const unresolved_xmm_at_ret = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
+    defer {
+        for (unresolved_xmm_at_ret) |item| allocator.free(item.original);
+        allocator.free(unresolved_xmm_at_ret);
+    }
+    try std.testing.expectEqual(@as(usize, 0), unresolved_xmm_at_ret.len);
 }

@@ -66,13 +66,14 @@ const Entry = struct {
     /// Resolves the final action after all planning passes have updated this literal.
     pub fn decision(self: Entry, size: usize) LiteralDecision {
         if (self.ambiguous) return .ambiguous;
-        if (self.relocated or self.copied_in_text) return .relocated;
-        if (self.protected_lua) return .protected_lua;
-        if (self.protected_comparison) return .protected_comparison;
-        if (self.technical_table) return .pointer_table;
-        if (self.protected_interior) return .protected_interior;
+        if (self.relocated) return .relocated;
+        if (self.protected_lua) return if (self.copied_in_text) .relocated else .protected_lua;
+        if (self.protected_comparison) return if (self.copied_in_text) .relocated else .protected_comparison;
+        if (self.technical_table) return if (self.copied_in_text) .relocated else .pointer_table;
+        if (self.protected_interior) return if (self.copied_in_text) .relocated else .protected_interior;
         if (self.length_operand != null or self.shorten_at_nul) return .resized;
         if (self.translation.len <= size) return .in_place;
+        if (self.copied_in_text) return .relocated;
         if (self.pointer_table) return .pointer_table;
         return .too_long;
     }
@@ -2002,6 +2003,14 @@ test "patch_planning: shouldReportUntranslated excludes protected Lua and techni
     const copied_too_long: Entry = .{ .translation = "longer", .offset = 0, .copied_in_text = true };
     try std.testing.expectEqual(LiteralDecision.relocated, copied_too_long.decision(3));
     try std.testing.expectEqual(false, copied_too_long.shouldReportUntranslated(3));
+
+    const copied_fitting: Entry = .{ .translation = "ok", .offset = 0, .copied_in_text = true };
+    try std.testing.expectEqual(LiteralDecision.in_place, copied_fitting.decision(3));
+    try std.testing.expectEqual(false, copied_fitting.shouldReportUntranslated(3));
+
+    const copied_resized: Entry = .{ .translation = "ok", .offset = 0, .shorten_at_nul = true, .copied_in_text = true };
+    try std.testing.expectEqual(LiteralDecision.resized, copied_resized.decision(3));
+    try std.testing.expectEqual(false, copied_resized.shouldReportUntranslated(3));
 
     const copied_pointer_table: Entry = .{ .translation = "longer", .offset = 0, .pointer_table = true, .copied_in_text = true };
     try std.testing.expectEqual(LiteralDecision.relocated, copied_pointer_table.decision(3));
