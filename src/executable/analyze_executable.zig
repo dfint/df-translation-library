@@ -247,6 +247,33 @@ pub fn writeReport(
             }
         }
     }
+    for (relocation_plan.pe_heap_copies.items) |copy| {
+        try recordRedirectedSpan(
+            input.executable,
+            copy.candidate.file_offset,
+            copy.candidate.address,
+            copy.candidate.span,
+            &redirects,
+        );
+    }
+    for (relocation_plan.pe_inline_copies.items) |copy| {
+        try recordRedirectedSpan(
+            input.executable,
+            copy.candidate.file_offset,
+            copy.candidate.address,
+            copy.candidate.span,
+            &redirects,
+        );
+    }
+    for (relocation_plan.pe_menu_copies.items) |copy| {
+        try recordRedirectedSpan(
+            input.executable,
+            copy.candidate.file_offset,
+            copy.candidate.address,
+            copy.candidate.span,
+            &redirects,
+        );
+    }
     for (relocation_plan.switch_arms.items) |arm| try redirects.put(arm.candidate.ref.source, {});
     for (relocation_plan.pe_pair_stubs.items) |pair| {
         switch (pair.selection) {
@@ -410,6 +437,24 @@ fn plannedReferenceDecision(
         }
     }
     return null;
+}
+
+/// Marks RIP-relative instructions inside a replaced PE copy span as redirected for analysis reporting.
+fn recordRedirectedSpan(
+    executable: []const u8,
+    file_offset: usize,
+    address: u64,
+    span: usize,
+    redirects: *std.AutoHashMap(u64, void),
+) !void {
+    if (file_offset >= executable.len) return;
+    const code = executable[file_offset..@min(executable.len, file_offset + span)];
+    var cursor: usize = 0;
+    while (cursor < code.len) {
+        const step = decoder.decode(code[cursor..], address + cursor) catch break;
+        if (step.rip_relative_address != null) try redirects.put(address + cursor, {});
+        cursor += step.length;
+    }
 }
 
 /// Reports planned redirects first, then checks independently identifiable ELF blockers.

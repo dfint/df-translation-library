@@ -64,6 +64,7 @@ const PeInlineCopy = struct {
     candidate: pe_inline.Candidate,
     payload_offset: usize,
     length: u32,
+    stub_offset: ?usize = null,
 };
 
 const PeMenuCopy = struct {
@@ -909,7 +910,22 @@ pub const Plan = struct {
             (translation.len >= pe_inline.PAYLOAD_SIZE and candidate.heap_constructor == null) or
             std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         const offset = self.payload.items.len;
-        if (encoder.ripLeaDisplacement(candidate.address, @as(u64, layout.address) + offset) == null) return false;
+        const needs_stub = translation.len >= pe_inline.PAYLOAD_SIZE and
+            candidate.span < pe_inline.heapSetupSize(candidate);
+        if (needs_stub) {
+            if (!layout.has_code_header or candidate.span < pe_inline.JMP_REL32_SIZE) return false;
+            if (!try self.canRecordPeStub(candidate.address, null, true)) return false;
+            const payload_addr = @as(u64, layout.address) + offset;
+            const approx_stub = payload_addr + self.inline_code_size;
+            if (!pe_inline.canWriteStub(candidate, payload_addr, approx_stub)) return false;
+        } else if (encoder.ripLeaDisplacement(candidate.address, @as(u64, layout.address) + offset) == null) {
+            return false;
+        }
+        const stub_offset: ?usize = if (needs_stub) self.inline_code_size else null;
+        const next_code_size = if (needs_stub)
+            try std.math.add(usize, self.inline_code_size, pe_inline.stubSize(candidate))
+        else
+            self.inline_code_size;
         const width = @max(pe_inline.PAYLOAD_SIZE, translation.len + 1);
         try self.payload.ensureUnusedCapacity(self.allocator, width);
         try self.pe_inline_copies.ensureUnusedCapacity(self.allocator, 1);
@@ -919,7 +935,12 @@ pub const Plan = struct {
             .candidate = candidate,
             .payload_offset = offset,
             .length = @intCast(translation.len),
+            .stub_offset = stub_offset,
         });
+        if (needs_stub) {
+            self.inline_code_size = next_code_size;
+            self.stub_count += 1;
+        }
         try self.recordKey(candidate.original[0..candidate.original_len]);
         return true;
     }
@@ -975,6 +996,11 @@ pub const Plan = struct {
             .offset = offset,
             .size = pe_heap.stubSize(copy.candidate),
             .allow_handlers = true,
+        });
+        for (self.pe_inline_copies.items) |copy| if (copy.stub_offset) |offset| try stubs.append(self.allocator, .{
+            .origin = copy.candidate.address,
+            .offset = offset,
+            .size = pe_inline.stubSize(copy.candidate),
         });
         for (self.pe_append_stubs.items) |stub| try stubs.append(self.allocator, .{
             .origin = stub.edit.address,
@@ -1093,7 +1119,20 @@ pub const Plan = struct {
         }
         for (self.pe_inline_copies.items) |copy| {
             const address = try std.math.add(u64, image.address, copy.payload_offset);
-            try pe_inline.write(image.bytes, copy.candidate, address, copy.length);
+            if (copy.stub_offset) |offset| {
+                const code = image.code.?;
+                try pe_inline.writeStub(
+                    image.bytes,
+                    copy.candidate,
+                    address,
+                    copy.length,
+                    .{
+                        .address = code.address + offset,
+                        .offset = code.offset + offset,
+                        .size = pe_inline.stubSize(copy.candidate),
+                    },
+                );
+            } else try pe_inline.write(image.bytes, copy.candidate, address, copy.length);
         }
         for (self.pe_menu_copies.items) |copy| {
             const address = try std.math.add(u64, image.address, copy.payload_offset);
