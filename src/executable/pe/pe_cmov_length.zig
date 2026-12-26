@@ -134,6 +134,7 @@ fn reachesConsumer(
     source: u64,
     kind: Kind,
     requires_rcx_overwrite: bool,
+    clobbered_len_mask: u16,
 ) !bool {
     var code = original;
     var address = source;
@@ -147,6 +148,7 @@ fn reachesConsumer(
     var cursor: usize = start;
     var branch_followed = false;
     var object_set = false;
+    var live_len_mask = clobbered_len_mask;
     for (0..6) |_| {
         if (cursor >= code.len) return false;
         const step = decoder.decode(code[cursor..], address + cursor) catch return false;
@@ -179,6 +181,10 @@ fn reachesConsumer(
             },
             .next => {
                 if (step.effects.registers_accessed & pe.LENGTH_REGISTERS != 0) return false;
+                if (live_len_mask != 0) {
+                    if (step.effects.registers_read & live_len_mask != 0) return false;
+                    if (step.effects.registers_fully_written & live_len_mask != 0) live_len_mask = 0;
+                }
                 if (requires_rcx_overwrite and !object_set and step.effects.registers_read & ARGUMENT_RCX_MASK != 0) return false;
                 object_set = object_set or step.effects.registers_fully_written & ARGUMENT_RCX_MASK != 0;
             },
@@ -270,6 +276,7 @@ fn recognizePreCmov(executable: []const u8, ref: padding.Reference, original_len
     };
     const lea_alt = block[CMOV_SIZE..];
     const PtrMapping = struct {
+        mask: u16,
         lea_prefix: []const u8,
         cmov_prefix: []const u8,
         ptr_modrm: u8,
@@ -277,6 +284,7 @@ fn recognizePreCmov(executable: []const u8, ref: padding.Reference, original_len
     };
     const ptr_mapping: PtrMapping = if (std.mem.startsWith(u8, lea_alt, encoder.leaRipPrefix(.rax)))
         .{
+            .mask = Gpr.rax.mask(),
             .lea_prefix = encoder.leaRipPrefix(.rax),
             .cmov_prefix = x86.REX_W_0F_PREFIX,
             .ptr_modrm = x86.CMOV_RDX_RAX_MODRM,
@@ -284,6 +292,7 @@ fn recognizePreCmov(executable: []const u8, ref: padding.Reference, original_len
         }
     else if (std.mem.startsWith(u8, lea_alt, encoder.leaRipPrefix(.rcx)))
         .{
+            .mask = Gpr.rcx.mask(),
             .lea_prefix = encoder.leaRipPrefix(.rcx),
             .cmov_prefix = x86.REX_W_0F_PREFIX,
             .ptr_modrm = x86.CMOV_RDX_RCX_MODRM,
@@ -291,6 +300,7 @@ fn recognizePreCmov(executable: []const u8, ref: padding.Reference, original_len
         }
     else if (std.mem.startsWith(u8, lea_alt, encoder.leaRipPrefix(.r9)))
         .{
+            .mask = Gpr.r9.mask(),
             .lea_prefix = encoder.leaRipPrefix(.r9),
             .cmov_prefix = x86.REX_WB_0F_PREFIX,
             .ptr_modrm = x86.CMOV_RDX_R9_MODRM,
@@ -313,12 +323,14 @@ fn recognizePreCmov(executable: []const u8, ref: padding.Reference, original_len
         len_mapping.mask,
     ) orelse return null;
     const after_rdx = executable[ref.file_offset..][0..ref.code_remaining];
+    const clobbered_len_mask = if (len_mapping.mask != ptr_mapping.mask) len_mapping.mask else 0;
     if (!try reachesConsumer(
         executable,
         after_rdx,
         ref.source,
         .pre_cmov,
         ptr_mapping.is_rcx,
+        clobbered_len_mask,
     )) return null;
     const pointer = decoder.decode(lea_alt, span_source + CMOV_SIZE) catch return null;
     return .{
@@ -388,6 +400,7 @@ fn recognizeEarlyRdx(executable: []const u8, ref: padding.Reference, original_le
         ref.source,
         .early_rdx,
         alt_len_opcode == x86.MOV_ECX_IMM32_OPCODE,
+        0,
     )) return null;
     const pointer = decoder.decode(lea_alt, ref.source + EARLY_RDX_ALT_PTR_OFFSET) catch return null;
     return .{
@@ -466,6 +479,7 @@ fn recognizeSetccLeaR8(executable: []const u8, ref: padding.Reference, original_
         ref.source,
         .setcc_lea_r8,
         true,
+        0,
     )) return null;
     const pointer = decoder.decode(block, span_source) catch return null;
     return .{
@@ -514,6 +528,7 @@ pub fn recognize(executable: []const u8, ref: padding.Reference, original_length
         ref.source,
         .paired,
         true,
+        0,
     )) return null;
     const pointer = decoder.decode(code[ALTERNATE_POINTER..], ref.source + ALTERNATE_POINTER) catch return null;
     return .{
@@ -543,6 +558,7 @@ pub fn recognizeSetcc(executable: []const u8, ref: padding.Reference) !?Candidat
         ref.source,
         .setcc,
         true,
+        0,
     )) return null;
     const pointer = decoder.decode(code[SETCC_ALT_POINTER..], ref.source + SETCC_ALT_POINTER) catch return null;
     return .{
@@ -974,4 +990,8 @@ test "pe_cmov_length: recognizes decoupled pre_cmov eax length with r9 pointer" 
     const candidate = (try recognize(&bytes, ref, 5)).?;
     try std.testing.expectEqual(@as(u32, 7), candidate.alternate_length);
     try std.testing.expectEqual(x86.MOV_EAX_IMM32_OPCODE, candidate.alt_len_opcode);
+
+    // An independent read of eax before the call (`mov [rbp+0x40], eax`) must be rejected.
+    @memcpy(bytes[691..695], "\x89\x45\x40\x90"); // mov [rbp+0x40], eax; nop (replaces mov rcx, r14; ...)
+    try std.testing.expect((try recognize(&bytes, ref, 5)) == null);
 }

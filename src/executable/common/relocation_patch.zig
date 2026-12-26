@@ -615,6 +615,7 @@ pub const Plan = struct {
                 ref,
                 index,
                 owner,
+                old_length,
                 translation.len,
                 offset,
             )) {
@@ -647,6 +648,7 @@ pub const Plan = struct {
         ref: padding.Reference,
         index: *const intersections.Index,
         address: u64,
+        old_length: usize,
         new_length: usize,
         offset: usize,
     ) !bool {
@@ -655,6 +657,7 @@ pub const Plan = struct {
         const candidate = (try pe_branch_mutation.recognize(
             executable,
             ref,
+            old_length,
             self.branches,
             index,
         )) orelse return false;

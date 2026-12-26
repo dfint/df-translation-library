@@ -29,11 +29,26 @@ pub const Candidate = struct {
     }
 };
 
-/// Returns true if `step` only loads `r8` without reading `r8` or touching memory.
-fn isR8LengthOverwrite(step: decoder.Instruction) bool {
-    if (step.flow != .next or step.effects.writes_memory or step.effects.reads_memory) return false;
-    if (step.effects.registers_written != Gpr.r8.mask()) return false;
-    return (step.effects.registers_read & Gpr.r8.mask()) == 0;
+/// Returns true if `step` loads `dst_slot` with the immediate `old_length`.
+fn isImmediateLengthLoad(step: decoder.Instruction, dst_slot: u8, old_length: usize) bool {
+    return step.flow == .next and
+        !step.effects.writes_memory and
+        !step.effects.reads_memory and
+        step.effects.immediate_source and
+        step.effects.destination_register == dst_slot and
+        step.immediates[0] != null and
+        step.immediates[0].?.value == old_length;
+}
+
+/// Returns true if `step` only loads `r8` from `src_slot` without touching memory.
+fn isR8MoveFromSlot(step: decoder.Instruction, src_slot: u8) bool {
+    return step.flow == .next and
+        !step.effects.writes_memory and
+        !step.effects.reads_memory and
+        !step.effects.immediate_source and
+        step.effects.registers_written == Gpr.r8.mask() and
+        step.effects.source_register == src_slot and
+        (step.effects.registers_read & Gpr.r8.mask()) == 0;
 }
 
 /// Returns true if `step` is a plain register-to-register `mov rdx, <ptr_slot>`.
@@ -50,6 +65,7 @@ fn isMovRdxFromSlot(step: decoder.Instruction, ptr_slot: u8) bool {
 pub fn recognize(
     bytes: []const u8,
     ref: padding.Reference,
+    old_length: usize,
     branches: []const branch_index.DirectBranch,
     index: *const intersections.Index,
 ) !?Candidate {
@@ -73,6 +89,9 @@ pub fn recognize(
     var file_off: usize = ref.file_offset + x86.RIP_LEA_SIZE;
     var cursor: usize = x86.RIP_LEA_SIZE;
     var followed_jump = false;
+    var verified_r8_length = false;
+    var len_reg_slot: u8 = 0;
+    var len_reg_mask: u16 = 0;
     var replay_bytes: [MAX_REPLAY_BYTES]u8 = @splat(0);
     var replay_len: usize = 0;
 
@@ -80,7 +99,7 @@ pub fn recognize(
         if (cursor >= code.len) return null;
         const step = decoder.decode(code[cursor..], pc) catch return null;
         if (step.flow == .call) {
-            if (ptr_slot != Gpr.rdx.slot()) return null;
+            if (ptr_slot != Gpr.rdx.slot() or !verified_r8_length) return null;
             if (!orig_ptr_dead and orig_ptr_slot != Gpr.rax.slot() and orig_ptr_slot != Gpr.rcx.slot()) {
                 return null;
             }
@@ -118,16 +137,38 @@ pub fn recognize(
             cursor += step.length;
             continue;
         }
-        if (isR8LengthOverwrite(step)) {
+        if (isImmediateLengthLoad(step, Gpr.r8.slot(), old_length)) {
+            verified_r8_length = true;
             pc += step.length;
             file_off += step.length;
             cursor += step.length;
             continue;
         }
-        if ((step.effects.registers_read & (ptr_mask | Gpr.rdx.mask() | Gpr.r8.mask())) != 0) return null;
+        if (len_reg_slot != 0 and isR8MoveFromSlot(step, len_reg_slot)) {
+            verified_r8_length = true;
+            pc += step.length;
+            file_off += step.length;
+            cursor += step.length;
+            continue;
+        }
+        const live_ptr_mask = ptr_mask | (if (!orig_ptr_dead) orig_ptr_mask else 0);
+        if ((step.effects.registers_read & (live_ptr_mask | Gpr.rdx.mask() | Gpr.r8.mask())) != 0) return null;
         if ((step.effects.registers_written & (Gpr.rdx.mask() | Gpr.r8.mask())) != 0) return null;
+        if (len_reg_mask != 0 and (step.effects.registers_written & len_reg_mask) != 0) {
+            len_reg_slot = 0;
+            len_reg_mask = 0;
+        }
         if (!orig_ptr_dead and (step.effects.registers_fully_written & orig_ptr_mask) != 0) {
             orig_ptr_dead = true;
+        }
+        if (step.effects.destination_register != 0 and
+            step.effects.destination_register != Gpr.rdx.slot() and
+            step.effects.destination_register != Gpr.r8.slot() and
+            step.effects.destination_register != Gpr.rsp.slot() and
+            isImmediateLengthLoad(step, step.effects.destination_register, old_length))
+        {
+            len_reg_slot = step.effects.destination_register;
+            len_reg_mask = registers.registerBit(len_reg_slot);
         }
         if (replay_len + step.length > MAX_REPLAY_BYTES) return null;
         @memcpy(replay_bytes[replay_len..][0..step.length], bytes[file_off..][0..step.length]);
@@ -185,13 +226,13 @@ test "pe_branch_mutation: splits a merged assign/append branch via .dfcp stub" {
     const consumer_offset = try pe_fixture.buildPaddingCandidate(&bytes, pe.STRING_APPEND_PREFIX, false);
     const consumer_addr: u64 = 0x1000 + (consumer_offset - 640);
 
-    // Arm at 0x1000 (offset 640): lea rdx, [rip+0] (7); mov rax, rbx (3); jmp 0x1010 (2)
+    // Arm at 0x1000 (offset 640): lea rdx, [rip+0] (7); mov eax, 5 (5); jmp 0x1010 (2)
     // Shared tail at 0x1010 (offset 656): mov r8, rax (3); lea rcx, [rbp+0x0] (4); call consumer (5)
     @memset(bytes[640..consumer_offset], x86.NOP_OPCODE);
     const arm =
         encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00" ++ // lea rdx, [rip+0]
-        "\x48\x89\xd8" ++ // mov rax, rbx
-        "\xeb\x04"; // jmp +4 (0x1010)
+        "\xb8\x05\x00\x00\x00" ++ // mov eax, 5
+        "\xeb\x02"; // jmp +2 (0x1010)
     @memcpy(bytes[640..][0..arm.len], arm);
 
     const call_disp: i32 = @intCast(@as(i64, @intCast(consumer_addr)) - @as(i64, 0x1010 + 12));
@@ -212,9 +253,26 @@ test "pe_branch_mutation: splits a merged assign/append branch via .dfcp stub" {
         .code_remaining = bytes.len - 640,
     };
     const index: intersections.Index = .{};
-    const candidate = (try recognize(&bytes, ref, &.{}, &index)).?;
+    const candidate = (try recognize(&bytes, ref, 5, &.{}, &index)).?;
     try std.testing.expectEqual(@as(u64, 0x1017), candidate.tail_address);
-    try std.testing.expectEqual(@as(u8, 7), candidate.replay_len);
+    try std.testing.expectEqual(@as(u8, 9), candidate.replay_len);
+
+    // Partial count (mov eax, 2 for a 5-byte literal) must be rejected.
+    bytes[648] = 2;
+    try std.testing.expect((try recognize(&bytes, ref, 5, &.{}, &index)) == null);
+    bytes[648] = 5;
+
+    // Reading the original pointer register after transfer (`mov rdx, rcx; mov [rbp+0x40], rcx`) must be rejected.
+    const alias_arm =
+        encoder.leaRipPrefix(.rcx) ++ "\x00\x00\x00\x00" ++ // lea rcx, [rip+0]
+        "\x48\x89\xca" ++ // mov rdx, rcx
+        "\x48\x89\x4d\x40" ++ // mov [rbp+0x40], rcx
+        "\x41\xb8\x05\x00\x00\x00" ++ // mov r8d, 5
+        "\x48\x8d\x4d\x00" ++ // lea rcx, [rbp+0x0]
+        "\xe8" ++ call_disp_bytes; // call consumer
+    var alias_bytes = bytes;
+    @memcpy(alias_bytes[640..][0..alias_arm.len], alias_arm);
+    try std.testing.expect((try recognize(&alias_bytes, ref, 5, &.{}, &index)) == null);
 
     // End-to-end writeStub verification: patches the 7-byte `lea` to `jmp stub` and emits `lea rdx` + `mov r8d, 12`.
     try writeStub(&bytes, candidate, 0x2000, 12, .{
