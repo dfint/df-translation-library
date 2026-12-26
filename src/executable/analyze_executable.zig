@@ -258,13 +258,20 @@ fn reportIntersections(
 ) !usize {
     var overlapping = try trace_index.intersections(allocator);
     defer overlapping.deinit();
+    var translated_owners = std.AutoHashMap(u64, bool).init(allocator);
+    defer translated_owners.deinit();
     var overlap_count: usize = 0;
     while (try overlapping.next()) |overlap| {
         var has_translation = false;
         for (overlap.owners) |owner| {
             try shared.put(owner.address, {});
-            if (skip_untranslated and !has_translation)
-                has_translation = (try dictionary.get(.{ .original_string = owner.text })) != null;
+            if (skip_untranslated and !has_translation) {
+                const cached = try translated_owners.getOrPut(owner.address);
+                if (!cached.found_existing) {
+                    cached.value_ptr.* = (try dictionary.get(.{ .original_string = owner.text })) != null;
+                }
+                has_translation = cached.value_ptr.*;
+            }
         }
         if (skip_untranslated and !has_translation) continue;
         overlap_count += 1;
@@ -384,12 +391,15 @@ fn reportLiterals(
                 translation,
             );
         }
+        var last_target: u64 = address;
+        var last_target_translation: ?[]const u8 = translation;
         for (literal.references) |ref| {
             const target_text = text[@intCast(ref.target - address)..];
-            const target_translation = if (ref.target == address)
-                translation
-            else
-                try context.dictionary.get(.{ .original_string = target_text });
+            if (ref.target != last_target) {
+                last_target = ref.target;
+                last_target_translation = try context.dictionary.get(.{ .original_string = target_text });
+            }
+            const target_translation = last_target_translation;
             if (!include_parent and target_translation == null) continue;
             try emit(writer, .{
                 .kind = "reference",
