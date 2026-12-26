@@ -93,8 +93,10 @@ tools:
   `std::string::find`, `std::string::operator==`, `std::string::compare`) are omitted unless another non-protected
   reference exists.
 - **Excluded (protected consumers)**: Entries marked `protected_consumer` are omitted unless another non-protected
-  reference exists (in which case those separate references are relocated out-of-line to `.dftr` while `.rdata`
-  stays intact). Current `protected_consumer` recognizers:
+  reference exists (in which case eligible references may be relocated out-of-line to `.dftr` while `.rdata`
+  stays intact; entries that are successfully relocated are omitted from the untranslated CSV, while externally
+  referenced `protected_consumer` entries that could not relocate remain in it). Current `protected_consumer`
+  recognizers:
   - **`errorlog_string` (PE & ELF)**: Writes diagnostic messages to `errorlog.txt`; kept untranslated (including
     shorter translations) so error logs remain readable in English for bug reports.
   - **MSVC `std::string::insert` (PE)**: In DF 53.18 win64 it is only used for internal/file-error prefixes

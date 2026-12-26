@@ -559,13 +559,10 @@ fn peStackStringViewOperand(
             if (step.effects.registers_fully_written & len_reg_mask != 0) len_reg_mask = 0;
         }
         if (step.effects.writes_memory) {
-            if (step.effects.memory_base == base and step.effects.memory_width > 0) {
-                const w_start = step.effects.displacement;
-                const w_end = w_start + @as(i64, step.effects.memory_width);
-                if (w_start < disp + 16 and w_end > disp) return null;
-            } else if (step.effects.memory_base == 0) {
-                return null;
-            }
+            if (step.effects.memory_base != base or step.effects.memory_width == 0) return null;
+            const w_start = step.effects.displacement;
+            const w_end = w_start + @as(i64, step.effects.memory_width);
+            if (w_start < disp + 16 and w_end > disp) return null;
         }
         cursor += step.length;
     }

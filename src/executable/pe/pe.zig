@@ -1865,16 +1865,16 @@ const R8_TREE_LABEL_COPY =
 fn isR8StringTreeLabelWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
     const mov_rbp_r8 = "\x49\x8b\xe8"; // mov rbp, r8
     const xor_eax_eax = "\x33\xc0"; // xor eax, eax
-    const mov_edi_neg1_modrm = "\xc7\xc7\xff\xff\xff\xff"; // mov edi, -1 (ModR/M)
-    const mov_edi_neg1_imm = "\xbf\xff\xff\xff\xff"; // mov edi, -1
+    const mov_rdi_neg1 = "\x48\xc7\xc7\xff\xff\xff\xff"; // mov rdi, -1
     const mov_r8_rdi = "\x4c\x8b\xc7"; // mov r8, rdi
+    const mov_r8_neg1 = "\x49\xc7\xc0\xff\xff\xff\xff"; // mov r8, -1
     const or_r8_neg1 = "\x49\x83\xc8\xff"; // or r8, -1
     if (body.len < 0x80) return false;
     var cursor: usize = 0;
     var r8_has_incoming = true;
     var rbp_has_r8 = false;
     var al_is_zero = false;
-    var edi_is_neg1 = false;
+    var rdi_is_neg1 = false;
     var r8_is_neg1 = false;
     while (cursor < 0x78 and cursor < body.len) {
         if (rbp_has_r8 and al_is_zero and r8_is_neg1 and
@@ -1902,15 +1902,14 @@ fn isR8StringTreeLabelWrapper(bytes: []const u8, address: u64, body: []const u8)
             al_is_zero = false;
         }
 
-        if ((slice.len == mov_edi_neg1_modrm.len and std.mem.eql(u8, slice, mov_edi_neg1_modrm)) or
-            (slice.len == mov_edi_neg1_imm.len and std.mem.eql(u8, slice, mov_edi_neg1_imm)))
-        {
-            edi_is_neg1 = true;
+        if (slice.len == mov_rdi_neg1.len and std.mem.eql(u8, slice, mov_rdi_neg1)) {
+            rdi_is_neg1 = true;
         } else if (step.effects.registers_written & Gpr.rdi.mask() != 0) {
-            edi_is_neg1 = false;
+            rdi_is_neg1 = false;
         }
 
-        if ((edi_is_neg1 and slice.len == mov_r8_rdi.len and std.mem.eql(u8, slice, mov_r8_rdi)) or
+        if ((rdi_is_neg1 and slice.len == mov_r8_rdi.len and std.mem.eql(u8, slice, mov_r8_rdi)) or
+            (slice.len == mov_r8_neg1.len and std.mem.eql(u8, slice, mov_r8_neg1)) or
             (slice.len == or_r8_neg1.len and std.mem.eql(u8, slice, or_r8_neg1)))
         {
             r8_is_neg1 = true;
