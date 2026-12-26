@@ -364,6 +364,8 @@ fn reportLiterals(
     seen: *std.StringHashMap(void),
     totals: *Totals,
 ) !void {
+    var trace_arena = std.heap.ArenaAllocator.init(allocator);
+    defer trace_arena.deinit();
     var literals = LiteralIterator.init(input);
     while (literals.next()) |literal| {
         const text = literal.text;
@@ -441,8 +443,9 @@ fn reportLiterals(
                 .instruction_length = ref.instruction_length,
             });
             if (ref.kind == .rip_relative) {
+                defer _ = trace_arena.reset(.retain_capacity);
                 try emitTrace(
-                    allocator,
+                    trace_arena.allocator(),
                     writer,
                     input.executable[ref.file_offset..][0..ref.code_remaining],
                     ref.source,
@@ -588,6 +591,8 @@ fn reportImmediateStrings(
     seen: *std.StringHashMap(void),
     totals: *Totals,
 ) !void {
+    var trace_arena = std.heap.ArenaAllocator.init(allocator);
+    defer trace_arena.deinit();
     for (immediate_matches) |*match| {
         const text = match.textSlice();
         const entry = dictionary.entries.getEntry(.{ .original_string = text });
@@ -605,8 +610,9 @@ fn reportImmediateStrings(
             .code_size = match.code_size,
             .fragments = match.fragmentSlice(),
         });
+        defer _ = trace_arena.reset(.retain_capacity);
         try emitStackTrace(
-            allocator,
+            trace_arena.allocator(),
             writer,
             executable[match.code_file_offset..][0..match.code_bytes_remaining],
             match.code_address,
