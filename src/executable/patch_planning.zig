@@ -535,7 +535,10 @@ fn planLiteralEdits(
     const data = executable[section.offset..][0..section.size];
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     const needs_resize = relocation_plan != null or hasResizeCandidates(data, entries);
-    if (relocation_plan == null and entries.count() == 0 and !needs_lua_protection) return 0;
+    if (relocation_plan == null and
+        entries.count() == 0 and
+        !needs_lua_protection and
+        analysis_data == null) return 0;
     var started = timestamp(timings);
     var direct_branches: std.ArrayList(branch_index.DirectBranch) = .empty;
     defer direct_branches.deinit(allocator);

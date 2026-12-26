@@ -482,8 +482,14 @@ pub const Plan = struct {
             }
         }
         if (self.elf_payload) |payload| {
+            const offset = self.payload.items.len;
             const base = payload.data_only orelse return .relocation_layout_unavailable;
-            if (encoder.ripLeaDisplacement(ref.source, base) == null) return .relocation_layout_unavailable;
+            const data_only = std.math.add(u64, base, offset) catch return .relocation_layout_unavailable;
+            if (encoder.ripLeaDisplacement(ref.source, data_only) == null) return .relocation_layout_unavailable;
+            if (payload.with_code) |with_code| {
+                const target = std.math.add(u64, with_code, offset) catch return .relocation_layout_unavailable;
+                if (encoder.ripLeaDisplacement(ref.source, target) == null) return .relocation_layout_unavailable;
+            }
         }
         if (try padding.elfReplaceLengthOperand(executable, ref, old_length, &.{})) |operand| {
             if (try padding.elfReplaceLengthOperand(executable, ref, old_length, self.branches) == null)
