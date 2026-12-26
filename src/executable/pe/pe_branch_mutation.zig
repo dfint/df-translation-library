@@ -16,12 +16,13 @@ const MAX_REPLAY_BYTES = 64;
 const MAX_SCAN_STEPS = 16;
 
 /// Verified merged-branch PE site whose `lea` can jump to an out-of-line `.dfcp` stub.
+/// Saved candidate for a merged Win64 `assign`/`append` branch.
 pub const Candidate = struct {
     source: u64,
     file_offset: usize,
     tail_address: u64,
     replay_len: u8,
-    has_memory_access: bool = false,
+    may_fault: bool = false,
     replay_bytes: [MAX_REPLAY_BYTES]u8,
 
     /// Returns the `.dfcp` stub byte size for this candidate.
@@ -30,26 +31,39 @@ pub const Candidate = struct {
     }
 };
 
-/// Returns true if `step` loads `dst_slot` with the immediate `old_length`.
+/// Returns true if `step` is a pure immediate `mov` loading `dst_slot` with `old_length`.
 fn isImmediateLengthLoad(step: decoder.Instruction, dst_slot: u8, old_length: usize) bool {
     return step.flow == .next and
         !step.effects.writes_memory and
         !step.effects.reads_memory and
+        step.effects.alu == null and
+        step.effects.registers_read == 0 and
         step.effects.immediate_source and
         step.effects.destination_register == dst_slot and
         step.immediates[0] != null and
         step.immediates[0].?.value == old_length;
 }
 
-/// Returns true if `step` only loads `r8` from `src_slot` without touching memory.
+/// Returns true if `step` is a pure `mov` loading `r8` from `src_slot`.
 fn isR8MoveFromSlot(step: decoder.Instruction, src_slot: u8) bool {
     return step.flow == .next and
         !step.effects.writes_memory and
         !step.effects.reads_memory and
+        step.effects.alu == null and
         !step.effects.immediate_source and
+        (step.effects.move_width == 4 or step.effects.move_width == 8) and
         step.effects.registers_written == Gpr.r8.mask() and
         step.effects.source_register == src_slot and
-        (step.effects.registers_read & Gpr.r8.mask()) == 0;
+        (step.effects.registers_read & ~registers.registerBit(src_slot)) == 0;
+}
+
+/// Returns true if `step` is a non-faulting register move, zeroing idiom, or `lea`.
+fn isNonFaultingReplay(step: decoder.Instruction) bool {
+    if (step.effects.reads_memory or step.effects.writes_memory) return false;
+    return step.effects.move_width != 0 or
+        step.effects.zero_source or
+        step.effects.base_address != null or
+        step.effects.immediate_source;
 }
 
 /// Returns true if `step` is a plain register-to-register `mov rdx, <ptr_slot>`.
@@ -93,7 +107,7 @@ pub fn recognize(
     var verified_r8_length = false;
     var len_reg_slot: u8 = 0;
     var len_reg_mask: u16 = 0;
-    var has_memory_access = false;
+    var may_fault = false;
     var replay_bytes: [MAX_REPLAY_BYTES]u8 = @splat(0);
     var replay_len: usize = 0;
 
@@ -113,7 +127,7 @@ pub fn recognize(
                 .file_offset = ref.file_offset,
                 .tail_address = pc,
                 .replay_len = @intCast(replay_len),
-                .has_memory_access = has_memory_access,
+                .may_fault = may_fault,
                 .replay_bytes = replay_bytes,
             };
         }
@@ -157,7 +171,7 @@ pub fn recognize(
         const live_ptr_mask = ptr_mask | (if (!orig_ptr_dead) orig_ptr_mask else 0);
         if ((step.effects.registers_read & (live_ptr_mask | Gpr.rdx.mask() | Gpr.r8.mask())) != 0) return null;
         if ((step.effects.registers_written & (ptr_mask | Gpr.rdx.mask() | Gpr.r8.mask())) != 0) return null;
-        if (step.effects.reads_memory or step.effects.writes_memory) has_memory_access = true;
+        if (!isNonFaultingReplay(step)) may_fault = true;
         if (len_reg_mask != 0 and (step.effects.registers_written & len_reg_mask) != 0) {
             len_reg_slot = 0;
             len_reg_mask = 0;
