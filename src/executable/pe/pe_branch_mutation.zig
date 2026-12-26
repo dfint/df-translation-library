@@ -31,7 +31,7 @@ pub const Candidate = struct {
     }
 };
 
-/// Returns true if `step` is a pure immediate `mov` loading `dst_slot` with `old_length`.
+/// Returns true if `step` is a pure full-register immediate `mov` loading `dst_slot` with `old_length`.
 fn isImmediateLengthLoad(step: decoder.Instruction, dst_slot: u8, old_length: usize) bool {
     return step.flow == .next and
         !step.effects.writes_memory and
@@ -40,6 +40,7 @@ fn isImmediateLengthLoad(step: decoder.Instruction, dst_slot: u8, old_length: us
         step.effects.registers_read == 0 and
         step.effects.immediate_source and
         step.effects.destination_register == dst_slot and
+        (step.effects.registers_fully_written & registers.registerBit(dst_slot)) != 0 and
         step.immediates[0] != null and
         step.immediates[0].?.value == old_length;
 }
@@ -303,6 +304,16 @@ test "pe_branch_mutation: splits a merged assign/append branch via .dfcp stub" {
     var overwrite_bytes = bytes;
     @memcpy(overwrite_bytes[640..][0..overwrite_arm.len], overwrite_arm);
     try std.testing.expect((try recognize(&overwrite_bytes, ref, 5, &.{}, &index)) == null);
+
+    // Partial-register immediate load (`mov r8b, 5`) must not establish the full length.
+    const partial_r8_arm =
+        encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00" ++ // lea rdx, [rip+0]
+        "\x41\xb0\x05" ++ // mov r8b, 5
+        "\x48\x8d\x4d\x00" ++ // lea rcx, [rbp+0x0]
+        "\xe8" ++ call_disp_bytes; // call consumer
+    var partial_r8_bytes = bytes;
+    @memcpy(partial_r8_bytes[640..][0..partial_r8_arm.len], partial_r8_arm);
+    try std.testing.expect((try recognize(&partial_r8_bytes, ref, 5, &.{}, &index)) == null);
 
     // End-to-end writeStub verification: patches the 7-byte `lea` to `jmp stub` and emits `lea rdx` + `mov r8d, 12`.
     try writeStub(&bytes, candidate, 0x2000, 12, .{
