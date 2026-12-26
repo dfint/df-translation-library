@@ -15,6 +15,7 @@ const Gpr = registers.Gpr;
 const Xmm = registers.Xmm;
 
 pub const PAYLOAD_SIZE = 16;
+pub const JMP_REL32_SIZE: usize = 5;
 const CONSUMER_PROLOGUE =
     "\x40\x53" ++ // rex push rbx
     "\x56" ++ // push rsi
@@ -576,7 +577,7 @@ pub fn find(
         const translation_value = if (dictionary) |keys| try keys.get(.{ .original_string = original }) else null;
         if (translation_value) |translation| {
             if (translation.len >= PAYLOAD_SIZE and
-                candidate.span >= heapSetupSize(candidate) and
+                (candidate.span >= heapSetupSize(candidate) or candidate.span >= JMP_REL32_SIZE) and
                 verified_cleanup and
                 try pe.supportsStubFrame(executable, candidate.address, null))
             {
@@ -614,8 +615,14 @@ fn encodeObjectLea(base_register: u8, slot: i64, buf: *[8]u8) ![]const u8 {
     return buf[0..lea.len];
 }
 
+pub const StubTarget = struct {
+    address: u64,
+    offset: usize,
+    size: usize,
+};
+
 /// Returns the byte span required by `writeHeap` for `candidate`.
-fn heapSetupSize(candidate: Candidate) usize {
+pub fn heapSetupSize(candidate: Candidate) usize {
     const lea_len: usize = if (candidate.base_register == Gpr.rsp.slot())
         encoder.leaBase(.rcx, .rsp, @as(i32, 0)).len
     else
@@ -627,8 +634,19 @@ fn heapSetupSize(candidate: Candidate) usize {
     return r8_save_len + lea_len + 7 + encoder.movImm32Prefix(.r8).len + 4 + 5;
 }
 
-/// Constructs an owned heap string inside the original function and optionally preserves R8.
-fn writeHeap(executable: []u8, candidate: Candidate, target: u64, length: u32) !void {
+/// Returns the out-of-line stub size for `candidate`.
+pub fn stubSize(candidate: Candidate) usize {
+    return heapSetupSize(candidate) + JMP_REL32_SIZE;
+}
+
+/// Writes the heap-constructor call sequence into `out` starting at `base_address`.
+fn writeHeapBody(
+    out: []u8,
+    base_address: u64,
+    candidate: Candidate,
+    target: u64,
+    length: u32,
+) !usize {
     const constructor = candidate.heap_constructor orelse return error.InvalidStringReference;
     var lea_buf: [8]u8 = undefined;
     const object_lea = try encodeObjectLea(candidate.base_register, candidate.slot, &lea_buf);
@@ -637,22 +655,57 @@ fn writeHeap(executable: []u8, candidate: Candidate, target: u64, length: u32) !
     const size = payload + 7;
     const operand = size + encoder.movImm32Prefix(.r8).len;
     const call = operand + 4;
-    const displacement = encoder.ripLeaDisplacement(candidate.address + payload, target) orelse
+    const displacement = encoder.ripLeaDisplacement(base_address + payload, target) orelse
         return error.StringReferenceOutOfRange;
     var call_bytes: [5]u8 = undefined;
-    try encoder.writeNearCall(&call_bytes, candidate.address + call, constructor);
+    try encoder.writeNearCall(&call_bytes, base_address + call, constructor);
+
+    // The verified constructor uses the other three home slots and keeps this spill intact.
+    if (candidate.preserve_r8) @memcpy(out[0..SAVE_RENDER_R8.len], SAVE_RENDER_R8);
+    @memcpy(out[object..][0..object_lea.len], object_lea);
+    const payload_lea = encoder.ripLea(.rdx, displacement);
+    @memcpy(out[payload..][0..payload_lea.len], &payload_lea);
+    @memcpy(out[size..][0..encoder.movImm32Prefix(.r8).len], encoder.movImm32Prefix(.r8));
+    std.mem.writeInt(u32, out[operand..][0..4], length, .little);
+    @memcpy(out[call..][0..call_bytes.len], &call_bytes);
+    if (candidate.preserve_r8) @memcpy(out[call + call_bytes.len ..][0..RESTORE_RENDER_R8.len], RESTORE_RENDER_R8);
+    return call + call_bytes.len + (if (candidate.preserve_r8) RESTORE_RENDER_R8.len else 0);
+}
+
+/// Constructs an owned heap string inside the original function and optionally preserves R8.
+fn writeHeap(executable: []u8, candidate: Candidate, target: u64, length: u32) !void {
+    if (candidate.span < heapSetupSize(candidate)) return error.InvalidStringReference;
+    const code = executable[candidate.file_offset..][0..candidate.span];
+    var scratch: [64]u8 = undefined;
+    const body_len = try writeHeapBody(&scratch, candidate.address, candidate, target, length);
+    @memset(code, x86_constants.NOP_OPCODE);
+    @memcpy(code[0..body_len], scratch[0..body_len]);
+}
+
+/// Detours an inline SSO initializer to an out-of-line heap-constructor stub.
+pub fn writeStub(
+    executable: []u8,
+    candidate: Candidate,
+    target: u64,
+    length: u32,
+    stub: StubTarget,
+) !void {
+    if (candidate.span < JMP_REL32_SIZE or stub.size < stubSize(candidate)) {
+        return error.InvalidStringReference;
+    }
+    var detour: [JMP_REL32_SIZE]u8 = undefined;
+    try encoder.writeNearJump(&detour, candidate.address, stub.address);
+
+    const stub_bytes = executable[stub.offset..][0..stub.size];
+    @memset(stub_bytes, x86_constants.NOP_OPCODE);
+    const body_len = try writeHeapBody(stub_bytes, stub.address, candidate, target, length);
+    var return_jump: [JMP_REL32_SIZE]u8 = undefined;
+    try encoder.writeNearJump(&return_jump, stub.address + body_len, candidate.address + candidate.span);
+    @memcpy(stub_bytes[body_len..][0..return_jump.len], &return_jump);
 
     const code = executable[candidate.file_offset..][0..candidate.span];
     @memset(code, x86_constants.NOP_OPCODE);
-    // The verified constructor uses the other three home slots and keeps this spill intact.
-    if (candidate.preserve_r8) @memcpy(code[0..SAVE_RENDER_R8.len], SAVE_RENDER_R8);
-    @memcpy(code[object..][0..object_lea.len], object_lea);
-    const payload_lea = encoder.ripLea(.rdx, displacement);
-    @memcpy(code[payload..][0..payload_lea.len], &payload_lea);
-    @memcpy(code[size..][0..encoder.movImm32Prefix(.r8).len], encoder.movImm32Prefix(.r8));
-    std.mem.writeInt(u32, code[operand..][0..4], length, .little);
-    @memcpy(code[call..][0..call_bytes.len], &call_bytes);
-    if (candidate.preserve_r8) @memcpy(code[call + call_bytes.len ..][0..RESTORE_RENDER_R8.len], RESTORE_RENDER_R8);
+    @memcpy(code[0..detour.len], &detour);
 }
 
 /// Emits the verified heap constructor or replaces the original inline stores.
@@ -802,4 +855,31 @@ test "pe_inline_copy: writeHeap omits R8 spill when preserve_r8 is false" {
     const lea = try decoder.decode(&output, 0x1000);
     try std.testing.expectEqual(@as(u8, Gpr.rcx.slot()), lea.effects.destination_register);
     try std.testing.expectEqual(@as(u8, Gpr.rbp.slot()), lea.effects.base_address.?.register);
+}
+
+test "pe_inline_copy: writeStub detours short SSO initializer to out-of-line heap constructor" {
+    var candidate = match(
+        x86_constants.XORPS_XMM0_XMM0 ++ "\x0f\x11\x45\xd8" ++
+            "\x48\xc7\x45\xe8\x04\x00\x00\x00\x48\xc7\x45\xf0\x0f\x00\x00\x00" ++
+            "\xc7\x45\xd8Test\xc6\x45\xdc\x00",
+        0x1000,
+        0,
+    ).?;
+    candidate.span = JMP_REL32_SIZE;
+    candidate.heap_constructor = 0x3000;
+    var image: [128]u8 = @splat(0);
+    const stub_offset: usize = 64;
+    const stub_size = stubSize(candidate);
+    try writeStub(&image, candidate, 0x2000, 28, .{
+        .address = 0x1040,
+        .offset = stub_offset,
+        .size = stub_size,
+    });
+    const entry_jump = try decoder.decode(image[0..candidate.span], 0x1000);
+    try std.testing.expectEqual(decoder.Flow.jump, entry_jump.flow);
+    try std.testing.expectEqual(@as(?u64, 0x1040), entry_jump.branch_target);
+    const back_jump_pos = stub_offset + heapSetupSize(candidate);
+    const back_jump = try decoder.decode(image[back_jump_pos..], 0x1040 + heapSetupSize(candidate));
+    try std.testing.expectEqual(decoder.Flow.jump, back_jump.flow);
+    try std.testing.expectEqual(@as(?u64, 0x1000 + candidate.span), back_jump.branch_target);
 }
