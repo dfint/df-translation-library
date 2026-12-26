@@ -1198,10 +1198,7 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
                     state.ptr_slot == Gpr.rcx.slot() and
                     try isRcxCStringLogger(explorer.bytes, target, body))
                 {
-                    if (state.alt_register & CALLEE_SAVED_MASK != 0) {
-                        return .{ .terminal = .unsupported_pointer };
-                    }
-                    return .{ .terminal = .recognized };
+                    return .{ .terminal = .protected_consumer };
                 }
                 if (step.flow != .jump) return .{ .terminal = .unsupported_pointer };
                 state.address = target;
