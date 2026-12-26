@@ -74,7 +74,7 @@ pub fn stringSection(bytes: []const u8) executable_layout.FormatError!executable
 
 pub const R8D_LOAD_PREFIX = encoder.movImm32Prefix(.r8);
 pub const R8D_LOAD_SIZE = 6;
-pub const LENGTH_SETUP_WINDOW = 48;
+pub const LENGTH_SETUP_WINDOW = 96;
 pub const LENGTH_REGISTERS: u16 = Gpr.maskOf(&.{ .rdx, .r8 });
 
 pub const CrossReference = struct {

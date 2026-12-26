@@ -448,9 +448,17 @@ pub fn verifiesHeapCleanup(executable: []const u8, code: []const u8, address: u6
     const call_end = RENDER_CALL_SETUP_SIZE + argument.end + 7 + 5;
     if (code.len <= call_end) return false;
     const cleanup = call_end + @as(usize, @intFromBool(code[call_end] == x86_constants.NOP_OPCODE));
-    const object = memory(code[cleanup..], x86_constants.LEA_QWORD_PREFIX, 1) orelse return false;
+    var cleanup_code = code[cleanup..];
+    var cleanup_addr = address + cleanup;
+    const maybe_jump = decoder.decode(cleanup_code, cleanup_addr) catch return false;
+    if (maybe_jump.flow == .jump) {
+        const target = maybe_jump.branch_target orelse return false;
+        cleanup_code = (try pe.codeAt(executable, target)) orelse return false;
+        cleanup_addr = target;
+    }
+    const object = memory(cleanup_code, x86_constants.LEA_QWORD_PREFIX, 1) orelse return false;
     if (object.displacement != slot) return false;
-    const call = decoder.decode(code[cleanup + object.end ..], address + cleanup + object.end) catch return false;
+    const call = decoder.decode(cleanup_code[object.end..], cleanup_addr + object.end) catch return false;
     if (call.flow != .call) return false;
     return isStringDestructor(executable, call.branch_target orelse return false);
 }
@@ -1172,4 +1180,49 @@ test "pe_inline_copy: 8-byte immediate match records RAX clobber and widget tail
         &written_before_read,
     ));
     try std.testing.expectEqual(@as(u16, 0), written_before_read & Gpr.r8.mask());
+}
+
+test "pe_inline_copy: verifiesHeapCleanup follows a cleanup jump to the destructor" {
+    const fixture = @import("pe_fixture.zig");
+    var pe_bytes: [0x800]u8 = @splat(0);
+    try fixture.buildWithReferences(&pe_bytes);
+    const text_hdr = std.mem.indexOf(u8, pe_bytes[0..512], ".text\x00\x00\x00").?;
+    const text_off = std.mem.readInt(u32, pe_bytes[text_hdr + 20 ..][0..4], .little);
+    std.mem.writeInt(u32, pe_bytes[text_hdr + 8 ..][0..4], 0x400, .little);
+    std.mem.writeInt(u32, pe_bytes[text_hdr + 16 ..][0..4], 0x400, .little);
+
+    // Place ~std::string() at 0x1300 (text_off + 0x300) and shared cleanup at 0x1200 (text_off + 0x200).
+    @memcpy(
+        pe_bytes[text_off + 0x300 ..][0..STRING_DESTRUCTOR_PREFIX.len],
+        STRING_DESTRUCTOR_PREFIX,
+    );
+    pe_bytes[text_off + 0x300 + DESTRUCTOR_CALL_OFFSET] = x86_constants.CALL_REL32_OPCODE;
+
+    const shared_cleanup =
+        "\x48\x8d\x4d\xd8" ++ // lea rcx, [rbp-0x28]
+        "\xe8\x00\x00\x00\x00"; // call destructor
+    @memcpy(pe_bytes[text_off + 0x200 ..][0..shared_cleanup.len], shared_cleanup);
+    std.mem.writeInt(
+        i32,
+        pe_bytes[text_off + 0x200 + 5 ..][0..4],
+        @intCast(@as(i64, 0x1300) - @as(i64, 0x1200 + shared_cleanup.len)),
+        .little,
+    );
+
+    const tail =
+        "\x45\x33\xc9" ++ // xor r9d, r9d
+        "\x48\x8d\x55\xd8" ++ // lea rdx, [rbp-0x28]
+        "\x48\x8d\x0d\x00\x00\x00\x00" ++ // lea rcx, [rip+0]
+        "\xe8\x00\x00\x00\x00" ++ // call widget
+        "\x90" ++ // nop
+        "\xe9\x00\x00\x00\x00"; // jmp shared_cleanup (0x1200)
+    var tail_bytes: [tail.len]u8 = tail.*;
+    std.mem.writeInt(
+        i32,
+        tail_bytes[tail.len - 4 ..][0..4],
+        @intCast(@as(i64, 0x1200) - @as(i64, 0x1100 + tail.len)),
+        .little,
+    );
+
+    try std.testing.expect(try verifiesHeapCleanup(&pe_bytes, &tail_bytes, 0x1100, -0x28));
 }

@@ -433,6 +433,35 @@ pub const PreparedPlan = struct {
     }
 };
 
+/// Relocates remaining long PE literals whose merged branches can be split via `.dfcp` stubs.
+fn planPeBranchMutations(
+    context: *const PatchPlanningContext,
+    refs: []const padding_patch.Reference,
+    index: *const trace_intersections.Index,
+    entries: *Entries,
+    plan: *relocation.Plan,
+) !void {
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        if (entry.relocated or entry.isProtected() or entry.ambiguous or entry.pointer_table) continue;
+        if (entry.translation.len <= item.key_ptr.len) continue;
+        const address = context.section.address + entry.offset;
+        var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+        const full = padding_patch.referencesFor(refs, &cursor, address, item.key_ptr.len);
+        if (try plan.recordPeBranchMutations(
+            context.executable,
+            full,
+            index,
+            address,
+            item.key_ptr.len,
+            entry.translation,
+        )) {
+            entry.relocated = true;
+        }
+    }
+}
+
 /// Looks up translations for verified literals assembled in ELF instructions.
 fn planInlineCopies(
     allocator: std.mem.Allocator,
@@ -750,6 +779,7 @@ fn planLiteralEdits(
             plan,
         );
         const selected = try planPeSetccPairs(allocator, context, refs, plan, lua_protected);
+        try planPeBranchMutations(context, refs, &index, entries, plan);
         extra_relocations = selected + try planSuffixes(
             context,
             refs,
