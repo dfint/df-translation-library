@@ -387,7 +387,7 @@ fn isZeroingRegInstruction(code: []const u8, reg_slot: u8) ?usize {
     return null;
 }
 
-/// Verifies `reg_slot` is zeroed at a decoded function instruction boundary within 256 bytes before `copy_offset`.
+/// Verifies `reg_slot` is zeroed at a decoded function instruction boundary before `copy_offset`.
 fn isZeroedRegisterBefore(
     allocator: std.mem.Allocator,
     index: *branches.BranchIndex,
@@ -407,32 +407,25 @@ fn isZeroedRegisterBefore(
 
     var cursor = copy_offset - func_dist;
     var zero_start_off: ?usize = null;
-    var zero_end_off: ?usize = null;
     while (cursor < copy_offset) {
         const addr = copy_address - (copy_offset - cursor);
         const step = decoder.decode(executable[cursor..copy_offset], addr) catch return false;
         const call_ok = step.flow == .call and (reg_mask & pe.CALLEE_SAVED_MASK) != 0;
         if (!call_ok and step.flow != .next) {
             zero_start_off = null;
-            zero_end_off = null;
         } else if (isZeroingRegInstruction(executable[cursor..copy_offset], reg_slot)) |len| {
             if (len == step.length) {
                 zero_start_off = cursor;
-                zero_end_off = cursor + len;
             } else if (step.effects.registers_written & reg_mask != 0) {
                 zero_start_off = null;
-                zero_end_off = null;
             }
         } else if (step.effects.registers_written & reg_mask != 0) {
             zero_start_off = null;
-            zero_end_off = null;
         }
         cursor += step.length;
     }
     if (cursor != copy_offset) return false;
     const zero_start = zero_start_off orelse return false;
-    const zero_end = zero_end_off orelse return false;
-    if (copy_offset - zero_end > 256) return false;
     const zero_bypass_addr = copy_address - (copy_offset - zero_start) + 1;
     return !try index.hasOutsideEntry(allocator, executable, zero_bypass_addr, copy_address + 1);
 }
@@ -463,6 +456,7 @@ fn calleeReadsPending(
     if (target_address < text.address or target_address >= text.address + text.size) return true;
     const rel = std.math.cast(usize, target_address - text.address) orelse return true;
     const code = executable[text.offset + rel .. text.offset + text.size];
+    if (initial_gprs == 0 and inline_copy.isTextConsumer(code)) return false;
 
     var pending_gprs = initial_gprs;
     var pending_xmms = initial_xmms;
@@ -484,7 +478,7 @@ fn calleeReadsPending(
 }
 
 /// Confirms the tail passes the local string to a widget consumer and frees it with std::string's destructor.
-fn reachesWidgetWithCleanup(
+pub fn reachesWidgetWithCleanup(
     executable: []const u8,
     tail: []const u8,
     address: u64,
