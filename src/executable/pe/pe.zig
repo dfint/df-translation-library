@@ -1865,12 +1865,19 @@ const R8_TREE_LABEL_COPY =
 fn isR8StringTreeLabelWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
     const mov_rbp_r8 = "\x49\x8b\xe8"; // mov rbp, r8
     const xor_eax_eax = "\x33\xc0"; // xor eax, eax
+    const mov_edi_neg1_modrm = "\xc7\xc7\xff\xff\xff\xff"; // mov edi, -1 (ModR/M)
+    const mov_edi_neg1_imm = "\xbf\xff\xff\xff\xff"; // mov edi, -1
+    const mov_r8_rdi = "\x4c\x8b\xc7"; // mov r8, rdi
+    const or_r8_neg1 = "\x49\x83\xc8\xff"; // or r8, -1
     if (body.len < 0x80) return false;
     var cursor: usize = 0;
+    var r8_has_incoming = true;
     var rbp_has_r8 = false;
     var al_is_zero = false;
+    var edi_is_neg1 = false;
+    var r8_is_neg1 = false;
     while (cursor < 0x78 and cursor < body.len) {
-        if (rbp_has_r8 and al_is_zero and
+        if (rbp_has_r8 and al_is_zero and r8_is_neg1 and
             cursor + R8_TREE_LABEL_COPY.len + DIRECT_CALL_SIZE <= body.len and
             std.mem.startsWith(u8, body[cursor..], R8_TREE_LABEL_COPY))
         {
@@ -1881,15 +1888,36 @@ fn isR8StringTreeLabelWrapper(bytes: []const u8, address: u64, body: []const u8)
         }
         const step = decoder.decode(body[cursor..], address + cursor) catch return false;
         if (step.flow != .next) return false;
-        if (step.length == mov_rbp_r8.len and std.mem.eql(u8, body[cursor..][0..mov_rbp_r8.len], mov_rbp_r8)) {
+        const slice = body[cursor..][0..step.length];
+
+        if (r8_has_incoming and slice.len == mov_rbp_r8.len and std.mem.eql(u8, slice, mov_rbp_r8)) {
             rbp_has_r8 = true;
         } else if (step.effects.registers_written & Gpr.rbp.mask() != 0) {
             rbp_has_r8 = false;
         }
-        if (step.length == xor_eax_eax.len and std.mem.eql(u8, body[cursor..][0..xor_eax_eax.len], xor_eax_eax)) {
+
+        if (slice.len == xor_eax_eax.len and std.mem.eql(u8, slice, xor_eax_eax)) {
             al_is_zero = true;
         } else if (step.effects.registers_written & Gpr.rax.mask() != 0) {
             al_is_zero = false;
+        }
+
+        if ((slice.len == mov_edi_neg1_modrm.len and std.mem.eql(u8, slice, mov_edi_neg1_modrm)) or
+            (slice.len == mov_edi_neg1_imm.len and std.mem.eql(u8, slice, mov_edi_neg1_imm)))
+        {
+            edi_is_neg1 = true;
+        } else if (step.effects.registers_written & Gpr.rdi.mask() != 0) {
+            edi_is_neg1 = false;
+        }
+
+        if ((edi_is_neg1 and slice.len == mov_r8_rdi.len and std.mem.eql(u8, slice, mov_r8_rdi)) or
+            (slice.len == or_r8_neg1.len and std.mem.eql(u8, slice, or_r8_neg1)))
+        {
+            r8_is_neg1 = true;
+            r8_has_incoming = false;
+        } else if (step.effects.registers_written & Gpr.r8.mask() != 0) {
+            r8_is_neg1 = false;
+            r8_has_incoming = false;
         }
         cursor += step.length;
     }
