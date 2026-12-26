@@ -11,9 +11,6 @@ const tracer = @import("x86/x86_trace.zig");
 const padding_patch = patch.padding_patch;
 const Section = @import("common/executable_layout.zig").Section;
 const relocation = @import("common/relocation_patch.zig");
-const x86 = @import("x86/x86_constants.zig");
-const decoder = @import("x86/x86_decoder.zig");
-const encoder = @import("x86/x86_encoder.zig");
 const stack = @import("x86/x86_stack_values.zig");
 
 const Status = enum {
@@ -342,14 +339,6 @@ const ReferenceDecision = enum {
     literal_patched_in_place,
     ambiguous_literal,
     pointer_table,
-    unsupported_reference,
-    shared_pointer_instruction,
-    overlapping_pointer_instruction,
-    alternate_pointer_entry,
-    alternate_length_entry,
-    shared_length_operand,
-    relocation_layout_unavailable,
-    no_verified_relocation,
 };
 
 /// Returns decisions shared by both formats before checking format-specific blockers.
@@ -373,7 +362,7 @@ fn plannedReferenceDecision(
     return null;
 }
 
-/// Reports planned redirects first, then checks independently identifiable ELF blockers.
+/// Reports planned redirects first, then delegates ELF blocker classification to the relocation plan.
 fn elfReferenceDecision(
     executable: []const u8,
     context: LiteralContext,
@@ -381,43 +370,17 @@ fn elfReferenceDecision(
     ref: padding_patch.Reference,
     target_text: []const u8,
     translation_length: usize,
-) !ReferenceDecision {
-    if (plannedReferenceDecision(context, literal, ref)) |decision| return decision;
-    if (ref.pointer_table) return .pointer_table;
-    const width = x86.RIP_LEA_SIZE;
-    if (ref.kind != .rip_relative or ref.instruction_length != width or ref.code_remaining < width or
-        !decoder.isRipLea(executable[ref.file_offset..][0..width])) return .unsupported_reference;
-    const plan = context.elf_plan.?;
-    const shared_pointer = context.trace_index.touchesOtherOwner(ref.source, width, literal.address);
-    if (shared_pointer) {
-        switch (plan.sharedElfPointerBoundary(ref, context.trace_index)) {
-            .valid => {},
-            .overlapping_instruction => return .overlapping_pointer_instruction,
-            .alternate_entry => return .alternate_pointer_entry,
-        }
-    }
-
-    if (plan.elf_payload) |payload| {
-        const base = payload.data_only orelse return .relocation_layout_unavailable;
-        if (encoder.ripLeaDisplacement(ref.source, base) == null) return .relocation_layout_unavailable;
-    }
-    if (try padding_patch.elfReplaceLengthOperand(executable, ref, target_text.len, &.{})) |operand| {
-        if (try padding_patch.elfReplaceLengthOperand(executable, ref, target_text.len, plan.branches) == null)
-            return .alternate_length_entry;
-        if (translation_length != target_text.len and
-            context.trace_index.touchesOtherOwner(operand.address, @sizeOf(u32), literal.address))
-            return .shared_length_operand;
-    }
-    if (shared_pointer and try plan.sharedElfPointerLengths(
+) ![]const u8 {
+    if (plannedReferenceDecision(context, literal, ref)) |decision| return @tagName(decision);
+    const assessment = try context.elf_plan.?.assessElfReference(
         executable,
         ref,
         context.trace_index,
         literal.address,
         target_text.len,
         translation_length,
-        true,
-    ) == null) return .shared_pointer_instruction;
-    return .no_verified_relocation;
+    );
+    return @tagName(assessment);
 }
 
 /// Reports the plan outcome or the existing structural diagnosis for a PE reference.
@@ -490,14 +453,14 @@ fn reportLiterals(
                 .target_text = target_text,
                 .reference_kind = ref.kind,
                 .elf_relocation = if (input.is_elf and target_translation != null)
-                    @tagName(try elfReferenceDecision(
+                    try elfReferenceDecision(
                         input.executable,
                         context,
                         literal,
                         ref,
                         target_text,
                         target_translation.?.len,
-                    ))
+                    )
                 else
                     null,
                 .pe_reference_decision = if (!input.is_elf and target_translation != null)

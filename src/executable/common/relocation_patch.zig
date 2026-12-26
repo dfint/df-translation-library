@@ -442,6 +442,68 @@ pub const Plan = struct {
         return .valid;
     }
 
+    pub const ElfReferenceAssessment = enum {
+        pointer_table,
+        unsupported_reference,
+        overlapping_pointer_instruction,
+        alternate_pointer_entry,
+        relocation_layout_unavailable,
+        alternate_length_entry,
+        shared_length_operand,
+        shared_pointer_instruction,
+        no_verified_relocation,
+    };
+
+    /// Classifies an unredirected ELF reference using the same structural checks as relocation planning.
+    pub fn assessElfReference(
+        self: *const Plan,
+        executable: []const u8,
+        ref: padding.Reference,
+        index: *const intersections.Index,
+        owner: u64,
+        old_length: usize,
+        new_length: usize,
+    ) !ElfReferenceAssessment {
+        if (ref.pointer_table) return .pointer_table;
+        const width = x86_constants.RIP_LEA_SIZE;
+        if (ref.kind != .rip_relative or
+            ref.instruction_length != width or
+            ref.code_remaining < width or
+            !decoder.isRipLea(executable[ref.file_offset..][0..width]))
+        {
+            return .unsupported_reference;
+        }
+        const shared_pointer = index.touchesOtherOwner(ref.source, width, owner);
+        if (shared_pointer) {
+            switch (self.sharedElfPointerBoundary(ref, index)) {
+                .valid => {},
+                .overlapping_instruction => return .overlapping_pointer_instruction,
+                .alternate_entry => return .alternate_pointer_entry,
+            }
+        }
+        if (self.elf_payload) |payload| {
+            const base = payload.data_only orelse return .relocation_layout_unavailable;
+            if (encoder.ripLeaDisplacement(ref.source, base) == null) return .relocation_layout_unavailable;
+        }
+        if (try padding.elfReplaceLengthOperand(executable, ref, old_length, &.{})) |operand| {
+            if (try padding.elfReplaceLengthOperand(executable, ref, old_length, self.branches) == null)
+                return .alternate_length_entry;
+            if (new_length != old_length and
+                index.touchesOtherOwner(operand.address, @sizeOf(u32), owner))
+                return .shared_length_operand;
+        }
+        if (shared_pointer and try self.sharedElfPointerLengths(
+            executable,
+            ref,
+            index,
+            owner,
+            old_length,
+            new_length,
+            true,
+        ) == null) return .shared_pointer_instruction;
+        return .no_verified_relocation;
+    }
+
     /// Resolves a local count or a NUL-terminated consumer for a shared ELF LEA.
     pub fn sharedElfPointerLengths(
         self: *const Plan,
