@@ -90,4 +90,6 @@ Measured on DF 53.18 win64 with `df_53_17_win/dfint-data/dictionary.csv` (`25,76
 
 ### Next steps for larger coverage gains
 
-Achieving another substantial jump in PE coverage will require handling `shared_pointer_instruction` on `std::string::append`/`assign` branch merges (splitting or redirecting per-arm arguments), or supporting `pe_inline_copy` growth in EH-handled functions where `.pdata` currently forbids out-of-line stubs.
+- **`shared_pointer_instruction` on `std::string::append` / `std::string::assign` branch merges (`~142` rejections):** Split merged branches and rewrite per-arm string pointer (`rdx`/`rcx`) and length (`r8d`) arguments via out-of-line stubs (analogous to `elf_branch_mutation.zig`).
+- **`std::string::insert` (`0x4ffce0`, `6` sites):** Support explicit `r9` length with `r8` string pointer.
+- **EH-handled `pe_inline_copy` growth:** Support heap-string growth in EH-handled functions without relaxing `.pdata` unwind safety.
