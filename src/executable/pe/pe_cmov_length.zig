@@ -261,52 +261,56 @@ fn recognizePreCmov(executable: []const u8, ref: padding.Reference, original_len
     const condition = block[x86.REX_R_0F_PREFIX.len];
     if (condition & 0xf0 != 0x40) return null;
     const alt_len_modrm = block[CMOV_SIZE - 1];
-    const PreCmovMapping = struct {
-        opcode: u8,
-        mask: u16,
-        lea_prefix: []const u8,
-        cmov_prefix: []const u8,
-        ptr_modrm: u8,
-    };
-    const mapping: PreCmovMapping = switch (alt_len_modrm) {
-        x86.CMOV_R8D_EAX_MODRM => .{
-            .opcode = x86.MOV_EAX_IMM32_OPCODE,
-            .mask = Gpr.rax.mask(),
-            .lea_prefix = encoder.leaRipPrefix(.rax),
-            .cmov_prefix = x86.REX_W_0F_PREFIX,
-            .ptr_modrm = x86.CMOV_RDX_RAX_MODRM,
-        },
-        x86.CMOV_R8D_ECX_MODRM => .{
-            .opcode = x86.MOV_ECX_IMM32_OPCODE,
-            .mask = Gpr.rcx.mask(),
-            .lea_prefix = encoder.leaRipPrefix(.rcx),
-            .cmov_prefix = x86.REX_W_0F_PREFIX,
-            .ptr_modrm = x86.CMOV_RDX_RCX_MODRM,
-        },
-        x86.CMOV_R8D_EDX_MODRM => .{
-            .opcode = x86.MOV_EDX_IMM32_OPCODE,
-            .mask = Gpr.rdx.mask(),
-            .lea_prefix = encoder.leaRipPrefix(.r9),
-            .cmov_prefix = x86.REX_WB_0F_PREFIX,
-            .ptr_modrm = x86.CMOV_RDX_R9_MODRM,
-        },
+    const LenMapping = struct { opcode: u8, mask: u16 };
+    const len_mapping: LenMapping = switch (alt_len_modrm) {
+        x86.CMOV_R8D_EAX_MODRM => .{ .opcode = x86.MOV_EAX_IMM32_OPCODE, .mask = Gpr.rax.mask() },
+        x86.CMOV_R8D_ECX_MODRM => .{ .opcode = x86.MOV_ECX_IMM32_OPCODE, .mask = Gpr.rcx.mask() },
+        x86.CMOV_R8D_EDX_MODRM => .{ .opcode = x86.MOV_EDX_IMM32_OPCODE, .mask = Gpr.rdx.mask() },
         else => return null,
     };
     const lea_alt = block[CMOV_SIZE..];
-    if (!std.mem.startsWith(u8, lea_alt, mapping.lea_prefix)) return null;
+    const PtrMapping = struct {
+        lea_prefix: []const u8,
+        cmov_prefix: []const u8,
+        ptr_modrm: u8,
+        is_rcx: bool,
+    };
+    const ptr_mapping: PtrMapping = if (std.mem.startsWith(u8, lea_alt, encoder.leaRipPrefix(.rax)))
+        .{
+            .lea_prefix = encoder.leaRipPrefix(.rax),
+            .cmov_prefix = x86.REX_W_0F_PREFIX,
+            .ptr_modrm = x86.CMOV_RDX_RAX_MODRM,
+            .is_rcx = false,
+        }
+    else if (std.mem.startsWith(u8, lea_alt, encoder.leaRipPrefix(.rcx)))
+        .{
+            .lea_prefix = encoder.leaRipPrefix(.rcx),
+            .cmov_prefix = x86.REX_W_0F_PREFIX,
+            .ptr_modrm = x86.CMOV_RDX_RCX_MODRM,
+            .is_rcx = true,
+        }
+    else if (std.mem.startsWith(u8, lea_alt, encoder.leaRipPrefix(.r9)))
+        .{
+            .lea_prefix = encoder.leaRipPrefix(.r9),
+            .cmov_prefix = x86.REX_WB_0F_PREFIX,
+            .ptr_modrm = x86.CMOV_RDX_R9_MODRM,
+            .is_rcx = false,
+        }
+    else
+        return null;
     const rdx_cmov = block[PRE_CMOV_PREFIX + x86.RIP_LEA_SIZE ..];
     if (!std.mem.startsWith(u8, block[PRE_CMOV_PREFIX..], encoder.leaRipPrefix(.rdx)) or
-        !std.mem.startsWith(u8, rdx_cmov, mapping.cmov_prefix) or
-        rdx_cmov[mapping.cmov_prefix.len] != condition or
-        rdx_cmov[CMOV_SIZE - 1] != mapping.ptr_modrm) return null;
+        !std.mem.startsWith(u8, rdx_cmov, ptr_mapping.cmov_prefix) or
+        rdx_cmov[ptr_mapping.cmov_prefix.len] != condition or
+        rdx_cmov[CMOV_SIZE - 1] != ptr_mapping.ptr_modrm) return null;
 
     const pre = preCmovPrelude(
         executable,
         span_start,
         span_source,
         original_length,
-        mapping.opcode,
-        mapping.mask,
+        len_mapping.opcode,
+        len_mapping.mask,
     ) orelse return null;
     const after_rdx = executable[ref.file_offset..][0..ref.code_remaining];
     if (!try reachesConsumer(
@@ -314,7 +318,7 @@ fn recognizePreCmov(executable: []const u8, ref: padding.Reference, original_len
         after_rdx,
         ref.source,
         .pre_cmov,
-        mapping.opcode == x86.MOV_ECX_IMM32_OPCODE,
+        ptr_mapping.is_rcx,
     )) return null;
     const pointer = decoder.decode(lea_alt, span_source + CMOV_SIZE) catch return null;
     return .{
@@ -324,7 +328,7 @@ fn recognizePreCmov(executable: []const u8, ref: padding.Reference, original_len
         .alternate_length = pre.alternate_length,
         .prelude = pre.prelude,
         .kind = .pre_cmov,
-        .alt_len_opcode = mapping.opcode,
+        .alt_len_opcode = len_mapping.opcode,
     };
 }
 
@@ -937,4 +941,37 @@ test "pe_cmov_length: translates sete and lea r8 with CMOVcc pointer selection" 
     const result = try patch_executable.patchWithRelocation(allocator, &bytes, csv);
     defer if (result.expanded_image) |image| allocator.free(image);
     try std.testing.expectEqual(@as(usize, 2), result.stats.relocated);
+}
+
+test "pe_cmov_length: recognizes decoupled pre_cmov eax length with r9 pointer" {
+    const fixture = @import("pe_fixture.zig");
+    var bytes: [768]u8 = undefined;
+    try fixture.buildCmovLengthCall(&bytes, pe.STRING_APPEND_PREFIX);
+
+    @memset(bytes[640..691], x86.NOP_OPCODE);
+    const seq =
+        "\xb8\x07\x00\x00\x00" ++ // mov eax, 7 (5)
+        "\x41\xb8\x05\x00\x00\x00" ++ // mov r8d, 5 (6)
+        "\x44\x0f\x44\xc0" ++ // cmove r8d, eax (4)
+        encoder.leaRipPrefix(.r9) ++ "\x00\x00\x00\x00" ++ // lea r9, [rip+0] (7)
+        encoder.leaRipPrefix(.rdx) ++ "\x00\x00\x00\x00" ++ // lea rdx, [rip+0] (7)
+        "\x49\x0f\x44\xd1"; // cmove rdx, r9 (4)
+    const start: usize = 691 - seq.len;
+    @memcpy(bytes[start..691], seq);
+    const r9_rva: i64 = @intCast(0x1000 + start - 640 + 15);
+    const rdx_rva: i64 = @intCast(0x1000 + start - 640 + 22);
+    std.mem.writeInt(i32, bytes[start + 15 + 3 ..][0..4], @intCast(0x2000 - (r9_rva + 7)), .little);
+    std.mem.writeInt(i32, bytes[start + 22 + 3 ..][0..4], @intCast(0x2020 - (rdx_rva + 7)), .little);
+
+    const ref: padding.Reference = .{
+        .kind = .rip_relative,
+        .source = @intCast(rdx_rva),
+        .file_offset = start + 22,
+        .target = 0x2020,
+        .instruction_length = 7,
+        .code_remaining = bytes.len - (start + 22),
+    };
+    const candidate = (try recognize(&bytes, ref, 5)).?;
+    try std.testing.expectEqual(@as(u32, 7), candidate.alternate_length);
+    try std.testing.expectEqual(x86.MOV_EAX_IMM32_OPCODE, candidate.alt_len_opcode);
 }

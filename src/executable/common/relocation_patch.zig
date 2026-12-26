@@ -10,6 +10,7 @@ const elf_consumer = @import("../elf/elf_relocation_patch.zig");
 const elf_translation_section = @import("../elf/elf_translation_section.zig");
 const pe = @import("../pe/pe.zig");
 const pe_append = @import("../pe/pe_append_copy.zig");
+const pe_branch_mutation = @import("../pe/pe_branch_mutation.zig");
 const pe_cmov = @import("../pe/pe_cmov_length.zig");
 const pe_heap = @import("../pe/pe_heap_copy.zig");
 const pe_inline = @import("../pe/pe_inline_copy.zig");
@@ -109,6 +110,13 @@ const PePairStub = struct {
     stub_offset: usize,
 };
 
+const PeBranchMutation = struct {
+    candidate: pe_branch_mutation.Candidate,
+    payload_offset: usize,
+    length: u32,
+    stub_offset: usize,
+};
+
 pub const Rejection = struct {
     original: []const u8,
     source: u64,
@@ -156,6 +164,7 @@ pub const Plan = struct {
         stub_offset: ?usize,
     }) = .empty,
     pe_pair_stubs: std.ArrayList(PePairStub) = .empty,
+    pe_branch_mutations: std.ArrayList(PeBranchMutation) = .empty,
     inline_code_size: usize = 0,
     stub_count: usize = 0,
     checked_appends: std.AutoHashMapUnmanaged(u64, usize) = .empty,
@@ -191,6 +200,7 @@ pub const Plan = struct {
     pub fn deinit(self: *Plan) void {
         for (self.replacements.items) |replacement| self.allocator.free(replacement.edits);
         self.replacements.deinit(self.allocator);
+        self.pe_branch_mutations.deinit(self.allocator);
         self.payload.deinit(self.allocator);
         self.inline_copies.deinit(self.allocator);
         self.allocated_copies.deinit(self.allocator);
@@ -557,6 +567,107 @@ pub const Plan = struct {
         var imports = self.elf_relocation_imports;
         imports.checked_append = null;
         return if (try elf_consumer.usesNullTerminatorWithImports(executable, ref, imports)) .{} else null;
+    }
+
+    /// Stages a translation whose PE references include merged branches split via `.dfcp` stubs.
+    pub fn recordPeBranchMutations(
+        self: *Plan,
+        executable: []const u8,
+        refs: []const padding.Reference,
+        index: *const intersections.Index,
+        owner: u64,
+        old_length: usize,
+        translation: []const u8,
+    ) !bool {
+        if (refs.len == 0 or translation.len > std.math.maxInt(u32) or
+            std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        const offset = self.payload.items.len;
+        var edits = try self.allocator.alloc(ReferenceEdit, refs.len);
+        var keep = false;
+        defer if (!keep) self.allocator.free(edits);
+
+        var count: usize = 0;
+        var branch_mutated = false;
+        const mut_start = self.pe_branch_mutations.items.len;
+        const mut_code_start = self.inline_code_size;
+        errdefer {
+            self.pe_branch_mutations.shrinkRetainingCapacity(mut_start);
+            self.inline_code_size = mut_code_start;
+        }
+        for (refs) |ref| {
+            const lengths = try self.referenceLengths(
+                executable,
+                ref,
+                index,
+                owner,
+                owner,
+                old_length,
+                translation.len,
+                offset,
+                refs.len == 1,
+                .all,
+            );
+            if (lengths) |fields| {
+                edits[count] = .{ .reference = ref, .lengths = fields };
+                count += 1;
+            } else if (try self.tryRecordPeBranchMutation(
+                executable,
+                ref,
+                index,
+                owner,
+                translation.len,
+                offset,
+            )) {
+                branch_mutated = true;
+            } else {
+                self.pe_branch_mutations.shrinkRetainingCapacity(mut_start);
+                self.inline_code_size = mut_code_start;
+                return false;
+            }
+        }
+        if (!branch_mutated) return false;
+        if (count < edits.len) edits = try self.allocator.realloc(edits, count);
+        try self.payload.ensureUnusedCapacity(self.allocator, translation.len + 1);
+        try self.replacements.ensureUnusedCapacity(self.allocator, 1);
+        self.payload.appendSliceAssumeCapacity(translation);
+        self.payload.appendAssumeCapacity(0);
+        self.replacements.appendAssumeCapacity(.{
+            .payload_offset = offset,
+            .length = @intCast(translation.len),
+            .edits = edits,
+        });
+        keep = true;
+        return true;
+    }
+
+    /// Attempts to stage a `.dfcp` branch-mutation stub for a merged PE `lea` reference.
+    fn tryRecordPeBranchMutation(
+        self: *Plan,
+        executable: []const u8,
+        ref: padding.Reference,
+        index: *const intersections.Index,
+        address: u64,
+        new_length: usize,
+        offset: usize,
+    ) !bool {
+        const layout = self.pe_layout orelse return false;
+        if (!layout.has_code_header or ref.target != address) return false;
+        const candidate = (try pe_branch_mutation.recognize(
+            executable,
+            ref,
+            self.branches,
+            index,
+        )) orelse return false;
+        if (!try self.canRecordPeStub(candidate.source, null, true)) return false;
+        const code_size = try std.math.add(usize, self.inline_code_size, candidate.stubSize());
+        try self.pe_branch_mutations.append(self.allocator, .{
+            .candidate = candidate,
+            .payload_offset = offset,
+            .length = @intCast(new_length),
+            .stub_offset = self.inline_code_size,
+        });
+        self.inline_code_size = code_size;
+        return true;
     }
 
     /// Validates an individual LEA and resolves its consumer's length requirements.
@@ -1099,6 +1210,14 @@ pub const Plan = struct {
                 .allow_handlers = true,
             });
         }
+        for (self.pe_branch_mutations.items) |entry| {
+            try stubs.append(self.allocator, .{
+                .origin = entry.candidate.source,
+                .offset = entry.stub_offset,
+                .size = entry.candidate.stubSize(),
+                .allow_handlers = true,
+            });
+        }
         std.mem.sort(pe.StubRange, stubs.items, {}, pe.StubRange.lessThan);
         return stubs.toOwnedSlice(self.allocator);
     }
@@ -1314,6 +1433,21 @@ pub const Plan = struct {
                 try arm.candidate.write(image.bytes, target, arm.length);
             }
         }
+        for (self.pe_branch_mutations.items) |entry| {
+            const code = image.code.?;
+            const target = try std.math.add(u64, image.address, entry.payload_offset);
+            try pe_branch_mutation.writeStub(
+                image.bytes,
+                entry.candidate,
+                target,
+                entry.length,
+                .{
+                    .address = code.address + entry.stub_offset,
+                    .offset = code.offset + entry.stub_offset,
+                    .size = entry.candidate.stubSize(),
+                },
+            );
+        }
         return image.bytes;
     }
 
@@ -1475,6 +1609,13 @@ pub fn assessPeTargetCached(
                     !branch_index.hasInteriorEntry(branches, load_start, ref.source))
                     return .{ .supported = .{ .argument = operand.file_offset } };
             }
+        } else if (try padding.peLengthOperand(executable, ref, old_length)) |operand| {
+            if (operand.address >= ref.source + x86_constants.RIP_LEA_SIZE and
+                !index.touchesDifferentInstruction(ref.source, x86_constants.RIP_LEA_SIZE) and
+                !branch_index.hasInteriorEntry(branches, ref.source, ref.source + x86_constants.RIP_LEA_SIZE) and
+                !index.touchesOtherOwner(operand.address, 4, owner) and
+                !branch_index.hasInteriorEntry(branches, ref.source, operand.address + 4))
+                return .{ .supported = .{ .argument = operand.file_offset } };
         }
         return switch (try pe.classifyCStringPathCached(cache, allocator, executable, ref.source, code)) {
             .recognized => .{ .supported = .{} },

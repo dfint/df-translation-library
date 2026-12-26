@@ -102,6 +102,13 @@ Measured on DF 53.18 win64 with `df_53_17_win/dfint-data/dictionary.csv` (`25,76
 - **Additional recognized forms**: Added stack `(ptr, len)` `std::string_view` pairs (`peStackStringViewOperand` in `padding_patch.zig`) and `isR8StringTreeLabelWrapper` in `pe.zig` (`std::map` UI label lookups).
 - **Protected consumers & comparisons** (`pe.zig`): Protected `VCRUNTIME140.dll!memcmp` (`isRdxMemcmpThunk`) and `std::string::operator==` (`isRdxStringEquals`) as `comparison_lookup`, and protected `std::string::insert` (`isR8StringInsert`), `errorlog_string` (`isRcxCStringLogger`), and the zlib error handler (`isRdxZlibErrorHandler`) as `protected_consumer`. See [Protected consumers](executable-patching.md#filtering-of-technical-and-protected-strings) for rationale.
 
+### PE branch mutation and targeted patterns (`feat/pe-branch-pdata-patterns`, DF 53.18 win64)
+
+Measured on DF 53.18 win64 with `df_53_17_win/dfint-data/dictionary.csv` (`25,763` matched strings): **`25,046`** patched (**97.22%**, `12,369` relocated, `404` padded, `257` inline copies, `145` out-of-line copies), **`452`** `too_long` (down from `575`):
+
+- **PE merged-branch splitting (`pe_branch_mutation.zig`)**: Splits merged `std::string::assign` / `std::string::append` arms (such as `lea rdx/rcx; ...; jmp merge` or shared `mov r8d, len` tails) by redirecting the `lea` to a non-calling `.dfcp` stub (with chained `.pdata` unwind support via `allow_handlers = true`) that loads the translated pointer and length, replays non-RIP-relative setup instructions, and jumps to the `call` in `.text`.
+- **Targeted length/cmov patterns**: Widened `LENGTH_SETUP_WINDOW` (`48 -> 96`) and `peLengthOperand` (`16 -> 24` steps), decoupled length/pointer registers in `pe_cmov_length.zig` (`recognizePreCmov`), and allowed isolated post-LEA `peLengthOperand` matches when `touchesOtherOwner` is true on `lea` (`relocation_patch.zig`).
+
 ### Investigated remaining blockers (DF 53.18 win64)
 
 - **EH-handled functions (`.pdata`)**: `pe_cmov_length.zig` (`setcc_lea_r8`, `GUARDED_PRELUDE_SIZE`) already matches `"Organize Combat Training"`, `"Wait for Combat Training"`, and `"looks"`, but `supportsStubFrame` skips them because `.pdata` EH handlers cannot be detoured without full chained unwind/EH metadata. For `"It has no writing."` and `"It has no pages."` before `0xe5160`, even shrinking inline `pe_heap_copy` to 24 bytes is blocked because `0xe5160` has early-exit `ret` paths that leave `xmm0` unresolved (explicitly rejected by `pe_heap_copy.zig:2076`).

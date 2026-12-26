@@ -675,7 +675,7 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
     var temporary: u16 = 0;
     var alt_register: u16 = 0;
     var forwarded_rax = false;
-    for (0..16) |_| {
+    for (0..24) |_| {
         if (cursor >= code.len) return null;
         const step = decoder.decode(code[cursor..], pc + cursor) catch return null;
         if (step.flow == .call or step.flow == .jump) {
