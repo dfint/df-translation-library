@@ -3,9 +3,10 @@
 const std = @import("std");
 const trace = @import("x86_trace.zig");
 
-// One-based slots in Zydis general-purpose register order.
+/// One-based base register slot in Zydis general-purpose register order.
 pub const StackBase = enum(u8) { rsp = 5, rbp = 6 };
 
+/// Recovered byte value on the stack together with its store and immediate origin addresses.
 pub const Byte = struct {
     value: u8,
     store_address: ?u64 = null,
@@ -51,9 +52,7 @@ pub fn recover(path: trace.Path, base: StackBase, displacement: i64, output: []?
         for (&registers, 0..) |*register, index| {
             if (effects.registers_written & (@as(u16, 1) << @intCast(index)) != 0) register.* = unknown;
         }
-        if (effects.destination_register != 0 and
-            (effects.immediate_source or effects.zero_source or effects.source_register != 0))
-        {
+        if (effects.destination_register != 0 and (effects.immediate_source or effects.zero_source or effects.source_register != 0)) {
             const destination = &registers[effects.destination_register - 1];
             @memcpy(destination[0..effects.move_width], source[0..effects.move_width]);
             if (effects.move_width == 4) @memset(destination[4..], .{ .value = 0 });

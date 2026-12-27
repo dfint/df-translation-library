@@ -56,12 +56,7 @@ const Code = struct {
 
 /// Recovers an 8+4+1 byte initializer and checks that RBX and RBP alias its base.
 fn matchPrefix(code: []const u8, base_displacement: []const u8) ?[32]u8 {
-    if (code.len < INIT_SIZE or !std.mem.startsWith(u8, code, encoder.movImm64Prefix(.rax)) or
-        !std.mem.eql(u8, code[10..13], x86_constants.MOV_RBX_DISP32_RAX_PREFIX) or
-        !std.mem.eql(u8, code[13..17], base_displacement) or code[17] != 0xb8 or
-        code[19] != 0 or code[20] != 0 or code[21] != 0 or
-        !std.mem.eql(u8, code[22..25], x86_constants.MOV_DWORD_RBP_PLUS_8_IMM32_PREFIX) or
-        !std.mem.eql(u8, code[29..33], STORE_AX_AT_RBP_PLUS_12)) return null;
+    if (code.len < INIT_SIZE or !std.mem.startsWith(u8, code, encoder.movImm64Prefix(.rax)) or !std.mem.eql(u8, code[10..13], x86_constants.MOV_RBX_DISP32_RAX_PREFIX) or !std.mem.eql(u8, code[13..17], base_displacement) or code[17] != 0xb8 or code[19] != 0 or code[20] != 0 or code[21] != 0 or !std.mem.eql(u8, code[22..25], x86_constants.MOV_DWORD_RBP_PLUS_8_IMM32_PREFIX) or !std.mem.eql(u8, code[29..33], STORE_AX_AT_RBP_PLUS_12)) return null;
     var text: [32]u8 = @splat(0);
     @memcpy(text[0..8], code[2..10]);
     @memcpy(text[8..12], code[25..29]);
@@ -86,10 +81,7 @@ fn appendOnPath(
         const effects = step.instruction.effects;
         const instruction = code[@intCast(step.address - text.address)..][0..step.instruction.length];
         const loads_destination = std.mem.eql(u8, instruction, encoder.movRegToRm(.rdi, .rbp));
-        if (effects.writes_memory or effects.registers_accessed & ARG_RBX != 0 or
-            (effects.registers_accessed & ARG_RBP != 0 and !loads_destination) or
-            (pointer != null and effects.registers_accessed & ARG_RSI != 0) or
-            (destination and effects.registers_accessed & ARG_RDI != 0)) return null;
+        if (effects.writes_memory or effects.registers_accessed & ARG_RBX != 0 or (effects.registers_accessed & ARG_RBP != 0 and !loads_destination) or (pointer != null and effects.registers_accessed & ARG_RSI != 0) or (destination and effects.registers_accessed & ARG_RDI != 0)) return null;
         if (effects.registers_written & ARG_RDX != 0) {
             capacity = if (instruction.len == 5 and instruction[0] == 0xba)
                 std.mem.readInt(u32, instruction[1..5], .little)
@@ -155,8 +147,7 @@ fn continuation(code: Code, start: u64, members: *std.AutoHashMap(u64, bool)) !?
         const offset = code.offset(address) orelse return null;
         const tail = bytes[offset..];
         const instruction = decoder.decode(tail, address) catch return null;
-        const is_padding = tail[0] == x86_constants.NOP_OPCODE or
-            std.mem.startsWith(u8, tail, x86_constants.NOP_4_BYTES);
+        const is_padding = tail[0] == x86_constants.NOP_OPCODE or std.mem.startsWith(u8, tail, x86_constants.NOP_4_BYTES);
         if (!is_padding and instruction.flow != .jump) return address;
         const steps = [_]trace.Step{.{ .address = address, .instruction = instruction }};
         if (!try addPath(members, .{ .steps = &steps, .end = .outside_code, .end_address = address })) return null;
@@ -174,10 +165,7 @@ fn switchTable(code: Code, address: u64) !?[]const u8 {
     if (offset < indirect_offset or code.text.size - offset < 3) return null;
     const start = offset - indirect_offset;
     const dispatch = code.bytes[code.text.offset + start ..][0..28];
-    if (!std.mem.startsWith(u8, dispatch, x86_constants.CMP_EDX_IMM8_PREFIX) or
-        !std.mem.eql(u8, dispatch[3..5], x86_constants.JA_REL32_PREFIX) or
-        !std.mem.eql(u8, dispatch[9..12], encoder.leaRipPrefix(.rcx)) or
-        !std.mem.eql(u8, dispatch[16..], LOAD_RELATIVE_TABLE_ENTRY_AND_JUMP)) return null;
+    if (!std.mem.startsWith(u8, dispatch, x86_constants.CMP_EDX_IMM8_PREFIX) or !std.mem.eql(u8, dispatch[3..5], x86_constants.JA_REL32_PREFIX) or !std.mem.eql(u8, dispatch[9..12], encoder.leaRipPrefix(.rcx)) or !std.mem.eql(u8, dispatch[16..], LOAD_RELATIVE_TABLE_ENTRY_AND_JUMP)) return null;
     const count = @as(usize, dispatch[2]) + 1;
     if (count > 32) return null;
     const address_of_lea = code.text.address + start + table_lea_offset;
@@ -423,8 +411,7 @@ pub fn plan(
             if (!try addPath(&members, path)) break;
             try appends.append(allocator, append);
         }
-        if (appends.items.len == 0 or appends.items.len != paths.paths.len or
-            try branches.hasExternalBranchEntry(allocator, executable, &members)) continue;
+        if (appends.items.len == 0 or appends.items.len != paths.paths.len or try branches.hasExternalBranchEntry(allocator, executable, &members)) continue;
 
         const first_count = appends.items.len;
         var full_chain = false;

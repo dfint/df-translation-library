@@ -635,7 +635,13 @@ fn publishFile(
         else => return err,
     };
     {
-        errdefer restoreDisplaced(io, directory, source, recovery, saved) catch |err| {
+        errdefer restoreDisplaced(
+            io,
+            directory,
+            source,
+            recovery,
+            saved,
+        ) catch |err| {
             std.log.warn("Could not restore {s} from recovery directory {s}: {s}", .{
                 source,
                 displaced,
@@ -659,7 +665,13 @@ fn restoreDisplaced(
     recovery: std.Io.Dir,
     saved: []const u8,
 ) !void {
-    try recovery.hardLink(saved, directory, source, io, .{ .follow_symlinks = false });
+    try recovery.hardLink(
+        saved,
+        directory,
+        source,
+        io,
+        .{ .follow_symlinks = false },
+    );
     try recovery.deleteFile(io, saved);
 }
 
@@ -683,8 +695,7 @@ fn verifyCurrent(
 
 /// Checks all installed versions recorded for one backup.
 fn matches(saved: PatchIdentity, current: Digest) bool {
-    return std.mem.eql(u8, &current, &saved.original) or std.mem.eql(u8, &current, &saved.previous) or
-        std.mem.eql(u8, &current, &saved.next);
+    return std.mem.eql(u8, &current, &saved.original) or std.mem.eql(u8, &current, &saved.previous) or std.mem.eql(u8, &current, &saved.next);
 }
 
 /// Reads exactly one identity record from a regular metadata file.

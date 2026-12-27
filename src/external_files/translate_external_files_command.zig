@@ -1,6 +1,7 @@
 const std = @import("std");
 const batch = @import("translate_external_files.zig");
 
+/// Command options for translating external game files.
 pub const Options = struct {
     game: ?[]const u8 = null,
     raw_dictionary: ?[]const u8 = null,
@@ -16,10 +17,7 @@ pub fn translateExternalFiles(
     opts: Options,
     print_summary: bool,
 ) !void {
-    if (opts.raw_dictionary == null and
-        opts.text_set_dictionary == null and
-        opts.lua_dictionary == null and
-        !opts.strip_language_diacritics)
+    if (opts.raw_dictionary == null and opts.text_set_dictionary == null and opts.lua_dictionary == null and !opts.strip_language_diacritics)
         return error.MissingDictionaries;
 
     var stats: batch.TranslationStats = .{};

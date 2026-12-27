@@ -36,6 +36,7 @@ pub const TagPartsIterator = struct {
     }
 };
 
+/// Classification of a RAW tag as an object header, definition, or regular tag.
 pub const ContextTagInfo = union(enum) {
     header: ?[]const u8,
     object_definition: []const u8,
@@ -49,16 +50,12 @@ pub fn isObjectDefinition(tag_name: []const u8, context: []const u8) bool {
 
     // [OBJECT:ITEM] + [ITEM_TOOL:EXAMPLE DRUM BODY] -> ITEM tag names may extend the object name.
     // [OBJECT:BUILDING] + [BUILDING_WORKSHOP:SOAP_MAKER] -> BUILDING tag names may extend the object name.
-    if ((std.mem.eql(u8, context, "ITEM") or std.mem.eql(u8, context, "BUILDING")) and
-        std.mem.startsWith(u8, tag_name, context))
-    {
+    if ((std.mem.eql(u8, context, "ITEM") or std.mem.eql(u8, context, "BUILDING")) and std.mem.startsWith(u8, tag_name, context)) {
         return true;
     }
 
     // [OBJECT:DESCRIPTOR_COLOR] + [COLOR:AMBER] -> tag name matches the object name suffix.
-    return context.len > tag_name.len and
-        std.mem.endsWith(u8, context, tag_name) and
-        context[context.len - tag_name.len - 1] == '_';
+    return context.len > tag_name.len and std.mem.endsWith(u8, context, tag_name) and context[context.len - tag_name.len - 1] == '_';
 }
 
 test "parse_raws: isObjectDefinition matches object tag names" {
@@ -227,9 +224,7 @@ test "parse_raws: StringTokenizer parses a RAW file" {
     var iterator = StringTokenizer{ .raw = file_contents };
     while (iterator.next()) |token| {
         if (token.is_tag) {
-            try std.testing.expect(token.text.len > 0 and
-                token.text[0] == '[' and
-                token.text[token.text.len - 1] == ']');
+            try std.testing.expect(token.text.len > 0 and token.text[0] == '[' and token.text[token.text.len - 1] == ']');
         }
     }
 }

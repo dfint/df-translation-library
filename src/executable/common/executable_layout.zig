@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 pub const TRANSLATION_SECTION_NAME = ".dftr";
 pub const COPY_CODE_SECTION_NAME = ".dfcp";
 
+/// File and virtual address bounds of an executable section.
 pub const Section = struct {
     offset: usize,
     size: usize,

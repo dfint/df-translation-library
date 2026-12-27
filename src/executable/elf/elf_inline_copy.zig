@@ -61,6 +61,7 @@ const shapes = [_]Shape{
     },
 };
 
+/// Recognized ELF inline stack-string construction candidate.
 pub const Candidate = struct {
     block: u64,
     address: u64,
@@ -183,8 +184,7 @@ fn findConstructor(executable: []const u8, code: []const u8, source: u64) !?Cons
         const offset = cursor;
         cursor += instruction.length;
         if (instruction.flow == .call) {
-            if (instruction.length != JUMP_SIZE or
-                !std.mem.startsWith(u8, code[offset..], x86.CALL_REL32_PREFIX)) return null;
+            if (instruction.length != JUMP_SIZE or !std.mem.startsWith(u8, code[offset..], x86.CALL_REL32_PREFIX)) return null;
             if (!std.mem.startsWith(u8, code[cursor..], DRAW_ARGUMENTS)) return null;
             const target = instruction.branch_target orelse return null;
             const body = (try elf.codeAt(executable, target)) orelse return null;
@@ -242,9 +242,7 @@ fn bufferOrigin(code: []const u8, slot: i32) ?usize {
     while (std.mem.indexOfPos(u8, code, cursor, load)) |offset| {
         cursor = offset + load.len;
         const body = code[offset..];
-        if (body.len >= end and std.mem.startsWith(u8, body[add_offset..], BUFFER_ADD_PREFIX) and
-            std.mem.startsWith(u8, body[store_offset..], store) and
-            std.mem.readInt(i32, body[store_offset + store.len ..][0..4], .little) == slot) origin = offset;
+        if (body.len >= end and std.mem.startsWith(u8, body[add_offset..], BUFFER_ADD_PREFIX) and std.mem.startsWith(u8, body[store_offset..], store) and std.mem.readInt(i32, body[store_offset + store.len ..][0..4], .little) == slot) origin = offset;
     }
     return origin;
 }
@@ -286,8 +284,7 @@ fn stableBufferSlot(
         if (current == second) continue;
 
         const step = decoder.decode(code[current..], base + current) catch return false;
-        const dirty = state != 0 or step.flow == .call or
-            step.effects.registers_written & Gpr.rbp.mask() != 0 or writesBufferSlot(step, slot);
+        const dirty = state != 0 or step.flow == .call or step.effects.registers_written & Gpr.rbp.mask() != 0 or writesBufferSlot(step, slot);
         const next = &pending[@intFromBool(dirty)];
         if (step.flow == .jump or step.flow == .conditional) {
             const target = step.branch_target orelse return false;
@@ -345,10 +342,7 @@ fn menuTable(code: []const u8, base: u64, data: []const u8, data_address: u64) ?
         const load = guard + bound_size + skip_size;
         const lea = load + MENU_CASE_LOAD.len;
         const jump = lea + lea_size + MENU_CASE_JUMP.len - 3;
-        if (jump + 3 > code.len or
-            !std.mem.startsWith(u8, code[guard + bound_size ..], x86.JA_REL32_PREFIX) or
-            !std.mem.startsWith(u8, code[load..], MENU_CASE_LOAD ++ encoder.leaRipPrefix(.rdi)) or
-            !std.mem.startsWith(u8, code[lea + lea_size ..], MENU_CASE_JUMP)) continue;
+        if (jump + 3 > code.len or !std.mem.startsWith(u8, code[guard + bound_size ..], x86.JA_REL32_PREFIX) or !std.mem.startsWith(u8, code[load..], MENU_CASE_LOAD ++ encoder.leaRipPrefix(.rdi)) or !std.mem.startsWith(u8, code[lea + lea_size ..], MENU_CASE_JUMP)) continue;
         const count = @as(usize, code[guard + MENU_CASE_BOUND.len]) + 1;
         if (count > MAX_TEXT) continue;
         const instruction = decoder.decode(code[lea..], base + lea) catch continue;
@@ -408,18 +402,13 @@ const MenuFlow = struct {
             // Translation supplies its own input to the constructor, so a call need not preserve buffer capacity.
             const effects = step.effects;
             const frames = Gpr.rbp.mask() | Gpr.rsp.mask();
-            if (effects.registers_written & Gpr.rbp.mask() != 0 or
-                effects.registers_used_as_values & frames != 0) return false;
-            const buffer_write = state != 0 and effects.memory_base == Gpr.rsi.slot() and
-                effects.displacement >= 0 and effects.displacement + effects.memory_width <= MAX_TEXT + 1;
+            if (effects.registers_written & Gpr.rbp.mask() != 0 or effects.registers_used_as_values & frames != 0) return false;
+            const buffer_write = state != 0 and effects.memory_base == Gpr.rsi.slot() and effects.displacement >= 0 and effects.displacement + effects.memory_width <= MAX_TEXT + 1;
             if (writesBufferSlot(step, self.slot) and !buffer_write and step.flow != .call and step.flow != .ret)
                 return false;
 
-            const load = std.mem.startsWith(u8, self.code[offset..], BUFFER_LOAD_PREFIX) and
-                step.length == BUFFER_LOAD_SIZE and
-                std.mem.readInt(i32, self.code[offset + BUFFER_LOAD_PREFIX.len ..][0..4], .little) == self.slot;
-            const buffer_live = load or (state != 0 and step.flow != .call and
-                effects.registers_written & Gpr.rsi.mask() == 0);
+            const load = std.mem.startsWith(u8, self.code[offset..], BUFFER_LOAD_PREFIX) and step.length == BUFFER_LOAD_SIZE and std.mem.readInt(i32, self.code[offset + BUFFER_LOAD_PREFIX.len ..][0..4], .little) == self.slot;
+            const buffer_live = load or (state != 0 and step.flow != .call and effects.registers_written & Gpr.rsi.mask() == 0);
             const next = &pending[@intFromBool(buffer_live)];
             switch (step.flow) {
                 .jump, .conditional => {
@@ -430,12 +419,10 @@ const MenuFlow = struct {
                         while (entries.len != 0) : (entries = entries[@sizeOf(i32)..]) {
                             const displacement = std.mem.readInt(i32, entries[0..@sizeOf(i32)], .little);
                             const target = @as(i128, self.table.address) + displacement;
-                            if (target < self.base or target - self.base <= self.table.jump or
-                                target - self.base >= self.code.len) return false;
+                            if (target < self.base or target - self.base <= self.table.jump or target - self.base >= self.code.len) return false;
                             const case_offset: usize = @intCast(target - self.base);
                             const body = self.code[case_offset..];
-                            if (body.len < BUFFER_LOAD_SIZE or !std.mem.startsWith(u8, body, BUFFER_LOAD_PREFIX) or
-                                std.mem.readInt(i32, body[BUFFER_LOAD_PREFIX.len..][0..4], .little) != self.slot)
+                            if (body.len < BUFFER_LOAD_SIZE or !std.mem.startsWith(u8, body, BUFFER_LOAD_PREFIX) or std.mem.readInt(i32, body[BUFFER_LOAD_PREFIX.len..][0..4], .little) != self.slot)
                                 return false;
                             self.follow(next, @intCast(target));
                         }
@@ -454,8 +441,7 @@ const MenuFlow = struct {
             if (region.getPtr(self.base + byte)) |member| member.* = false;
         }
         const jump_seen = visited[0].isSet(self.table.jump) or visited[1].isSet(self.table.jump);
-        return jump_seen and (visited[0].isSet(self.first) or visited[1].isSet(self.first)) and
-            (visited[0].isSet(self.second) or visited[1].isSet(self.second));
+        return jump_seen and (visited[0].isSet(self.first) or visited[1].isSet(self.first)) and (visited[0].isSet(self.second) or visited[1].isSet(self.second));
     }
 };
 
@@ -501,8 +487,7 @@ pub fn find(
     for (candidates.items) |candidate| {
         for (candidates.items) |anchor| {
             const delta = @max(anchor.block, candidate.block) - @min(anchor.block, candidate.block);
-            if (anchor.original_len != MAX_TEXT or anchor.constructor != candidate.constructor or
-                delta > FAMILY_RADIUS) continue;
+            if (anchor.original_len != MAX_TEXT or anchor.constructor != candidate.constructor or delta > FAMILY_RADIUS) continue;
             const start: usize = @intCast(@min(anchor.block, candidate.block) - text.address);
             const left: usize = @intCast(candidate.block - text.address);
             const right: usize = @intCast(anchor.block - text.address);
@@ -512,10 +497,15 @@ pub fn find(
             const search_start = start -| ORIGIN_LOOKBACK;
             const origin = search_start + (bufferOrigin(code[search_start..start], slot) orelse continue);
             const base = text.address + origin;
-            const direct = stableBufferSlot(code[origin..], base, start - origin, end - origin, slot);
+            const direct = stableBufferSlot(
+                code[origin..],
+                base,
+                start - origin,
+                end - origin,
+                slot,
+            );
             if (direct) {
-                if (try branches.hasOutsideEntry(allocator, executable, base, base + BUFFER_ORIGIN_SIZE) or
-                    try branches.hasOutsideEntry(allocator, executable, base, text.address + end + BUFFER_LOAD_SIZE))
+                if (try branches.hasOutsideEntry(allocator, executable, base, base + BUFFER_ORIGIN_SIZE) or try branches.hasOutsideEntry(allocator, executable, base, text.address + end + BUFFER_LOAD_SIZE))
                     continue;
             } else {
                 const window = code[origin..][0..@min(code.len - origin, BUFFER_CHECK_WINDOW)];
@@ -531,8 +521,7 @@ pub fn find(
                 if (flow.second >= window.len) continue;
                 var region = std.AutoHashMap(u64, bool).init(allocator);
                 defer region.deinit();
-                if (!try flow.verify(&region) or
-                    try branches.hasExternalBranchEntry(allocator, executable, &region)) continue;
+                if (!try flow.verify(&region) or try branches.hasExternalBranchEntry(allocator, executable, &region)) continue;
             }
             try verified.append(allocator, candidate);
             break;
@@ -762,9 +751,21 @@ test "elf_inline_copy: ignores a call on a path that exits before the other load
         [_]u8{x86.RET_NEAR_OPCODE}; // ret
     const first = origin.len + choose.len;
     const second = first + arm.len;
-    try std.testing.expect(stableBufferSlot(origin ++ choose ++ arm ++ load, 0, first, second, -0x220));
+    try std.testing.expect(stableBufferSlot(
+        origin ++ choose ++ arm ++ load,
+        0,
+        first,
+        second,
+        -0x220,
+    ));
     const falling_through = arm[0 .. arm.len - 1] ++ [_]u8{x86.NOP_OPCODE}; // nop
-    try std.testing.expect(!stableBufferSlot(origin ++ choose ++ falling_through ++ load, 0, first, second, -0x220));
+    try std.testing.expect(!stableBufferSlot(
+        origin ++ choose ++ falling_through ++ load,
+        0,
+        first,
+        second,
+        -0x220,
+    ));
 }
 
 test "elf_inline_copy: rejects an indirect write through a frame slot alias" {

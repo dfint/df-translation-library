@@ -9,6 +9,7 @@ const ignored_strings = [_][]const u8{
     "cond", "glitchstuff", "buggy", "glitch demon:glitch demons:glitch demon", "unique",
 };
 
+/// Double-quoted Lua string literal extracted with its source location and context.
 pub const Token = struct {
     /// Byte offset of the literal's contents within the input.
     offset: usize,
@@ -26,6 +27,7 @@ pub const Token = struct {
 
 pub const ParseError = error{ UnterminatedLuaLiteral, EscapedLuaQuote };
 
+/// Iterates over double-quoted string literals in a Lua source buffer.
 pub const Iterator = struct {
     raw: []const u8,
     position: usize = 0,
@@ -218,8 +220,7 @@ fn isTranslatableText(text: []const u8) bool {
                 brackets -= 1;
             },
             ':' => has_tag_colon = brackets > 0,
-            '_' => if (index > 0 and index + 1 < text.len and
-                std.ascii.isLower(text[index - 1]) and std.ascii.isLower(text[index + 1])) return false,
+            '_' => if (index > 0 and index + 1 < text.len and std.ascii.isLower(text[index - 1]) and std.ascii.isLower(text[index + 1])) return false,
             else => if (brackets == 0 and std.ascii.isLower(byte)) {
                 has_lowercase = true;
             },

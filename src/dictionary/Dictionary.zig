@@ -11,8 +11,15 @@ pub const DictionaryKey = struct {
     context: ?[]const u8 = null,
 };
 
+/// Key-value pair yielded when loading a dictionary from an iterator.
+pub const Entry = struct {
+    key: DictionaryKey,
+    value: []const u8,
+};
+
 /// Hashing context is necessary to make it possible to use DictionaryKey as a key of HashMap.
 const HashingContext = struct {
+    /// Computes a hash for a `DictionaryKey` including its optional context.
     pub fn hash(_: HashingContext, key: DictionaryKey) u64 {
         var hasher = std.hash.Wyhash.init(0);
 
@@ -30,6 +37,7 @@ const HashingContext = struct {
         return hasher.final();
     }
 
+    /// Compares two `DictionaryKey` values for equality, including their optional context.
     pub fn eql(_: HashingContext, a: DictionaryKey, b: DictionaryKey) bool {
         if (!std.mem.eql(u8, a.original_string, b.original_string)) return false;
 
@@ -61,7 +69,7 @@ fn init(allocator: std.mem.Allocator) Self {
 }
 
 /// Get next value from iterator with try (if `.next()` returned `error_union`) or without it.
-fn nextValue(iterator: anytype) !?struct { DictionaryKey, []const u8 } {
+fn nextValue(iterator: anytype) !?Entry {
     const result = iterator.next();
     return switch (@typeInfo(@TypeOf(result))) {
         .error_union => blk: {
@@ -77,8 +85,8 @@ pub fn loadFromIterator(allocator: std.mem.Allocator, iterator: anytype) !Self {
     var dictionary = Self.init(allocator);
     errdefer dictionary.deinit();
     while (try nextValue(iterator)) |entry| {
-        const key: DictionaryKey = entry[0];
-        const value: []const u8 = entry[1];
+        const key: DictionaryKey = entry.key;
+        const value: []const u8 = entry.value;
         if (key.original_string.len == 0) continue;
         try dictionary.put(key, value);
     }
@@ -172,19 +180,18 @@ test "Dictionary: try put the same key twice" {
 test "Dictionary: init from iterator" {
     const allocator = std.testing.allocator;
 
-    const DictEntry = struct { DictionaryKey, []const u8 };
-    const data = [_]DictEntry{
-        .{ .{ .context = null, .original_string = "Text 1" }, "Translation 1" },
-        .{ .{ .context = "Context", .original_string = "Text 2" }, "Translation 2" },
+    const data = [_]Entry{
+        .{ .key = .{ .context = null, .original_string = "Text 1" }, .value = "Translation 1" },
+        .{ .key = .{ .context = "Context", .original_string = "Text 2" }, .value = "Translation 2" },
     };
 
-    var iterator = utils.ArrayIterator(DictEntry){ .entries = &data };
+    var iterator = utils.ArrayIterator(Entry){ .entries = &data };
     var dictionary = try Self.loadFromIterator(allocator, &iterator);
     defer dictionary.deinit();
 
     for (data) |entry| {
-        const key = entry[0];
-        const translation = entry[1];
+        const key = entry.key;
+        const translation = entry.value;
         try std.testing.expectEqualStrings(
             translation,
             (try dictionary.get(key)).?,
@@ -197,10 +204,10 @@ test "Dictionary: releases entries when the iterator fails" {
         yielded: bool = false,
 
         /// Yields one entry before failing on the next call.
-        fn next(self: *@This()) !?struct { DictionaryKey, []const u8 } {
+        fn next(self: *@This()) !?Entry {
             if (self.yielded) return error.InvalidEntry;
             self.yielded = true;
-            return .{ .{ .original_string = "original" }, "translation" };
+            return .{ .key = .{ .original_string = "original" }, .value = "translation" };
         }
     };
     var iterator: FailingIterator = .{};

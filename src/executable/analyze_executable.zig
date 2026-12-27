@@ -479,9 +479,7 @@ fn reportInteriorStrings(
     while (first_in_group < references.len) {
         const first = references[first_in_group];
         var end_of_group = first_in_group + 1;
-        while (end_of_group < references.len and
-            references[end_of_group].target == first.target) : (end_of_group += 1)
-        {}
+        while (end_of_group < references.len and references[end_of_group].target == first.target) : (end_of_group += 1) {}
         const reference_count = end_of_group - first_in_group;
         first_in_group = end_of_group;
         if (first.target == address) continue;
@@ -546,8 +544,7 @@ fn reportLiteral(
     else
         .unaligned;
     const shared_code = context.shared.contains(address) or if (entry) |e| e.padding_operand_shared else false;
-    const padding_candidate = translation != null and translation.?.len > text.len and
-        translation.?.len - text.len <= padding;
+    const padding_candidate = translation != null and translation.?.len > text.len and translation.?.len - text.len <= padding;
     const needs_length_analysis = padding_candidate and (status == .too_long or status == .patchable_with_padding);
     if (needs_length_analysis) totals.padding_candidates += 1;
     if (shared_code) totals.shared_literals += 1;

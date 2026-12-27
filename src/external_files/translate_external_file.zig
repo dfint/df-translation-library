@@ -9,6 +9,7 @@ const translate_lua = @import("translate_lua.zig");
 const translate_raw = @import("translate_raw.zig");
 const translate_text_set = @import("translate_text_set.zig");
 
+/// Supported external game file formats.
 pub const FileType = enum { raw, text_set, lua, language };
 const FileTypeDetection = union(enum) { needs_contents, unsupported, known: FileType };
 
@@ -91,19 +92,32 @@ pub fn translateFile(
     const lock = try backup.lock();
     defer lock.close(io);
     if (entry.kind == .directory) {
-        try processRecoveryDirectory(io, allocator, entry, target, dictionaries, &backup);
+        try processRecoveryDirectory(
+            io,
+            allocator,
+            entry,
+            target,
+            dictionaries,
+            &backup,
+        );
         return null;
     }
-    return try translateRegularFile(io, allocator, entry, target, path_type, dictionaries, &backup);
+    return try translateRegularFile(
+        io,
+        allocator,
+        entry,
+        target,
+        path_type,
+        dictionaries,
+        &backup,
+    );
 }
 
 /// Checks whether the detected type, or a possible RAW/TEXT_SET/LANGUAGE type, is enabled.
 fn hasSelectedDictionary(path_type: FileTypeDetection, dictionaries: Dictionaries) bool {
     return switch (path_type) {
         .known => |file_type| dictionaries.isSelected(file_type),
-        .needs_contents => dictionaries.raw != null or
-            dictionaries.text_set != null or
-            dictionaries.strip_language_diacritics,
+        .needs_contents => dictionaries.raw != null or dictionaries.text_set != null or dictionaries.strip_language_diacritics,
         .unsupported => false,
     };
 }
@@ -192,7 +206,13 @@ fn translateRegularFile(
             const refreshed = try backup.readBackup();
             defer allocator.free(refreshed);
             if (!std.mem.eql(u8, current, refreshed)) {
-                return try publishUpdatedSource(allocator, target, refreshed, dictionaries, backup);
+                return try publishUpdatedSource(
+                    allocator,
+                    target,
+                    refreshed,
+                    dictionaries,
+                    backup,
+                );
             }
         }
         return file_type;
@@ -207,7 +227,13 @@ fn translateRegularFile(
         return file_type;
     }
 
-    return try publishUpdatedSource(allocator, target, original, dictionaries, backup);
+    return try publishUpdatedSource(
+        allocator,
+        target,
+        original,
+        dictionaries,
+        backup,
+    );
 }
 
 /// Re-detects the file type and translates/publishes `original` when the source changed before backup creation.
@@ -292,14 +318,13 @@ test "translate_external_file: distinguishes undetermined and unsupported file t
 
 test "translate_external_file: translates TEXT_SET phrases and preserves tag-only lines" {
     const allocator = std.testing.allocator;
-    const Entry = struct { Dictionary.DictionaryKey, []const u8 };
-    const entries = [_]Entry{
-        .{ .{ .original_string = "text_dwarf" }, "changed title" },
-        .{ .{ .original_string = "[NAME]" }, "changed tag" },
-        .{ .{ .original_string = "who forged [PRO_POS] own doom" }, "translated [PRO_POS] phrase" },
-        .{ .{ .original_string = "empty translation" }, "" },
+    const entries = [_]Dictionary.Entry{
+        .{ .key = .{ .original_string = "text_dwarf" }, .value = "changed title" },
+        .{ .key = .{ .original_string = "[NAME]" }, .value = "changed tag" },
+        .{ .key = .{ .original_string = "who forged [PRO_POS] own doom" }, .value = "translated [PRO_POS] phrase" },
+        .{ .key = .{ .original_string = "empty translation" }, .value = "" },
     };
-    var iterator = utils.ArrayIterator(Entry){ .entries = &entries };
+    var iterator = utils.ArrayIterator(Dictionary.Entry){ .entries = &entries };
     var dictionary = try Dictionary.loadFromIterator(allocator, &iterator);
     defer dictionary.deinit();
 
@@ -313,14 +338,13 @@ test "translate_external_file: translates TEXT_SET phrases and preserves tag-onl
 
 test "translate_external_file: dispatches Lua by path and preserves source outside replacements" {
     const allocator = std.testing.allocator;
-    const Entry = struct { Dictionary.DictionaryKey, []const u8 };
-    const entries = [_]Entry{
-        .{ .{ .original_string = "hello\nworld", .context = "dialog.lines" }, "say \"hi\"\nnow\\!" },
-        .{ .{ .original_string = "keep", .context = "dialog.lines" }, "" },
-        .{ .{ .original_string = "outside" }, "new text" },
-        .{ .{ .original_string = "match" }, "wrong" },
+    const entries = [_]Dictionary.Entry{
+        .{ .key = .{ .original_string = "hello\nworld", .context = "dialog.lines" }, .value = "say \"hi\"\nnow\\!" },
+        .{ .key = .{ .original_string = "keep", .context = "dialog.lines" }, .value = "" },
+        .{ .key = .{ .original_string = "outside" }, .value = "new text" },
+        .{ .key = .{ .original_string = "match" }, .value = "wrong" },
     };
-    var iterator = utils.ArrayIterator(Entry){ .entries = &entries };
+    var iterator = utils.ArrayIterator(Dictionary.Entry){ .entries = &entries };
     var dictionary = try Dictionary.loadFromIterator(allocator, &iterator);
     defer dictionary.deinit();
 
@@ -335,9 +359,8 @@ test "translate_external_file: dispatches Lua by path and preserves source outsi
 
 test "translate_external_file: propagates an unterminated Lua literal after a replacement" {
     const allocator = std.testing.allocator;
-    const Entry = struct { Dictionary.DictionaryKey, []const u8 };
-    const entries = [_]Entry{.{ .{ .original_string = "hello" }, "translated" }};
-    var iterator = utils.ArrayIterator(Entry){ .entries = &entries };
+    const entries = [_]Dictionary.Entry{.{ .key = .{ .original_string = "hello" }, .value = "translated" }};
+    var iterator = utils.ArrayIterator(Dictionary.Entry){ .entries = &entries };
     var dictionary = try Dictionary.loadFromIterator(allocator, &iterator);
     defer dictionary.deinit();
 

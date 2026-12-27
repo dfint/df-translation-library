@@ -10,12 +10,14 @@ const Gpr = registers.Gpr;
 pub const MAX_TEXT = 15;
 pub const MAX_FRAGMENTS = 4;
 
+/// Immediate byte store fragment contributing to an inline stack string.
 pub const Fragment = struct {
     file_offset: usize,
     string_offset: u8,
     size: u8,
 };
 
+/// Reconstructed GCC inline stack string together with its immediate store fragments.
 pub const Match = struct {
     code_address: u64,
     code_file_offset: usize,
@@ -87,14 +89,10 @@ pub fn matchAt(code: []const u8, address: u64, file_offset: usize) ?Match {
     var setup: [before_head_slots.len]i64 = undefined;
     var stores: [before_tail_slots.len]i64 = undefined;
     var final: [suffix_slots.len]i64 = undefined;
-    if (!matchSlots(code[middle + 2 .. head], before_head, &before_head_slots, &setup) or
-        !matchSlots(code[head + 8 .. tail], before_tail, &before_tail_slots, &stores) or
-        !matchSlots(code[tail + 1 .. end], suffix, &suffix_slots, &final)) return null;
+    if (!matchSlots(code[middle + 2 .. head], before_head, &before_head_slots, &setup) or !matchSlots(code[head + 8 .. tail], before_tail, &before_tail_slots, &stores) or !matchSlots(code[tail + 1 .. end], suffix, &suffix_slots, &final)) return null;
     const object = setup[0];
     const buffer = setup[3];
-    if (setup[4] != object or buffer != object + 16 or stores[0] != buffer or
-        stores[2] != buffer + 8 or stores[4] != buffer + 10 or final[0] != object + 8 or final[1] != buffer + 11 or
-        setup[2] != setup[1] + 12 or stores[1] != setup[1] + 16 or stores[3] != setup[1] + 8) return null;
+    if (setup[4] != object or buffer != object + 16 or stores[0] != buffer or stores[2] != buffer + 8 or stores[4] != buffer + 10 or final[0] != object + 8 or final[1] != buffer + 11 or setup[2] != setup[1] + 12 or stores[1] != setup[1] + 16 or stores[3] != setup[1] + 8) return null;
 
     const text = code[head..][0..8].* ++ code[middle..][0..2].* ++ code[tail..][0..1].*;
     for (text) |byte| {
@@ -127,9 +125,7 @@ pub fn matchSsoTail(
     const length_inst = decoder.decode(code[tail_offset..], address) catch return null;
     const le = length_inst.effects;
     const imm = length_inst.immediates[0] orelse return null;
-    if (length_inst.flow != .next or !le.writes_memory or !le.immediate_source or
-        (le.memory_base != Gpr.rsp.slot() and le.memory_base != Gpr.rbp.slot()) or
-        le.memory_width != 8 or imm.bit_size != 32 or imm.value == 0 or imm.value > MAX_TEXT) return null;
+    if (length_inst.flow != .next or !le.writes_memory or !le.immediate_source or (le.memory_base != Gpr.rsp.slot() and le.memory_base != Gpr.rbp.slot()) or le.memory_width != 8 or imm.bit_size != 32 or imm.value == 0 or imm.value > MAX_TEXT) return null;
     const length: usize = @intCast(imm.value);
     const buffer_disp = le.displacement + 8;
 
@@ -138,9 +134,7 @@ pub fn matchSsoTail(
     const nul_inst = decoder.decode(code[nul_offset..], section_address + nul_offset) catch return null;
     const ne = nul_inst.effects;
     const nul_imm = nul_inst.immediates[0] orelse return null;
-    if (nul_inst.flow != .next or !ne.writes_memory or !ne.immediate_source or
-        ne.memory_base != le.memory_base or ne.memory_width != 1 or nul_imm.value != 0 or
-        ne.displacement != buffer_disp + @as(i64, @intCast(length))) return null;
+    if (nul_inst.flow != .next or !ne.writes_memory or !ne.immediate_source or ne.memory_base != le.memory_base or ne.memory_width != 1 or nul_imm.value != 0 or ne.displacement != buffer_disp + @as(i64, @intCast(length))) return null;
 
     var result: Match = .{
         .code_address = address,
@@ -185,9 +179,7 @@ pub fn matchSsoTail(
                 var recorded = false;
                 if (step.effects.immediate_source) {
                     if (step.immediates[0]) |frag_imm| {
-                        if (frag_imm.byte_offset + width <= step.length and
-                            result.fragment_count < MAX_FRAGMENTS)
-                        {
+                        if (frag_imm.byte_offset + width <= step.length and result.fragment_count < MAX_FRAGMENTS) {
                             const frag_bytes = inst_bytes[frag_imm.byte_offset..][0..width];
                             @memcpy(result.text_buf[start_idx..][0..width], frag_bytes);
                             @memset(filled[start_idx..][0..width], true);
@@ -225,9 +217,7 @@ pub fn matchSsoTail(
             filled = @splat(false);
             result.fragment_count = 0;
             movabs_rax = null;
-        } else if (step.effects.registers_written & Gpr.rax.mask() != 0 and
-            !(step.length == 10 and std.mem.startsWith(u8, inst_bytes, encoder.movImm64Prefix(.rax))))
-        {
+        } else if (step.effects.registers_written & Gpr.rax.mask() != 0 and !(step.length == 10 and std.mem.startsWith(u8, inst_bytes, encoder.movImm64Prefix(.rax)))) {
             movabs_rax = null;
         }
         cursor += step.length;

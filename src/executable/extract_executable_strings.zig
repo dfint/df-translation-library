@@ -11,6 +11,7 @@ const pe_heap = @import("pe/pe_heap_copy.zig");
 const pe_inline = @import("pe/pe_inline_copy.zig");
 const pe_menu = @import("pe/pe_menu_copy.zig");
 
+/// Accepted string candidate with its file offset and raw bytes.
 pub const Candidate = struct {
     offset: usize,
     text: []const u8,
@@ -26,6 +27,7 @@ pub const Candidate = struct {
     }
 };
 
+/// Accumulator of filtered string candidates discovered in an executable.
 pub const Candidates = struct {
     allocator: std.mem.Allocator,
     executable: []const u8,
@@ -42,8 +44,7 @@ pub const Candidates = struct {
         else
             null;
         if (address) |addr| {
-            if (self.lua.hasProtectedAddressInSpan(addr, text.len) and
-                !self.lua.hasGameCodeReference(self.refs, addr)) return;
+            if (self.lua.hasProtectedAddressInSpan(addr, text.len) and !self.lua.hasGameCodeReference(self.refs, addr)) return;
             if (try isProtectedTarget(self.executable, self.refs, addr, text.len)) return;
         }
         try self.items.append(self.allocator, .{ .offset = offset, .text = try self.allocator.dupe(u8, text) });
@@ -72,8 +73,7 @@ fn isProtectedTarget(
 ) !bool {
     var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareRefTarget);
     const matching = padding_patch.referencesFor(refs, &cursor, address, length);
-    if (padding_patch.hasTechnicalTableReference(matching) and
-        !padding_patch.hasNonTechnicalReference(matching)) return true;
+    if (padding_patch.hasTechnicalTableReference(matching) and !padding_patch.hasNonTechnicalReference(matching)) return true;
     const lookup = try planning.classifyLookupReferences(
         executable,
         false,
@@ -135,12 +135,24 @@ fn collectData(
     for (refs) |ref| {
         if (previous == ref.target) continue;
         previous = ref.target;
-        try addTarget(candidates, data, section, ref.target, literal_count);
+        try addTarget(
+            candidates,
+            data,
+            section,
+            ref.target,
+            literal_count,
+        );
     }
 
     const pairs = try planning.findPeSetccPairs(candidates.allocator, executable, section, refs);
     defer candidates.allocator.free(pairs);
-    for (pairs) |pair| try addTarget(candidates, data, section, pair.alternate_target, literal_count);
+    for (pairs) |pair| try addTarget(
+        candidates,
+        data,
+        section,
+        pair.alternate_target,
+        literal_count,
+    );
 }
 
 /// Collects text reconstructed by the PE patcher's instruction recognizers.
@@ -151,14 +163,26 @@ fn collectCode(
     section: executable_layout.Section,
 ) !void {
     const allocator = candidates.allocator;
-    const heap = try pe_heap.find(allocator, branches, executable, section, null);
+    const heap = try pe_heap.find(
+        allocator,
+        branches,
+        executable,
+        section,
+        null,
+    );
     for (heap) |candidate| {
         if (candidates.lua.isLuaCode(candidate.address)) continue;
         const start = candidate.file_offset - @as(usize, @intCast(candidate.address - candidate.block));
         try candidates.add(start, candidate.original);
     }
 
-    const inline_copies = try pe_inline.find(allocator, branches, executable, section, null);
+    const inline_copies = try pe_inline.find(
+        allocator,
+        branches,
+        executable,
+        section,
+        null,
+    );
     for (inline_copies) |*candidate| {
         if (candidates.lua.isLuaCode(candidate.address)) continue;
         try candidates.add(candidate.file_offset, candidate.original[0..candidate.original_len]);
@@ -170,9 +194,16 @@ fn collectCode(
         try candidates.add(candidate.file_offset, candidate.original[0..candidate.original_len]);
     }
 
-    try pe_append.collectOriginals(allocator, branches, executable, section, candidates);
+    try pe_append.collectOriginals(
+        allocator,
+        branches,
+        executable,
+        section,
+        candidates,
+    );
 }
 
+/// Result of scanning an executable for string candidates, references, and branches.
 pub const ScanResult = struct {
     section: executable_layout.Section,
     refs: []const padding_patch.Reference,
@@ -184,6 +215,7 @@ pub const ScanResult = struct {
 pub fn scanExecutableStrings(allocator: std.mem.Allocator, executable: []const u8) !ScanResult {
     const section = try pe.stringSection(executable);
     var direct_branches: std.ArrayList(branch_index.DirectBranch) = .empty;
+    errdefer direct_branches.deinit(allocator);
     const refs = try padding_patch.collectReferencesAndBranches(
         allocator,
         executable,

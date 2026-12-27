@@ -131,6 +131,7 @@ const Family = struct {
     }
 };
 
+/// Planned inline replacement for a PE string append sequence and optional payload load.
 pub const Edit = struct {
     original: [FRAGMENT_BUFFER_SIZE]u8,
     original_len: usize,
@@ -175,7 +176,13 @@ pub fn plan(
     defer allocator.free(families);
     var edits: std.ArrayList(Edit) = .empty;
     defer edits.deinit(allocator);
-    for (families) |family| try planFamily(allocator, family, dictionary, can_write_stub, &edits);
+    for (families) |family| try planFamily(
+        allocator,
+        family,
+        dictionary,
+        can_write_stub,
+        &edits,
+    );
     return edits.toOwnedSlice(allocator);
 }
 
@@ -253,8 +260,20 @@ fn planFamily(
     if (family.blocked) return;
     const prefix = family.prefix;
     const separator = family.separator.?;
-    const prefix_length = try planFixedFragment(allocator, family, prefix, dictionary, edits);
-    const separator_length = try planFixedFragment(allocator, family, separator, dictionary, edits);
+    const prefix_length = try planFixedFragment(
+        allocator,
+        family,
+        prefix,
+        dictionary,
+        edits,
+    );
+    const separator_length = try planFixedFragment(
+        allocator,
+        family,
+        separator,
+        dictionary,
+        edits,
+    );
     const second = if (family.second) |*arms| arms else @as([]const Fragment, &.{});
     const capacity = prefix.len + maxLength(&family.arms) + separator.len + maxLength(second) + 1;
     const before_second = prefix_length + separator_length;
@@ -264,9 +283,22 @@ fn planFamily(
         const fits = if (second.len != 0)
             before_second + value.len + maxLength(second) < capacity
         else
-            fitsPath(prefix.len, arm.len, separator.len, prefix_length, value.len, separator_length);
+            fitsPath(
+                prefix.len,
+                arm.len,
+                separator.len,
+                prefix_length,
+                value.len,
+                separator_length,
+            );
         if (!fits) continue;
-        if (encodeArm(family, arm, value, capacity - prefix_length, can_write_stub)) |edit| {
+        if (encodeArm(
+            family,
+            arm,
+            value,
+            capacity - prefix_length,
+            can_write_stub,
+        )) |edit| {
             try edits.append(allocator, edit);
             max_first = @max(max_first, value.len);
         }
@@ -274,7 +306,13 @@ fn planFamily(
     for (second) |arm| {
         const value = (try dictionary.get(.{ .original_string = arm.text[0..arm.len] })) orelse continue;
         const remaining = capacity - before_second - max_first;
-        if (encodeArm(family, arm, value, remaining, can_write_stub)) |edit|
+        if (encodeArm(
+            family,
+            arm,
+            value,
+            remaining,
+            can_write_stub,
+        )) |edit|
             try edits.append(allocator, edit);
     }
 }
@@ -305,8 +343,7 @@ fn fitsPath(
     new_arm: usize,
     new_separator: usize,
 ) bool {
-    return new_prefix <= old_prefix and new_separator <= old_separator and
-        new_prefix + new_arm + new_separator <= old_prefix + old_arm + old_separator;
+    return new_prefix <= old_prefix and new_separator <= old_separator and new_prefix + new_arm + new_separator <= old_prefix + old_arm + old_separator;
 }
 
 /// Verifies the prefix, selection edges and all paths through the common separator.
@@ -407,7 +444,14 @@ fn matchFamily(
     family.separator = separator;
     family.end = address + end + CALL_SIZE;
     var extended = family;
-    if (try matchSecond(executable, code, end + CALL_SIZE, data, data_address, &extended)) return extended;
+    if (try matchSecond(
+        executable,
+        code,
+        end + CALL_SIZE,
+        data,
+        data_address,
+        &extended,
+    )) return extended;
     return family;
 }
 
@@ -423,19 +467,22 @@ fn matchSecond(
     const address = family.address;
     if (!std.mem.startsWith(u8, code[start..], REDUCE_RANDOM ++ SECOND_BOUNDS)) return false;
     var cursor = start + REDUCE_RANDOM.len + SECOND_BOUNDS.len;
-    const join = conditional(code, &cursor, address, x86_constants.JAE_REL8_OPCODE, family) orelse return false;
+    const join = conditional(
+        code,
+        &cursor,
+        address,
+        x86_constants.JAE_REL8_OPCODE,
+        family,
+    ) orelse return false;
     if (!std.mem.startsWith(u8, code[cursor..], SECOND_INDEX)) return false;
     cursor += SECOND_INDEX.len;
     const lea = decoder.decode(code[cursor..], address + cursor) catch return false;
-    if (!std.mem.startsWith(u8, code[cursor..], encoder.leaRipPrefix(.rdx)) or
-        lea.rip_relative_address != 0) return false;
+    if (!std.mem.startsWith(u8, code[cursor..], encoder.leaRipPrefix(.rdx)) or lea.rip_relative_address != 0) return false;
     cursor += lea.length;
     const tail = code[cursor..];
     const operand = SECOND_TABLE_LOAD.len;
     const jump = operand + @sizeOf(u32);
-    if (tail.len < jump + SECOND_TABLE_JUMP.len or
-        !std.mem.startsWith(u8, tail, SECOND_TABLE_LOAD) or
-        !std.mem.startsWith(u8, tail[jump..], SECOND_TABLE_JUMP)) return false;
+    if (tail.len < jump + SECOND_TABLE_JUMP.len or !std.mem.startsWith(u8, tail, SECOND_TABLE_LOAD) or !std.mem.startsWith(u8, tail[jump..], SECOND_TABLE_JUMP)) return false;
     const first_arm = cursor + jump + SECOND_TABLE_JUMP.len;
     if (join <= first_arm) return false;
 
@@ -459,9 +506,23 @@ fn matchSecond(
         if (scan.register != .rbx) return false;
         const layouts = [_][]const usize{ &.{16}, &.{ 8, 4, 2 }, &.{ 8, 4, 1 }, &.{ 8, 2, 1 }, &.{ 8, 2 }, &.{ 8, 1 }, &.{ 4, 2, 1 }, &.{ 4, 2 }, &.{ 4, 1 } };
         arms[i] = for (layouts) |widths| {
-            if (recover(body, address, scan.end, .rbx, widths, data, data_address)) |arm| break arm;
+            if (recover(
+                body,
+                address,
+                scan.end,
+                .rbx,
+                widths,
+                data,
+                data_address,
+            )) |arm| break arm;
         } else return false;
-        if (!merges(body, address, arms[i].offset + arms[i].span, join, family)) return false;
+        if (!merges(
+            body,
+            address,
+            arms[i].offset + arms[i].span,
+            join,
+            family,
+        )) return false;
     }
     family.second = arms;
     family.first_end = family.end;
@@ -624,8 +685,7 @@ fn recover(
         if (!std.mem.startsWith(u8, tail, load.prefix)) return null;
         const instruction = decoder.decode(tail, address + offset) catch return null;
         const target = instruction.rip_relative_address orelse return null;
-        if (target < data_address or target - data_address > data.len or width > data.len - (target - data_address) or
-            width > fragment.text.len - fragment.len) return null;
+        if (target < data_address or target - data_address > data.len or width > data.len - (target - data_address) or width > fragment.text.len - fragment.len) return null;
         const store = tail[instruction.length..];
         const next = storeSize(store, register, width, fragment.len) orelse return null;
         @memcpy(fragment.text[fragment.len..][0..width], data[@intCast(target - data_address)..][0..width]);
@@ -653,13 +713,18 @@ fn storeSize(code: []const u8, register: Gpr, width: usize, displacement: usize)
     const size = op.len + 1 + @as(usize, @intFromBool(displacement != 0));
     if (code.len < size or !std.mem.startsWith(u8, code, op)) return null;
     const mode: u8 = if (displacement == 0) 0 else 0x40;
-    if (code[op.len] != mode | register.encoding() or
-        (displacement != 0 and code[op.len + 1] != displacement)) return null;
+    if (code[op.len] != mode | register.encoding() or (displacement != 0 and code[op.len + 1] != displacement)) return null;
     return size;
 }
 
 /// Uses a bounded inline vector copy when immediate stores would require a stub.
-fn encodeArm(family: Family, arm: Fragment, value: []const u8, capacity: usize, can_write_stub: bool) ?Edit {
+fn encodeArm(
+    family: Family,
+    arm: Fragment,
+    value: []const u8,
+    capacity: usize,
+    can_write_stub: bool,
+) ?Edit {
     if (value.len >= capacity) return null;
     var edit = encode(family.file_offset, family.address, arm, value) orelse return null;
     if (!edit.needsStub()) return edit;
@@ -667,9 +732,7 @@ fn encodeArm(family: Family, arm: Fragment, value: []const u8, capacity: usize, 
     const store = x86_constants.MOVUPS_STORE_PREFIX;
     const copy_size = vector.len + @sizeOf(i32) + store.len + 1;
     const width = @max(16, value.len + 1);
-    if (arm.uses_xmm0 and width <= capacity and value.len <= 16 and
-        arm.span >= copy_size + @as(usize, if (value.len == 16) 4 else 0))
-    {
+    if (arm.uses_xmm0 and width <= capacity and value.len <= 16 and arm.span >= copy_size + @as(usize, if (value.len == 16) 4 else 0)) {
         edit.code = @splat(x86_constants.NOP_OPCODE);
         @memcpy(edit.code[0..vector.len], vector);
         @memcpy(edit.code[copy_size - store.len - 1 ..][0..store.len], store);
@@ -692,8 +755,7 @@ fn encodeArm(family: Family, arm: Fragment, value: []const u8, capacity: usize, 
 
 /// Encodes exact-width stores so even the final NUL stays within the path's write budget.
 fn encode(base_offset: usize, address: u64, fragment: Fragment, translation: []const u8) ?Edit {
-    if (translation.len == 0 or translation.len >= FRAGMENT_BUFFER_SIZE or fragment.span > MAX_FRAGMENT_CODE_SIZE or
-        std.mem.indexOfScalar(u8, translation, 0) != null) return null;
+    if (translation.len == 0 or translation.len >= FRAGMENT_BUFFER_SIZE or fragment.span > MAX_FRAGMENT_CODE_SIZE or std.mem.indexOfScalar(u8, translation, 0) != null) return null;
     var bytes: [FRAGMENT_BUFFER_SIZE]u8 = @splat(0);
     @memcpy(bytes[0..translation.len], translation);
     var edit: Edit = .{
@@ -880,7 +942,13 @@ test "pe_append_copy: both groups use exact CSV bytes within the original write 
     family.second.?[1] = fixtureFragment("TooLong", 120, 12, .rbx);
     var edits: std.ArrayList(Edit) = .empty;
     defer edits.deinit(allocator);
-    try planFamily(allocator, family, &dictionary, false, &edits);
+    try planFamily(
+        allocator,
+        family,
+        &dictionary,
+        false,
+        &edits,
+    );
     try std.testing.expectEqual(@as(usize, 3), edits.items.len);
     try std.testing.expectEqualStrings("Avarice", edits.items[1].original[0..first.len]);
     try std.testing.expectEqualStrings("  of greed\x00\x00\x00\x00\x00\x00", &edits.items[1].payload.?);
@@ -888,7 +956,13 @@ test "pe_append_copy: both groups use exact CSV bytes within the original write 
     try std.testing.expect(!edits.items[2].needsStub());
 
     // A padded vector write must fit even when its logical string would fit.
-    try std.testing.expect(encodeArm(family, first, "  of greed", 15, false) == null);
+    try std.testing.expect(encodeArm(
+        family,
+        first,
+        "  of greed",
+        15,
+        false,
+    ) == null);
 }
 
 test "pe_append_copy: validates every RVA in the second selection table" {
@@ -938,7 +1012,14 @@ test "pe_append_copy: validates every RVA in the second selection table" {
     const empty = fixtureFragment("", 0, 0, .rbx);
     const initial: Family = .{ .address = address, .file_offset = 0, .end = address, .prefix = empty, .arms = @splat(empty) };
     var family = initial;
-    try std.testing.expect(try matchSecond(&image, code, 0, data, data_address, &family));
+    try std.testing.expect(try matchSecond(
+        &image,
+        code,
+        0,
+        data,
+        data_address,
+        &family,
+    ));
     try std.testing.expectEqualStrings(data[0 .. data.len - 1], family.second.?[0].text[0 .. data.len - 1]);
     const table_rva = address + join + 1;
     const branch_target = address + dispatch.len;
@@ -952,5 +1033,12 @@ test "pe_append_copy: validates every RVA in the second selection table" {
 
     std.mem.writeInt(u32, code[join + 1 ..][0..4], address + join, .little);
     family = initial;
-    try std.testing.expect(!try matchSecond(&image, code, 0, data, data_address, &family));
+    try std.testing.expect(!try matchSecond(
+        &image,
+        code,
+        0,
+        data,
+        data_address,
+        &family,
+    ));
 }

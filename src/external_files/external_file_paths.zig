@@ -1,5 +1,6 @@
 const std = @import("std");
 
+/// Classification of files discovered under external game directories.
 pub const FileKind = enum {
     source,
     backup,
@@ -19,6 +20,7 @@ pub const FileKind = enum {
     }
 };
 
+/// Recursively iterates over translatable or auxiliary external files in a directory.
 pub const Iterator = struct {
     walker: std.Io.Dir.Walker,
     includes_objects: bool,
@@ -52,8 +54,7 @@ pub const Iterator = struct {
 fn isCandidate(basename: []const u8, path: []const u8, includes_objects: bool) bool {
     const extension = std.fs.path.extension(basename);
     if (std.ascii.eqlIgnoreCase(extension, ".lua")) {
-        return !std.ascii.eqlIgnoreCase(basename, "language.lua") and
-            !std.ascii.eqlIgnoreCase(basename, "generators.lua");
+        return !std.ascii.eqlIgnoreCase(basename, "language.lua") and !std.ascii.eqlIgnoreCase(basename, "generators.lua");
     }
     return includes_objects and std.ascii.eqlIgnoreCase(extension, ".txt") and isVanillaObjectPath(path);
 }

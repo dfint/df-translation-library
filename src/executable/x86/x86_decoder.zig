@@ -9,28 +9,35 @@ const Xmm = registers.Xmm;
 
 /// Recognizes the encoding of a 64-bit LEA with a 32-bit RIP displacement.
 pub fn isRipLea(code: []const u8) bool {
-    return code.len >= x86.RIP_LEA_SIZE and code[0] & 0xf8 == 0x48 and
-        code[1] == x86.LEA_OPCODE and code[2] & 0xc7 == 0x05;
+    return code.len >= x86.RIP_LEA_SIZE and code[0] & 0xf8 == 0x48 and code[1] == x86.LEA_OPCODE and code[2] & 0xc7 == 0x05;
 }
 
+/// Immediate operand decoded from an instruction with its byte offset and width.
 pub const Immediate = struct {
     value: u64,
     byte_offset: u8,
     bit_size: u8,
 };
 
+/// Control-flow effect of an instruction.
 pub const Flow = enum { next, call, ret, jump, conditional, stop };
 
+/// Base-plus-displacement memory address expression.
 pub const BaseAddress = struct { register: u8, displacement: i64 };
 
+/// Memory read operand descriptor with base register, displacement, and bit width.
 pub const MemoryRead = struct { base: u8, displacement: i64, width: u16 };
 
+/// Indexed memory write operand descriptor (`base + index * scale + displacement`).
 pub const IndexedMemoryWrite = struct { base: u8, index: u8, displacement: i64, width: u16 };
 
+/// Arithmetic operation kind tracked for length and offset analysis.
 pub const AluKind = enum { add, sub };
 
+/// Register-to-register ALU operation descriptor.
 pub const AluOp = struct { kind: AluKind, source_register: u8 };
 
+/// Register and memory side effects extracted from a decoded instruction.
 pub const Effects = struct {
     base_address: ?BaseAddress = null,
     source_memory: ?MemoryRead = null,
@@ -55,6 +62,7 @@ pub const Effects = struct {
     zero_source: bool = false,
 };
 
+/// Decoded x86-64 instruction with length, control flow, and operand effects.
 pub const Instruction = struct {
     length: u8,
     flow: Flow = .next,
@@ -65,6 +73,7 @@ pub const Instruction = struct {
     immediates: [2]?Immediate = @splat(null),
 };
 
+/// Vector register read/write and memory transfer effects for an instruction.
 pub const VectorEffects = struct {
     read: u32 = 0,
     written: u32 = 0,
@@ -104,6 +113,7 @@ fn decodeVectorEffects(decoded: *const c.ZbDecodedInstruction) VectorEffects {
     return result;
 }
 
+/// Lightweight decoded instruction summary containing only length and target addresses.
 pub const InstructionAddresses = struct {
     length: u8,
     branch_target: ?u64,
@@ -208,10 +218,7 @@ fn decodeEffects(decoded: *const c.ZbDecodedInstruction) Effects {
             effects.registers_read |= registers.registerBit(operand.register_slot);
             if (operand.kind == c.ZB_OPERAND_MEMORY and decoded.opcode != c.ZB_OPCODE_LEA) {
                 effects.reads_memory = true;
-                if (effects.memory_read == null and !operand.has_index and operand.flat_segment and
-                    decoded.address_width == 64 and operand.bit_size > 0 and operand.bit_size % 8 == 0 and
-                    operand.memory_base != 0)
-                {
+                if (effects.memory_read == null and !operand.has_index and operand.flat_segment and decoded.address_width == 64 and operand.bit_size > 0 and operand.bit_size % 8 == 0 and operand.memory_base != 0) {
                     effects.memory_read = .{
                         .base = operand.memory_base,
                         .displacement = operand.displacement,
@@ -228,18 +235,13 @@ fn decodeEffects(decoded: *const c.ZbDecodedInstruction) Effects {
                     effects.registers_fully_written |= registers.registerBit(operand.register_slot);
             },
             c.ZB_OPERAND_MEMORY => {
-                if (!effects.writes_memory and !operand.has_index and operand.flat_segment and
-                    decoded.address_width == 64 and operand.bit_size > 0 and operand.bit_size % 8 == 0)
-                {
+                if (!effects.writes_memory and !operand.has_index and operand.flat_segment and decoded.address_width == 64 and operand.bit_size > 0 and operand.bit_size % 8 == 0) {
                     effects.memory_base = operand.memory_base;
                     effects.displacement = operand.displacement;
                     effects.memory_width = operand.bit_size / 8;
                 } else {
                     effects.memory_base = 0;
-                    if (!effects.writes_memory and operand.has_index and operand.flat_segment and
-                        decoded.address_width == 64 and operand.bit_size > 0 and operand.bit_size % 8 == 0 and
-                        operand.memory_base != 0 and operand.memory_index != 0 and operand.memory_scale == 1)
-                    {
+                    if (!effects.writes_memory and operand.has_index and operand.flat_segment and decoded.address_width == 64 and operand.bit_size > 0 and operand.bit_size % 8 == 0 and operand.memory_base != 0 and operand.memory_index != 0 and operand.memory_scale == 1) {
                         effects.indexed_write = .{
                             .base = operand.memory_base,
                             .index = operand.memory_index,
@@ -260,18 +262,13 @@ fn decodeEffects(decoded: *const c.ZbDecodedInstruction) Effects {
         return effects;
     if (destination.kind == c.ZB_OPERAND_REGISTER and !destination.high_byte) {
         effects.destination_register = destination.register_slot;
-    } else if (destination.kind != c.ZB_OPERAND_MEMORY or
-        (effects.memory_base == 0 and effects.indexed_write == null))
-    {
+    } else if (destination.kind != c.ZB_OPERAND_MEMORY or (effects.memory_base == 0 and effects.indexed_write == null)) {
         return effects;
     }
     switch (decoded.opcode) {
         c.ZB_OPCODE_MOV => switch (source.kind) {
             c.ZB_OPERAND_IMMEDIATE => effects.immediate_source = true,
-            c.ZB_OPERAND_MEMORY => if (!source.has_index and source.flat_segment and
-                decoded.address_width == 64 and source.bit_size > 0 and source.bit_size % 8 == 0 and
-                source.memory_base != 0)
-            {
+            c.ZB_OPERAND_MEMORY => if (!source.has_index and source.flat_segment and decoded.address_width == 64 and source.bit_size > 0 and source.bit_size % 8 == 0 and source.memory_base != 0) {
                 effects.source_memory = .{
                     .base = source.memory_base,
                     .displacement = source.displacement,
@@ -285,19 +282,13 @@ fn decodeEffects(decoded: *const c.ZbDecodedInstruction) Effects {
             else => {},
         },
         c.ZB_OPCODE_LEA => {
-            if (effects.destination_register != 0 and destination.bit_size == 64 and decoded.address_width == 64 and
-                source.kind == c.ZB_OPERAND_MEMORY and source.memory_base != 0 and !source.has_index)
-            {
+            if (effects.destination_register != 0 and destination.bit_size == 64 and decoded.address_width == 64 and source.kind == c.ZB_OPERAND_MEMORY and source.memory_base != 0 and !source.has_index) {
                 effects.base_address = .{ .register = source.memory_base, .displacement = source.displacement };
             }
         },
-        c.ZB_OPCODE_XOR => effects.zero_source = effects.destination_register != 0 and
-            source.kind == c.ZB_OPERAND_REGISTER and source.register_id == destination.register_id,
+        c.ZB_OPCODE_XOR => effects.zero_source = effects.destination_register != 0 and source.kind == c.ZB_OPERAND_REGISTER and source.register_id == destination.register_id,
         c.ZB_OPCODE_ADD, c.ZB_OPCODE_SUB => {
-            if (effects.destination_register != 0 and destination.bit_size == 64 and
-                source.kind == c.ZB_OPERAND_REGISTER and !source.high_byte and source.bit_size == 64 and
-                source.register_slot != 0)
-            {
+            if (effects.destination_register != 0 and destination.bit_size == 64 and source.kind == c.ZB_OPERAND_REGISTER and !source.high_byte and source.bit_size == 64 and source.register_slot != 0) {
                 effects.alu = .{
                     .kind = if (decoded.opcode == c.ZB_OPCODE_ADD) .add else .sub,
                     .source_register = source.register_slot,

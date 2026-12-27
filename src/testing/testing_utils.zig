@@ -8,6 +8,7 @@ pub fn TestDataEntry(comptime X: type, comptime Y: type) type {
     };
 }
 
+/// Test double that verifies rows written by a streaming producer against expected slices.
 pub const MockRowWriter = struct {
     expected: []const []const []const u8 = &.{},
     received: usize = 0,

@@ -7,6 +7,7 @@ const Program = std.elf.Elf64.Phdr;
 const Section = std.elf.Elf64.Shdr;
 const page_size = 4096;
 
+/// Modified ELF image bytes and virtual/file bounds of appended translation and code segments.
 pub const Result = struct {
     bytes: []u8,
     section: executable_layout.Section,
@@ -23,6 +24,7 @@ const Tables = struct {
     memory_end: u64,
 };
 
+/// Virtual base addresses reserved for appended ELF translation data and optional copy code.
 pub const PayloadAddresses = struct {
     data_only: ?u64 = null,
     with_code: ?u64 = null,
@@ -180,12 +182,7 @@ pub fn addWithCode(allocator: std.mem.Allocator, bytes: []const u8, payload: []c
 /// Validates input tables and finds the end of the existing load segments.
 fn readTables(bytes: []const u8) !Tables {
     const header = try executable_layout.read(Header, bytes, 0);
-    if (!std.mem.eql(u8, &header.ident.magic, std.elf.MAGIC) or header.ident.class != .@"64" or
-        header.ident.data != .@"2LSB" or header.ident.version != 1 or header.machine != .X86_64 or
-        (header.type != .EXEC and header.type != .DYN) or header.ehsize != @sizeOf(Header) or
-        header.phentsize != @sizeOf(Program) or header.shentsize != @sizeOf(Section) or
-        header.phnum == 0 or header.phnum >= std.math.maxInt(u16) - 1 or
-        header.shnum == 0 or header.shnum >= 0xfeff or header.shstrndx == 0 or header.shstrndx >= header.shnum)
+    if (!std.mem.eql(u8, &header.ident.magic, std.elf.MAGIC) or header.ident.class != .@"64" or header.ident.data != .@"2LSB" or header.ident.version != 1 or header.machine != .X86_64 or (header.type != .EXEC and header.type != .DYN) or header.ehsize != @sizeOf(Header) or header.phentsize != @sizeOf(Program) or header.shentsize != @sizeOf(Section) or header.phnum == 0 or header.phnum >= std.math.maxInt(u16) - 1 or header.shnum == 0 or header.shnum >= 0xfeff or header.shstrndx == 0 or header.shstrndx >= header.shnum)
         return error.UnsupportedExecutable;
 
     const programs = try executable_layout.region(bytes, header.phoff, @as(u64, header.phnum) * @sizeOf(Program));
@@ -199,8 +196,7 @@ fn readTables(bytes: []const u8) !Tables {
         const entry = try executable_layout.read(Section, sections, i * @sizeOf(Section));
         if (entry.name >= names.len) return error.InvalidExecutable;
         const name = std.mem.sliceTo(names[entry.name..], 0);
-        if (std.mem.eql(u8, name, executable_layout.TRANSLATION_SECTION_NAME) or
-            std.mem.eql(u8, name, executable_layout.COPY_CODE_SECTION_NAME)) return error.TranslationSectionExists;
+        if (std.mem.eql(u8, name, executable_layout.TRANSLATION_SECTION_NAME) or std.mem.eql(u8, name, executable_layout.COPY_CODE_SECTION_NAME)) return error.TranslationSectionExists;
     }
 
     var phdr_index: ?usize = null;
@@ -216,8 +212,7 @@ fn readTables(bytes: []const u8) !Tables {
             },
             .INTERP => has_interpreter = true,
             .LOAD => {
-                if (program.filesz > program.memsz or program.offset % page_size != program.vaddr % page_size or
-                    program.vaddr < (last_load_address orelse 0))
+                if (program.filesz > program.memsz or program.offset % page_size != program.vaddr % page_size or program.vaddr < (last_load_address orelse 0))
                     return error.InvalidExecutable;
                 _ = try executable_layout.region(bytes, program.offset, program.filesz);
                 memory_end = @max(memory_end, try std.math.add(u64, program.vaddr, program.memsz));
@@ -345,8 +340,7 @@ test "elf_translation_section: maps the new section and relocated program header
     try std.testing.expectEqual(@as(u64, 0), code.address % page_size);
     const code_header = try executable_layout.read(Section, with_code.bytes, with_code_header.shoff +
         @as(u64, with_code_header.shnum - 1) * @sizeOf(Section));
-    try std.testing.expect(code_header.flags.shf.ALLOC and code_header.flags.shf.EXECINSTR and
-        !code_header.flags.shf.WRITE);
+    try std.testing.expect(code_header.flags.shf.ALLOC and code_header.flags.shf.EXECINSTR and !code_header.flags.shf.WRITE);
     const code_names = try executable_layout.read(Section, with_code.bytes, with_code_header.shoff +
         @as(u64, with_code_header.shstrndx) * @sizeOf(Section));
     try std.testing.expectEqualStrings(

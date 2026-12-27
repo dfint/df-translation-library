@@ -10,6 +10,7 @@ const DEFAULT_MAX_CONTEXTS: usize = 10;
 const MIN_ANCHOR_BYTES: usize = 3;
 const MAX_ANCHOR_BYTES: usize = 120;
 
+/// Address range `[begin, end)` of a `.pdata` runtime function.
 pub const FuncBounds = struct {
     begin: u64,
     end: u64,
@@ -92,9 +93,7 @@ const ContextIndex = struct {
         const strings = self.func_strings.get(func);
         if (strings != null and strings.?.count() > 1) {
             const anchor = self.bestAnchorInFunc(func, null) orelse return "";
-            if (std.mem.startsWith(u8, anchor, "caller: ") or
-                std.mem.startsWith(u8, anchor, "literal: "))
-            {
+            if (std.mem.startsWith(u8, anchor, "caller: ") or std.mem.startsWith(u8, anchor, "literal: ")) {
                 return std.fmt.allocPrint(allocator, "literal: {s}", .{anchor});
             }
             return anchor;
@@ -193,12 +192,13 @@ pub fn extractContextStrings(
 
     // Index accepted data-section offsets and unique texts in discovery order.
     var valid_offsets: std.AutoHashMapUnmanaged(usize, []const u8) = .empty;
+    errdefer valid_offsets.deinit(scratch);
     var valid_texts: StringSet = .empty;
+    errdefer valid_texts.deinit(scratch);
     var ordered_texts: std.ArrayList([]const u8) = .empty;
+    errdefer ordered_texts.deinit(scratch);
     for (scan.candidates.items.items) |candidate| {
-        if (candidate.offset >= scan.section.offset and
-            candidate.offset - scan.section.offset < scan.section.size)
-        {
+        if (candidate.offset >= scan.section.offset and candidate.offset - scan.section.offset < scan.section.size) {
             _ = try valid_offsets.getOrPutValue(scratch, candidate.offset, candidate.text);
         }
         const entry = try valid_texts.getOrPut(scratch, candidate.text);
@@ -222,14 +222,14 @@ pub fn extractContextStrings(
     }
 
     for (scan.candidates.items.items) |candidate| {
-        if (candidate.offset >= scan.section.offset and
-            candidate.offset - scan.section.offset < scan.section.size) continue;
+        if (candidate.offset >= scan.section.offset and candidate.offset - scan.section.offset < scan.section.size) continue;
         const rva = (try pe.codeOffsetToRva(executable, candidate.offset)) orelse continue;
         const bounds = (try pe.runtimeFunctionBounds(executable, rva)) orelse continue;
         try ctx_index.addRelation(.{ .begin = bounds.begin, .end = bounds.end }, candidate.text);
     }
 
     var rows: std.ArrayList(OutputRow) = .empty;
+    errdefer rows.deinit(scratch);
     for (ordered_texts.items, 0..) |text, order| {
         const funcs = ctx_index.string_funcs.get(text);
         const count = if (funcs) |set| set.count() else 0;

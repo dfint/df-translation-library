@@ -29,6 +29,7 @@ const CONSUMER_STRING_USE =
     "\x48\x8b\xf9" ++ // mov rdi, rcx
     "\x48\x83\x7a\x10\x00"; // cmp QWORD PTR [rdx+0x10], 0x0
 
+/// Recognized PE inline stack-string construction candidate.
 pub const Candidate = struct {
     address: u64,
     file_offset: usize,
@@ -103,11 +104,7 @@ fn matchHoistedHeader(code: []const u8, address: u64, file_offset: usize) ?Candi
     const is_dword = code.len >= 7 and code[0] == 0xc7 and (code[1] & 0x38) == 0;
     if (!is_qword and !is_dword) return null;
     const field = decoder.decode(code, address) catch return null;
-    if (field.flow != .next or !field.effects.writes_memory or
-        (field.effects.memory_base != Gpr.rbp.slot() and field.effects.memory_base != Gpr.rsp.slot()) or
-        (field.effects.memory_width != @sizeOf(u64) and field.effects.memory_width != @sizeOf(u32)) or
-        !field.effects.immediate_source or field.immediates[0] == null or
-        field.length > 12) return null;
+    if (field.flow != .next or !field.effects.writes_memory or (field.effects.memory_base != Gpr.rbp.slot() and field.effects.memory_base != Gpr.rsp.slot()) or (field.effects.memory_width != @sizeOf(u64) and field.effects.memory_width != @sizeOf(u32)) or !field.effects.immediate_source or field.immediates[0] == null or field.length > 12) return null;
     const value = field.immediates[0].?.value;
     if (value <= 0 or value >= PAYLOAD_SIZE) return null;
     const slot = field.effects.displacement - PAYLOAD_SIZE;
@@ -165,8 +162,7 @@ fn matchHeader(
     data: []const u8,
     data_address: u64,
 ) ?struct { candidate: Candidate, clobbered_xmms: u32 } {
-    var cursor: usize = if (code.len >= 4 and code[0] == 0x40 and
-        std.mem.startsWith(u8, code[1..], x86_constants.XORPS_XMM0_XMM0))
+    var cursor: usize = if (code.len >= 4 and code[0] == 0x40 and std.mem.startsWith(u8, code[1..], x86_constants.XORPS_XMM0_XMM0))
         4
     else if (std.mem.startsWith(u8, code, x86_constants.XORPS_XMM0_XMM0))
         x86_constants.XORPS_XMM0_XMM0.len
@@ -174,11 +170,7 @@ fn matchHeader(
         return null;
     if (cursor >= code.len) return null;
     const storage = decoder.decode(code[cursor..], address + cursor) catch return null;
-    if (storage.flow != .next or !storage.effects.writes_memory or
-        storage.vector.store_register != Xmm.xmm0.slot() or
-        storage.effects.memory_width != PAYLOAD_SIZE or
-        (storage.effects.memory_base != Gpr.rbp.slot() and storage.effects.memory_base != Gpr.rsp.slot()) or
-        storage.length > 8) return null;
+    if (storage.flow != .next or !storage.effects.writes_memory or storage.vector.store_register != Xmm.xmm0.slot() or storage.effects.memory_width != PAYLOAD_SIZE or (storage.effects.memory_base != Gpr.rbp.slot() and storage.effects.memory_base != Gpr.rsp.slot()) or storage.length > 8) return null;
     var candidate: Candidate = .{
         .address = address,
         .file_offset = file_offset,
@@ -201,8 +193,7 @@ fn matchHeader(
     const first = decoder.decode(code[cursor..], address + cursor) catch return null;
     if (first.flow == .next and first.rip_relative_address != null and first.vector.load_register != 0) {
         const target = first.rip_relative_address.?;
-        if (target < data_address or target - data_address > data.len or
-            16 > data.len - (target - data_address)) return null;
+        if (target < data_address or target - data_address > data.len or 16 > data.len - (target - data_address)) return null;
         const header_off: usize = @intCast(target - data_address);
         const size = std.mem.readInt(u64, data[header_off..][0..8], .little);
         const cap = std.mem.readInt(u64, data[header_off + 8 ..][0..8], .little);
@@ -210,11 +201,7 @@ fn matchHeader(
         cursor += first.length;
         if (cursor >= code.len) return null;
         const store = decoder.decode(code[cursor..], address + cursor) catch return null;
-        if (store.flow != .next or !store.effects.writes_memory or
-            store.effects.memory_base != candidate.base_register or
-            store.effects.displacement != candidate.slot + PAYLOAD_SIZE or
-            store.effects.memory_width != PAYLOAD_SIZE or
-            store.vector.store_register != first.vector.load_register) return null;
+        if (store.flow != .next or !store.effects.writes_memory or store.effects.memory_base != candidate.base_register or store.effects.displacement != candidate.slot + PAYLOAD_SIZE or store.effects.memory_width != PAYLOAD_SIZE or store.vector.store_register != first.vector.load_register) return null;
         cursor += store.length;
         candidate.original_len = @intCast(size);
         candidate.packed_header = true;
@@ -237,22 +224,13 @@ fn matchHeader(
     for (0..2) |_| {
         if (cursor >= code.len) return null;
         const field = decoder.decode(code[cursor..], address + cursor) catch return null;
-        if (field.flow != .next or !field.effects.writes_memory or
-            field.effects.memory_base != candidate.base_register or
-            (field.effects.memory_width != @sizeOf(u64) and field.effects.memory_width != @sizeOf(u32)) or
-            !field.effects.immediate_source or field.immediates[0] == null or
-            field.length > candidate.size_field.len) return null;
+        if (field.flow != .next or !field.effects.writes_memory or field.effects.memory_base != candidate.base_register or (field.effects.memory_width != @sizeOf(u64) and field.effects.memory_width != @sizeOf(u32)) or !field.effects.immediate_source or field.immediates[0] == null or field.length > candidate.size_field.len) return null;
         const value = field.immediates[0].?.value;
-        if (field.effects.displacement == candidate.slot + PAYLOAD_SIZE and
-            value > 0 and value < PAYLOAD_SIZE and candidate.size_field_len == 0)
-        {
+        if (field.effects.displacement == candidate.slot + PAYLOAD_SIZE and value > 0 and value < PAYLOAD_SIZE and candidate.size_field_len == 0) {
             candidate.original_len = @intCast(value);
             candidate.size_field_len = field.length;
             @memcpy(candidate.size_field[0..field.length], code[cursor..][0..field.length]);
-        } else if (field.effects.displacement == candidate.slot + PAYLOAD_SIZE + @sizeOf(u64) and
-            field.effects.memory_width == @sizeOf(u64) and
-            value == PAYLOAD_SIZE - 1 and candidate.capacity_field_len == 0)
-        {
+        } else if (field.effects.displacement == candidate.slot + PAYLOAD_SIZE + @sizeOf(u64) and field.effects.memory_width == @sizeOf(u64) and value == PAYLOAD_SIZE - 1 and candidate.capacity_field_len == 0) {
             candidate.capacity_field_len = field.length;
             @memcpy(candidate.capacity_field[0..field.length], code[cursor..][0..field.length]);
         } else return null;
@@ -274,43 +252,37 @@ fn match(code: []const u8, address: u64, file_offset: usize) ?struct {
     candidate: Candidate,
     clobbered_gprs: u16,
 } {
-    const header = matchHeader(code, address, file_offset, &.{}, 0) orelse return null;
+    const header = matchHeader(
+        code,
+        address,
+        file_offset,
+        &.{},
+        0,
+    ) orelse return null;
     var candidate = header.candidate;
     var cursor = candidate.span;
     var clobbered_gprs: u16 = 0;
     if (candidate.original_len == 4) {
         if (cursor >= code.len) return null;
         const store = decoder.decode(code[cursor..], address + cursor) catch return null;
-        if (store.flow != .next or !store.effects.writes_memory or
-            store.effects.memory_base != candidate.base_register or
-            store.effects.displacement != candidate.slot or
-            store.effects.memory_width != 4 or !store.effects.immediate_source or
-            store.immediates[0] == null) return null;
+        if (store.flow != .next or !store.effects.writes_memory or store.effects.memory_base != candidate.base_register or store.effects.displacement != candidate.slot or store.effects.memory_width != 4 or !store.effects.immediate_source or store.immediates[0] == null) return null;
         std.mem.writeInt(u32, candidate.original[0..4], @truncate(@as(u64, @bitCast(store.immediates[0].?.value))), .little);
         cursor += store.length;
     } else if (candidate.original_len == 8) {
         if (cursor >= code.len) return null;
         const load = decoder.decode(code[cursor..], address + cursor) catch return null;
-        if (load.flow != .next or load.effects.destination_register != Gpr.rax.slot() or
-            !load.effects.immediate_source or load.immediates[0] == null or load.length != 10) return null;
+        if (load.flow != .next or load.effects.destination_register != Gpr.rax.slot() or !load.effects.immediate_source or load.immediates[0] == null or load.length != 10) return null;
         clobbered_gprs |= Gpr.rax.mask();
         std.mem.writeInt(u64, candidate.original[0..8], @bitCast(load.immediates[0].?.value), .little);
         cursor += load.length;
         if (cursor >= code.len) return null;
         const store = decoder.decode(code[cursor..], address + cursor) catch return null;
-        if (store.flow != .next or !store.effects.writes_memory or
-            store.effects.memory_base != candidate.base_register or
-            store.effects.displacement != candidate.slot or
-            store.effects.memory_width != 8 or store.effects.source_register != Gpr.rax.slot()) return null;
+        if (store.flow != .next or !store.effects.writes_memory or store.effects.memory_base != candidate.base_register or store.effects.displacement != candidate.slot or store.effects.memory_width != 8 or store.effects.source_register != Gpr.rax.slot()) return null;
         cursor += store.length;
     } else return null;
     if (cursor >= code.len) return null;
     const nul = decoder.decode(code[cursor..], address + cursor) catch return null;
-    if (nul.flow != .next or !nul.effects.writes_memory or
-        nul.effects.memory_base != candidate.base_register or
-        nul.effects.displacement != candidate.slot + candidate.original_len or
-        nul.effects.memory_width != 1 or !nul.effects.immediate_source or
-        nul.immediates[0] == null or nul.immediates[0].?.value != 0) return null;
+    if (nul.flow != .next or !nul.effects.writes_memory or nul.effects.memory_base != candidate.base_register or nul.effects.displacement != candidate.slot + candidate.original_len or nul.effects.memory_width != 1 or !nul.effects.immediate_source or nul.immediates[0] == null or nul.immediates[0].?.value != 0) return null;
     candidate.span = cursor + nul.length;
     if (candidate.span < minInlineSpan(candidate)) return null;
     if (std.mem.indexOfScalar(u8, candidate.original[0..candidate.original_len], 0) != null) return null;
@@ -336,20 +308,13 @@ fn fragmentEnd(code: []const u8, address: u64, candidate: Candidate, clobbered_g
         cursor += instruction.length;
         if (instruction.flow != .next) return null;
         if (effects.writes_memory) {
-            if (effects.memory_base != candidate.base_register or effects.displacement < candidate.slot or
-                effects.displacement + effects.memory_width > candidate.slot + PAYLOAD_SIZE or
-                effects.registers_written != 0 or
-                !(effects.immediate_source or effects.source_register == Gpr.rax.slot() or
-                    instruction.vector.store_register == Xmm.xmm0.slot())) return null;
-            if (effects.memory_width == 1 and effects.displacement == candidate.slot + candidate.original_len and
-                effects.immediate_source and instruction.immediates[0].?.value == 0) return cursor;
+            if (effects.memory_base != candidate.base_register or effects.displacement < candidate.slot or effects.displacement + effects.memory_width > candidate.slot + PAYLOAD_SIZE or effects.registers_written != 0 or !(effects.immediate_source or effects.source_register == Gpr.rax.slot() or instruction.vector.store_register == Xmm.xmm0.slot())) return null;
+            if (effects.memory_width == 1 and effects.displacement == candidate.slot + candidate.original_len and effects.immediate_source and instruction.immediates[0].?.value == 0) return cursor;
         } else {
-            if (effects.registers_written & ~Gpr.rax.mask() != 0 or
-                instruction.vector.written & ~Xmm.xmm0.mask() != 0) return null;
+            if (effects.registers_written & ~Gpr.rax.mask() != 0 or instruction.vector.written & ~Xmm.xmm0.mask() != 0) return null;
             clobbered_gprs.* |= effects.registers_written;
             const scalar = effects.destination_register == Gpr.rax.slot();
-            const rip_load = instruction.rip_relative_address != null and
-                (scalar or instruction.vector.load_register == Xmm.xmm0.slot());
+            const rip_load = instruction.rip_relative_address != null and (scalar or instruction.vector.load_register == Xmm.xmm0.slot());
             if (!rip_load and !(scalar and effects.immediate_source)) return null;
         }
     }
@@ -372,7 +337,13 @@ fn matchFragments(
     var candidate = if (hoisted)
         matchHoistedHeader(code, address, file_offset) orelse return null
     else blk: {
-        const header = matchHeader(code, address, file_offset, scan.data, scan.data_address) orelse return null;
+        const header = matchHeader(
+            code,
+            address,
+            file_offset,
+            scan.data,
+            scan.data_address,
+        ) orelse return null;
         clobbered_xmms = header.clobbered_xmms;
         break :blk header.candidate;
     };
@@ -391,8 +362,7 @@ fn matchFragments(
     );
     var matched = false;
     for (scan.matches.items) |entry| {
-        if (entry.base_register_slot != candidate.base_register or entry.displacement != candidate.slot or
-            entry.text.len != candidate.original_len or !entry.terminated) continue;
+        if (entry.base_register_slot != candidate.base_register or entry.displacement != candidate.slot or entry.text.len != candidate.original_len or !entry.terminated) continue;
         if (matched and !std.mem.eql(u8, candidate.original[0..candidate.original_len], entry.text)) return null;
         @memcpy(candidate.original[0..entry.text.len], entry.text);
         matched = true;
@@ -436,9 +406,7 @@ const DESTRUCTOR_CALL_OFFSET = STRING_DESTRUCTOR_PREFIX.len + 24;
 /// Confirms the call target matches the MSVC std::string capacity-based destructor.
 pub fn isStringDestructor(executable: []const u8, target: u64) !bool {
     const destructor = (try pe.codeAt(executable, target)) orelse return false;
-    return destructor.len > DESTRUCTOR_CALL_OFFSET and
-        std.mem.startsWith(u8, destructor, STRING_DESTRUCTOR_PREFIX) and
-        destructor[DESTRUCTOR_CALL_OFFSET] == x86_constants.CALL_REL32_OPCODE;
+    return destructor.len > DESTRUCTOR_CALL_OFFSET and std.mem.startsWith(u8, destructor, STRING_DESTRUCTOR_PREFIX) and destructor[DESTRUCTOR_CALL_OFFSET] == x86_constants.CALL_REL32_OPCODE;
 }
 
 /// Checks the immediate renderer cleanup against the object's capacity-based destructor.
@@ -466,8 +434,7 @@ pub fn verifiesHeapCleanup(executable: []const u8, code: []const u8, address: u6
 /// Recognizes the shared Win64 text rendering consumer.
 pub fn isTextConsumer(code: []const u8) bool {
     const check_offset = CONSUMER_PROLOGUE.len + @sizeOf(i32);
-    return std.mem.startsWith(u8, code, CONSUMER_PROLOGUE) and code.len >= check_offset and
-        std.mem.startsWith(u8, code[check_offset..], CONSUMER_STRING_USE);
+    return std.mem.startsWith(u8, code, CONSUMER_PROLOGUE) and code.len >= check_offset and std.mem.startsWith(u8, code[check_offset..], CONSUMER_STRING_USE);
 }
 
 /// Checks the candidate against decoded boundaries starting at a known function entry.
@@ -533,9 +500,7 @@ fn reachesCmovaStringAssign(
         const step = decoder.decode(tail[cursor..], address + cursor) catch return false;
         if (step.effects.registers_read & pending_gprs != 0) return false;
         if (step.vector.read & pending_xmms != 0) {
-            const self_zero = tail.len - cursor >= 3 and tail[cursor] == 0x0f and
-                tail[cursor + 1] == 0x57 and (tail[cursor + 2] & 0xc0) == 0xc0 and
-                ((tail[cursor + 2] >> 3) & 7) == (tail[cursor + 2] & 7);
+            const self_zero = tail.len - cursor >= 3 and tail[cursor] == 0x0f and tail[cursor + 1] == 0x57 and (tail[cursor + 2] & 0xc0) == 0xc0 and ((tail[cursor + 2] >> 3) & 7) == (tail[cursor + 2] & 7);
             if (!self_zero) return false;
             pending_xmms &= ~(@as(u32, 1) << @intCast(tail[cursor + 2] & 7));
         }
@@ -543,16 +508,12 @@ fn reachesCmovaStringAssign(
         pending_xmms &= ~step.vector.fully_written;
 
         if (step.flow == .call) {
-            if (saw_lea and saw_cmp and saw_cmova and saw_len and
-                (pending_gprs & ~Gpr.maskOf(&.{ .r10, .r11, .rax })) == 0 and pending_xmms == 0)
-            {
+            if (saw_lea and saw_cmp and saw_cmova and saw_len and (pending_gprs & ~Gpr.maskOf(&.{ .r10, .r11, .rax })) == 0 and pending_xmms == 0) {
                 const target = step.branch_target orelse return false;
                 const body = (try pe.codeAt(executable, target)) orelse return false;
                 return std.mem.startsWith(u8, body, pe.STRING_ASSIGN_PREFIX);
             }
-            if ((pending_gprs & ~Gpr.maskOf(&.{ .r10, .r11, .rax })) != 0 or pending_xmms != 0 or
-                saw_lea or saw_cmova or saw_len)
-            {
+            if ((pending_gprs & ~Gpr.maskOf(&.{ .r10, .r11, .rax })) != 0 or pending_xmms != 0 or saw_lea or saw_cmova or saw_len) {
                 return false;
             }
             pending_gprs &= ~Gpr.maskOf(&.{ .r10, .r11, .rax });
@@ -564,39 +525,36 @@ fn reachesCmovaStringAssign(
         var recognized_rdx_write = false;
         var recognized_r8_write = false;
         if (step.effects.base_address) |base_addr| {
-            if (step.effects.destination_register == Gpr.rdx.slot() and
-                base_addr.register == base_register and base_addr.displacement == slot)
-            {
+            if (step.effects.destination_register == Gpr.rdx.slot() and base_addr.register == base_register and base_addr.displacement == slot) {
                 saw_lea = true;
                 recognized_rdx_write = true;
             }
         }
-        if (step.length >= 6 and tail[cursor] == 0x48 and tail[cursor + 1] == 0x83 and
-            (tail[cursor + 2] & 0x38) == 0x38 and step.immediates[0] != null and
-            step.immediates[0].?.value == PAYLOAD_SIZE - 1 and
-            matchesBaseSlotMemory(tail[cursor..][0..step.length], 2, base_register, slot + PAYLOAD_SIZE + @sizeOf(u64), 7))
-        {
+        if (step.length >= 6 and tail[cursor] == 0x48 and tail[cursor + 1] == 0x83 and (tail[cursor + 2] & 0x38) == 0x38 and step.immediates[0] != null and step.immediates[0].?.value == PAYLOAD_SIZE - 1 and matchesBaseSlotMemory(
+            tail[cursor..][0..step.length],
+            2,
+            base_register,
+            slot + PAYLOAD_SIZE + @sizeOf(u64),
+            7,
+        )) {
             saw_cmp = true;
-        } else if (saw_cmp and !saw_cmova and step.length >= 6 and tail[cursor] == 0x48 and
-            tail[cursor + 1] == 0x0f and tail[cursor + 2] == 0x47 and
-            step.effects.destination_register == Gpr.rdx.slot() and
-            matchesBaseSlotMemory(tail[cursor..][0..step.length], 3, base_register, slot, 2))
-        {
+        } else if (saw_cmp and !saw_cmova and step.length >= 6 and tail[cursor] == 0x48 and tail[cursor + 1] == 0x0f and tail[cursor + 2] == 0x47 and step.effects.destination_register == Gpr.rdx.slot() and matchesBaseSlotMemory(
+            tail[cursor..][0..step.length],
+            3,
+            base_register,
+            slot,
+            2,
+        )) {
             saw_cmova = true;
             recognized_rdx_write = true;
         } else if (step.effects.source_memory) |mem| {
-            if (mem.base == base_register and mem.width == 8 and
-                mem.displacement == slot + PAYLOAD_SIZE and
-                step.effects.destination_register == Gpr.r8.slot())
-            {
+            if (mem.base == base_register and mem.width == 8 and mem.displacement == slot + PAYLOAD_SIZE and step.effects.destination_register == Gpr.r8.slot()) {
                 saw_len = true;
                 recognized_r8_write = true;
             }
         }
-        if (!recognized_rdx_write and (saw_lea or saw_cmova) and
-            step.effects.registers_written & Gpr.rdx.mask() != 0) return false;
-        if (!recognized_r8_write and saw_len and
-            step.effects.registers_written & Gpr.r8.mask() != 0) return false;
+        if (!recognized_rdx_write and (saw_lea or saw_cmova) and step.effects.registers_written & Gpr.rdx.mask() != 0) return false;
+        if (!recognized_r8_write and saw_len and step.effects.registers_written & Gpr.r8.mask() != 0) return false;
         cursor += step.length;
     }
     return false;
@@ -628,12 +586,8 @@ pub fn find(
     var searched_constructor = false;
     var cursor: usize = 0;
     while (cursor < code.len) {
-        const is_xorps = std.mem.startsWith(u8, code[cursor..], x86_constants.XORPS_XMM0_XMM0) or
-            (cursor + 4 <= code.len and code[cursor] == 0x40 and
-                std.mem.startsWith(u8, code[cursor + 1 ..], x86_constants.XORPS_XMM0_XMM0));
-        const is_hoisted = !is_xorps and
-            ((cursor + 8 <= code.len and code[cursor] == 0x48 and code[cursor + 1] == 0xc7 and (code[cursor + 2] & 0x38) == 0) or
-                (cursor + 7 <= code.len and code[cursor] == 0xc7 and (code[cursor + 1] & 0x38) == 0));
+        const is_xorps = std.mem.startsWith(u8, code[cursor..], x86_constants.XORPS_XMM0_XMM0) or (cursor + 4 <= code.len and code[cursor] == 0x40 and std.mem.startsWith(u8, code[cursor + 1 ..], x86_constants.XORPS_XMM0_XMM0));
+        const is_hoisted = !is_xorps and ((cursor + 8 <= code.len and code[cursor] == 0x48 and code[cursor + 1] == 0xc7 and (code[cursor + 2] & 0x38) == 0) or (cursor + 7 <= code.len and code[cursor] == 0xc7 and (code[cursor + 1] & 0x38) == 0));
         if (!is_xorps and !is_hoisted) {
             cursor += 1;
             continue;
@@ -646,14 +600,26 @@ pub fn find(
         var candidate = if (is_xorps) (if (match(code[offset..], address, file_offset)) |matched_imm| blk: {
             clobbered_gprs = matched_imm.clobbered_gprs;
             break :blk matched_imm.candidate;
-        } else if (try matchFragments(code[offset..], address, file_offset, scan, false)) |matched_frag| blk: {
+        } else if (try matchFragments(
+            code[offset..],
+            address,
+            file_offset,
+            scan,
+            false,
+        )) |matched_frag| blk: {
             clobbered_gprs = matched_frag.clobbered_gprs;
             clobbered_xmms = matched_frag.clobbered_xmms;
             break :blk matched_frag.candidate;
         } else {
             cursor += 1;
             continue;
-        }) else if (try matchFragments(code[offset..], address, file_offset, scan, true)) |matched_frag| blk: {
+        }) else if (try matchFragments(
+            code[offset..],
+            address,
+            file_offset,
+            scan,
+            true,
+        )) |matched_frag| blk: {
             clobbered_gprs = matched_frag.clobbered_gprs;
             clobbered_xmms = matched_frag.clobbered_xmms;
             break :blk matched_frag.candidate;
@@ -665,10 +631,7 @@ pub fn find(
         const raw_tail = code[offset + candidate.span ..];
         const raw_tail_addr = candidate.address + candidate.span;
         var verified_cleanup = false;
-        if (!candidate.hoisted_header and candidate.base_register == Gpr.rbp.slot() and
-            clobbered_xmms == Xmm.xmm0.mask() and
-            try verifyConsumer(executable, raw_tail, raw_tail_addr, candidate.slot))
-        {
+        if (!candidate.hoisted_header and candidate.base_register == Gpr.rbp.slot() and clobbered_xmms == Xmm.xmm0.mask() and try verifyConsumer(executable, raw_tail, raw_tail_addr, candidate.slot)) {
             if (candidate.span < minInlineSpan(candidate)) {
                 cursor += 1;
                 continue;
@@ -738,12 +701,7 @@ pub fn find(
         const original = candidate.original[0..candidate.original_len];
         const translation_value = if (dictionary) |keys| try keys.get(.{ .original_string = original }) else null;
         if (translation_value) |translation| {
-            if (translation.len >= PAYLOAD_SIZE and
-                verified_cleanup and
-                (candidate.span >= heapSetupSize(candidate) or
-                    (candidate.span >= JMP_REL32_SIZE and
-                        try pe.supportsStubFrame(executable, candidate.address, null))))
-            {
+            if (translation.len >= PAYLOAD_SIZE and verified_cleanup and (candidate.span >= heapSetupSize(candidate) or (candidate.span >= JMP_REL32_SIZE and try pe.supportsStubFrame(executable, candidate.address, null)))) {
                 if (!searched_constructor) {
                     constructor = try pe.findLengthConstructor(executable, text);
                     searched_constructor = true;
@@ -778,6 +736,7 @@ fn encodeObjectLea(base_register: u8, slot: i64, buf: *[8]u8) ![]const u8 {
     return buf[0..lea.len];
 }
 
+/// File and virtual bounds of an emitted PE heap-copy stub.
 pub const StubTarget = struct {
     address: u64,
     offset: usize,
@@ -840,7 +799,13 @@ fn writeHeap(executable: []u8, candidate: Candidate, target: u64, length: u32) !
     if (candidate.span < heapSetupSize(candidate)) return error.InvalidStringReference;
     const code = executable[candidate.file_offset..][0..candidate.span];
     var scratch: [64]u8 = undefined;
-    const body_len = try writeHeapBody(&scratch, candidate.address, candidate, target, length);
+    const body_len = try writeHeapBody(
+        &scratch,
+        candidate.address,
+        candidate,
+        target,
+        length,
+    );
     @memset(code, x86_constants.NOP_OPCODE);
     @memcpy(code[0..body_len], scratch[0..body_len]);
 }
@@ -874,7 +839,13 @@ pub fn writeStub(
 
     const stub_bytes = executable[stub.offset..][0..stub.size];
     @memset(stub_bytes, x86_constants.NOP_OPCODE);
-    const body_len = try writeHeapBody(stub_bytes, stub.address, candidate, target, length);
+    const body_len = try writeHeapBody(
+        stub_bytes,
+        stub.address,
+        candidate,
+        target,
+        length,
+    );
     var return_jump: [JMP_REL32_SIZE]u8 = undefined;
     try encoder.writeNearJump(&return_jump, stub.address + body_len, candidate.address + candidate.span);
     @memcpy(stub_bytes[body_len..][0..return_jump.len], &return_jump);
@@ -943,13 +914,19 @@ test "pe_inline_copy: reconstructs split RIP-relative inline text" {
     defer dictionary.deinit();
     var matches: std.ArrayList(assembled.Match) = .empty;
     defer matches.deinit(std.testing.allocator);
-    const matched = (try matchFragments(sample, 0x1000, 0, .{
-        .allocator = std.testing.allocator,
-        .data = "Test",
-        .data_address = 0x1000 + sample.len - 11,
-        .dictionary = &dictionary,
-        .matches = &matches,
-    }, false)).?;
+    const matched = (try matchFragments(
+        sample,
+        0x1000,
+        0,
+        .{
+            .allocator = std.testing.allocator,
+            .data = "Test",
+            .data_address = 0x1000 + sample.len - 11,
+            .dictionary = &dictionary,
+            .matches = &matches,
+        },
+        false,
+    )).?;
     try std.testing.expectEqualStrings("Test!", matched.candidate.original[0..matched.candidate.original_len]);
 }
 
@@ -988,13 +965,19 @@ test "pe_inline_copy: matches rsp-backed hoisted SSO header and cmova join block
     defer dictionary.deinit();
     var matches: std.ArrayList(assembled.Match) = .empty;
     defer matches.deinit(std.testing.allocator);
-    const matched = (try matchFragments(sample, 0x1000, 0, .{
-        .allocator = std.testing.allocator,
-        .data = "Test",
-        .data_address = 0x1000 + 9 + 6,
-        .dictionary = &dictionary,
-        .matches = &matches,
-    }, true)).?;
+    const matched = (try matchFragments(
+        sample,
+        0x1000,
+        0,
+        .{
+            .allocator = std.testing.allocator,
+            .data = "Test",
+            .data_address = 0x1000 + 9 + 6,
+            .dictionary = &dictionary,
+            .matches = &matches,
+        },
+        true,
+    )).?;
     try std.testing.expectEqual(@as(u8, Gpr.rsp.slot()), matched.candidate.base_register);
     try std.testing.expectEqual(@as(i64, 0x58), matched.candidate.slot);
     try std.testing.expect(matched.candidate.hoisted_header);
@@ -1065,11 +1048,17 @@ test "pe_inline_copy: writeStub detours short SSO initializer to out-of-line hea
     var image: [128]u8 = @splat(0);
     const stub_offset: usize = 64;
     const stub_size = stubSize(candidate);
-    try writeStub(&image, candidate, 0x2000, 28, .{
-        .address = 0x1040,
-        .offset = stub_offset,
-        .size = stub_size,
-    });
+    try writeStub(
+        &image,
+        candidate,
+        0x2000,
+        28,
+        .{
+            .address = 0x1040,
+            .offset = stub_offset,
+            .size = stub_size,
+        },
+    );
     const entry_jump = try decoder.decode(image[0..candidate.span], 0x1000);
     try std.testing.expectEqual(decoder.Flow.jump, entry_jump.flow);
     try std.testing.expectEqual(@as(?u64, 0x1040), entry_jump.branch_target);
@@ -1121,13 +1110,19 @@ test "pe_inline_copy: accepts rex xorps and packed XMM header" {
     defer dictionary.deinit();
     var matches: std.ArrayList(assembled.Match) = .empty;
     defer matches.deinit(std.testing.allocator);
-    const matched = (try matchFragments(&code, base_addr, 0, .{
-        .allocator = std.testing.allocator,
-        .data = &data,
-        .data_address = data_addr,
-        .dictionary = &dictionary,
-        .matches = &matches,
-    }, false)).?;
+    const matched = (try matchFragments(
+        &code,
+        base_addr,
+        0,
+        .{
+            .allocator = std.testing.allocator,
+            .data = &data,
+            .data_address = data_addr,
+            .dictionary = &dictionary,
+            .matches = &matches,
+        },
+        false,
+    )).?;
     try std.testing.expect(matched.candidate.packed_header);
     try std.testing.expectEqualStrings("Set worship", matched.candidate.original[0..matched.candidate.original_len]);
     try write(&code, matched.candidate, 0x2100, 3);

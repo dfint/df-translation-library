@@ -12,7 +12,13 @@ pub fn cleanGame(io: std.Io, allocator: std.mem.Allocator, game_path: []const u8
     while (try entries.next(io)) |entry| {
         const target = external.FileKind.identity.target(entry.name) orelse continue;
         cleanTarget(io, allocator, game, target) catch |err| {
-            error_log.logPathError(io, "clean", game_path, target, err);
+            error_log.logPathError(
+                io,
+                "clean",
+                game_path,
+                target,
+                err,
+            );
             first_error = first_error orelse err;
         };
     }
@@ -21,7 +27,13 @@ pub fn cleanGame(io: std.Io, allocator: std.mem.Allocator, game_path: []const u8
         const dir = game.openDir(io, tree, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => {
-                error_log.logPathError(io, "clean", tree, null, err);
+                error_log.logPathError(
+                    io,
+                    "clean",
+                    tree,
+                    null,
+                    err,
+                );
                 first_error = first_error orelse err;
                 continue;
             },
@@ -34,7 +46,13 @@ pub fn cleanGame(io: std.Io, allocator: std.mem.Allocator, game_path: []const u8
             tree,
             index == 0,
         ) catch |err| {
-            error_log.logPathError(io, "clean", tree, null, err);
+            error_log.logPathError(
+                io,
+                "clean",
+                tree,
+                null,
+                err,
+            );
             first_error = first_error orelse err;
             continue;
         };
@@ -63,7 +81,13 @@ fn cleanTree(
     var first_error: ?anyerror = null;
     while (try files.next(io)) |file| {
         cleanTarget(io, allocator, file.entry.dir, file.target) catch |err| {
-            error_log.logPathError(io, "clean", label, file.entry.path, err);
+            error_log.logPathError(
+                io,
+                "clean",
+                label,
+                file.entry.path,
+                err,
+            );
             first_error = first_error orelse err;
         };
     }

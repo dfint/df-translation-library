@@ -211,6 +211,7 @@ pub fn writeNearJump(code: *[x86.NEAR_JUMP_SIZE]u8, address: u64, target: u64) !
     std.mem.writeInt(i32, code[1..], displacement, .little);
 }
 
+/// Condition code nibble for x86 conditional jump (`Jcc`) instructions.
 pub const Condition = enum(u4) {
     equal = 4,
     not_equal = 5,
