@@ -103,9 +103,23 @@ fn processGame(io: std.Io, allocator: std.mem.Allocator, game_path: []const u8, 
     };
     defer if (init) |dir| dir.close(io);
 
-    const vanilla_error = try processTree(io, allocator, vanilla, "data/vanilla", true, operation);
+    const vanilla_error = try processTree(
+        io,
+        allocator,
+        vanilla,
+        "data/vanilla",
+        true,
+        operation,
+    );
     const init_error: ?anyerror = if (init) |dir|
-        try processTree(io, allocator, dir, "data/init", false, operation)
+        try processTree(
+            io,
+            allocator,
+            dir,
+            "data/init",
+            false,
+            operation,
+        )
     else
         null;
     if (vanilla_error) |err| return err;
@@ -130,7 +144,13 @@ fn processTree(
     while (try files.next(io)) |file| {
         const entry = file.entry;
         const target = file.target;
-        processFile(io, allocator, entry, target, operation) catch |err| {
+        processFile(
+            io,
+            allocator,
+            entry,
+            target,
+            operation,
+        ) catch |err| {
             if (operation == .translate) {
                 if (operation.translate.stats) |counts| counts.failed += 1;
             }
@@ -138,7 +158,13 @@ fn processTree(
                 .translate => "translate_external_files",
                 .restore => "restore_external_files",
             };
-            error_log.logPathError(io, op_name, label, entry.path, err);
+            error_log.logPathError(
+                io,
+                op_name,
+                label,
+                entry.path,
+                err,
+            );
             if (first_error == null) first_error = err;
         };
     }
@@ -202,7 +228,13 @@ test "translate_external_files: translates only types with a dictionary" {
     const raw_dictionary = try std.fs.path.join(allocator, &.{ game_path, "raw.csv" });
     defer allocator.free(raw_dictionary);
     var stats: TranslationStats = .{};
-    try translateExternalFiles(io, allocator, game_path, .{ .raw = raw_dictionary }, &stats);
+    try translateExternalFiles(
+        io,
+        allocator,
+        game_path,
+        .{ .raw = raw_dictionary },
+        &stats,
+    );
 
     const translated_raw = try objects.readFileAlloc(io, "creature.txt", allocator, .unlimited);
     defer allocator.free(translated_raw);
@@ -225,7 +257,13 @@ test "translate_external_files: translates only types with a dictionary" {
     try temp.dir.writeFile(io, .{ .sub_path = "text_set.csv", .data = "Original phrase,Translated phrase\n" });
     const text_set_dictionary = try std.fs.path.join(allocator, &.{ game_path, "text_set.csv" });
     defer allocator.free(text_set_dictionary);
-    try translateExternalFiles(io, allocator, game_path, .{ .text_set = text_set_dictionary }, &stats);
+    try translateExternalFiles(
+        io,
+        allocator,
+        game_path,
+        .{ .text_set = text_set_dictionary },
+        &stats,
+    );
 
     const translated_text_set = try objects.readFileAlloc(io, "phrases.txt", allocator, .unlimited);
     defer allocator.free(translated_text_set);
@@ -235,7 +273,13 @@ test "translate_external_files: translates only types with a dictionary" {
     try temp.dir.writeFile(io, .{ .sub_path = "text_set.csv", .data = "Original phrase,,Translated phrase\n" });
     try std.testing.expectError(
         error.InvalidCsvDictionaryRow,
-        translateExternalFiles(io, allocator, game_path, .{ .text_set = text_set_dictionary }, &stats),
+        translateExternalFiles(
+            io,
+            allocator,
+            game_path,
+            .{ .text_set = text_set_dictionary },
+            &stats,
+        ),
     );
 }
 
@@ -327,7 +371,13 @@ test "translate_external_files: updated source file replaces backup and translat
 test "translate_external_files: requires at least one dictionary" {
     try std.testing.expectError(
         error.MissingDictionaries,
-        translateExternalFiles(std.testing.io, std.testing.allocator, "missing-game", .{}, null),
+        translateExternalFiles(
+            std.testing.io,
+            std.testing.allocator,
+            "missing-game",
+            .{},
+            null,
+        ),
     );
 }
 
@@ -504,7 +554,13 @@ test "translate_external_files: strips LANGUAGE diacritics without dictionaries 
     defer allocator.free(game_path);
 
     var stats: TranslationStats = .{};
-    try translateExternalFiles(io, allocator, game_path, .{ .strip_language_diacritics = true }, &stats);
+    try translateExternalFiles(
+        io,
+        allocator,
+        game_path,
+        .{ .strip_language_diacritics = true },
+        &stats,
+    );
     try std.testing.expectEqual(@as(usize, 2), stats.language);
     try std.testing.expectEqual(@as(usize, 0), stats.failed);
 
@@ -564,11 +620,17 @@ test "translate_external_files: skips backup for unchanged RAW, TEXT_SET, and Lu
     defer allocator.free(ts_path);
 
     var stats: TranslationStats = .{};
-    try translateExternalFiles(io, allocator, game_path, .{
-        .raw = dict_path,
-        .text_set = ts_path,
-        .lua = dict_path,
-    }, &stats);
+    try translateExternalFiles(
+        io,
+        allocator,
+        game_path,
+        .{
+            .raw = dict_path,
+            .text_set = ts_path,
+            .lua = dict_path,
+        },
+        &stats,
+    );
     try std.testing.expectEqual(@as(usize, 1), stats.raw);
     try std.testing.expectEqual(@as(usize, 1), stats.text_set);
     try std.testing.expectEqual(@as(usize, 1), stats.lua);
@@ -599,12 +661,24 @@ test "translate_external_files: refreshes stale backup when updated source needs
     const raw_path = try std.fs.path.join(allocator, &.{ game_path, "raw.csv" });
     defer allocator.free(raw_path);
 
-    try translateExternalFiles(io, allocator, game_path, .{ .raw = raw_path }, null);
+    try translateExternalFiles(
+        io,
+        allocator,
+        game_path,
+        .{ .raw = raw_path },
+        null,
+    );
 
     const updated = "[OBJECT:CREATURE]\n[CREATURE:DWARF]\n[NAME:unmatched]\n";
     try objects.writeFile(io, .{ .sub_path = "creature.txt", .data = updated });
 
-    try translateExternalFiles(io, allocator, game_path, .{ .raw = raw_path }, null);
+    try translateExternalFiles(
+        io,
+        allocator,
+        game_path,
+        .{ .raw = raw_path },
+        null,
+    );
 
     const refreshed_backup = try objects.readFileAlloc(io, "creature.txt.bak", allocator, .unlimited);
     defer allocator.free(refreshed_backup);

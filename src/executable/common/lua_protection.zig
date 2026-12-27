@@ -858,7 +858,13 @@ test "lua_protection: detects luaX_tokens, luaL_Reg tables, and Lua code range o
     std.mem.writeInt(u64, bytes[fake_reg_offset..][0..8], image_base + version_rva, .little);
     std.mem.writeInt(u64, bytes[fake_reg_offset + 8 ..][0..8], image_base + 0x50000, .little);
 
-    try buildPeLuaFixture(&bytes, rdata_offset, rdata_size, text_offset, text_size);
+    try buildPeLuaFixture(
+        &bytes,
+        rdata_offset,
+        rdata_size,
+        text_offset,
+        text_size,
+    );
 
     var refs = [_]padding_patch.Reference{
         .{
@@ -960,7 +966,13 @@ test "lua_protection: discards provisional code ranges when luaX_tokens is absen
     std.mem.writeInt(u64, bytes[reg_offset + 16 ..][0..8], image_base + coro_rva, .little);
     std.mem.writeInt(u64, bytes[reg_offset + 24 ..][0..8], image_base + 0x1050, .little);
 
-    try buildPeLuaFixture(&bytes, rdata_offset, rdata_size, text_offset, text_size);
+    try buildPeLuaFixture(
+        &bytes,
+        rdata_offset,
+        rdata_size,
+        text_offset,
+        text_size,
+    );
 
     const refs = [_]padding_patch.Reference{
         .{
@@ -1229,7 +1241,13 @@ test "lua_protection: protects co_funcs, pk_funcs with NULL entries, and luaT_ty
     std.mem.writeInt(u64, bytes[cursor + 16 ..][0..8], thread_addr, .little);
     std.mem.writeInt(u64, bytes[cursor + 24 ..][0..8], upvalue_addr, .little);
 
-    try buildPeLuaFixture(&bytes, rdata_offset, rdata_size, text_offset, text_size);
+    try buildPeLuaFixture(
+        &bytes,
+        rdata_offset,
+        rdata_size,
+        text_offset,
+        text_size,
+    );
     @memset(bytes[text_offset..][0..31], 0x90);
     bytes[text_offset + 31] = 0xc3;
 
@@ -1388,7 +1406,13 @@ test "lua_protection: preserves luaX_tokens when luaT_typenames_ is adjacent in 
         std.mem.writeInt(u64, bytes[table_start + idx * 8 ..][0..8], addr, .little);
     }
 
-    try buildPeLuaFixture(&bytes, rdata_offset, rdata_size, text_offset, text_size);
+    try buildPeLuaFixture(
+        &bytes,
+        rdata_offset,
+        rdata_size,
+        text_offset,
+        text_size,
+    );
     const section: executable_layout.Section = .{
         .address = 0x2000,
         .offset = rdata_offset,

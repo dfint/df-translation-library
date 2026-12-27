@@ -1262,7 +1262,13 @@ fn findGeneralMutationDiagnosed(
     var active_fast_end_pos: usize = ENCODING_WINDOW;
     var active_fast_total_end: u64 = rejoin;
     if (branch_pos == null) {
-        if (try findGeneralBranchViaBranches(executable, branches, rejoin, ref.source, original.len)) |cfg_match| {
+        if (try findGeneralBranchViaBranches(
+            executable,
+            branches,
+            rejoin,
+            ref.source,
+            original.len,
+        )) |cfg_match| {
             const cfg_win_addr = cfg_match.fast_total_end_addr - ENCODING_WINDOW;
             const cfg_win = (try elf.codeAt(executable, cfg_win_addr)) orelse {
                 setRejection(reason_out, .window_unavailable);
@@ -1324,7 +1330,13 @@ fn findGeneralMutationDiagnosed(
     var spill_store_pos: ?usize = null;
     const lookback: usize = if (cfg_opt != null) 128 else 64;
     const search_start = if (ja_pos > lookback) ja_pos - lookback else 0;
-    const aligned_start = alignedWindowStart(cfg_opt, executable, active_window_addr, search_start, ja_pos);
+    const aligned_start = alignedWindowStart(
+        cfg_opt,
+        executable,
+        active_window_addr,
+        search_start,
+        ja_pos,
+    );
     var pos_cursor = aligned_start orelse search_start;
     while (pos_cursor < ja_pos) {
         const pos = pos_cursor;
@@ -1393,7 +1405,13 @@ fn findGeneralMutationDiagnosed(
     var effective_guard_pos = guard_pos;
     if (original.len > 1 and guard_pos >= 10) {
         const lim_start = if (guard_pos > 48) guard_pos - 48 else 0;
-        const aligned_lim = alignedWindowStart(cfg_opt, executable, active_window_addr, lim_start, guard_pos);
+        const aligned_lim = alignedWindowStart(
+            cfg_opt,
+            executable,
+            active_window_addr,
+            lim_start,
+            guard_pos,
+        );
         var lim_cursor = aligned_lim orelse lim_start;
         while (lim_cursor + 4 <= guard_pos) {
             const pos = lim_cursor;
@@ -1620,7 +1638,13 @@ fn findGeneralMutationDiagnosed(
 
     const fast_copy_slice = active_window[copy_pos..active_fast_end_pos];
     const copy_base_reg: Gpr = if (saw_first_add) (addr_base orelse .rax) else addr_base.?;
-    if (!validGeneralFastCopy(fast_copy_slice, fast_copy, original.len, copy_base_reg, addr_index)) {
+    if (!validGeneralFastCopy(
+        fast_copy_slice,
+        fast_copy,
+        original.len,
+        copy_base_reg,
+        addr_index,
+    )) {
         setRejection(reason_out, .fast_copy_invalid);
         return null;
     }
@@ -2009,7 +2033,13 @@ fn indexedGeneralFastCopyMatchesText(
     var prefix_cursor: usize = 0;
     while (prefix_cursor < prefix_code.len) {
         const step = decoder.decode(prefix_code[prefix_cursor..], prefix_address + prefix_cursor) catch return false;
-        updateLoadedValues(executable, strings, step, &gpr_imm, &xmm_bytes);
+        updateLoadedValues(
+            executable,
+            strings,
+            step,
+            &gpr_imm,
+            &xmm_bytes,
+        );
         prefix_cursor += step.length;
     }
 
@@ -2043,7 +2073,13 @@ fn indexedGeneralFastCopyMatchesText(
             @memcpy(buf[off..][0..width], val_bytes[0..width]);
             @memset(seen[off..][0..width], true);
         } else {
-            updateLoadedValues(executable, strings, step, &gpr_imm, &xmm_bytes);
+            updateLoadedValues(
+                executable,
+                strings,
+                step,
+                &gpr_imm,
+                &xmm_bytes,
+            );
         }
         cursor += step.length;
     }
@@ -2067,11 +2103,27 @@ fn areDeadAtRejoin(
     if (ref.source < section.address or ref.source - section.address >= section.size) return false;
     if (cfg_cache) |cache| {
         const cfg = (try cache.getOrBuild(allocator, executable, rejoin)) orelse return false;
-        return cfg.areDeadFrom(allocator, cache, executable, rejoin, general, vector, DEAD_GPRS_AT_CALL);
+        return cfg.areDeadFrom(
+            allocator,
+            cache,
+            executable,
+            rejoin,
+            general,
+            vector,
+            DEAD_GPRS_AT_CALL,
+        );
     }
     var cfg = (try function_cfg.build(allocator, executable, rejoin)) orelse return false;
     defer cfg.deinit(allocator);
-    return cfg.areDeadFrom(allocator, null, executable, rejoin, general, vector, DEAD_GPRS_AT_CALL);
+    return cfg.areDeadFrom(
+        allocator,
+        null,
+        executable,
+        rejoin,
+        general,
+        vector,
+        DEAD_GPRS_AT_CALL,
+    );
 }
 
 fn generalStubWritesAreDead(
@@ -2094,7 +2146,15 @@ fn generalStubWritesAreDead(
         vector |= step.vector.written;
         copy_cursor += step.length;
     }
-    return areDeadAtRejoin(allocator, cfg_cache, executable, rejoin, ref, general, vector);
+    return areDeadAtRejoin(
+        allocator,
+        cfg_cache,
+        executable,
+        rejoin,
+        ref,
+        general,
+        vector,
+    );
 }
 
 /// Checks that rejoin never reads any register written by the replaced fast-copy sequence.
@@ -2116,7 +2176,15 @@ fn fastCopyWritesNotRead(
         vector |= step.vector.written;
         copy_cursor += step.length;
     }
-    return areDeadAtRejoin(allocator, cfg_cache, executable, rejoin, ref, general, vector);
+    return areDeadAtRejoin(
+        allocator,
+        cfg_cache,
+        executable,
+        rejoin,
+        ref,
+        general,
+        vector,
+    );
 }
 
 fn hasUnexpectedInteriorEntry(
@@ -2511,7 +2579,15 @@ fn fastCopyWritesAreDead(
         offset += step.length;
     }
 
-    return areDeadAtRejoin(allocator, null, executable, rejoin, ref, general, vector);
+    return areDeadAtRejoin(
+        allocator,
+        null,
+        executable,
+        rejoin,
+        ref,
+        general,
+        vector,
+    );
 }
 
 /// Emits one immediate store per byte without borrowing another register.
@@ -2601,7 +2677,13 @@ pub fn write(
     stub: executable_layout.Section,
 ) !void {
     if (candidate.mirror) |mirror| {
-        try writeStackMirror(executable, candidate, mirror, translation, stub);
+        try writeStackMirror(
+            executable,
+            candidate,
+            mirror,
+            translation,
+            stub,
+        );
         const ref = candidate.ref;
         return encoder.redirectRipLea(
             executable,
@@ -2691,7 +2773,13 @@ pub fn write(
         const exit_file = candidate.ref.file_offset + x86.RIP_LEA_SIZE + CALL_SIZE;
         try copied.writeJump(executable[exit_file..][0..JUMP_SIZE], candidate.slow_exit, finish);
     } else {
-        try copied.writePayloadCopy(stub_body, stub_address, target, length, candidate.rejoin);
+        try copied.writePayloadCopy(
+            stub_body,
+            stub_address,
+            target,
+            length,
+            candidate.rejoin,
+        );
     }
     try copied.writeJump(copy[0..JUMP_SIZE], candidate.fast_copy, stub.address);
     @memset(copy[JUMP_SIZE..], x86.NOP_OPCODE);
@@ -2796,11 +2884,27 @@ test "elf_branch_mutation: rejects a continuation that observes a discarded regi
 
     var cfg1 = (try function_cfg.build(std.testing.allocator, &bytes, 0x1014)).?;
     defer cfg1.deinit(std.testing.allocator);
-    try std.testing.expect(!cfg1.areDeadFrom(std.testing.allocator, null, &bytes, 0x1014, Gpr.r10.mask(), 0, 0));
+    try std.testing.expect(!cfg1.areDeadFrom(
+        std.testing.allocator,
+        null,
+        &bytes,
+        0x1014,
+        Gpr.r10.mask(),
+        0,
+        0,
+    ));
 
     var cfg2 = (try function_cfg.build(std.testing.allocator, &bytes, 0x1018)).?;
     defer cfg2.deinit(std.testing.allocator);
-    try std.testing.expect(cfg2.areDeadFrom(std.testing.allocator, null, &bytes, 0x1018, Gpr.r10.mask(), 0, 0));
+    try std.testing.expect(cfg2.areDeadFrom(
+        std.testing.allocator,
+        null,
+        &bytes,
+        0x1018,
+        Gpr.r10.mask(),
+        0,
+        0,
+    ));
 }
 
 test "elf_branch_mutation: return discards scratch registers but preserves return values" {
@@ -2818,7 +2922,15 @@ test "elf_branch_mutation: return discards scratch registers but preserves retur
         0,
         0,
     ));
-    try std.testing.expect(!cfg.areDeadFrom(std.testing.allocator, null, &bytes, 0x1014, Gpr.rdx.mask(), 0, 0));
+    try std.testing.expect(!cfg.areDeadFrom(
+        std.testing.allocator,
+        null,
+        &bytes,
+        0x1014,
+        Gpr.rdx.mask(),
+        0,
+        0,
+    ));
     try std.testing.expect(!cfg.areDeadFrom(
         std.testing.allocator,
         null,
@@ -2906,7 +3018,14 @@ test "elf_branch_mutation: accepts short JA and an unpadded indexed dword copy" 
         address + branch - 3,
     );
 
-    const guard = (try matchGuard(&bytes, code[0..rejoin], address, slow, 4, .rsi_indexed)).?;
+    const guard = (try matchGuard(
+        &bytes,
+        code[0..rejoin],
+        address,
+        slow,
+        4,
+        .rsi_indexed,
+    )).?;
     try std.testing.expectEqual(@as(usize, copy_start), guard.copy_offset);
     try std.testing.expect(matchesIndexedDword(code[guard.copy_offset..rejoin], "yarn"));
     try std.testing.expect(!matchesIndexedDword(code[guard.copy_offset .. rejoin - 1], "yarn"));
@@ -3300,7 +3419,13 @@ test "elf_branch_mutation: private rejoin stub leaves shared rejoin untouched an
     const stub_len = cand.stubSize(12);
     try std.testing.expectEqual(copied.copyStubSize(12) + 5 + JUMP_SIZE, stub_len);
     const stub: executable_layout.Section = .{ .address = stub_addr, .offset = stub_off, .size = stub_len };
-    try write(&bytes, cand, 0x2020, "twelve bytes", stub);
+    try write(
+        &bytes,
+        cand,
+        0x2020,
+        "twelve bytes",
+        stub,
+    );
 
     // Original rejoin NUL displacement (5) must remain untouched; stub copy has 12.
     try std.testing.expectEqual(@as(u8, 5), bytes[rejoin_off + 3]);
@@ -3380,7 +3505,13 @@ test "elf_branch_mutation: write handles fast_copy_len when rejoin precedes guar
     };
     const stub_len = cand.stubSize(12);
     const stub: executable_layout.Section = .{ .address = stub_addr, .offset = stub_off, .size = stub_len };
-    try write(&bytes, cand, 0x2020, "twelve bytes", stub);
+    try write(
+        &bytes,
+        cand,
+        0x2020,
+        "twelve bytes",
+        stub,
+    );
 
     const jmp_step = try decoder.decode(bytes[fast_copy_off..], fast_copy_addr);
     try std.testing.expectEqual(stub_addr, jmp_step.branch_target.?);

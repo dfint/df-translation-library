@@ -796,8 +796,20 @@ fn planLiteralEdits(
             entries,
             plan,
         );
-        const selected = try planPeSetccPairs(allocator, context, refs, plan, lua_protected);
-        try planPeBranchMutations(context, refs, &index, entries, plan);
+        const selected = try planPeSetccPairs(
+            allocator,
+            context,
+            refs,
+            plan,
+            lua_protected,
+        );
+        try planPeBranchMutations(
+            context,
+            refs,
+            &index,
+            entries,
+            plan,
+        );
         extra_relocations = selected + try planSuffixes(
             context,
             refs,
@@ -2266,7 +2278,13 @@ test "patch_planning: markAmbiguousExternalRefs checks duplicate occurrences" {
         },
     };
     const lua_protected: lua_protection.Protected = .{};
-    markAmbiguousExternalRefs(data, section, &lua_protected, &refs, &entries);
+    markAmbiguousExternalRefs(
+        data,
+        section,
+        &lua_protected,
+        &refs,
+        &entries,
+    );
     try std.testing.expectEqual(true, entries.get("a_b").?.shouldReportUntranslated(3));
     try std.testing.expectEqual(false, entries.get("only_tech").?.shouldReportUntranslated(9));
 }

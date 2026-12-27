@@ -189,8 +189,20 @@ test "error_log: skips logging when log path is unset and appends when configure
 
     logError(io, "clean", "AccessDenied", null);
     logError(io, "clean", "FileNotFound", "game");
-    logPathError(io, "translate_external_files", "data/vanilla", "creature.txt", error.FileNotFound);
-    logPathError(io, "clean", "data/init", null, error.AccessDenied);
+    logPathError(
+        io,
+        "translate_external_files",
+        "data/vanilla",
+        "creature.txt",
+        error.FileNotFound,
+    );
+    logPathError(
+        io,
+        "clean",
+        "data/init",
+        null,
+        error.AccessDenied,
+    );
 
     const contents = try temp.dir.readFileAlloc(io, "custom.log", allocator, .unlimited);
     defer allocator.free(contents);

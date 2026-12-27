@@ -128,7 +128,7 @@ pub fn build(b: *std.Build) void {
                 .name = "df.trailing_comma_over_four",
                 .path = "lint/trailing_comma_over_four.zig",
             },
-        }, .{ .severity = .warning });
+        }, .{ .severity = .@"error" });
         builder.addRule(.{
             .custom = .{
                 .name = "df.multiline_boolean",

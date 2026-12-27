@@ -275,7 +275,13 @@ fn match(code: []const u8, address: u64, file_offset: usize) ?struct {
     candidate: Candidate,
     clobbered_gprs: u16,
 } {
-    const header = matchHeader(code, address, file_offset, &.{}, 0) orelse return null;
+    const header = matchHeader(
+        code,
+        address,
+        file_offset,
+        &.{},
+        0,
+    ) orelse return null;
     var candidate = header.candidate;
     var cursor = candidate.span;
     var clobbered_gprs: u16 = 0;
@@ -373,7 +379,13 @@ fn matchFragments(
     var candidate = if (hoisted)
         matchHoistedHeader(code, address, file_offset) orelse return null
     else blk: {
-        const header = matchHeader(code, address, file_offset, scan.data, scan.data_address) orelse return null;
+        const header = matchHeader(
+            code,
+            address,
+            file_offset,
+            scan.data,
+            scan.data_address,
+        ) orelse return null;
         clobbered_xmms = header.clobbered_xmms;
         break :blk header.candidate;
     };
@@ -575,13 +587,25 @@ fn reachesCmovaStringAssign(
         if (step.length >= 6 and tail[cursor] == 0x48 and tail[cursor + 1] == 0x83 and
             (tail[cursor + 2] & 0x38) == 0x38 and step.immediates[0] != null and
             step.immediates[0].?.value == PAYLOAD_SIZE - 1 and
-            matchesBaseSlotMemory(tail[cursor..][0..step.length], 2, base_register, slot + PAYLOAD_SIZE + @sizeOf(u64), 7))
+            matchesBaseSlotMemory(
+                tail[cursor..][0..step.length],
+                2,
+                base_register,
+                slot + PAYLOAD_SIZE + @sizeOf(u64),
+                7,
+            ))
         {
             saw_cmp = true;
         } else if (saw_cmp and !saw_cmova and step.length >= 6 and tail[cursor] == 0x48 and
             tail[cursor + 1] == 0x0f and tail[cursor + 2] == 0x47 and
             step.effects.destination_register == Gpr.rdx.slot() and
-            matchesBaseSlotMemory(tail[cursor..][0..step.length], 3, base_register, slot, 2))
+            matchesBaseSlotMemory(
+                tail[cursor..][0..step.length],
+                3,
+                base_register,
+                slot,
+                2,
+            ))
         {
             saw_cmova = true;
             recognized_rdx_write = true;
@@ -647,14 +671,26 @@ pub fn find(
         var candidate = if (is_xorps) (if (match(code[offset..], address, file_offset)) |matched_imm| blk: {
             clobbered_gprs = matched_imm.clobbered_gprs;
             break :blk matched_imm.candidate;
-        } else if (try matchFragments(code[offset..], address, file_offset, scan, false)) |matched_frag| blk: {
+        } else if (try matchFragments(
+            code[offset..],
+            address,
+            file_offset,
+            scan,
+            false,
+        )) |matched_frag| blk: {
             clobbered_gprs = matched_frag.clobbered_gprs;
             clobbered_xmms = matched_frag.clobbered_xmms;
             break :blk matched_frag.candidate;
         } else {
             cursor += 1;
             continue;
-        }) else if (try matchFragments(code[offset..], address, file_offset, scan, true)) |matched_frag| blk: {
+        }) else if (try matchFragments(
+            code[offset..],
+            address,
+            file_offset,
+            scan,
+            true,
+        )) |matched_frag| blk: {
             clobbered_gprs = matched_frag.clobbered_gprs;
             clobbered_xmms = matched_frag.clobbered_xmms;
             break :blk matched_frag.candidate;
@@ -842,7 +878,13 @@ fn writeHeap(executable: []u8, candidate: Candidate, target: u64, length: u32) !
     if (candidate.span < heapSetupSize(candidate)) return error.InvalidStringReference;
     const code = executable[candidate.file_offset..][0..candidate.span];
     var scratch: [64]u8 = undefined;
-    const body_len = try writeHeapBody(&scratch, candidate.address, candidate, target, length);
+    const body_len = try writeHeapBody(
+        &scratch,
+        candidate.address,
+        candidate,
+        target,
+        length,
+    );
     @memset(code, x86_constants.NOP_OPCODE);
     @memcpy(code[0..body_len], scratch[0..body_len]);
 }
@@ -876,7 +918,13 @@ pub fn writeStub(
 
     const stub_bytes = executable[stub.offset..][0..stub.size];
     @memset(stub_bytes, x86_constants.NOP_OPCODE);
-    const body_len = try writeHeapBody(stub_bytes, stub.address, candidate, target, length);
+    const body_len = try writeHeapBody(
+        stub_bytes,
+        stub.address,
+        candidate,
+        target,
+        length,
+    );
     var return_jump: [JMP_REL32_SIZE]u8 = undefined;
     try encoder.writeNearJump(&return_jump, stub.address + body_len, candidate.address + candidate.span);
     @memcpy(stub_bytes[body_len..][0..return_jump.len], &return_jump);
@@ -945,13 +993,19 @@ test "pe_inline_copy: reconstructs split RIP-relative inline text" {
     defer dictionary.deinit();
     var matches: std.ArrayList(assembled.Match) = .empty;
     defer matches.deinit(std.testing.allocator);
-    const matched = (try matchFragments(sample, 0x1000, 0, .{
-        .allocator = std.testing.allocator,
-        .data = "Test",
-        .data_address = 0x1000 + sample.len - 11,
-        .dictionary = &dictionary,
-        .matches = &matches,
-    }, false)).?;
+    const matched = (try matchFragments(
+        sample,
+        0x1000,
+        0,
+        .{
+            .allocator = std.testing.allocator,
+            .data = "Test",
+            .data_address = 0x1000 + sample.len - 11,
+            .dictionary = &dictionary,
+            .matches = &matches,
+        },
+        false,
+    )).?;
     try std.testing.expectEqualStrings("Test!", matched.candidate.original[0..matched.candidate.original_len]);
 }
 
@@ -990,13 +1044,19 @@ test "pe_inline_copy: matches rsp-backed hoisted SSO header and cmova join block
     defer dictionary.deinit();
     var matches: std.ArrayList(assembled.Match) = .empty;
     defer matches.deinit(std.testing.allocator);
-    const matched = (try matchFragments(sample, 0x1000, 0, .{
-        .allocator = std.testing.allocator,
-        .data = "Test",
-        .data_address = 0x1000 + 9 + 6,
-        .dictionary = &dictionary,
-        .matches = &matches,
-    }, true)).?;
+    const matched = (try matchFragments(
+        sample,
+        0x1000,
+        0,
+        .{
+            .allocator = std.testing.allocator,
+            .data = "Test",
+            .data_address = 0x1000 + 9 + 6,
+            .dictionary = &dictionary,
+            .matches = &matches,
+        },
+        true,
+    )).?;
     try std.testing.expectEqual(@as(u8, Gpr.rsp.slot()), matched.candidate.base_register);
     try std.testing.expectEqual(@as(i64, 0x58), matched.candidate.slot);
     try std.testing.expect(matched.candidate.hoisted_header);
@@ -1067,11 +1127,17 @@ test "pe_inline_copy: writeStub detours short SSO initializer to out-of-line hea
     var image: [128]u8 = @splat(0);
     const stub_offset: usize = 64;
     const stub_size = stubSize(candidate);
-    try writeStub(&image, candidate, 0x2000, 28, .{
-        .address = 0x1040,
-        .offset = stub_offset,
-        .size = stub_size,
-    });
+    try writeStub(
+        &image,
+        candidate,
+        0x2000,
+        28,
+        .{
+            .address = 0x1040,
+            .offset = stub_offset,
+            .size = stub_size,
+        },
+    );
     const entry_jump = try decoder.decode(image[0..candidate.span], 0x1000);
     try std.testing.expectEqual(decoder.Flow.jump, entry_jump.flow);
     try std.testing.expectEqual(@as(?u64, 0x1040), entry_jump.branch_target);
@@ -1123,13 +1189,19 @@ test "pe_inline_copy: accepts rex xorps and packed XMM header" {
     defer dictionary.deinit();
     var matches: std.ArrayList(assembled.Match) = .empty;
     defer matches.deinit(std.testing.allocator);
-    const matched = (try matchFragments(&code, base_addr, 0, .{
-        .allocator = std.testing.allocator,
-        .data = &data,
-        .data_address = data_addr,
-        .dictionary = &dictionary,
-        .matches = &matches,
-    }, false)).?;
+    const matched = (try matchFragments(
+        &code,
+        base_addr,
+        0,
+        .{
+            .allocator = std.testing.allocator,
+            .data = &data,
+            .data_address = data_addr,
+            .dictionary = &dictionary,
+            .matches = &matches,
+        },
+        false,
+    )).?;
     try std.testing.expect(matched.candidate.packed_header);
     try std.testing.expectEqualStrings("Set worship", matched.candidate.original[0..matched.candidate.original_len]);
     try write(&code, matched.candidate, 0x2100, 3);

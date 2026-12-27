@@ -702,7 +702,13 @@ fn measuresCString(
             return elf.isImportThunk(executable, call.branch_target orelse return false, slot);
         }
     }
-    return measuresCStringStructurally(executable, address, body, imports, from_rdx);
+    return measuresCStringStructurally(
+        executable,
+        address,
+        body,
+        imports,
+        from_rdx,
+    );
 }
 
 const StrlenPrologue = struct {
@@ -770,7 +776,13 @@ fn measuresCStringStructurally(
 ) !bool {
     const slot = imports.strlen orelse return false;
     if (std.mem.startsWith(u8, body, orders_append_setup)) return false;
-    const prologue = (try matchStrlenPrologue(executable, address, body, slot, from_rdx)) orelse return false;
+    const prologue = (try matchStrlenPrologue(
+        executable,
+        address,
+        body,
+        slot,
+        from_rdx,
+    )) orelse return false;
     return verifiesMeasuredStdString(
         executable,
         body[prologue.post_offset..],
@@ -789,7 +801,13 @@ fn isCStringAssign(
 ) !bool {
     const strlen_slot = imports.strlen orelse return false;
     const memcpy_slot = imports.memcpy orelse return false;
-    const prologue = (try matchStrlenPrologue(executable, address, body, strlen_slot, false)) orelse return false;
+    const prologue = (try matchStrlenPrologue(
+        executable,
+        address,
+        body,
+        strlen_slot,
+        false,
+    )) orelse return false;
     const code = body[prologue.post_offset..];
     const pc = address + prologue.post_offset;
     var len_mask: u16 = Gpr.rax.mask();
@@ -833,7 +851,13 @@ fn isCStringAssign(
                 }
                 if (saw_sso_lea and !saw_grow_check) {
                     const grow_code = (try elf.codeAt(executable, target)) orelse return false;
-                    if (!try verifiesAssignGrow(executable, target, grow_code, len_mask, input_mask)) return false;
+                    if (!try verifiesAssignGrow(
+                        executable,
+                        target,
+                        grow_code,
+                        len_mask,
+                        input_mask,
+                    )) return false;
                     saw_grow_check = true;
                     offset += step.length;
                     continue;
@@ -3251,11 +3275,23 @@ test "elf_relocation_patch: ostreamLengthOperand accepts mov edx separated from 
         .code_remaining = caller.len - 8,
         .preceding_edx_distance = 8,
     };
-    const edit = (try ostreamLengthOperand(&bytes, ref, 5, slot_address, &.{})).?;
+    const edit = (try ostreamLengthOperand(
+        &bytes,
+        ref,
+        5,
+        slot_address,
+        &.{},
+    )).?;
     try std.testing.expectEqual(@as(usize, caller_off + 1), edit.file_offset);
     try std.testing.expectEqual(caller_addr + 1, edit.address);
 
     // A branch entering between mov edx and lea rsi must still be rejected.
     const branch = [_]branch_index.DirectBranch{.{ .source = 0x1050, .target = caller_addr + 5 }};
-    try std.testing.expect((try ostreamLengthOperand(&bytes, ref, 5, slot_address, &branch)) == null);
+    try std.testing.expect((try ostreamLengthOperand(
+        &bytes,
+        ref,
+        5,
+        slot_address,
+        &branch,
+    )) == null);
 }

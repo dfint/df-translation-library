@@ -670,7 +670,14 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
     var pc: u64 = ref.source;
     var operand = beforePeLength(bytes, ref, old_length);
     if (operand == null) {
-        if (peStackStringViewOperand(bytes, code, ref, lea_size, ptr_slot, old_length)) |view_edit| {
+        if (peStackStringViewOperand(
+            bytes,
+            code,
+            ref,
+            lea_size,
+            ptr_slot,
+            old_length,
+        )) |view_edit| {
             return view_edit;
         }
     }
@@ -1274,7 +1281,13 @@ test "padding_patch: ELF replace can redirect a non-growing suffix without redir
     var shared_index: intersections.Index = .{};
     defer shared_index.deinit(allocator);
     const other: intersections.Owner = .{ .address = owner + 100, .text = "another literal" };
-    try shared_index.collect(allocator, bytes[544..569], 0x1000, pointer, other);
+    try shared_index.collect(
+        allocator,
+        bytes[544..569],
+        0x1000,
+        pointer,
+        other,
+    );
     {
         var overlaps = try shared_index.intersections(allocator);
         defer overlaps.deinit();
@@ -1290,7 +1303,13 @@ test "padding_patch: ELF replace can redirect a non-growing suffix without redir
         )) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(@as(?usize, 546), lengths.argument);
     }
-    try shared_index.collect(allocator, bytes[544..569], 0x1000, 0x1000, other);
+    try shared_index.collect(
+        allocator,
+        bytes[544..569],
+        0x1000,
+        0x1000,
+        other,
+    );
     var overlaps = try shared_index.intersections(allocator);
     defer overlaps.deinit();
     try std.testing.expect(try plan.sharedElfPointerLengths(
@@ -1662,7 +1681,14 @@ test "padding_patch: rejects PE stack string-view when base register, pair, or c
         .code_remaining = valid_code.len,
         .next_entry_distance = valid_code.len,
     };
-    const edit = peStackStringViewOperand(&bytes, valid_code, valid_ref, 7, Gpr.rax.slot(), 5).?;
+    const edit = peStackStringViewOperand(
+        &bytes,
+        valid_code,
+        valid_ref,
+        7,
+        Gpr.rax.slot(),
+        5,
+    ).?;
     try std.testing.expectEqual(@as(usize, 15), edit.file_offset);
 
     // Modifying rbp between the pair stores and the XMM load must reject the sequence,

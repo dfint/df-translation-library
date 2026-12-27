@@ -137,12 +137,24 @@ fn collectData(
     for (refs) |ref| {
         if (previous == ref.target) continue;
         previous = ref.target;
-        try addTarget(candidates, data, section, ref.target, literal_count);
+        try addTarget(
+            candidates,
+            data,
+            section,
+            ref.target,
+            literal_count,
+        );
     }
 
     const pairs = try planning.findPeSetccPairs(candidates.allocator, executable, section, refs);
     defer candidates.allocator.free(pairs);
-    for (pairs) |pair| try addTarget(candidates, data, section, pair.alternate_target, literal_count);
+    for (pairs) |pair| try addTarget(
+        candidates,
+        data,
+        section,
+        pair.alternate_target,
+        literal_count,
+    );
 }
 
 /// Collects text reconstructed by the PE patcher's instruction recognizers.
@@ -153,14 +165,26 @@ fn collectCode(
     section: executable_layout.Section,
 ) !void {
     const allocator = candidates.allocator;
-    const heap = try pe_heap.find(allocator, branches, executable, section, null);
+    const heap = try pe_heap.find(
+        allocator,
+        branches,
+        executable,
+        section,
+        null,
+    );
     for (heap) |candidate| {
         if (candidates.lua.isLuaCode(candidate.address)) continue;
         const start = candidate.file_offset - @as(usize, @intCast(candidate.address - candidate.block));
         try candidates.add(start, candidate.original);
     }
 
-    const inline_copies = try pe_inline.find(allocator, branches, executable, section, null);
+    const inline_copies = try pe_inline.find(
+        allocator,
+        branches,
+        executable,
+        section,
+        null,
+    );
     for (inline_copies) |*candidate| {
         if (candidates.lua.isLuaCode(candidate.address)) continue;
         try candidates.add(candidate.file_offset, candidate.original[0..candidate.original_len]);
@@ -172,7 +196,13 @@ fn collectCode(
         try candidates.add(candidate.file_offset, candidate.original[0..candidate.original_len]);
     }
 
-    try pe_append.collectOriginals(allocator, branches, executable, section, candidates);
+    try pe_append.collectOriginals(
+        allocator,
+        branches,
+        executable,
+        section,
+        candidates,
+    );
 }
 
 /// Result of scanning an executable for string candidates, references, and branches.

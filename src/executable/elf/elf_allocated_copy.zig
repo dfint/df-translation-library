@@ -227,7 +227,13 @@ fn matchBody(
         } else if (stackOperand(tail, x86.MOV_IMM_TO_RM_OPCODE, 0) != null) {
             if (!stores_head) return null;
             const displacement = object orelse return null;
-            var shape = matchObject(tail, address + cursor, cursor, original_length, displacement) orelse return null;
+            var shape = matchObject(
+                tail,
+                address + cursor,
+                cursor,
+                original_length,
+                displacement,
+            ) orelse return null;
             const pointer = stackOperand(code[pointer_offset..], x86.MOV_REG_TO_RM_OPCODE, Gpr.rax.encoding()).?;
             if (shape.late_length_store == null and
                 shape.paragraph_tail == null and
@@ -2068,7 +2074,15 @@ fn preWindowInlineAliasMask(
     while (work.items.len > 0) {
         const idx = work.pop().?;
         const blk = cfg.blocks[idx];
-        const out_m = transferInlineAliasMask(code, text_address, blk.start, blk.end, base_slot, buf_disp, in_masks[idx]);
+        const out_m = transferInlineAliasMask(
+            code,
+            text_address,
+            blk.start,
+            blk.end,
+            base_slot,
+            buf_disp,
+            in_masks[idx],
+        );
         if (visited[idx] and out_m == out_masks[idx]) continue;
         visited[idx] = true;
         out_masks[idx] = out_m;
@@ -2082,7 +2096,15 @@ fn preWindowInlineAliasMask(
         }
     }
     const target_blk = cfg.blocks[target_idx];
-    return transferInlineAliasMask(code, text_address, target_blk.start, match_block, base_slot, buf_disp, in_masks[target_idx]);
+    return transferInlineAliasMask(
+        code,
+        text_address,
+        target_blk.start,
+        match_block,
+        base_slot,
+        buf_disp,
+        in_masks[target_idx],
+    );
 }
 
 fn noLiveInlineBufferAliases(
@@ -2540,7 +2562,14 @@ fn findHeapStdStringDelete(
             if (e.source_memory) |sm| {
                 if (sm.base == base_slot and sm.width == 8 and sm.displacement == object) {
                     const tail = code[pos..@min(code.len, pos + DIALOGUE_DELETE_WINDOW)];
-                    if (try splitSsoDeleteTarget(executable, tail, text_address + pos, frame, object, delete_slot)) {
+                    if (try splitSsoDeleteTarget(
+                        executable,
+                        tail,
+                        text_address + pos,
+                        frame,
+                        object,
+                        delete_slot,
+                    )) {
                         return true;
                     }
                 }
@@ -2606,7 +2635,14 @@ fn findHeapStdStringDeleteViaCfg(
                 if (e.source_memory) |sm| {
                     if (sm.base == base_slot and sm.width == 8 and sm.displacement == object) {
                         const tail = code[pos..@min(code.len, pos + DIALOGUE_DELETE_WINDOW)];
-                        if (try splitSsoDeleteTarget(executable, tail, pc, frame, object, delete_slot)) {
+                        if (try splitSsoDeleteTarget(
+                            executable,
+                            tail,
+                            pc,
+                            frame,
+                            object,
+                            delete_slot,
+                        )) {
                             verified = true;
                             saw_verified = true;
                             break;
@@ -3048,7 +3084,13 @@ pub fn findWithCfgCache(
         const delete_target = if (delete_import == null)
             null
         else if (guarded_paragraph)
-            try paragraphDeleteTarget(executable, body, address, shape, allocation_end)
+            try paragraphDeleteTarget(
+                executable,
+                body,
+                address,
+                shape,
+                allocation_end,
+            )
         else if (notification) |site|
             try notificationDeleteTarget(
                 executable,
@@ -3967,7 +4009,13 @@ test "elf_allocated_copy: guards the split inline copy and retains the original 
     const nul = x86.MOV_BYTE_RSP_DISP32_IMM8_PREFIX ++ "\xbb\x00\x00\x00\x00";
     const call = x86.CALL_REL32_PREFIX ++ "\x00\x00\x00\x00";
     const original = length ++ nul ++ call;
-    const fields = inlineSsoFields(original, 0x1000, false, false, false).?;
+    const fields = inlineSsoFields(
+        original,
+        0x1000,
+        false,
+        false,
+        false,
+    ).?;
     try std.testing.expectEqual(@as(i32, 0xa0), fields.object);
     try std.testing.expectEqual(@as(usize, 11), fields.length);
 
@@ -4073,12 +4121,24 @@ test "elf_allocated_copy: verifies object bookkeeping after the vector and tail 
     ) == null);
     const split = prefix ++ tail_stores ++ x86.MOV_AT_RSP_RAX ++ x86.MOVUPS_AT_RAX_XMM0 ++
         fields[x86.MOV_AT_RSP_RAX.len..];
-    const split_shape = matchBody(split, 0, 18, LOAD_OFFSET, false).?;
+    const split_shape = matchBody(
+        split,
+        0,
+        18,
+        LOAD_OFFSET,
+        false,
+    ).?;
     try std.testing.expectEqual(@as(i64, 0), split_shape.object_displacement);
     try std.testing.expectEqual(split.len - CALL_SIZE - FIELD_SIZE, split_shape.length_offset);
     const repeated = prefix ++ x86.MOV_AT_RSP_RAX ++ x86.MOV_AT_RSP_RAX ++
         tail_stores ++ x86.MOVUPS_AT_RAX_XMM0 ++ fields[x86.MOV_AT_RSP_RAX.len..];
-    try std.testing.expect(matchBody(repeated, 0, 18, LOAD_OFFSET, false) == null);
+    try std.testing.expect(matchBody(
+        repeated,
+        0,
+        18,
+        LOAD_OFFSET,
+        false,
+    ) == null);
     // Reject a second use of the vector whose bytes are going to change.
     try std.testing.expect(matchBody(
         prefix ++ tail_stores ++ "\x0f\x11\x40\x10" ++
@@ -4609,7 +4669,13 @@ test "elf_allocated_copy: locates the length store after the last paragraph vect
     const tail = "\x0f\x11\x40\x10"; // movups [rax+0x10], xmm0
     const length = x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX ++ "\x22\x00\x00\x00";
     const body = capacity ++ tail ++ length ++ "\xe8\x00\x00\x00\x00"; // call next
-    const shape = matchObject(body, 0x1000, 0, 34, 0).?;
+    const shape = matchObject(
+        body,
+        0x1000,
+        0,
+        34,
+        0,
+    ).?;
     try std.testing.expectEqual(capacity.len + tail.len, shape.end);
     try std.testing.expectEqual(CapacityStore{ .offset = shape.end, .size = length.len }, shape.late_length_store.?);
 
@@ -4649,7 +4715,13 @@ test "elf_allocated_copy: uses the final vector store when paragraph length is w
     const length = x86.MOV_QWORD_RSP_PLUS_8_IMM32_PREFIX ++ "\xb1\x00\x00\x00";
     const tail = x86.MOVUPS_RAX_DISP32_XMM0_PREFIX ++ "\xa0\x00\x00\x00"; // movups [rax+0xa0], xmm0
     const body = capacity ++ length ++ tail ++ "\xe8\x00\x00\x00\x00"; // call next
-    const shape = matchObject(body, 0x1000, 0, 177, 0).?;
+    const shape = matchObject(
+        body,
+        0x1000,
+        0,
+        177,
+        0,
+    ).?;
     try std.testing.expectEqual(capacity.len + length.len + tail.len, shape.call_offset);
     const expected = CapacityStore{ .offset = capacity.len + length.len, .size = tail.len };
     try std.testing.expectEqual(expected, shape.paragraph_tail.?);
@@ -4730,7 +4802,13 @@ test "elf_allocated_copy: recovers frame-relative split inline text with disp8 f
         "\xe8\x00\x00\x00\x00"; // call rel32
 
     const field = code.len - 17;
-    const fields = inlineSsoFields(code[field..], 0x1000 + field, true, false, false).?;
+    const fields = inlineSsoFields(
+        code[field..],
+        0x1000 + field,
+        true,
+        false,
+        false,
+    ).?;
     try std.testing.expectEqual(@as(i32, -0x60), fields.object);
     try std.testing.expectEqual(@as(usize, 11), fields.length);
     try std.testing.expectEqual(@as(usize, 8), fields.length_size);
@@ -4875,23 +4953,65 @@ test "elf_allocated_copy: inlineSsoFields rejects scratch register and alias wri
     const nul = "\xc6\x45\xbb\x00"; // mov byte [rbp-0x45], 0
     const call = "\xe8\x00\x00\x00\x00"; // call rel32
     const safe_rip = "\xc7\x05\x00\x00\x00\x00\x01\x00\x00\x00"; // mov dword [rip+0], 1
-    try std.testing.expect(inlineSsoFields(length ++ nul ++ safe_rip ++ call, 0x1000, true, false, false) != null);
+    try std.testing.expect(inlineSsoFields(
+        length ++ nul ++ safe_rip ++ call,
+        0x1000,
+        true,
+        false,
+        false,
+    ) != null);
 
     const read_r11 = "\x41\x89\x03"; // mov dword [r11], eax
-    try std.testing.expect(inlineSsoFields(length ++ nul ++ read_r11 ++ call, 0x1000, true, false, false) == null);
+    try std.testing.expect(inlineSsoFields(
+        length ++ nul ++ read_r11 ++ call,
+        0x1000,
+        true,
+        false,
+        false,
+    ) == null);
 
     const read_xmm0 = "\x66\x0f\xd6\x05\x00\x00\x00\x00"; // movq qword [rip+0], xmm0
-    try std.testing.expect(inlineSsoFields(length ++ nul ++ read_xmm0 ++ call, 0x1000, true, false, false) == null);
+    try std.testing.expect(inlineSsoFields(
+        length ++ nul ++ read_xmm0 ++ call,
+        0x1000,
+        true,
+        false,
+        false,
+    ) == null);
 
     const alias_write = "\xc6\x46\x10X"; // mov byte [rsi+16], 'X'
-    try std.testing.expect(inlineSsoFields(length ++ nul ++ alias_write ++ call, 0x1000, true, false, false) == null);
+    try std.testing.expect(inlineSsoFields(
+        length ++ nul ++ alias_write ++ call,
+        0x1000,
+        true,
+        false,
+        false,
+    ) == null);
 
     const cmovne_rdi_r12 = "\x49\x0f\x45\xfc"; // cmovne rdi, r12
-    try std.testing.expect(inlineSsoFields(length ++ nul ++ cmovne_rdi_r12 ++ call, 0x1000, true, false, false) == null);
+    try std.testing.expect(inlineSsoFields(
+        length ++ nul ++ cmovne_rdi_r12 ++ call,
+        0x1000,
+        true,
+        false,
+        false,
+    ) == null);
 
     const four_nops = "\x90\x90\x90\x90";
-    try std.testing.expect(inlineSsoFields(length ++ nul ++ four_nops ++ call, 0x1000, true, false, false) != null);
-    try std.testing.expect(inlineSsoFields(length ++ nul ++ four_nops ++ "\x90" ++ call, 0x1000, true, false, false) == null);
+    try std.testing.expect(inlineSsoFields(
+        length ++ nul ++ four_nops ++ call,
+        0x1000,
+        true,
+        false,
+        false,
+    ) != null);
+    try std.testing.expect(inlineSsoFields(
+        length ++ nul ++ four_nops ++ "\x90" ++ call,
+        0x1000,
+        true,
+        false,
+        false,
+    ) == null);
 }
 
 test "elf_allocated_copy: preserve_rcx uses vector copy for short late-length translations" {
@@ -4915,7 +5035,13 @@ test "elf_allocated_copy: preserve_rcx uses vector copy for short late-length tr
     var bytes: [256]u8 = @splat(0);
     @memcpy(bytes[0 .. alloc.len + cap.len + len.len + call.len], alloc ++ cap ++ len ++ call);
     const stub: executable_layout.Section = .{ .offset = 64, .address = 0x2000, .size = stubSize(candidate, 3) };
-    try writeStub(&bytes, candidate, 0x3000, 3, stub);
+    try writeStub(
+        &bytes,
+        candidate,
+        0x3000,
+        3,
+        stub,
+    );
     const stub_code = bytes[stub.offset..][0..stub.size];
     try std.testing.expect(std.mem.indexOf(u8, stub_code, x86.MOVDQU_XMM0_RIP_PREFIX) != null);
     try std.testing.expect(std.mem.indexOf(u8, stub_code, x86.MOV_ECX_RIP_PREFIX) == null);
@@ -4973,7 +5099,13 @@ test "elf_allocated_copy: general_sso emits r11-only copy stub without clobberin
     var bytes: [256]u8 = @splat(0);
     @memcpy(bytes[0 .. length.len + nul.len + call.len], length ++ nul ++ call);
     const stub: executable_layout.Section = .{ .offset = 64, .address = 0x2000, .size = stubSize(candidate, 15) };
-    try writeStub(&bytes, candidate, 0x3000, 15, stub);
+    try writeStub(
+        &bytes,
+        candidate,
+        0x3000,
+        15,
+        stub,
+    );
     const stub_code = bytes[stub.offset..][0..stub.size];
     try std.testing.expect(std.mem.indexOf(u8, stub_code, x86.MOVDQU_XMM0_RIP_PREFIX) == null);
     try std.testing.expect(std.mem.indexOf(u8, stub_code, x86.MOV_R11_RIP_PREFIX) != null);
@@ -5002,7 +5134,13 @@ test "elf_allocated_copy: general_sso allocates on heap for translations over 15
     var bytes: [512]u8 = @splat(0);
     @memcpy(bytes[0 .. length.len + nul.len + call.len], length ++ nul ++ call);
     const stub: executable_layout.Section = .{ .offset = 64, .address = 0x2000, .size = stubSize(candidate, 24) };
-    try writeStub(&bytes, candidate, 0x3000, 24, stub);
+    try writeStub(
+        &bytes,
+        candidate,
+        0x3000,
+        24,
+        stub,
+    );
     const stub_code = bytes[stub.offset..][0..stub.size];
     // Original site must jump to stub.
     const head = try decoder.decode(bytes[0..JUMP_SIZE], 0x1000);
@@ -5129,7 +5267,13 @@ test "elf_allocated_copy: collectGeneralHeap and writeGeneralHeap patch arbitrar
     try std.testing.expect(cand.general_heap != null);
 
     const stub: executable_layout.Section = .{ .offset = 800, .address = 0x1120, .size = stubSize(cand, 48) };
-    try writeStub(&bytes, cand, 0x2080, 48, stub);
+    try writeStub(
+        &bytes,
+        cand,
+        0x2080,
+        48,
+        stub,
+    );
     try std.testing.expectEqual(@as(u32, 19), std.mem.readInt(u32, bytes[cand.general_heap.?.alloc_imm_offset..][0..4], .little));
     try std.testing.expectEqual(@as(u32, 49), std.mem.readInt(u32, bytes[stub.offset + 1 ..][0..4], .little));
     try std.testing.expectEqual(@as(u32, 48), std.mem.readInt(u32, bytes[cand.general_heap.?.capacity_operand..][0..4], .little));
@@ -5219,23 +5363,53 @@ test "elf_allocated_copy: collectSplitSso accepts indirect call consumers as gen
     try std.testing.expectEqual(@as(usize, 0), candidates.items.len);
 
     // A live inline-buffer alias (rcx still holding &[rsp+0x20] at call) must disallow heap promotion.
-    try std.testing.expect(!noLiveInlineBufferAliases(&r11_code, text_sec.address, false, 0x10, 0));
+    try std.testing.expect(!noLiveInlineBufferAliases(
+        &r11_code,
+        text_sec.address,
+        false,
+        0x10,
+        0,
+    ));
     const overwritten_rcx =
         "\x48\x8d\x4c\x24\x20" ++ // lea rcx, [rsp+0x20]
         "\x48\x89\x4c\x24\x10" ++ // mov [rsp+0x10], rcx
         "\x31\xc9"; // xor ecx, ecx
-    try std.testing.expect(noLiveInlineBufferAliases(overwritten_rcx, text_sec.address, false, 0x10, 0));
+    try std.testing.expect(noLiveInlineBufferAliases(
+        overwritten_rcx,
+        text_sec.address,
+        false,
+        0x10,
+        0,
+    ));
 
     // A memory read through an inline-buffer alias before it is overwritten must disallow promotion.
     const read_before_overwrite =
         "\x48\x8d\x4c\x24\x20" ++ // lea rcx, [rsp+0x20]
         "\x8b\x11" ++ // mov edx, [rcx]
         "\x31\xc9"; // xor ecx, ecx
-    try std.testing.expect(!noLiveInlineBufferAliases(read_before_overwrite, text_sec.address, false, 0x10, 0));
+    try std.testing.expect(!noLiveInlineBufferAliases(
+        read_before_overwrite,
+        text_sec.address,
+        false,
+        0x10,
+        0,
+    ));
 
     // A direct stack/frame read overlapping the inline buffer must disallow promotion.
     const direct_buffer_read = "\x8b\x54\x24\x20"; // mov edx, [rsp+0x20]
-    try std.testing.expect(!noLiveInlineBufferAliases(direct_buffer_read, text_sec.address, false, 0x10, 0));
+    try std.testing.expect(!noLiveInlineBufferAliases(
+        direct_buffer_read,
+        text_sec.address,
+        false,
+        0x10,
+        0,
+    ));
     // A pre-window alias passed in via CFG must disallow promotion if forwarded in the tail.
-    try std.testing.expect(!noLiveInlineBufferAliases("\x4c\x89\xe2\x45\x31\xe4", text_sec.address, false, 0x10, Gpr.r12.mask()));
+    try std.testing.expect(!noLiveInlineBufferAliases(
+        "\x4c\x89\xe2\x45\x31\xe4",
+        text_sec.address,
+        false,
+        0x10,
+        Gpr.r12.mask(),
+    ));
 }

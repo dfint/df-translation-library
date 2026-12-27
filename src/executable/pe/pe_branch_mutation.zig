@@ -353,13 +353,25 @@ test "pe_branch_mutation: splits a merged assign/append branch via .dfcp stub" {
         .code_remaining = bytes.len - 640,
     };
     const index: intersections.Index = .{};
-    const candidate = (try recognize(&bytes, ref, 5, &.{}, &index)).?;
+    const candidate = (try recognize(
+        &bytes,
+        ref,
+        5,
+        &.{},
+        &index,
+    )).?;
     try std.testing.expectEqual(@as(u64, 0x1017), candidate.tail_address);
     try std.testing.expectEqual(@as(u8, 9), candidate.replay_len);
 
     // Partial count (mov eax, 2 for a 5-byte literal) must be rejected.
     bytes[648] = 2;
-    try std.testing.expect((try recognize(&bytes, ref, 5, &.{}, &index)) == null);
+    try std.testing.expect((try recognize(
+        &bytes,
+        ref,
+        5,
+        &.{},
+        &index,
+    )) == null);
     bytes[648] = 5;
 
     // Reading the original pointer register after transfer (`mov rdx, rcx; mov [rbp+0x40], rcx`) must be rejected.
@@ -374,7 +386,13 @@ test "pe_branch_mutation: splits a merged assign/append branch via .dfcp stub" {
         "\xe8" ++ alias_call_disp; // call consumer
     var alias_bytes = bytes;
     @memcpy(alias_bytes[640..][0..alias_arm.len], alias_arm);
-    try std.testing.expect((try recognize(&alias_bytes, ref, 5, &.{}, &index)) == null);
+    try std.testing.expect((try recognize(
+        &alias_bytes,
+        ref,
+        5,
+        &.{},
+        &index,
+    )) == null);
 
     // Overwriting the tracked pointer register before transfer (`lea rcx, [rbp+0x40]`) must be rejected.
     const overwrite_arm =
@@ -386,7 +404,13 @@ test "pe_branch_mutation: splits a merged assign/append branch via .dfcp stub" {
         "\xe8" ++ alias_call_disp; // call consumer
     var overwrite_bytes = bytes;
     @memcpy(overwrite_bytes[640..][0..overwrite_arm.len], overwrite_arm);
-    try std.testing.expect((try recognize(&overwrite_bytes, ref, 5, &.{}, &index)) == null);
+    try std.testing.expect((try recognize(
+        &overwrite_bytes,
+        ref,
+        5,
+        &.{},
+        &index,
+    )) == null);
 
     // Partial-register immediate load (`mov r8b, 5`) must not establish the full length.
     var partial_call_disp: [4]u8 = undefined;
@@ -398,7 +422,13 @@ test "pe_branch_mutation: splits a merged assign/append branch via .dfcp stub" {
         "\xe8" ++ partial_call_disp; // call consumer
     var partial_r8_bytes = bytes;
     @memcpy(partial_r8_bytes[640..][0..partial_r8_arm.len], partial_r8_arm);
-    try std.testing.expect((try recognize(&partial_r8_bytes, ref, 5, &.{}, &index)) == null);
+    try std.testing.expect((try recognize(
+        &partial_r8_bytes,
+        ref,
+        5,
+        &.{},
+        &index,
+    )) == null);
 
     // 64-bit immediate (`movabs rcx, imm64`) that could carry a DIR64 base relocation must be rejected.
     const movabs_arm =
@@ -408,7 +438,13 @@ test "pe_branch_mutation: splits a merged assign/append branch via .dfcp stub" {
         "\xe8" ++ call_disp_bytes; // call consumer
     var movabs_bytes = bytes;
     @memcpy(movabs_bytes[640..][0..movabs_arm.len], movabs_arm);
-    try std.testing.expect((try recognize(&movabs_bytes, ref, 5, &.{}, &index)) == null);
+    try std.testing.expect((try recognize(
+        &movabs_bytes,
+        ref,
+        5,
+        &.{},
+        &index,
+    )) == null);
 
     // Pre-LEA `mov r8d, 5` (`preceding_r8d_distance = 6`) followed by `lea rdx` and `call` is accepted.
     var pre_r8_call_disp: [4]u8 = undefined;
@@ -429,15 +465,27 @@ test "pe_branch_mutation: splits a merged assign/append branch via .dfcp stub" {
         .preceding_r8d_distance = 6,
         .code_remaining = pre_r8_bytes.len - 646,
     };
-    const pre_r8_candidate = (try recognize(&pre_r8_bytes, pre_r8_ref, 5, &.{}, &index)).?;
+    const pre_r8_candidate = (try recognize(
+        &pre_r8_bytes,
+        pre_r8_ref,
+        5,
+        &.{},
+        &index,
+    )).?;
     try std.testing.expectEqual(@as(u64, 0x1011), pre_r8_candidate.tail_address);
 
     // End-to-end writeStub verification: patches the 7-byte `lea` to `jmp stub` and emits `lea rdx` + `mov r8d, 12`.
-    try writeStub(&bytes, candidate, 0x2000, 12, .{
-        .address = 0x3000,
-        .offset = 700,
-        .size = candidate.stubSize(),
-    });
+    try writeStub(
+        &bytes,
+        candidate,
+        0x2000,
+        12,
+        .{
+            .address = 0x3000,
+            .offset = 700,
+            .size = candidate.stubSize(),
+        },
+    );
     const patched_lea = try decoder.decode(bytes[640..], 0x1000);
     try std.testing.expectEqual(decoder.Flow.jump, patched_lea.flow);
     try std.testing.expectEqual(@as(?u64, 0x3000), patched_lea.branch_target);

@@ -635,7 +635,13 @@ fn publishFile(
         else => return err,
     };
     {
-        errdefer restoreDisplaced(io, directory, source, recovery, saved) catch |err| {
+        errdefer restoreDisplaced(
+            io,
+            directory,
+            source,
+            recovery,
+            saved,
+        ) catch |err| {
             std.log.warn("Could not restore {s} from recovery directory {s}: {s}", .{
                 source,
                 displaced,
@@ -659,7 +665,13 @@ fn restoreDisplaced(
     recovery: std.Io.Dir,
     saved: []const u8,
 ) !void {
-    try recovery.hardLink(saved, directory, source, io, .{ .follow_symlinks = false });
+    try recovery.hardLink(
+        saved,
+        directory,
+        source,
+        io,
+        .{ .follow_symlinks = false },
+    );
     try recovery.deleteFile(io, saved);
 }
 

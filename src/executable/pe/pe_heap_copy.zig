@@ -657,7 +657,14 @@ fn match(
     call_offset: usize,
     hoisted_alloc: bool,
 ) !?Candidate {
-    const object = (try readObject(executable, code, address, strings, allocation, call_offset)) orelse return null;
+    const object = (try readObject(
+        executable,
+        code,
+        address,
+        strings,
+        allocation,
+        call_offset,
+    )) orelse return null;
     var cursor = object.copy;
     var count: usize = 0;
     var text: [MAX_LENGTH]u8 = undefined;
@@ -1302,7 +1309,13 @@ test "pe_heap_copy: finds rsp-backed heap string passed to widget with destructo
     }.empty;
     var branches_index: branches.BranchIndex = .{ .collect = collect };
     defer branches_index.deinit(std.testing.allocator);
-    const found = try find(std.testing.allocator, &branches_index, &bytes, strings, null);
+    const found = try find(
+        std.testing.allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
     defer {
         for (found) |item| std.testing.allocator.free(item.original);
         std.testing.allocator.free(found);
@@ -1313,7 +1326,13 @@ test "pe_heap_copy: finds rsp-backed heap string passed to widget with destructo
 
     // A mismatched rbp/rsp frame offset must reject the mixed-base candidate on pristine bytes.
     bytes[unwind_pos + 3] = (15 << 4) | Gpr.rbp.slot();
-    const rejected = try find(std.testing.allocator, &branches_index, &bytes, strings, null);
+    const rejected = try find(
+        std.testing.allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
     defer std.testing.allocator.free(rejected);
     try std.testing.expectEqual(@as(usize, 0), rejected.len);
     bytes[unwind_pos + 3] = (14 << 4) | Gpr.rbp.slot();
@@ -1483,7 +1502,13 @@ test "pe_heap_copy: matches packed header, inline tidy destructor, and byte ECX 
 
     // Fixed-size / unrelated RDX write before the deallocator call must reject growth cleanup.
     bytes[size_update_offset..][0..4].* = "\x89\xca\x90\x90".*;
-    const rejected = try find(allocator, &branches_index, &bytes, strings, null);
+    const rejected = try find(
+        allocator,
+        &branches_index,
+        &bytes,
+        strings,
+        null,
+    );
     defer {
         for (rejected) |item| allocator.free(item.original);
         allocator.free(rejected);

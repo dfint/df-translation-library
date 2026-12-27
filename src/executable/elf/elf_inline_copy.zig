@@ -513,7 +513,13 @@ pub fn find(
             const search_start = start -| ORIGIN_LOOKBACK;
             const origin = search_start + (bufferOrigin(code[search_start..start], slot) orelse continue);
             const base = text.address + origin;
-            const direct = stableBufferSlot(code[origin..], base, start - origin, end - origin, slot);
+            const direct = stableBufferSlot(
+                code[origin..],
+                base,
+                start - origin,
+                end - origin,
+                slot,
+            );
             if (direct) {
                 if (try branches.hasOutsideEntry(allocator, executable, base, base + BUFFER_ORIGIN_SIZE) or
                     try branches.hasOutsideEntry(allocator, executable, base, text.address + end + BUFFER_LOAD_SIZE))
@@ -763,9 +769,21 @@ test "elf_inline_copy: ignores a call on a path that exits before the other load
         [_]u8{x86.RET_NEAR_OPCODE}; // ret
     const first = origin.len + choose.len;
     const second = first + arm.len;
-    try std.testing.expect(stableBufferSlot(origin ++ choose ++ arm ++ load, 0, first, second, -0x220));
+    try std.testing.expect(stableBufferSlot(
+        origin ++ choose ++ arm ++ load,
+        0,
+        first,
+        second,
+        -0x220,
+    ));
     const falling_through = arm[0 .. arm.len - 1] ++ [_]u8{x86.NOP_OPCODE}; // nop
-    try std.testing.expect(!stableBufferSlot(origin ++ choose ++ falling_through ++ load, 0, first, second, -0x220));
+    try std.testing.expect(!stableBufferSlot(
+        origin ++ choose ++ falling_through ++ load,
+        0,
+        first,
+        second,
+        -0x220,
+    ));
 }
 
 test "elf_inline_copy: rejects an indirect write through a frame slot alias" {

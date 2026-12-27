@@ -92,10 +92,25 @@ pub fn translateFile(
     const lock = try backup.lock();
     defer lock.close(io);
     if (entry.kind == .directory) {
-        try processRecoveryDirectory(io, allocator, entry, target, dictionaries, &backup);
+        try processRecoveryDirectory(
+            io,
+            allocator,
+            entry,
+            target,
+            dictionaries,
+            &backup,
+        );
         return null;
     }
-    return try translateRegularFile(io, allocator, entry, target, path_type, dictionaries, &backup);
+    return try translateRegularFile(
+        io,
+        allocator,
+        entry,
+        target,
+        path_type,
+        dictionaries,
+        &backup,
+    );
 }
 
 /// Checks whether the detected type, or a possible RAW/TEXT_SET/LANGUAGE type, is enabled.
@@ -193,7 +208,13 @@ fn translateRegularFile(
             const refreshed = try backup.readBackup();
             defer allocator.free(refreshed);
             if (!std.mem.eql(u8, current, refreshed)) {
-                return try publishUpdatedSource(allocator, target, refreshed, dictionaries, backup);
+                return try publishUpdatedSource(
+                    allocator,
+                    target,
+                    refreshed,
+                    dictionaries,
+                    backup,
+                );
             }
         }
         return file_type;
@@ -208,7 +229,13 @@ fn translateRegularFile(
         return file_type;
     }
 
-    return try publishUpdatedSource(allocator, target, original, dictionaries, backup);
+    return try publishUpdatedSource(
+        allocator,
+        target,
+        original,
+        dictionaries,
+        backup,
+    );
 }
 
 /// Re-detects the file type and translates/publishes `original` when the source changed before backup creation.

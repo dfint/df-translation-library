@@ -295,7 +295,17 @@ pub const FunctionCfg = struct {
             }
         }.push;
 
-        if (!pushExitOrSucc(allocator, cache, executable, first, live_gpr, live_xmm, &worklist, callee_depth, is_callee)) {
+        if (!pushExitOrSucc(
+            allocator,
+            cache,
+            executable,
+            first,
+            live_gpr,
+            live_xmm,
+            &worklist,
+            callee_depth,
+            is_callee,
+        )) {
             return false;
         }
 
@@ -331,7 +341,17 @@ pub const FunctionCfg = struct {
                     .continues => {},
                 }
             }
-            if (!pushExitOrSucc(allocator, cache, executable, blk, out_gpr, out_xmm, &worklist, callee_depth, is_callee)) {
+            if (!pushExitOrSucc(
+                allocator,
+                cache,
+                executable,
+                blk,
+                out_gpr,
+                out_xmm,
+                &worklist,
+                callee_depth,
+                is_callee,
+            )) {
                 return false;
             }
         }
@@ -880,9 +900,25 @@ test "elf_function_cfg: builds blocks, edges, and liveness across branches" {
     try std.testing.expect(cfg.blockAt(0x1023) != null);
 
     // At 0x101a (`xor ecx, ecx; jmp 0x1023; ret`), rcx is overwritten before ret, so rcx is dead.
-    try std.testing.expect(cfg.areDeadFrom(std.testing.allocator, null, &bytes, 0x101a, Gpr.rcx.mask(), 0, 0));
+    try std.testing.expect(cfg.areDeadFrom(
+        std.testing.allocator,
+        null,
+        &bytes,
+        0x101a,
+        Gpr.rcx.mask(),
+        0,
+        0,
+    ));
     // At 0x1020 (`jmp 0x1023; ret`), rbx is callee-saved so it is still live at ret.
-    try std.testing.expect(!cfg.areDeadFrom(std.testing.allocator, null, &bytes, 0x1020, Gpr.rbx.mask(), 0, 0));
+    try std.testing.expect(!cfg.areDeadFrom(
+        std.testing.allocator,
+        null,
+        &bytes,
+        0x1020,
+        Gpr.rbx.mask(),
+        0,
+        0,
+    ));
 }
 
 test "elf_function_cfg: checks direct callee reads on call" {
@@ -939,7 +975,15 @@ test "elf_function_cfg: checks direct callee reads on call" {
     ));
 
     const cfg2 = (try cache.getOrBuild(std.testing.allocator, &bytes, 0x1024)).?;
-    try std.testing.expect(!cfg2.areDeadFrom(std.testing.allocator, &cache, &bytes, 0x1024, Gpr.rcx.mask(), 0, 0));
+    try std.testing.expect(!cfg2.areDeadFrom(
+        std.testing.allocator,
+        &cache,
+        &bytes,
+        0x1024,
+        Gpr.rcx.mask(),
+        0,
+        0,
+    ));
 }
 
 test "elf_function_cfg: continues liveness after returning call and rejects unverified tail jump" {
@@ -960,9 +1004,25 @@ test "elf_function_cfg: continues liveness after returning call and rejects unve
 
     var cfg = (try build(std.testing.allocator, &bytes, 0x1014)).?;
     defer cfg.deinit(std.testing.allocator);
-    try std.testing.expect(!cfg.areDeadFrom(std.testing.allocator, null, &bytes, 0x1014, Gpr.rcx.mask(), 0, 0));
+    try std.testing.expect(!cfg.areDeadFrom(
+        std.testing.allocator,
+        null,
+        &bytes,
+        0x1014,
+        Gpr.rcx.mask(),
+        0,
+        0,
+    ));
 
     var tail_cfg = (try build(std.testing.allocator, &bytes, 0x101d)).?;
     defer tail_cfg.deinit(std.testing.allocator);
-    try std.testing.expect(!tail_cfg.areDeadFrom(std.testing.allocator, null, &bytes, 0x101d, Gpr.rcx.mask(), 0, 0));
+    try std.testing.expect(!tail_cfg.areDeadFrom(
+        std.testing.allocator,
+        null,
+        &bytes,
+        0x101d,
+        Gpr.rcx.mask(),
+        0,
+        0,
+    ));
 }

@@ -303,7 +303,13 @@ pub fn recognizeTemporaryLength(bytes: []const u8, ref: padding.Reference, lengt
         preserved.bytes[0..length_load.size],
         code[x86_constants.RIP_LEA_SIZE..][0..length_load.size],
     );
-    const transfer = (try recognizeJoinSetup(bytes, tail, join, length_load.reg_slot, &preserved)) orelse return null;
+    const transfer = (try recognizeJoinSetup(
+        bytes,
+        tail,
+        join,
+        length_load.reg_slot,
+        &preserved,
+    )) orelse return null;
     return .{
         .ref = ref,
         .init = 0,

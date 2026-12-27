@@ -1631,7 +1631,13 @@ pub fn assessPeTargetCached(
                 !branch_index.hasInteriorEntry(branches, ref.source, operand.address + 4))
                 return .{ .supported = .{ .argument = operand.file_offset } };
         }
-        return switch (try pe.classifyCStringPathCached(cache, allocator, executable, ref.source, code)) {
+        return switch (try pe.classifyCStringPathCached(
+            cache,
+            allocator,
+            executable,
+            ref.source,
+            code,
+        )) {
             .recognized => .{ .supported = .{} },
             else => .shared_pointer_instruction,
         };
@@ -1640,7 +1646,13 @@ pub fn assessPeTargetCached(
         if (index.touchesOtherOwner(operand.address, 4, owner)) return .shared_length_operand;
         return .{ .supported = .{ .argument = operand.file_offset } };
     }
-    return switch (try pe.classifyCStringPathCached(cache, allocator, executable, ref.source, code)) {
+    return switch (try pe.classifyCStringPathCached(
+        cache,
+        allocator,
+        executable,
+        ref.source,
+        code,
+    )) {
         .recognized => .{ .supported = .{} },
         .unsupported_pointer => .unsupported_pointer,
         .lua_field_lookup,

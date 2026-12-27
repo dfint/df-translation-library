@@ -163,7 +163,13 @@ const Scan = struct {
             const alias = &self.buffers[alias_index];
             aliases &= aliases - 1;
             const displacement = offset + self.alias_offsets[index] - self.alias_offsets[alias_index];
-            writeCells(alias, displacement, width, source, address);
+            writeCells(
+                alias,
+                displacement,
+                width,
+                source,
+                address,
+            );
         }
         const buffer = &self.buffers[index];
         if (source.len != 0 and (self.active & bit == 0 or
@@ -175,11 +181,23 @@ const Scan = struct {
             self.active |= bit;
         }
         if (self.active & bit == 0) return;
-        writeCells(buffer, offset, width, source, address);
+        writeCells(
+            buffer,
+            offset,
+            width,
+            source,
+            address,
+        );
     }
 
     /// Records each overlapping byte using the write's coordinates in this buffer.
-    fn writeCells(buffer: *Buffer, offset: i128, width: u16, source: []const ?u8, address: u64) void {
+    fn writeCells(
+        buffer: *Buffer,
+        offset: i128,
+        width: u16,
+        source: []const ?u8,
+        address: u64,
+    ) void {
         var position = @max(offset, buffer.start);
         const end = @min(offset + width, @as(i128, buffer.start) + BUFFER_SIZE);
         while (position < end) : (position += 1) {
