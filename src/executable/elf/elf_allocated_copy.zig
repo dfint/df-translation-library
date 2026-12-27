@@ -2148,14 +2148,13 @@ fn collectSplitSso(
     dialogue: bool,
     allocator_thunk: ?u64,
     delete_slot: ?u64,
+    cfg_cache: *function_cfg.CfgCache,
     recovered: *std.ArrayList(assembled.Match),
     candidates: *std.ArrayList(Candidate),
     allocator: std.mem.Allocator,
 ) !void {
     const code = executable[text.offset..][0..text.size];
     const existing = candidates.items.len;
-    var cfg_cache: function_cfg.CfgCache = .empty;
-    defer cfg_cache.deinit(allocator);
     var cursor: usize = 0;
     while (std.mem.indexOfPos(u8, code, cursor, "\x48\xc7")) |field| {
         cursor = field + 1;
@@ -2221,7 +2220,7 @@ fn collectSplitSso(
             const can_promote = if (general_sso and allow_heap) blk: {
                 const pre_mask = try preWindowInlineAliasMask(
                     allocator,
-                    &cfg_cache,
+                    cfg_cache,
                     executable,
                     code,
                     text.address,
@@ -2660,6 +2659,7 @@ fn collectGeneralHeap(
     starts: std.DynamicBitSetUnmanaged,
     dictionary: *const Dictionary,
     imports: struct { allocate: u64, delete: u64, strings: executable_layout.Section },
+    cfg_cache: *function_cfg.CfgCache,
     recovered: *std.ArrayList(assembled.Match),
     candidates: *std.ArrayList(Candidate),
     allocator: std.mem.Allocator,
@@ -2667,8 +2667,6 @@ fn collectGeneralHeap(
     const code = executable[text.offset..][0..text.size];
     const literals = executable[imports.strings.offset..][0..imports.strings.size];
     const existing = candidates.items.len;
-    var cfg_cache: function_cfg.CfgCache = .empty;
-    defer cfg_cache.deinit(allocator);
     var cursor: usize = 0;
     while (std.mem.indexOfPos(u8, code, cursor, x86.MOV_EDI_IMM32_PREFIX)) |start| {
         cursor = start + 1;
@@ -2814,19 +2812,6 @@ fn collectGeneralHeap(
             }
             const len_op = length_operand orelse continue;
             const cap_op = capacity_operand orelse continue;
-            const del_ok = try findHeapStdStringDelete(
-                allocator,
-                &cfg_cache,
-                executable,
-                code,
-                starts,
-                text.address,
-                call_end_off,
-                frame,
-                object,
-                imports.delete,
-            );
-            if (!del_ok) continue;
             recovered.clearRetainingCapacity();
             try assembled.scanCode(
                 allocator,
@@ -2837,30 +2822,46 @@ fn collectGeneralHeap(
                 dictionary,
                 recovered,
             );
+            var matched_text: ?[]const u8 = null;
             for (recovered.items) |match| {
                 if (!match.terminated or match.base_register_slot != Gpr.rax.slot() or
                     match.displacement != 0 or match.text.len != request - 1) continue;
-                try candidates.append(allocator, .{
-                    .block = text.address + start,
-                    .address = text.address + call_off,
-                    .span = call_end_off - call_off,
-                    .load_file_offset = text.offset + call_off,
-                    .length_file_offset = len_op,
-                    .original = match.text,
-                    .growable = true,
-                    .general_heap = .{
-                        .alloc_imm_offset = alloc_imm_offset,
-                        .alloc_call_offset = text.offset + call_off,
-                        .alloc_call_address = text.address + call_off,
-                        .alloc_target = alloc_target,
-                        .capacity_operand = cap_op,
-                        .length_operand = len_op,
-                        .nop_count = nop_count,
-                        .nop_spans = nop_spans,
-                    },
-                });
+                matched_text = match.text;
                 break;
             }
+            const original_text = matched_text orelse continue;
+            const del_ok = try findHeapStdStringDelete(
+                allocator,
+                cfg_cache,
+                executable,
+                code,
+                starts,
+                text.address,
+                call_end_off,
+                frame,
+                object,
+                imports.delete,
+            );
+            if (!del_ok) continue;
+            try candidates.append(allocator, .{
+                .block = text.address + start,
+                .address = text.address + call_off,
+                .span = call_end_off - call_off,
+                .load_file_offset = text.offset + call_off,
+                .length_file_offset = len_op,
+                .original = original_text,
+                .growable = true,
+                .general_heap = .{
+                    .alloc_imm_offset = alloc_imm_offset,
+                    .alloc_call_offset = text.offset + call_off,
+                    .alloc_call_address = text.address + call_off,
+                    .alloc_target = alloc_target,
+                    .capacity_operand = cap_op,
+                    .length_operand = len_op,
+                    .nop_count = nop_count,
+                    .nop_spans = nop_spans,
+                },
+            });
         }
     }
 }
@@ -2914,6 +2915,27 @@ pub fn find(
     strings: executable_layout.Section,
     dictionary: *const Dictionary,
 ) ![]Candidate {
+    return findWithCfgCache(
+        allocator,
+        branches,
+        executable,
+        strings,
+        dictionary,
+        null,
+    );
+}
+
+pub fn findWithCfgCache(
+    allocator: std.mem.Allocator,
+    branches: *BranchIndex,
+    executable: []const u8,
+    strings: executable_layout.Section,
+    dictionary: *const Dictionary,
+    cfg_cache: ?*function_cfg.CfgCache,
+) ![]Candidate {
+    var owned_cfg_cache: function_cfg.CfgCache = .empty;
+    defer owned_cfg_cache.deinit(allocator);
+    const active_cfg_cache = cfg_cache orelse &owned_cfg_cache;
     const new_slot = try elf.findImportSlot(executable, "_Znwm");
     const delete_import = try elf.findImportSlot(executable, "_ZdlPvm");
     const code_section = (try elf.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
@@ -3208,6 +3230,7 @@ pub fn find(
             false,
             allocator_thunk,
             delete_import,
+            active_cfg_cache,
             &recovered,
             &candidates,
             allocator,
@@ -3222,6 +3245,7 @@ pub fn find(
             false,
             allocator_thunk,
             delete_import,
+            active_cfg_cache,
             &recovered,
             &candidates,
             allocator,
@@ -3238,6 +3262,7 @@ pub fn find(
         true,
         null,
         null,
+        active_cfg_cache,
         &recovered,
         &candidates,
         allocator,
@@ -3259,6 +3284,7 @@ pub fn find(
             starts,
             dictionary,
             .{ .allocate = allocate_slot, .delete = delete_slot, .strings = strings },
+            active_cfg_cache,
             &recovered,
             &candidates,
             allocator,
@@ -5081,6 +5107,8 @@ test "elf_allocated_copy: collectGeneralHeap and writeGeneralHeap patch arbitrar
     defer recovered.deinit(allocator);
     var candidates: std.ArrayList(Candidate) = .empty;
     defer candidates.deinit(allocator);
+    var cfg_cache: function_cfg.CfgCache = .empty;
+    defer cfg_cache.deinit(allocator);
 
     try collectGeneralHeap(
         &bytes,
@@ -5088,6 +5116,7 @@ test "elf_allocated_copy: collectGeneralHeap and writeGeneralHeap patch arbitrar
         starts,
         &dict,
         .{ .allocate = alloc_slot, .delete = del_slot, .strings = str_sec },
+        &cfg_cache,
         &recovered,
         &candidates,
         allocator,
@@ -5142,6 +5171,8 @@ test "elf_allocated_copy: collectSplitSso accepts indirect call consumers as gen
     defer recovered.deinit(allocator);
     var candidates: std.ArrayList(Candidate) = .empty;
     defer candidates.deinit(allocator);
+    var cfg_cache: function_cfg.CfgCache = .empty;
+    defer cfg_cache.deinit(allocator);
 
     try collectSplitSso(
         &bytes,
@@ -5153,6 +5184,7 @@ test "elf_allocated_copy: collectSplitSso accepts indirect call consumers as gen
         false,
         null,
         null,
+        &cfg_cache,
         &recovered,
         &candidates,
         allocator,
@@ -5177,6 +5209,7 @@ test "elf_allocated_copy: collectSplitSso accepts indirect call consumers as gen
         false,
         null,
         null,
+        &cfg_cache,
         &recovered,
         &candidates,
         allocator,
