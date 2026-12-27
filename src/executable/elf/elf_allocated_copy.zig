@@ -5202,5 +5202,5 @@ test "elf_allocated_copy: collectSplitSso accepts indirect call consumers as gen
     const direct_buffer_read = "\x8b\x54\x24\x20"; // mov edx, [rsp+0x20]
     try std.testing.expect(!noLiveInlineBufferAliases(direct_buffer_read, text_sec.address, false, 0x10, 0));
     // A pre-window alias passed in via CFG must disallow promotion if forwarded in the tail.
-    try std.testing.expect(!noLiveInlineBufferAliases("\x48\x89\xe2", text_sec.address, false, 0x10, Gpr.r12.mask()));
+    try std.testing.expect(!noLiveInlineBufferAliases("\x4c\x89\xe2\x45\x31\xe4", text_sec.address, false, 0x10, Gpr.r12.mask()));
 }

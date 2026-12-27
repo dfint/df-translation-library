@@ -198,8 +198,7 @@ Several generalizations were implemented and measured:
   `src/executable/elf/elf_branch_mutation.zig`): `elf_function_cfg.build` constructs an intraprocedural
   basic-block CFG with block-level read-before-write and full-write summaries (falling back to the subgraph
   reachable from `address` for functions larger than 256 KiB) and provides backward liveness via
-  `FunctionCfg.areDeadFrom` when the bounded path tracer hits its path/instruction limit or fails to prove
-  register death. In `findGeneralMutationDiagnosed`, `findGeneralBranchViaBranches` searches the sorted
+  `FunctionCfg.areDeadFrom` (invoked through `areDeadAtRejoin`). In `findGeneralMutationDiagnosed`, `findGeneralBranchViaBranches` searches the sorted
   `DirectBranch` index for `ja` edges targeting `slow_start` whose fallthrough reaches `rejoin` via a direct
   `jmp rejoin` outside the `[rejoin - 128, rejoin)` window, `GeneralMutation.fast_copy_len` records the
   fast-path span independently of `rejoin - guard`, and `private_rejoin_len` no longer rejects sites with

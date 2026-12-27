@@ -260,6 +260,8 @@ const GeneralMutation = struct {
     private_rejoin_len: u8 = 0,
     limit_imm_file_offset: ?usize = null,
     rejoin_end: u64,
+    followed_jump_src: u64 = 0,
+    followed_jump_dst: u64 = 0,
     sso_return: u64 = 0,
     sso_je_addr: u64 = 0,
     sso_block: u64 = 0,
@@ -378,6 +380,8 @@ pub const Candidate = struct {
                 if (target == self.rejoin and source == self.slow_exit) return false;
                 if (general.sso_return != 0 and target == general.sso_return and
                     source >= general.sso_block and source < general.sso_block_end) return false;
+                if (general.followed_jump_src != 0 and source == general.followed_jump_src and
+                    target == general.followed_jump_dst) return false;
                 return true;
             }
             if (target >= self.slow and target < self.slow_end)
@@ -1751,6 +1755,8 @@ fn findGeneralMutationDiagnosed(
             .private_rejoin_len = private_rejoin_len,
             .limit_imm_file_offset = if (limit_pos) |lp| active_window_file_offset + lp else null,
             .rejoin_end = rejoin_info.rejoin_end,
+            .followed_jump_src = rejoin_info.followed_jump_src,
+            .followed_jump_dst = rejoin_info.followed_jump_dst,
             .sso_return = sso_return,
             .sso_je_addr = sso_je_addr,
             .sso_block = sso_block,
