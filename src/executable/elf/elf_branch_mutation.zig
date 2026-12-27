@@ -5,7 +5,6 @@ const x86 = @import("../x86/x86_constants.zig");
 const decoder = @import("../x86/x86_decoder.zig");
 const encoder = @import("../x86/x86_encoder.zig");
 const registers = @import("../x86/x86_registers.zig");
-const tracer = @import("../x86/x86_trace.zig");
 const elf = @import("elf.zig");
 const Gpr = registers.Gpr;
 const Dictionary = @import("../../dictionary/Dictionary.zig");
@@ -44,8 +43,6 @@ const FINALIZE =
 const ENCODING_WINDOW = 128;
 // The fast path may discard writes to these volatile registers. RAX is kept separately.
 const FAST_COPY_SCRATCH_MASK = Gpr.maskOf(&.{ .rcx, .rdx, .rsi, .rdi, .r8, .r9, .r10, .r11 });
-// The SysV integer and vector return registers can remain live at RET.
-const DEAD_GPRS_AT_RETURN = Gpr.maskOf(&.{ .rcx, .rsi, .rdi, .r8, .r9, .r10, .r11 });
 // R10 and R11 are caller-saved scratch registers never used as SysV integer arguments at CALL.
 const DEAD_GPRS_AT_CALL = Gpr.maskOf(&.{ .r10, .r11 });
 
@@ -683,8 +680,19 @@ pub fn find(
     );
 }
 
-/// Caches `_M_mutate` prologue recognition results by target virtual address.
-pub const MutatePrologueCache = std.AutoHashMapUnmanaged(u64, bool);
+/// Caches `_M_mutate` prologue recognition results and function CFGs for an ELF64 image.
+pub const MutatePrologueCache = struct {
+    prologues: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    cfg: function_cfg.CfgCache = .empty,
+
+    pub const empty: MutatePrologueCache = .{};
+
+    pub fn deinit(self: *MutatePrologueCache, allocator: std.mem.Allocator) void {
+        self.prologues.deinit(allocator);
+        self.cfg.deinit(allocator);
+        self.* = .{};
+    }
+};
 
 /// Checks `elf.isMutatePrologue` at `target`, memoizing in `cache` when provided.
 fn isMutateTargetCached(
@@ -694,17 +702,17 @@ fn isMutateTargetCached(
     target: u64,
 ) !bool {
     if (cache) |c| {
-        if (c.get(target)) |cached| return cached;
+        if (c.prologues.get(target)) |cached| return cached;
     }
     const body = (try elf.codeAt(executable, target)) orelse {
         if (cache) |c| {
-            if (allocator) |alloc| try c.put(alloc, target, false);
+            if (allocator) |alloc| try c.prologues.put(alloc, target, false);
         }
         return false;
     };
     const matched = elf.isMutatePrologue(body, target);
     if (cache) |c| {
-        if (allocator) |alloc| try c.put(alloc, target, matched);
+        if (allocator) |alloc| try c.prologues.put(alloc, target, matched);
     }
     return matched;
 }
@@ -1260,13 +1268,27 @@ fn findGeneralMutationDiagnosed(
         return null;
     };
 
+    const cfg_cache: ?*function_cfg.CfgCache = if (mutate_cache) |c| &c.cfg else null;
+    const cfg_opt: ?function_cfg.FunctionCfg = if (cfg_cache) |c|
+        try c.getOrBuild(allocator, executable, rejoin)
+    else
+        null;
+
     // Locate `lea new_len_reg, [old_size_reg + old_len]` (or spilled temp) before `ja slow`.
     var lea_pos: ?usize = null;
     var new_len_guard_reg: u8 = rejoin_info.new_len_reg.slot();
     var spill_store_pos: ?usize = null;
     const search_start = if (ja_pos > 64) ja_pos - 64 else 0;
-    for (search_start..ja_pos) |pos| {
-        const step = decoder.decode(active_window[pos..ja_pos], active_window_addr + pos) catch continue;
+    const aligned_start = alignedWindowStart(cfg_opt, executable, active_window_addr, search_start, ja_pos);
+    var pos_cursor = aligned_start orelse search_start;
+    while (pos_cursor < ja_pos) {
+        const pos = pos_cursor;
+        const step = decoder.decode(active_window[pos..ja_pos], active_window_addr + pos) catch {
+            if (aligned_start != null) break;
+            pos_cursor += 1;
+            continue;
+        };
+        pos_cursor += if (aligned_start != null) step.length else 1;
         const base = step.effects.base_address orelse continue;
         if (base.register != rejoin_info.old_size_reg.slot() or
             base.displacement != original.len or
@@ -1326,17 +1348,23 @@ fn findGeneralMutationDiagnosed(
     var effective_guard_pos = guard_pos;
     if (original.len > 1 and guard_pos >= 10) {
         const lim_start = if (guard_pos > 48) guard_pos - 48 else 0;
-        for (lim_start..guard_pos - 4) |pos| {
+        const aligned_lim = alignedWindowStart(cfg_opt, executable, active_window_addr, lim_start, guard_pos);
+        var lim_cursor = aligned_lim orelse lim_start;
+        while (lim_cursor + 4 <= guard_pos) {
+            const pos = lim_cursor;
+            const step_for_advance = if (aligned_lim != null)
+                (decoder.decode(active_window[pos..guard_pos], active_window_addr + pos) catch break)
+            else
+                null;
+            lim_cursor += if (step_for_advance) |st| st.length else 1;
             if (active_window[pos] == 0x48 and active_window[pos + 1] == 0x83 and
                 (active_window[pos + 2] & 0xf8) == 0xf8 and
                 active_window[pos + 3] == @as(u8, @intCast(original.len - 1)) and
                 (active_window[pos + 4] == 0x76 or
                     (pos + 6 <= guard_pos and active_window[pos + 4] == 0x0f and active_window[pos + 5] == 0x86)))
             {
-                const lim_step = decoder.decode(
-                    active_window[pos..guard_pos],
-                    active_window_addr + pos,
-                ) catch continue;
+                const lim_step = step_for_advance orelse
+                    (decoder.decode(active_window[pos..guard_pos], active_window_addr + pos) catch continue);
                 if (lim_step.length != 4 or (lim_step.effects.registers_read & rejoin_info.old_size_reg.mask()) == 0)
                     continue;
                 const jbe_pos = pos + lim_step.length;
@@ -1603,6 +1631,7 @@ fn findGeneralMutationDiagnosed(
     var preserve_registers = false;
     if (!try generalStubWritesAreDead(
         allocator,
+        cfg_cache,
         executable,
         rejoin,
         ref,
@@ -1613,6 +1642,7 @@ fn findGeneralMutationDiagnosed(
         if (addr_base == .rsp or addr_index == .rsp or
             !try fastCopyWritesNotRead(
                 allocator,
+                cfg_cache,
                 executable,
                 rejoin,
                 ref,
@@ -1697,6 +1727,32 @@ fn findGeneralMutationDiagnosed(
             .preserve_registers = preserve_registers,
         },
     };
+}
+
+fn alignedWindowStart(
+    cfg_opt: ?function_cfg.FunctionCfg,
+    executable: []const u8,
+    window_addr: u64,
+    min_pos: usize,
+    max_pos: usize,
+) ?usize {
+    const cfg = cfg_opt orelse return null;
+    const min_addr = window_addr + min_pos;
+    const max_addr = window_addr + max_pos;
+    const blk_idx = cfg.blockAt(min_addr) orelse return null;
+    const blk = cfg.blocks[blk_idx];
+    if (blk.start >= min_addr and blk.start < max_addr) return @intCast(blk.start - window_addr);
+    var pc = blk.start;
+    const blk_len: usize = @intCast(blk.end - blk.start);
+    const code = executable[blk.file_offset..][0..blk_len];
+    var cursor: usize = 0;
+    while (cursor < code.len and pc < max_addr) {
+        if (pc >= min_addr) return @intCast(pc - window_addr);
+        const step = decoder.decode(code[cursor..], pc) catch return null;
+        pc += step.length;
+        cursor += step.length;
+    }
+    return null;
 }
 
 const CfgBranchMatch = struct {
@@ -1927,8 +1983,30 @@ fn indexedGeneralFastCopyMatchesText(
     return std.mem.eql(u8, buf, original);
 }
 
+fn areDeadAtRejoin(
+    allocator: std.mem.Allocator,
+    cfg_cache: ?*function_cfg.CfgCache,
+    executable: []const u8,
+    rejoin: u64,
+    ref: padding.Reference,
+    general: u16,
+    vector: u32,
+) !bool {
+    if (general == 0 and vector == 0) return true;
+    const section = (try elf.codeSectionAt(executable, rejoin)) orelse return false;
+    if (ref.source < section.address or ref.source - section.address >= section.size) return false;
+    if (cfg_cache) |cache| {
+        const cfg = (try cache.getOrBuild(allocator, executable, rejoin)) orelse return false;
+        return cfg.areDeadFrom(allocator, cache, executable, rejoin, general, vector, DEAD_GPRS_AT_CALL);
+    }
+    var cfg = (try function_cfg.build(allocator, executable, rejoin)) orelse return false;
+    defer cfg.deinit(allocator);
+    return cfg.areDeadFrom(allocator, null, executable, rejoin, general, vector, DEAD_GPRS_AT_CALL);
+}
+
 fn generalStubWritesAreDead(
     allocator: std.mem.Allocator,
+    cfg_cache: ?*function_cfg.CfgCache,
     executable: []const u8,
     rejoin: u64,
     ref: padding.Reference,
@@ -1946,53 +2024,13 @@ fn generalStubWritesAreDead(
         vector |= step.vector.written;
         copy_cursor += step.length;
     }
-    const section = (try elf.codeSectionAt(executable, rejoin)) orelse return false;
-    if (ref.source < section.address or ref.source - section.address >= section.size) return false;
-    const code = executable[section.offset..][0..section.size];
-    const trace = tracer.trace(
-        allocator,
-        code,
-        section.address,
-        rejoin,
-        .{ .max_paths = 32, .max_instructions_per_path = 64 },
-    ) catch |err| switch (err) {
-        error.PathLimitExceeded => {
-            var pending = general;
-            var pending_vector = vector;
-            var off: usize = @intCast(rejoin - section.address);
-            for (0..16) |_| {
-                if (off >= code.len) return false;
-                const step = decoder.decode(code[off..], section.address + off) catch return false;
-                if ((step.effects.registers_read & pending) != 0 or
-                    (step.vector.read & pending_vector) != 0) return false;
-                pending &= ~step.effects.registers_fully_written;
-                if (step.vector.load_register != 0 and step.vector.width == 16)
-                    pending_vector &= ~step.vector.written;
-                if (pending == 0 and pending_vector == 0) return true;
-                if (step.flow != .next) return false;
-                off += step.length;
-            }
-            return false;
-        },
-        else => return err,
-    };
-    defer trace.deinit(allocator);
-    for (trace.paths) |path| {
-        if (!discardsCopyWrites(path, general, vector)) {
-            if (try function_cfg.build(allocator, executable, rejoin)) |*cfg_const| {
-                var cfg = cfg_const.*;
-                defer cfg.deinit(allocator);
-                return cfg.areDeadFrom(allocator, executable, rejoin, general, vector, DEAD_GPRS_AT_CALL);
-            }
-            return false;
-        }
-    }
-    return true;
+    return areDeadAtRejoin(allocator, cfg_cache, executable, rejoin, ref, general, vector);
 }
 
 /// Checks that rejoin never reads any register written by the replaced fast-copy sequence.
 fn fastCopyWritesNotRead(
     allocator: std.mem.Allocator,
+    cfg_cache: ?*function_cfg.CfgCache,
     executable: []const u8,
     rejoin: u64,
     ref: padding.Reference,
@@ -2008,66 +2046,7 @@ fn fastCopyWritesNotRead(
         vector |= step.vector.written;
         copy_cursor += step.length;
     }
-    if (general == 0 and vector == 0) return true;
-    const section = (try elf.codeSectionAt(executable, rejoin)) orelse return false;
-    if (ref.source < section.address or ref.source - section.address >= section.size) return false;
-    const code = executable[section.offset..][0..section.size];
-    const trace = tracer.trace(
-        allocator,
-        code,
-        section.address,
-        rejoin,
-        .{ .max_paths = 32, .max_instructions_per_path = 64 },
-    ) catch |err| switch (err) {
-        error.PathLimitExceeded => {
-            var pending = general;
-            var pending_vector = vector;
-            var off: usize = @intCast(rejoin - section.address);
-            for (0..16) |_| {
-                if (off >= code.len) return false;
-                const step = decoder.decode(code[off..], section.address + off) catch return false;
-                if ((step.effects.registers_read & pending) != 0 or
-                    (step.vector.read & pending_vector) != 0) return false;
-                pending &= ~step.effects.registers_fully_written;
-                if (step.vector.load_register != 0 and step.vector.width == 16)
-                    pending_vector &= ~step.vector.written;
-                if (pending == 0 and pending_vector == 0) return true;
-                if (step.flow != .next) return false;
-                off += step.length;
-            }
-            return false;
-        },
-        else => return err,
-    };
-    defer trace.deinit(allocator);
-    for (trace.paths) |path| {
-        if (!pathDoesNotRead(path, general, vector)) {
-            if (try function_cfg.build(allocator, executable, rejoin)) |*cfg_const| {
-                var cfg = cfg_const.*;
-                defer cfg.deinit(allocator);
-                return cfg.areDeadFrom(allocator, executable, rejoin, general, vector, DEAD_GPRS_AT_CALL);
-            }
-            return false;
-        }
-    }
-    return true;
-}
-
-fn pathDoesNotRead(path: tracer.Path, general: u16, vector: u32) bool {
-    var pending = general;
-    var pending_vector = vector;
-    for (path.steps) |step| {
-        if (pending == 0 and pending_vector == 0) return true;
-        const instruction = step.instruction;
-        if (instruction.effects.registers_read & pending != 0 or
-            instruction.vector.read & pending_vector != 0) return false;
-        if (instruction.flow == .ret) return pending & ~DEAD_GPRS_AT_RETURN == 0 and pending_vector == 0;
-        if (instruction.flow == .call) return pending & ~DEAD_GPRS_AT_CALL == 0 and pending_vector == 0;
-        pending &= ~instruction.effects.registers_fully_written;
-        if (instruction.vector.load_register != 0 and instruction.vector.width == 16)
-            pending_vector &= ~instruction.vector.written;
-    }
-    return pending == 0 and pending_vector == 0;
+    return areDeadAtRejoin(allocator, cfg_cache, executable, rejoin, ref, general, vector);
 }
 
 fn hasUnexpectedInteriorEntry(
@@ -2462,50 +2441,7 @@ fn fastCopyWritesAreDead(
         offset += step.length;
     }
 
-    const section = (try elf.codeSectionAt(executable, rejoin)) orelse return false;
-    // Check the literal and continuation in the same executable section.
-    if (ref.source < section.address or ref.source - section.address >= section.size) return false;
-    const code = executable[section.offset..][0..section.size];
-    const trace = tracer.trace(
-        allocator,
-        code,
-        section.address,
-        rejoin,
-        .{ .max_paths = 8, .max_instructions_per_path = 64 },
-    ) catch |err| switch (err) {
-        error.PathLimitExceeded => return false,
-        else => return err,
-    };
-    defer trace.deinit(allocator);
-    for (trace.paths) |path| {
-        if (!discardsCopyWrites(path, general, vector)) {
-            if (try function_cfg.build(allocator, executable, rejoin)) |*cfg_const| {
-                var cfg = cfg_const.*;
-                defer cfg.deinit(allocator);
-                return cfg.areDeadFrom(allocator, executable, rejoin, general, vector, DEAD_GPRS_AT_CALL);
-            }
-            return false;
-        }
-    }
-    return true;
-}
-
-/// Rejects a continuation that reads a changed register before fully overwriting it.
-fn discardsCopyWrites(path: tracer.Path, general: u16, vector: u32) bool {
-    var pending = general;
-    var pending_vector = vector;
-    for (path.steps) |step| {
-        if (pending == 0 and pending_vector == 0) return true;
-        const instruction = step.instruction;
-        if (instruction.effects.registers_read & pending != 0 or
-            instruction.vector.read & pending_vector != 0) return false;
-        if (instruction.flow == .ret) return pending & ~DEAD_GPRS_AT_RETURN == 0 and pending_vector == 0;
-        if (instruction.flow == .call) return pending & ~DEAD_GPRS_AT_CALL == 0 and pending_vector == 0;
-        pending &= ~instruction.effects.registers_fully_written;
-        if (instruction.vector.load_register != 0 and instruction.vector.width == 16)
-            pending_vector &= ~instruction.vector.written;
-    }
-    return pending == 0 and pending_vector == 0;
+    return areDeadAtRejoin(allocator, null, executable, rejoin, ref, general, vector);
 }
 
 /// Emits one immediate store per byte without borrowing another register.
@@ -2779,26 +2715,49 @@ test "elf_branch_mutation: frame guard checks the size and all object offsets" {
 }
 
 test "elf_branch_mutation: rejects a continuation that observes a discarded register write" {
-    const reads_r10 = try decoder.decode("\x4c\x89\xd0", 0); // mov rax, r10
-    const overwrites_r10 = try decoder.decode("\x41\xba\x01\x00\x00\x00", 0); // mov r10d, 1
-    const live = [_]tracer.Step{.{ .address = 0, .instruction = reads_r10 }};
-    const dead = [_]tracer.Step{
-        .{ .address = 0, .instruction = overwrites_r10 },
-        .{ .address = overwrites_r10.length, .instruction = reads_r10 },
-    };
-    try std.testing.expect(!discardsCopyWrites(.{ .steps = &live, .end = .ret, .end_address = 3 }, Gpr.r10.mask(), 0));
-    const path: tracer.Path = .{ .steps = &dead, .end = .ret, .end_address = 9 };
-    try std.testing.expect(discardsCopyWrites(path, Gpr.r10.mask(), 0));
+    const fixture = @import("elf_fixture.zig");
+    var bytes: [768]u8 = undefined;
+    // 0x1014: mov rax, r10; ret
+    // 0x1018: mov r10d, 1; mov rax, r10; ret
+    const fn_code =
+        "\x4c\x89\xd0\xc3" ++
+        "\x41\xba\x01\x00\x00\x00\x4c\x89\xd0\xc3";
+    try fixture.buildCStringCandidate(&bytes, fn_code, false, false);
+
+    var cfg1 = (try function_cfg.build(std.testing.allocator, &bytes, 0x1014)).?;
+    defer cfg1.deinit(std.testing.allocator);
+    try std.testing.expect(!cfg1.areDeadFrom(std.testing.allocator, null, &bytes, 0x1014, Gpr.r10.mask(), 0, 0));
+
+    var cfg2 = (try function_cfg.build(std.testing.allocator, &bytes, 0x1018)).?;
+    defer cfg2.deinit(std.testing.allocator);
+    try std.testing.expect(cfg2.areDeadFrom(std.testing.allocator, null, &bytes, 0x1018, Gpr.r10.mask(), 0, 0));
 }
 
 test "elf_branch_mutation: return discards scratch registers but preserves return values" {
-    const steps = [_]tracer.Step{
-        .{ .address = 0, .instruction = try decoder.decode("\xc3", 0) }, // ret
-    };
-    const path: tracer.Path = .{ .steps = &steps, .end = .ret, .end_address = 1 };
-    try std.testing.expect(discardsCopyWrites(path, Gpr.rcx.mask() | Gpr.rdi.mask(), 0));
-    try std.testing.expect(!discardsCopyWrites(path, Gpr.rdx.mask(), 0));
-    try std.testing.expect(!discardsCopyWrites(path, 0, registers.Xmm.xmm0.mask()));
+    const fixture = @import("elf_fixture.zig");
+    var bytes: [768]u8 = undefined;
+    try fixture.buildCStringCandidate(&bytes, "\xc3", false, false);
+    var cfg = (try function_cfg.build(std.testing.allocator, &bytes, 0x1014)).?;
+    defer cfg.deinit(std.testing.allocator);
+    try std.testing.expect(cfg.areDeadFrom(
+        std.testing.allocator,
+        null,
+        &bytes,
+        0x1014,
+        Gpr.rcx.mask() | Gpr.rdi.mask(),
+        0,
+        0,
+    ));
+    try std.testing.expect(!cfg.areDeadFrom(std.testing.allocator, null, &bytes, 0x1014, Gpr.rdx.mask(), 0, 0));
+    try std.testing.expect(!cfg.areDeadFrom(
+        std.testing.allocator,
+        null,
+        &bytes,
+        0x1014,
+        0,
+        registers.Xmm.xmm0.mask(),
+        0,
+    ));
 }
 
 test "elf_branch_mutation: verifies the receiver alias through the indexed append dispatch" {
@@ -3147,7 +3106,7 @@ test "elf_branch_mutation: isMutateTargetCached matches uncached checks for reco
     for (cases) |tc| {
         try std.testing.expectEqual(tc.expected, try isMutateTargetCached(null, null, &bytes, tc.target));
         try std.testing.expectEqual(tc.expected, try isMutateTargetCached(&cache, allocator, &bytes, tc.target));
-        try std.testing.expectEqual(@as(?bool, tc.expected), cache.get(tc.target));
+        try std.testing.expectEqual(@as(?bool, tc.expected), cache.prologues.get(tc.target));
         try std.testing.expectEqual(tc.expected, try isMutateTargetCached(&cache, allocator, &bytes, tc.target));
     }
 }

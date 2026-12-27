@@ -7,6 +7,7 @@ const decoder = @import("../x86/x86_decoder.zig");
 const encoder = @import("../x86/x86_encoder.zig");
 const registers = @import("../x86/x86_registers.zig");
 const elf = @import("elf.zig");
+const function_cfg = @import("elf_function_cfg.zig");
 const Gpr = registers.Gpr;
 const Xmm = registers.Xmm;
 const Dictionary = @import("../../dictionary/Dictionary.zig");
@@ -2059,6 +2060,8 @@ fn collectSplitSso(
 ) !void {
     const code = executable[text.offset..][0..text.size];
     const existing = candidates.items.len;
+    var cfg_cache: function_cfg.CfgCache = .empty;
+    defer cfg_cache.deinit(allocator);
     var cursor: usize = 0;
     while (std.mem.indexOfPos(u8, code, cursor, "\x48\xc7")) |field| {
         cursor = field + 1;
@@ -2401,6 +2404,8 @@ fn writeDialogueHeap(
 const HeapImmField = struct { base: u8, disp: i64, imm_file_offset: usize };
 
 fn findHeapStdStringDelete(
+    allocator: std.mem.Allocator,
+    cfg_cache: *function_cfg.CfgCache,
     executable: []const u8,
     code: []const u8,
     starts: std.DynamicBitSetUnmanaged,
@@ -2436,6 +2441,98 @@ fn findHeapStdStringDelete(
         }
         pos += step.length;
     }
+    return findHeapStdStringDeleteViaCfg(
+        allocator,
+        cfg_cache,
+        executable,
+        code,
+        text_address,
+        text_address + after_call_off,
+        frame,
+        object,
+        delete_slot,
+    );
+}
+
+fn findHeapStdStringDeleteViaCfg(
+    allocator: std.mem.Allocator,
+    cfg_cache: *function_cfg.CfgCache,
+    executable: []const u8,
+    code: []const u8,
+    text_address: u64,
+    start_addr: u64,
+    frame: bool,
+    object: i32,
+    delete_slot: u64,
+) !bool {
+    const cfg = (try cfg_cache.getOrBuild(allocator, executable, start_addr)) orelse return false;
+    const start_idx = cfg.blockAt(start_addr) orelse return false;
+    const base_slot = if (frame) Gpr.rbp.slot() else Gpr.rsp.slot();
+    const base_mask = if (frame) Gpr.rbp.mask() else Gpr.rsp.mask();
+
+    var work: [256]u32 = undefined;
+    var work_len: usize = 1;
+    work[0] = start_idx;
+    var visited = try allocator.alloc(bool, cfg.blocks.len);
+    defer allocator.free(visited);
+    @memset(visited, false);
+    visited[start_idx] = true;
+
+    while (work_len > 0) {
+        work_len -= 1;
+        const blk_idx = work[work_len];
+        const blk = cfg.blocks[blk_idx];
+        var pc = if (blk_idx == start_idx and start_addr > blk.start) start_addr else blk.start;
+        var killed = false;
+        while (pc < blk.end) {
+            if (pc < text_address) {
+                killed = true;
+                break;
+            }
+            const pos: usize = @intCast(pc - text_address);
+            if (pos >= code.len) {
+                killed = true;
+                break;
+            }
+            const step = decoder.decode(code[pos..], pc) catch {
+                killed = true;
+                break;
+            };
+            const e = step.effects;
+            if (step.flow == .ret or (e.registers_written & base_mask) != 0) {
+                killed = true;
+                break;
+            }
+            if (e.writes_memory and e.memory_base == base_slot and
+                e.displacement < @as(i64, object) + 24 and
+                e.displacement + e.memory_width > object)
+            {
+                killed = true;
+                break;
+            }
+            if (e.destination_register == Gpr.rdi.slot()) {
+                if (e.source_memory) |sm| {
+                    if (sm.base == base_slot and sm.width == 8 and sm.displacement == object) {
+                        const tail = code[pos..@min(code.len, pos + DIALOGUE_DELETE_WINDOW)];
+                        if (try splitSsoDeleteTarget(executable, tail, pc, frame, object, delete_slot)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            pc += step.length;
+        }
+        if (killed) continue;
+        for (blk.succs) |succ_opt| {
+            const succ = succ_opt orelse continue;
+            if (visited[succ]) continue;
+            visited[succ] = true;
+            if (work_len < work.len) {
+                work[work_len] = succ;
+                work_len += 1;
+            }
+        }
+    }
     return false;
 }
 
@@ -2453,6 +2550,8 @@ fn collectGeneralHeap(
     const code = executable[text.offset..][0..text.size];
     const literals = executable[imports.strings.offset..][0..imports.strings.size];
     const existing = candidates.items.len;
+    var cfg_cache: function_cfg.CfgCache = .empty;
+    defer cfg_cache.deinit(allocator);
     var cursor: usize = 0;
     while (std.mem.indexOfPos(u8, code, cursor, x86.MOV_EDI_IMM32_PREFIX)) |start| {
         cursor = start + 1;
@@ -2599,6 +2698,8 @@ fn collectGeneralHeap(
             const len_op = length_operand orelse continue;
             const cap_op = capacity_operand orelse continue;
             const del_ok = try findHeapStdStringDelete(
+                allocator,
+                &cfg_cache,
                 executable,
                 code,
                 starts,

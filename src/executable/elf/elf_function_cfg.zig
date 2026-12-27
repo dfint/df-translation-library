@@ -8,7 +8,7 @@ const elf = @import("elf.zig");
 
 const Gpr = registers.Gpr;
 const MAX_FUNCTION_SPAN: u64 = 256 * 1024;
-const MAX_BLOCKS: usize = 4096;
+const MAX_BLOCKS: usize = 16384;
 const MAX_CALLEE_DEPTH: u8 = 2;
 const DEAD_GPRS_AT_RETURN = Gpr.maskOf(&.{ .rcx, .rsi, .rdi, .r8, .r9, .r10, .r11 });
 const CALLER_SAVED_GPRS = Gpr.maskOf(&.{ .rax, .rcx, .rdx, .rsi, .rdi, .r8, .r9, .r10, .r11 });
@@ -25,6 +25,75 @@ pub const BasicBlock = struct {
     gpr_fully_written: u16 = 0,
     xmm_read_before_write: u32 = 0,
     xmm_written: u32 = 0,
+};
+
+/// Cache of built `FunctionCfg` instances and `.rela.plt` dead-register masks for a single ELF64 image.
+pub const CfgCache = struct {
+    const Key = struct {
+        begin: u64,
+        root: u64,
+    };
+
+    entries: std.AutoHashMapUnmanaged(Key, ?FunctionCfg) = .empty,
+    plt_got_masks: std.AutoHashMapUnmanaged(u64, PltDeadMasks) = .empty,
+    plt_initialized: bool = false,
+
+    pub const empty: CfgCache = .{};
+
+    /// Frees all cached CFGs and lookup maps.
+    pub fn deinit(self: *CfgCache, allocator: std.mem.Allocator) void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |val| {
+            if (val.*) |*cfg| cfg.deinit(allocator);
+        }
+        self.entries.deinit(allocator);
+        self.plt_got_masks.deinit(allocator);
+        self.* = .{};
+    }
+
+    /// Returns a cached `FunctionCfg` covering `address`, building and storing it on a miss.
+    /// The returned `FunctionCfg` borrows its `blocks` slice from the cache.
+    pub fn getOrBuild(
+        self: *CfgCache,
+        allocator: std.mem.Allocator,
+        executable: []const u8,
+        address: u64,
+    ) !?FunctionCfg {
+        const bounds = (try elf.functionBoundsAt(executable, address, true)) orelse return null;
+        if (bounds.end <= bounds.begin or address < bounds.begin or address >= bounds.end) return null;
+        const base_root = if (bounds.end - bounds.begin > MAX_FUNCTION_SPAN) address else bounds.begin;
+        const base_key: Key = .{ .begin = bounds.begin, .root = base_root };
+        if (self.entries.get(base_key)) |entry| {
+            if (entry) |cfg| {
+                if (cfg.blockAt(address) != null) return cfg;
+            } else {
+                return null;
+            }
+        }
+        const addr_key: Key = .{ .begin = bounds.begin, .root = address };
+        if (addr_key.root != base_key.root) {
+            if (self.entries.get(addr_key)) |entry| return entry;
+        }
+        var built = try buildWithBounds(allocator, executable, address, bounds);
+        errdefer if (built) |*cfg| cfg.deinit(allocator);
+        const store_key = if (self.entries.contains(base_key)) addr_key else base_key;
+        try self.entries.put(allocator, store_key, built);
+        return built;
+    }
+
+    fn pltDeadMasksCached(
+        self: *CfgCache,
+        allocator: std.mem.Allocator,
+        executable: []const u8,
+        target: u64,
+    ) !?PltDeadMasks {
+        if (!self.plt_initialized) {
+            self.plt_initialized = true;
+            try populatePltGotMasks(allocator, executable, &self.plt_got_masks);
+        }
+        const got_addr = pltGotAddress(executable, target) orelse return null;
+        return self.plt_got_masks.get(got_addr);
+    }
 };
 
 /// Basic-block CFG for a single ELF64 function `[begin, end)`.
@@ -63,6 +132,7 @@ pub const FunctionCfg = struct {
     pub fn areDeadFrom(
         self: *const FunctionCfg,
         allocator: std.mem.Allocator,
+        cache: ?*CfgCache,
         executable: []const u8,
         start_addr: u64,
         gpr_mask: u16,
@@ -71,6 +141,7 @@ pub const FunctionCfg = struct {
     ) bool {
         return self.areDeadFromImpl(
             allocator,
+            cache,
             executable,
             start_addr,
             gpr_mask,
@@ -84,6 +155,7 @@ pub const FunctionCfg = struct {
     fn areDeadFromImpl(
         self: *const FunctionCfg,
         allocator: std.mem.Allocator,
+        cache: ?*CfgCache,
         executable: []const u8,
         start_addr: u64,
         gpr_mask: u16,
@@ -115,6 +187,7 @@ pub const FunctionCfg = struct {
                 if (step.flow == .call) {
                     return callPreservesDead(
                         allocator,
+                        cache,
                         executable,
                         step.branch_target,
                         live_gpr,
@@ -135,6 +208,7 @@ pub const FunctionCfg = struct {
             if (first.term_flow == .call) {
                 return callPreservesDead(
                     allocator,
+                    cache,
                     executable,
                     first.branch_target,
                     live_gpr,
@@ -146,18 +220,22 @@ pub const FunctionCfg = struct {
         }
 
         const State = struct { block_idx: u32, gprs: u16, xmms: u32 };
-        var worklist: [MAX_BLOCKS]State = undefined;
-        var work_len: usize = 0;
-        var seen_gpr: [MAX_BLOCKS]u16 = @splat(0);
-        var seen_xmm: [MAX_BLOCKS]u32 = @splat(0);
+        var worklist: std.ArrayList(State) = .empty;
+        defer worklist.deinit(allocator);
+        const seen_gpr = allocator.alloc(u16, self.blocks.len) catch return false;
+        defer allocator.free(seen_gpr);
+        @memset(seen_gpr, 0);
+        const seen_xmm = allocator.alloc(u32, self.blocks.len) catch return false;
+        defer allocator.free(seen_xmm);
+        @memset(seen_xmm, 0);
 
         const pushExitOrSucc = struct {
             fn push(
+                alloc: std.mem.Allocator,
                 blk: BasicBlock,
                 gprs: u16,
                 xmms: u32,
-                work_buf: *[MAX_BLOCKS]State,
-                len: *usize,
+                work_buf: *std.ArrayList(State),
                 callee_mode: bool,
             ) bool {
                 if (gprs == 0 and xmms == 0) return true;
@@ -168,9 +246,7 @@ pub const FunctionCfg = struct {
                     },
                     .jump => {
                         if (blk.succs[0]) |succ| {
-                            if (len.* >= MAX_BLOCKS) return false;
-                            work_buf[len.*] = .{ .block_idx = succ, .gprs = gprs, .xmms = xmms };
-                            len.* += 1;
+                            work_buf.append(alloc, .{ .block_idx = succ, .gprs = gprs, .xmms = xmms }) catch return false;
                             return true;
                         }
                         if (callee_mode) return false;
@@ -180,17 +256,13 @@ pub const FunctionCfg = struct {
                     .conditional => {
                         for (blk.succs) |succ_opt| {
                             const succ = succ_opt orelse return false;
-                            if (len.* >= MAX_BLOCKS) return false;
-                            work_buf[len.*] = .{ .block_idx = succ, .gprs = gprs, .xmms = xmms };
-                            len.* += 1;
+                            work_buf.append(alloc, .{ .block_idx = succ, .gprs = gprs, .xmms = xmms }) catch return false;
                         }
                         return true;
                     },
                     .next => {
                         const succ = blk.succs[0] orelse return false;
-                        if (len.* >= MAX_BLOCKS) return false;
-                        work_buf[len.*] = .{ .block_idx = succ, .gprs = gprs, .xmms = xmms };
-                        len.* += 1;
+                        work_buf.append(alloc, .{ .block_idx = succ, .gprs = gprs, .xmms = xmms }) catch return false;
                         return true;
                     },
                     .call, .stop => return false,
@@ -198,11 +270,10 @@ pub const FunctionCfg = struct {
             }
         }.push;
 
-        if (!pushExitOrSucc(first, live_gpr, live_xmm, &worklist, &work_len, is_callee)) return false;
+        if (!pushExitOrSucc(allocator, first, live_gpr, live_xmm, &worklist, is_callee)) return false;
 
-        while (work_len > 0) {
-            work_len -= 1;
-            const st = worklist[work_len];
+        while (worklist.items.len > 0) {
+            const st = worklist.pop().?;
             const rem_gpr = st.gprs & ~seen_gpr[st.block_idx];
             const rem_xmm = st.xmms & ~seen_xmm[st.block_idx];
             if (rem_gpr == 0 and rem_xmm == 0) continue;
@@ -218,6 +289,7 @@ pub const FunctionCfg = struct {
             if (blk.term_flow == .call) {
                 if (!callPreservesDead(
                     allocator,
+                    cache,
                     executable,
                     blk.branch_target,
                     out_gpr,
@@ -227,7 +299,7 @@ pub const FunctionCfg = struct {
                 )) return false;
                 continue;
             }
-            if (!pushExitOrSucc(blk, out_gpr, out_xmm, &worklist, &work_len, is_callee)) return false;
+            if (!pushExitOrSucc(allocator, blk, out_gpr, out_xmm, &worklist, is_callee)) return false;
         }
         return true;
     }
@@ -235,6 +307,7 @@ pub const FunctionCfg = struct {
 
 fn callPreservesDead(
     allocator: std.mem.Allocator,
+    cache: ?*CfgCache,
     executable: []const u8,
     target_opt: ?u64,
     live_gpr: u16,
@@ -246,6 +319,23 @@ fn callPreservesDead(
     if (rem_gpr == 0 and live_xmm == 0) return true;
     if (callee_depth == 0 or (rem_gpr & ~CALLER_SAVED_GPRS) != 0) return false;
     const target = target_opt orelse return false;
+    if (cache) |c| {
+        if (c.pltDeadMasksCached(allocator, executable, target) catch return false) |plt| {
+            return (rem_gpr & ~plt.gpr) == 0 and (live_xmm & ~plt.xmm) == 0;
+        }
+        const callee_cfg = (c.getOrBuild(allocator, executable, target) catch return false) orelse return false;
+        return callee_cfg.areDeadFromImpl(
+            allocator,
+            cache,
+            executable,
+            target,
+            rem_gpr,
+            live_xmm,
+            dead_at_call_gprs,
+            callee_depth - 1,
+            true,
+        );
+    }
     if (pltDeadMasks(executable, target)) |plt| {
         return (rem_gpr & ~plt.gpr) == 0 and (live_xmm & ~plt.xmm) == 0;
     }
@@ -253,6 +343,7 @@ fn callPreservesDead(
     defer callee_cfg.deinit(allocator);
     return callee_cfg.areDeadFromImpl(
         allocator,
+        null,
         executable,
         target,
         rem_gpr,
@@ -268,8 +359,7 @@ const PltDeadMasks = struct {
     xmm: u32,
 };
 
-fn pltDeadMasks(executable: []const u8, target: u64) ?PltDeadMasks {
-    const name = pltSymbolName(executable, target) orelse return null;
+fn pltDeadMasksForName(name: []const u8) ?PltDeadMasks {
     if (std.mem.eql(u8, name, "__stack_chk_fail") or
         std.mem.eql(u8, name, "_ZSt17__throw_bad_allocv") or
         std.mem.eql(u8, name, "abort") or
@@ -294,7 +384,12 @@ fn pltDeadMasks(executable: []const u8, target: u64) ?PltDeadMasks {
     return null;
 }
 
-fn pltSymbolName(executable: []const u8, target: u64) ?[]const u8 {
+fn pltDeadMasks(executable: []const u8, target: u64) ?PltDeadMasks {
+    const name = pltSymbolName(executable, target) orelse return null;
+    return pltDeadMasksForName(name);
+}
+
+fn pltGotAddress(executable: []const u8, target: u64) ?u64 {
     const stub = (elf.codeAt(executable, target) catch return null) orelse return null;
     var pos: usize = 0;
     if (stub.len >= 4 and std.mem.eql(u8, stub[0..4], "\xf3\x0f\x1e\xfa")) pos += 4; // endbr64
@@ -303,7 +398,81 @@ fn pltSymbolName(executable: []const u8, target: u64) ?[]const u8 {
     const disp = std.mem.readInt(i32, stub[pos + 2 ..][0..4], .little);
     const got_addr_i = @as(i128, @intCast(target + pos + 6)) + disp;
     if (got_addr_i < 0) return null;
-    const got_addr: u64 = @intCast(got_addr_i);
+    return @intCast(got_addr_i);
+}
+
+fn populatePltGotMasks(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    map: *std.AutoHashMapUnmanaged(u64, PltDeadMasks),
+) !void {
+    const Ehdr = std.elf.Elf64.Ehdr;
+    const Shdr = std.elf.Elf64.Shdr;
+    const Rela = std.elf.Elf64.Rela;
+    const Sym = std.elf.Elf64.Sym;
+    if (executable.len < @sizeOf(Ehdr)) return;
+    const ehdr = executable_layout.read(Ehdr, executable, 0) catch return;
+    if (!std.mem.eql(u8, &ehdr.ident.magic, std.elf.MAGIC) or
+        ehdr.shentsize != @sizeOf(Shdr) or ehdr.shnum == 0 or ehdr.shstrndx >= ehdr.shnum) return;
+    const sh_total = @as(u64, ehdr.shnum) * @sizeOf(Shdr);
+    if (ehdr.shoff + sh_total > executable.len) return;
+    const shstr_sh = executable_layout.read(
+        Shdr,
+        executable,
+        ehdr.shoff + @as(u64, ehdr.shstrndx) * @sizeOf(Shdr),
+    ) catch return;
+    if (shstr_sh.offset + shstr_sh.size > executable.len) return;
+    const shstr = executable[shstr_sh.offset..][0..shstr_sh.size];
+
+    for (0..ehdr.shnum) |sh_idx| {
+        const sh = executable_layout.read(
+            Shdr,
+            executable,
+            ehdr.shoff + @as(u64, sh_idx) * @sizeOf(Shdr),
+        ) catch return;
+        if (sh.type != .RELA or sh.name >= shstr.len) continue;
+        if (!std.mem.eql(u8, std.mem.sliceTo(shstr[sh.name..], 0), ".rela.plt")) continue;
+        if (sh.link >= ehdr.shnum or sh.offset + sh.size > executable.len) return;
+        const dynsym_sh = executable_layout.read(
+            Shdr,
+            executable,
+            ehdr.shoff + @as(u64, sh.link) * @sizeOf(Shdr),
+        ) catch return;
+        if (dynsym_sh.link >= ehdr.shnum or dynsym_sh.offset + dynsym_sh.size > executable.len) return;
+        const dynstr_sh = executable_layout.read(
+            Shdr,
+            executable,
+            ehdr.shoff + @as(u64, dynsym_sh.link) * @sizeOf(Shdr),
+        ) catch return;
+        if (dynstr_sh.offset + dynstr_sh.size > executable.len) return;
+        const dynstr = executable[dynstr_sh.offset..][0..dynstr_sh.size];
+        const rela_count = sh.size / @sizeOf(Rela);
+        const sym_count = dynsym_sh.size / @sizeOf(Sym);
+        for (0..rela_count) |ri| {
+            const rela = executable_layout.read(
+                Rela,
+                executable,
+                sh.offset + @as(u64, ri) * @sizeOf(Rela),
+            ) catch return;
+            const sym_idx = rela.info.sym;
+            if (sym_idx >= sym_count) continue;
+            const sym = executable_layout.read(
+                Sym,
+                executable,
+                dynsym_sh.offset + @as(u64, sym_idx) * @sizeOf(Sym),
+            ) catch return;
+            if (sym.name >= dynstr.len) continue;
+            const name = std.mem.sliceTo(dynstr[sym.name..], 0);
+            if (pltDeadMasksForName(name)) |masks| {
+                try map.put(allocator, rela.offset, masks);
+            }
+        }
+        return;
+    }
+}
+
+fn pltSymbolName(executable: []const u8, target: u64) ?[]const u8 {
+    const got_addr = pltGotAddress(executable, target) orelse return null;
 
     const Ehdr = std.elf.Elf64.Ehdr;
     const Shdr = std.elf.Elf64.Shdr;
@@ -376,6 +545,15 @@ pub fn build(
     address: u64,
 ) !?FunctionCfg {
     const bounds = (try elf.functionBoundsAt(executable, address, true)) orelse return null;
+    return buildWithBounds(allocator, executable, address, bounds);
+}
+
+fn buildWithBounds(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    address: u64,
+    bounds: elf.FunctionBounds,
+) !?FunctionCfg {
     if (bounds.end <= bounds.begin) return null;
     if (address < bounds.begin or address >= bounds.end) return null;
     const base_code = (try elf.codeAt(executable, bounds.begin)) orelse return null;
@@ -538,9 +716,9 @@ test "elf_function_cfg: builds blocks, edges, and liveness across branches" {
     try std.testing.expect(cfg.blockAt(0x1023) != null);
 
     // At 0x101a (`xor ecx, ecx; jmp 0x1023; ret`), rcx is overwritten before ret, so rcx is dead.
-    try std.testing.expect(cfg.areDeadFrom(std.testing.allocator, &bytes, 0x101a, Gpr.rcx.mask(), 0, 0));
+    try std.testing.expect(cfg.areDeadFrom(std.testing.allocator, null, &bytes, 0x101a, Gpr.rcx.mask(), 0, 0));
     // At 0x1020 (`jmp 0x1023; ret`), rbx is callee-saved so it is still live at ret.
-    try std.testing.expect(!cfg.areDeadFrom(std.testing.allocator, &bytes, 0x1020, Gpr.rbx.mask(), 0, 0));
+    try std.testing.expect(!cfg.areDeadFrom(std.testing.allocator, null, &bytes, 0x1020, Gpr.rbx.mask(), 0, 0));
 }
 
 test "elf_function_cfg: checks direct callee reads on call" {
@@ -571,10 +749,15 @@ test "elf_function_cfg: checks direct callee reads on call" {
         "\xc3"; // ret
     try elf_fixture.buildCStringCandidate(&bytes, fn_code, false, false);
 
-    var cfg1 = (try build(std.testing.allocator, &bytes, 0x1014)).?;
-    defer cfg1.deinit(std.testing.allocator);
+    var cache: CfgCache = .{};
+    defer cache.deinit(std.testing.allocator);
+
+    const cfg1 = (try cache.getOrBuild(std.testing.allocator, &bytes, 0x1014)).?;
+    const cfg1_again = (try cache.getOrBuild(std.testing.allocator, &bytes, 0x1014)).?;
+    try std.testing.expectEqual(cfg1.blocks.ptr, cfg1_again.blocks.ptr);
     try std.testing.expect(cfg1.areDeadFrom(
         std.testing.allocator,
+        &cache,
         &bytes,
         0x1014,
         Gpr.rcx.mask(),
@@ -582,7 +765,6 @@ test "elf_function_cfg: checks direct callee reads on call" {
         0,
     ));
 
-    var cfg2 = (try build(std.testing.allocator, &bytes, 0x1024)).?;
-    defer cfg2.deinit(std.testing.allocator);
-    try std.testing.expect(!cfg2.areDeadFrom(std.testing.allocator, &bytes, 0x1024, Gpr.rcx.mask(), 0, 0));
+    const cfg2 = (try cache.getOrBuild(std.testing.allocator, &bytes, 0x1024)).?;
+    try std.testing.expect(!cfg2.areDeadFrom(std.testing.allocator, &cache, &bytes, 0x1024, Gpr.rcx.mask(), 0, 0));
 }
