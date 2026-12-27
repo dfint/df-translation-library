@@ -48,8 +48,8 @@ fn run(
 
         const raw_name = tree.tokenSlice(name_tok);
         if (raw_name.len < 2) continue;
-        const test_name = raw_name[1 .. raw_name.len - 1];
-        if (hasModulePrefix(test_name, module_name)) continue;
+        const decoded_name = std.zig.string_literal.parseAlloc(rule_arena, raw_name) catch continue;
+        if (hasModulePrefix(decoded_name, module_name)) continue;
 
         try lint_problems.append(session_arena, .{
             .rule_id = rule.rule_id,
@@ -61,7 +61,7 @@ fn run(
                 session_arena,
                 tree,
                 name_tok,
-                test_name,
+                raw_name[1 .. raw_name.len - 1],
                 module_name,
             ),
         });
@@ -89,10 +89,24 @@ fn buildFix(
         }
     }
 
+    var escaped = std.ArrayList(u8).empty;
+    errdefer escaped.deinit(session_arena);
+    for (module_name) |ch| {
+        switch (ch) {
+            '\\' => try escaped.appendSlice(session_arena, "\\\\"),
+            '"' => try escaped.appendSlice(session_arena, "\\\""),
+            '\n' => try escaped.appendSlice(session_arena, "\\n"),
+            '\r' => try escaped.appendSlice(session_arena, "\\r"),
+            '\t' => try escaped.appendSlice(session_arena, "\\t"),
+            else => try escaped.append(session_arena, ch),
+        }
+    }
+    try escaped.appendSlice(session_arena, ": ");
+
     return .{
         .start = content_start,
         .end = content_start + replace_len,
-        .text = try std.fmt.allocPrint(session_arena, "{s}: ", .{module_name}),
+        .text = try escaped.toOwnedSlice(session_arena),
     };
 }
 

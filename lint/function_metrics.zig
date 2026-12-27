@@ -109,13 +109,18 @@ fn maxNestingDepth(
 
         var depth: usize = 0;
         var current = node;
+        var inside_nested_fn = false;
         while (current != body) {
+            if (current != node and tree.nodeTag(current) == .fn_decl) {
+                inside_nested_fn = true;
+                break;
+            }
             if (isNestingNode(tree, current) and !isElseIf(tree, doc, current)) {
                 depth += 1;
             }
             current = parentOf(doc, current) orelse break;
         }
-        if (depth > max_depth) max_depth = depth;
+        if (!inside_nested_fn and depth > max_depth) max_depth = depth;
     }
     return max_depth;
 }

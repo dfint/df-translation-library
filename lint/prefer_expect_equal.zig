@@ -115,20 +115,63 @@ fn buildFix(
     };
 }
 
-/// Returns true when `fn_expr` is `expect` on `testing` or `std.testing`.
+/// Returns true when `fn_expr` is `expect` on `std.testing` or a `testing` alias bound to `std.testing`.
 fn isTestingExpect(tree: Ast, fn_expr: Ast.Node.Index) bool {
     if (tree.nodeTag(fn_expr) != .field_access) return false;
     const base, const field_tok = tree.nodeData(fn_expr).node_and_token;
     if (!std.mem.eql(u8, tree.tokenSlice(field_tok), "expect")) return false;
 
     return switch (tree.nodeTag(base)) {
-        .identifier => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(base)), "testing"),
+        .identifier => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(base)), "testing") and hasStdTestingBinding(tree, "testing"),
         .field_access => blk: {
             const root_node, const sub_tok = tree.nodeData(base).node_and_token;
-            break :blk tree.nodeTag(root_node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(root_node)), "std") and std.mem.eql(u8, tree.tokenSlice(sub_tok), "testing");
+            break :blk tree.nodeTag(root_node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(root_node)), "std") and std.mem.eql(u8, tree.tokenSlice(sub_tok), "testing") and hasStdImportBinding(tree, "std");
         },
         else => false,
     };
+}
+
+/// Returns true when `tree` declares `const <name> = @import("std");` at root scope.
+fn hasStdImportBinding(tree: Ast, name: []const u8) bool {
+    for (tree.rootDecls()) |decl| {
+        const var_decl = tree.fullVarDecl(decl) orelse continue;
+        if (tree.tokenTag(var_decl.ast.mut_token) != .keyword_const) continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token + 1), name)) continue;
+        const init_node = var_decl.ast.init_node.unwrap() orelse continue;
+        if (isStdImportNode(tree, init_node)) return true;
+    }
+    return false;
+}
+
+/// Returns true when `tree` declares `const <name> = std.testing;` or `@import("std").testing` at root scope.
+fn hasStdTestingBinding(tree: Ast, name: []const u8) bool {
+    for (tree.rootDecls()) |decl| {
+        const var_decl = tree.fullVarDecl(decl) orelse continue;
+        if (tree.tokenTag(var_decl.ast.mut_token) != .keyword_const) continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token + 1), name)) continue;
+        const init_node = var_decl.ast.init_node.unwrap() orelse continue;
+        if (tree.nodeTag(init_node) != .field_access) continue;
+        const base, const field_tok = tree.nodeData(init_node).node_and_token;
+        if (!std.mem.eql(u8, tree.tokenSlice(field_tok), "testing")) continue;
+        if (isStdImportNode(tree, base)) return true;
+        if (tree.nodeTag(base) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(base)), "std") and hasStdImportBinding(tree, "std")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Returns true when `node` is `@import("std")`.
+fn isStdImportNode(tree: Ast, node: Ast.Node.Index) bool {
+    var call_buf: [1]Ast.Node.Index = undefined;
+    const call = tree.fullCall(&call_buf, node) orelse return false;
+    if (tree.nodeTag(call.ast.fn_expr) != .builtin_call_two and tree.nodeTag(call.ast.fn_expr) != .builtin_call_two_comma and tree.nodeTag(node) != .builtin_call_two and tree.nodeTag(node) != .builtin_call_two_comma) {
+        return false;
+    }
+    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return false;
+    if (call.ast.params.len != 1) return false;
+    const arg = call.ast.params[0];
+    return tree.nodeTag(arg) == .string_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(arg)), "\"std\"");
 }
 
 /// Strips outer `.grouped_expression` wrappers from `node`.

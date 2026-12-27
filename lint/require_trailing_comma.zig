@@ -159,16 +159,20 @@ fn appendProblem(
 ) !void {
     const last_tok = tree.lastToken(node);
     const end_byte = tree.tokenStart(last_tok) + tree.tokenSlice(last_tok).len;
+    const fix: ?zlinter.results.LintProblemFix = if (tree.tokenTag(last_tok) == .multiline_string_literal_line)
+        null
+    else
+        .{
+            .start = end_byte,
+            .end = end_byte,
+            .text = try session_arena.dupe(u8, ","),
+        };
     try lint_problems.append(session_arena, .{
         .rule_id = rule_id,
         .severity = severity,
         .start = .startOfNode(tree, node),
         .end = .endOfNode(tree, node),
         .message = message,
-        .fix = .{
-            .start = end_byte,
-            .end = end_byte,
-            .text = try session_arena.dupe(u8, ","),
-        },
+        .fix = fix,
     });
 }

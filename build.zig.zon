@@ -23,6 +23,7 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "lint",
         "src",
     },
 }

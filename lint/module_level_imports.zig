@@ -77,22 +77,31 @@ fn isAllowedImport(tree: Ast, doc: *const zlinter.session.LintDocument, import_n
     var ancestors = doc.nodeAncestorIterator(import_node);
 
     var current = ancestors.next() orelse return false;
-    while (tree.nodeTag(current) == .field_access) {
+    while (tree.nodeTag(current) == .field_access or tree.nodeTag(current) == .grouped_expression) {
         current = ancestors.next() orelse return false;
     }
 
     const var_decl = tree.fullVarDecl(current) orelse return false;
     if (tree.tokenTag(var_decl.ast.mut_token) != .keyword_const) return false;
 
-    const decl_parent = ancestors.next() orelse return false;
+    var decl_parent = ancestors.next() orelse return false;
     if (decl_parent == .root) return true;
 
-    return switch (tree.nodeTag(decl_parent)) {
-        .block,
-        .block_semicolon,
-        .block_two,
-        .block_two_semicolon,
-        => if (ancestors.next()) |block_parent| tree.nodeTag(block_parent) == .test_decl else false,
-        else => false,
-    };
+    while (true) {
+        switch (tree.nodeTag(decl_parent)) {
+            .test_decl => return true,
+            .fn_decl,
+            .container_decl,
+            .container_decl_trailing,
+            .container_decl_two,
+            .container_decl_two_trailing,
+            .container_decl_arg,
+            .container_decl_arg_trailing,
+            .root,
+            => return false,
+            else => {
+                decl_parent = ancestors.next() orelse return false;
+            },
+        }
+    }
 }
