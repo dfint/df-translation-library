@@ -115,7 +115,7 @@ tools:
 
 ### Path checks and atomicity
 
-Before creating a backup or writing output, `checkUntranslatedPath` in
+Before creating a backup or writing output, `checkReportPath` in
 [`patch_executable_command.zig`](../src/executable/patch_executable_command.zig) requires the report path to be
 unoccupied (`PathAlreadyExists` otherwise) and distinct from `--output`, `--coverage`, `--analysis`, and in-place sidecar paths
 (`.bak`, `.bak.lock`, `.bak.patch-id`, `.patch-recovery`) (`ConflictingReportPath` otherwise). The report is written
