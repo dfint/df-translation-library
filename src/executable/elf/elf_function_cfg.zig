@@ -647,6 +647,8 @@ fn buildWithBounds(
     // Pass 1: discover all reachable basic-block leaders within `[bounds.begin, bounds.end)`.
     var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer visited.deinit(allocator);
+    var decoded_pcs: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer decoded_pcs.deinit(allocator);
     while (work.pop()) |blk_start| {
         if (visited.contains(blk_start)) continue;
         try visited.put(allocator, blk_start, {});
@@ -654,6 +656,11 @@ fn buildWithBounds(
 
         var pc = blk_start;
         while (pc < bounds.end) {
+            if (decoded_pcs.contains(pc)) {
+                try leaders.put(allocator, pc, {});
+                break;
+            }
+            try decoded_pcs.put(allocator, pc, {});
             const rel: usize = @intCast(pc - bounds.begin);
             const step = decoder.decode(func_code[rel..], pc) catch break;
             const next_pc = pc + step.length;

@@ -2008,6 +2008,10 @@ fn transferInlineAliasMask(
         if (pos >= code.len) break;
         const step = decoder.decode(code[pos..], pc) catch break;
         const e = step.effects;
+        // Modifying the frame/stack base invalidates all earlier `[base_slot + disp]` aliases.
+        if ((e.registers_written & registers.registerBit(base_slot)) != 0) {
+            mask = 0;
+        }
         const copied_inline = e.move_width == 8 and e.source_register != 0 and
             (mask & registers.registerBit(e.source_register)) != 0;
         mask &= ~e.registers_written;
