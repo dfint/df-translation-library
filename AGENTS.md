@@ -41,14 +41,12 @@ See [docs/project-structure.md](docs/project-structure.md) for a high-level repo
 ## Style guide
 Automated style checks are enforced by `zig build lint` (configured in `build.zig` and `lint/`). Keep the following guidelines in mind during implementation and review:
 
-- Avoid lines longer than 120 characters in code (not required for Markdown).
 - Avoid splitting string literals mid-word when wrapping; break at a space and keep the trailing space on the preceding line. For binary or test string literals containing escape bytes (such as `\x00`), keep the trailing bytes on the preceding line and move meaningful words to the next line.
 - Prefer Zig for implementation code whenever practical. Keep C adapters as thin as possible and limit them to interoperability. Implement in Zig any logic that can reasonably be expressed there.
 - Follow DRY (Don't Repeat Yourself): when you find duplicated functionality, such as similar functions or structures, or substantial similar code blocks, suggest consolidating it or extracting it into a suitable shared module (for example, `utils.zig`) when feasible. Do not extract a helper solely to wrap a few trivial lines or an existing abstraction if it merely forwards many parameters without simplifying call sites or encapsulating non-trivial logic.
-- Add documentation for every new function (including private functions).
 - Prefer implementing pure, easily testable functions.
 - Add tests for new functions when their behavior can be meaningfully tested in isolation.
-- Prefer `std.testing.expect(left.ptr == right.ptr)` for pointer-identity checks, and keep `std.testing.expect(value == null)` or `std.testing.expect(value != null)` for null checks.
+- Prefer `std.testing.expect(left.ptr == right.ptr)` for pointer-identity checks, and keep `std.testing.expect(value == null)` or `std.testing.expect(value != null)` for null checks (already handled as exceptions by `df.prefer_expect_equal` in the linter).
 - Prefer breaking large, complex functions into smaller, clear functions.
 - Avoid unnecessary memory allocations when a simpler allocation-free approach is practical.
 - Prefer iterators over accumulating values in an `ArrayList` when the data can be processed incrementally.
