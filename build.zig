@@ -141,6 +141,12 @@ pub fn build(b: *std.Build) void {
                 .path = "lint/no_tuple_types.zig",
             },
         }, .{ .severity = .warning });
+        builder.addRule(.{
+            .custom = .{
+                .name = "df.no_large_inline_for_list",
+                .path = "lint/no_large_inline_for_list.zig",
+            },
+        }, .{ .severity = .@"error" });
         builder.addRule(.{ .builtin = .require_fmt }, .{ .severity = .@"error" });
         builder.addRule(.{
             .custom = .{
