@@ -61,6 +61,14 @@ fn run(
                 u8,
                 "Prefer `std.testing.expectEqual(expected, actual)` over `std.testing.expect(a == b)`",
             ),
+            .fix = try buildFix(
+                session_arena,
+                tree,
+                node,
+                call.ast.fn_expr,
+                lhs,
+                rhs,
+            ),
         });
     }
 
@@ -68,6 +76,43 @@ fn run(
         try zlinter.results.LintResult.init(doc.file_id, lint_problems.items)
     else
         null;
+}
+
+/// Builds an autofix rewriting `expect(lhs == rhs)` to `expectEqual(lhs, rhs)`,
+/// or returns `null` when a comment lies inside the rewritten span.
+fn buildFix(
+    session_arena: std.mem.Allocator,
+    tree: Ast,
+    call_node: Ast.Node.Index,
+    fn_expr: Ast.Node.Index,
+    lhs: Ast.Node.Index,
+    rhs: Ast.Node.Index,
+) !?zlinter.results.LintProblemFix {
+    if (tree.nodeTag(fn_expr) != .field_access) return null;
+    _, const field_tok = tree.nodeData(fn_expr).node_and_token;
+
+    const start_byte = tree.tokenStart(field_tok);
+    const last_tok = tree.lastToken(call_node);
+    const end_byte = tree.tokenStart(last_tok) + tree.tokenSlice(last_tok).len;
+    if (end_byte <= start_byte) return null;
+    if (std.mem.find(u8, tree.source[start_byte..end_byte], "//") != null) return null;
+
+    const lhs_start = tree.tokenStart(tree.firstToken(lhs));
+    const lhs_last = tree.lastToken(lhs);
+    const lhs_end = tree.tokenStart(lhs_last) + tree.tokenSlice(lhs_last).len;
+    const rhs_start = tree.tokenStart(tree.firstToken(rhs));
+    const rhs_last = tree.lastToken(rhs);
+    const rhs_end = tree.tokenStart(rhs_last) + tree.tokenSlice(rhs_last).len;
+
+    return .{
+        .start = start_byte,
+        .end = end_byte,
+        .text = try std.fmt.allocPrint(
+            session_arena,
+            "expectEqual({s}, {s})",
+            .{ tree.source[lhs_start..lhs_end], tree.source[rhs_start..rhs_end] },
+        ),
+    };
 }
 
 /// Returns true when `fn_expr` is `expect` on `testing` or `std.testing`.

@@ -60,7 +60,13 @@ fn run(
                 u8,
                 "In multiline boolean conditions, put `and`/`or` at the start of the line before the next operand",
             ),
-            .fix = try buildFix(session_arena, tree, lhs_end_tok, op_tok, rhs_start_tok),
+            .fix = try buildFix(
+                session_arena,
+                tree,
+                lhs_end_tok,
+                op_tok,
+                rhs_start_tok,
+            ),
         });
     }
 

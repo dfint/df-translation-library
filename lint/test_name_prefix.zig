@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const zlinter = @import("zlinter");
+const Ast = std.zig.Ast;
 
 /// Config for `df.test_name_prefix` rule.
 pub const Config = struct {
@@ -56,6 +57,13 @@ fn run(
             .start = .startOfToken(tree, name_tok),
             .end = .endOfToken(tree, name_tok),
             .message = try session_arena.print("Test name must start with \"{s}: \"", .{module_name}),
+            .fix = try buildFix(
+                session_arena,
+                tree,
+                name_tok,
+                test_name,
+                module_name,
+            ),
         });
     }
 
@@ -63,6 +71,29 @@ fn run(
         try zlinter.results.LintResult.init(doc.file_id, lint_problems.items)
     else
         null;
+}
+
+/// Builds an autofix inserting or replacing the `<module_name>: ` prefix in a test name.
+fn buildFix(
+    session_arena: std.mem.Allocator,
+    tree: Ast,
+    name_tok: Ast.TokenIndex,
+    test_name: []const u8,
+    module_name: []const u8,
+) !zlinter.results.LintProblemFix {
+    const content_start = tree.tokenStart(name_tok) + 1;
+    var replace_len: usize = 0;
+    if (std.mem.find(u8, test_name, ": ")) |colon_pos| {
+        if (std.mem.findScalar(u8, test_name[0..colon_pos], ' ') == null) {
+            replace_len = colon_pos + 2;
+        }
+    }
+
+    return .{
+        .start = content_start,
+        .end = content_start + replace_len,
+        .text = try std.fmt.allocPrint(session_arena, "{s}: ", .{module_name}),
+    };
 }
 
 /// Returns true when `test_name` begins with `<module_name>: `.
