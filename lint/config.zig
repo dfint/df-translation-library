@@ -30,8 +30,8 @@ pub fn buildStep(b: *std.Build) *std.Build.Step {
     }, .{ .severity = .@"error" });
     builder.addRule(.{
         .custom = .{
-            .name = "df.trailing_comma_over_four",
-            .path = "lint/trailing_comma_over_four.zig",
+            .name = "df.require_trailing_comma",
+            .path = "lint/require_trailing_comma.zig",
         },
     }, .{ .severity = .@"error", .max_inline_items = 4 });
     builder.addRule(.{

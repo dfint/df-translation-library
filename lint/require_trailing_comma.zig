@@ -1,11 +1,11 @@
-//! Enforces trailing commas when a function declaration has >4 parameters,
-//! a function call passes >4 arguments, or a struct defines >4 fields.
+//! Enforces trailing commas when a function declaration, call, or struct exceeds
+//! the configured inline item limit (`max_inline_items`).
 
 const std = @import("std");
 const zlinter = @import("zlinter");
 const Ast = std.zig.Ast;
 
-/// Config for `df.trailing_comma_over_four` rule.
+/// Config for `df.require_trailing_comma` rule.
 pub const Config = struct {
     /// Severity (`off`, `warning`, `error`).
     severity: zlinter.rules.LintProblemSeverity = .warning,
@@ -14,17 +14,17 @@ pub const Config = struct {
     max_inline_items: usize = 4,
 };
 
-/// Builds and returns the `df.trailing_comma_over_four` rule.
+/// Builds and returns the `df.require_trailing_comma` rule.
 pub fn buildRule(options: zlinter.rules.RuleOptions) zlinter.rules.LintRule {
     _ = options;
 
     return zlinter.rules.LintRule{
-        .rule_id = "df.trailing_comma_over_four",
+        .rule_id = "df.require_trailing_comma",
         .run = &run,
     };
 }
 
-/// Runs the `df.trailing_comma_over_four` rule on a single document.
+/// Runs the `df.require_trailing_comma` rule on a single document.
 fn run(
     rule: zlinter.rules.LintRule,
     session: *zlinter.session.LintSession,
