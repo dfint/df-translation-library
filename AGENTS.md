@@ -21,6 +21,9 @@ See [docs/project-structure.md](docs/project-structure.md) for a high-level repo
     - Run `zlint . --deny-warnings`.
     - Build the CLI with `cd cli && zig build`.
 - After changing files under `test_data/`, run `zig build test`, even if no Zig files changed.
+- After implementing a feature and before running final code review or creating a PR:
+    - Update the documentation for that feature (describe the new behavior, update or remove notes that still describe it as unimplemented or obsolete, etc.).
+    - Update the corresponding progress document (`docs/executable-patching-elf-progress.md` or `docs/executable-patching-pe-progress.md`) with newly discovered blockers, approaches tested without coverage gain (`+0`), and updated translation coverage numbers if they changed.
 
 ## Executable patching
 
