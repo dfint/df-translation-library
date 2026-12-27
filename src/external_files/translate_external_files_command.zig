@@ -17,6 +17,7 @@ pub fn translateExternalFiles(
     opts: Options,
     out_stats: ?*batch.TranslationStats,
 ) !void {
+    if (out_stats) |counts| counts.* = .{};
     if (opts.raw_dictionary == null //
     and opts.text_set_dictionary == null //
     and opts.lua_dictionary == null //

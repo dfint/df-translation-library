@@ -137,6 +137,10 @@ fn runVerb(io: std.Io, allocator: std.mem.Allocator, verb: DevVerbs) !void {
         .translate_external_files => |opts| {
             var stats: library.TranslationStats = .{};
             const result = library.translateGameFiles(io, allocator, opts, &stats);
+            if (result) |_| {} else |err| switch (err) {
+                error.MissingDictionaries, error.MissingGamePath => return err,
+                else => {},
+            }
             const summary = printTranslationSummary(io, stats);
             try result;
             try summary;
