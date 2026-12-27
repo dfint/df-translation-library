@@ -135,6 +135,12 @@ pub fn build(b: *std.Build) void {
                 .path = "lint/multiline_boolean.zig",
             },
         }, .{ .severity = .warning });
+        builder.addRule(.{
+            .custom = .{
+                .name = "df.no_tuple_types",
+                .path = "lint/no_tuple_types.zig",
+            },
+        }, .{ .severity = .warning });
         builder.addRule(.{ .builtin = .require_fmt }, .{ .severity = .@"error" });
         builder.addRule(.{
             .custom = .{
