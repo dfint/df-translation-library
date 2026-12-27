@@ -1230,7 +1230,7 @@ fn findGeneralMutationDiagnosed(
             matched_slow = slow_candidate;
         }
     }
-    var active_window = window[0..ENCODING_WINDOW];
+    var active_window: []const u8 = window[0..ENCODING_WINDOW];
     var active_window_addr = window_addr;
     var active_window_file_offset = window_file_offset;
     var active_fast_end_pos: usize = ENCODING_WINDOW;
@@ -1256,7 +1256,7 @@ fn findGeneralMutationDiagnosed(
             matched_slow = cfg_match.slow_info;
         }
     }
-    const ja_pos = branch_pos orelse {
+    var ja_pos = branch_pos orelse {
         setRejection(reason_out, .ja_not_found);
         return null;
     };
@@ -1273,12 +1273,31 @@ fn findGeneralMutationDiagnosed(
         try c.getOrBuild(allocator, executable, rejoin)
     else
         null;
+    if (cfg_opt) |cfg| {
+        const ja_addr = active_window_addr + ja_pos;
+        if (earliestLinearPredecessor(cfg, ja_addr, 192)) |early_addr| {
+            if (early_addr < active_window_addr) {
+                const total_len: usize = @intCast(active_fast_total_end - early_addr);
+                if (try elf.codeAt(executable, early_addr)) |wide_code| {
+                    if (wide_code.len >= total_len) {
+                        const delta: usize = @intCast(active_window_addr - early_addr);
+                        active_window = wide_code[0..total_len];
+                        active_window_addr = early_addr;
+                        active_window_file_offset = @intFromPtr(wide_code.ptr) - @intFromPtr(executable.ptr);
+                        ja_pos += delta;
+                        active_fast_end_pos += delta;
+                    }
+                }
+            }
+        }
+    }
 
     // Locate `lea new_len_reg, [old_size_reg + old_len]` (or spilled temp) before `ja slow`.
     var lea_pos: ?usize = null;
     var new_len_guard_reg: u8 = rejoin_info.new_len_reg.slot();
     var spill_store_pos: ?usize = null;
-    const search_start = if (ja_pos > 64) ja_pos - 64 else 0;
+    const lookback: usize = if (cfg_opt != null) 128 else 64;
+    const search_start = if (ja_pos > lookback) ja_pos - lookback else 0;
     const aligned_start = alignedWindowStart(cfg_opt, executable, active_window_addr, search_start, ja_pos);
     var pos_cursor = aligned_start orelse search_start;
     while (pos_cursor < ja_pos) {
@@ -1727,6 +1746,27 @@ fn findGeneralMutationDiagnosed(
             .preserve_registers = preserve_registers,
         },
     };
+}
+
+fn earliestLinearPredecessor(cfg: function_cfg.FunctionCfg, ja_addr: u64, max_back: u64) ?u64 {
+    var cur_idx = cfg.blockAt(ja_addr) orelse return null;
+    var earliest = cfg.blocks[cur_idx].start;
+    for (0..2) |_| {
+        var found: ?u32 = null;
+        for (cfg.blocks, 0..) |blk, idx| {
+            if (blk.end == earliest and
+                (blk.succs[0] == cur_idx or blk.succs[1] == cur_idx) and
+                ja_addr - blk.start <= max_back)
+            {
+                found = @intCast(idx);
+                break;
+            }
+        }
+        const pred_idx = found orelse break;
+        cur_idx = pred_idx;
+        earliest = cfg.blocks[pred_idx].start;
+    }
+    return earliest;
 }
 
 fn alignedWindowStart(
