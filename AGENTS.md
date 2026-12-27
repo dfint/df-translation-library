@@ -42,7 +42,7 @@ See [docs/project-structure.md](docs/project-structure.md) for a high-level repo
 - Specific addresses and offsets may appear in analysis notes and tests for particular binaries.
 
 ## Style guide
-Automated style checks (`require_fmt`, `df.module_level_imports`, `df.prefer_expect_equal`, `df.test_name_prefix`, `df.trailing_comma_over_four`, `df.multiline_boolean`, `df.no_tuple_types`, `df.no_large_inline_for_list`, `df.require_doc_comment`, `df.max_line_length`, `df.function_metrics`) are enforced by `zig build lint`. Keep the following guidelines in mind during implementation and review:
+Automated style checks are enforced by `zig build lint` (configured in `build.zig` and `lint/`). Keep the following guidelines in mind during implementation and review:
 
 - Avoid lines longer than 120 characters in code (not required for Markdown).
 - Avoid splitting string literals mid-word when wrapping; break at a space and keep the trailing space on the preceding line. For binary or test string literals containing escape bytes (such as `\x00`), keep the trailing bytes on the preceding line and move meaningful words to the next line.
