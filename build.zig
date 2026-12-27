@@ -1,5 +1,5 @@
 const std = @import("std");
-const zlinter = @import("zlinter");
+const lint_config = @import("lint/config.zig");
 
 /// Builds the shared library, unit tests, and linter steps.
 pub fn build(b: *std.Build) void {
@@ -100,95 +100,5 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_lib_unit_tests.step);
 
     const lint_cmd = b.step("lint", "Lint source code.");
-    lint_cmd.dependOn(step: {
-        var builder = zlinter.builder(b, .{});
-        builder.addPaths(.{
-            .exclude_files = &.{b.path("test_runner.zig")},
-        });
-        builder.addRule(.{
-            .custom = .{
-                .name = "df.module_level_imports",
-                .path = "lint/module_level_imports.zig",
-            },
-        }, .{ .severity = .@"error" });
-        builder.addRule(.{
-            .custom = .{
-                .name = "df.prefer_expect_equal",
-                .path = "lint/prefer_expect_equal.zig",
-            },
-        }, .{ .severity = .@"error" });
-        builder.addRule(.{
-            .custom = .{
-                .name = "df.test_name_prefix",
-                .path = "lint/test_name_prefix.zig",
-            },
-        }, .{ .severity = .@"error" });
-        builder.addRule(.{
-            .custom = .{
-                .name = "df.trailing_comma_over_four",
-                .path = "lint/trailing_comma_over_four.zig",
-            },
-        }, .{ .severity = .@"error" });
-        builder.addRule(.{
-            .custom = .{
-                .name = "df.multiline_boolean",
-                .path = "lint/multiline_boolean.zig",
-            },
-        }, .{ .severity = .@"error" });
-        builder.addRule(.{
-            .custom = .{
-                .name = "df.no_tuple_types",
-                .path = "lint/no_tuple_types.zig",
-            },
-        }, .{ .severity = .@"error" });
-        builder.addRule(.{
-            .custom = .{
-                .name = "df.no_large_inline_for_list",
-                .path = "lint/no_large_inline_for_list.zig",
-            },
-        }, .{ .severity = .@"error" });
-        builder.addRule(.{
-            .custom = .{
-                .name = "df.max_line_length",
-                .path = "lint/max_line_length.zig",
-            },
-        }, .{ .severity = .warning, .max = 120 });
-        builder.addRule(.{
-            .custom = .{
-                .name = "df.function_metrics",
-                .path = "lint/function_metrics.zig",
-            },
-        }, .{ .severity = .warning, .max_lines = 120, .max_nesting = 5 });
-        builder.addRule(.{ .builtin = .require_fmt }, .{ .severity = .@"error" });
-        builder.addRule(.{
-            .custom = .{
-                .name = "df.require_doc_comment",
-                .path = "lint/require_doc_comment.zig",
-            },
-        }, .{
-            .public_severity = .@"error",
-            .private_severity = .warning,
-            .file_severity = .off,
-        });
-        builder.addRule(.{ .builtin = .no_unused }, .{ .container_declaration = .@"error" });
-        builder.addRule(.{ .builtin = .no_deprecated }, .{});
-        builder.addRule(.{ .builtin = .no_swallow_error }, .{
-            .detect_catch_unreachable = .@"error",
-            .detect_empty_catch = .@"error",
-            .detect_empty_else = .@"error",
-            .detect_else_unreachable = .@"error",
-        });
-        builder.addRule(.{ .builtin = .no_orelse_unreachable }, .{ .severity = .@"error" });
-        builder.addRule(.{ .builtin = .no_unsafe_undefined }, .{
-            .return_value = .@"error",
-            .break_value = .@"error",
-            .const_value = .@"error",
-            .optional_value = .@"error",
-            .pointer_value = .@"error",
-            .enum_or_union_value = .@"error",
-            .primitive_scalar_value = .@"error",
-        });
-        builder.addRule(.{ .builtin = .require_errdefer_dealloc }, .{ .severity = .@"error" });
-        break :step builder.build();
-    });
+    lint_cmd.dependOn(lint_config.buildStep(b));
 }
