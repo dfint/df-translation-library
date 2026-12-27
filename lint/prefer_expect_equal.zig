@@ -122,17 +122,29 @@ fn isTestingExpect(tree: Ast, doc: *const zlinter.session.LintDocument, fn_expr:
     if (!std.mem.eql(u8, tree.tokenSlice(field_tok), "expect")) return false;
 
     return switch (tree.nodeTag(base)) {
-        .identifier => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(base)), "testing") and hasStdTestingBinding(tree, doc, fn_expr, "testing"),
+        .identifier => blk: {
+            const base_name = tree.tokenSlice(tree.nodeMainToken(base));
+            if (!std.mem.eql(u8, base_name, "testing")) break :blk false;
+            break :blk hasStdTestingBinding(tree, doc, fn_expr, "testing");
+        },
         .field_access => blk: {
             const root_node, const sub_tok = tree.nodeData(base).node_and_token;
-            break :blk tree.nodeTag(root_node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(root_node)), "std") and std.mem.eql(u8, tree.tokenSlice(sub_tok), "testing") and hasStdImportBinding(tree, doc, fn_expr, "std");
+            if (tree.nodeTag(root_node) != .identifier) break :blk false;
+            if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(root_node)), "std")) break :blk false;
+            if (!std.mem.eql(u8, tree.tokenSlice(sub_tok), "testing")) break :blk false;
+            break :blk hasStdImportBinding(tree, doc, fn_expr, "std");
         },
         else => false,
     };
 }
 
 /// Finds the initializer expression of a `const <name>` declaration visible at `anchor`.
-fn findConstInit(tree: Ast, doc: *const zlinter.session.LintDocument, anchor: Ast.Node.Index, name: []const u8) ?Ast.Node.Index {
+fn findConstInit(
+    tree: Ast,
+    doc: *const zlinter.session.LintDocument,
+    anchor: Ast.Node.Index,
+    name: []const u8,
+) ?Ast.Node.Index {
     var ancestors = doc.nodeAncestorIterator(anchor);
     var block_buf: [2]Ast.Node.Index = undefined;
     while (ancestors.next()) |anc| {
@@ -159,19 +171,31 @@ fn findConstInit(tree: Ast, doc: *const zlinter.session.LintDocument, anchor: As
 }
 
 /// Returns true when `name` resolves to `@import("std")` in `anchor`'s visible scope.
-fn hasStdImportBinding(tree: Ast, doc: *const zlinter.session.LintDocument, anchor: Ast.Node.Index, name: []const u8) bool {
+fn hasStdImportBinding(
+    tree: Ast,
+    doc: *const zlinter.session.LintDocument,
+    anchor: Ast.Node.Index,
+    name: []const u8,
+) bool {
     const init_node = findConstInit(tree, doc, anchor, name) orelse return false;
     return isStdImportNode(tree, init_node);
 }
 
 /// Returns true when `name` resolves to `std.testing` or `@import("std").testing` in `anchor`'s visible scope.
-fn hasStdTestingBinding(tree: Ast, doc: *const zlinter.session.LintDocument, anchor: Ast.Node.Index, name: []const u8) bool {
+fn hasStdTestingBinding(
+    tree: Ast,
+    doc: *const zlinter.session.LintDocument,
+    anchor: Ast.Node.Index,
+    name: []const u8,
+) bool {
     const init_node = findConstInit(tree, doc, anchor, name) orelse return false;
     if (tree.nodeTag(init_node) != .field_access) return false;
     const base, const field_tok = tree.nodeData(init_node).node_and_token;
     if (!std.mem.eql(u8, tree.tokenSlice(field_tok), "testing")) return false;
     if (isStdImportNode(tree, base)) return true;
-    return tree.nodeTag(base) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(base)), "std") and hasStdImportBinding(tree, doc, anchor, "std");
+    if (tree.nodeTag(base) != .identifier) return false;
+    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(base)), "std")) return false;
+    return hasStdImportBinding(tree, doc, anchor, "std");
 }
 
 /// Returns true when `node` is `@import("std")`.
@@ -182,7 +206,8 @@ fn isStdImportNode(tree: Ast, node: Ast.Node.Index) bool {
     const arg1, const arg2 = tree.nodeData(node).opt_node_and_opt_node;
     if (arg2.unwrap() != null) return false;
     const arg = arg1.unwrap() orelse return false;
-    return tree.nodeTag(arg) == .string_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(arg)), "\"std\"");
+    if (tree.nodeTag(arg) != .string_literal) return false;
+    return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(arg)), "\"std\"");
 }
 
 /// Strips outer `.grouped_expression` wrappers from `node`.
@@ -197,7 +222,8 @@ fn unwrapParens(tree: Ast, node: Ast.Node.Index) Ast.Node.Index {
 /// Returns true when `node` is the `null` identifier.
 fn isNullLiteral(tree: Ast, node: Ast.Node.Index) bool {
     const unwrapped = unwrapParens(tree, node);
-    return tree.nodeTag(unwrapped) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(unwrapped)), "null");
+    if (tree.nodeTag(unwrapped) != .identifier) return false;
+    return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(unwrapped)), "null");
 }
 
 /// Returns true when `node` accesses a `.ptr` field.
