@@ -206,7 +206,13 @@ fn planEdits(
     const extra_started = timestamp(timings);
     if (is_elf and relocation_plan != null) {
         try planInlineCopies(allocator, context, plan, &lua_protected);
-        try planAllocatedCopies(allocator, context, plan, &lua_protected, &elf_cfg_cache);
+        try planAllocatedCopies(
+            allocator,
+            context,
+            plan,
+            &lua_protected,
+            &elf_cfg_cache,
+        );
         discardUnreachableMirrors(context, entries, plan);
     }
     if (plan.pe_layout != null) {

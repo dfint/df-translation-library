@@ -2915,7 +2915,14 @@ pub fn find(
     strings: executable_layout.Section,
     dictionary: *const Dictionary,
 ) ![]Candidate {
-    return findWithCfgCache(allocator, branches, executable, strings, dictionary, null);
+    return findWithCfgCache(
+        allocator,
+        branches,
+        executable,
+        strings,
+        dictionary,
+        null,
+    );
 }
 
 pub fn findWithCfgCache(

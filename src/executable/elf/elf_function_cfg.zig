@@ -36,7 +36,6 @@ pub const CfgCache = struct {
 
     entries: std.AutoHashMapUnmanaged(Key, ?FunctionCfg) = .empty,
     plt_got_masks: std.AutoHashMapUnmanaged(u64, PltDeadMasks) = .empty,
-    last_cfg: ?FunctionCfg = null,
     plt_initialized: bool = false,
 
     pub const empty: CfgCache = .{};
@@ -60,37 +59,25 @@ pub const CfgCache = struct {
         executable: []const u8,
         address: u64,
     ) !?FunctionCfg {
-        if (self.last_cfg) |cfg| {
-            if (address >= cfg.begin and address < cfg.end and cfg.blockAt(address) != null) {
-                return cfg;
-            }
-        }
         const bounds = (try elf.functionBoundsAt(executable, address, true)) orelse return null;
         if (bounds.end <= bounds.begin or address < bounds.begin or address >= bounds.end) return null;
         const base_root = if (bounds.end - bounds.begin > MAX_FUNCTION_SPAN) address else bounds.begin;
         const base_key: Key = .{ .begin = bounds.begin, .root = base_root };
         if (self.entries.get(base_key)) |entry| {
             if (entry) |cfg| {
-                if (cfg.blockAt(address) != null) {
-                    self.last_cfg = cfg;
-                    return cfg;
-                }
+                if (cfg.blockAt(address) != null) return cfg;
             } else {
                 return null;
             }
         }
         const addr_key: Key = .{ .begin = bounds.begin, .root = address };
         if (addr_key.root != base_key.root) {
-            if (self.entries.get(addr_key)) |entry| {
-                if (entry) |cfg| self.last_cfg = cfg;
-                return entry;
-            }
+            if (self.entries.get(addr_key)) |entry| return entry;
         }
         var built = try buildWithBounds(allocator, executable, address, bounds);
         errdefer if (built) |*cfg| cfg.deinit(allocator);
         const store_key = if (self.entries.contains(base_key)) addr_key else base_key;
         try self.entries.put(allocator, store_key, built);
-        if (built) |cfg| self.last_cfg = cfg;
         return built;
     }
 
