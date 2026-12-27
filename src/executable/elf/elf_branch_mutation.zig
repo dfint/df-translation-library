@@ -964,35 +964,41 @@ fn parseGeneralRejoin(
     rejoin: u64,
     old_len: usize,
 ) !?RejoinInfo {
-    const code = (try elf.codeAt(executable, rejoin)) orelse return null;
-    const base_file_offset = @intFromPtr(code.ptr) - @intFromPtr(executable.ptr);
+    var code = (try elf.codeAt(executable, rejoin)) orelse return null;
+    var base_file_offset = @intFromPtr(code.ptr) - @intFromPtr(executable.ptr);
+    var cur_addr = rejoin;
     var offset: usize = 0;
     var length_store_regs: u16 = 0;
-    var ptr_load_base: u8 = 0;
-    var ptr_load_disp: i64 = 0;
     var len_store_base: u8 = 0;
     var len_store_disp: i64 = 0;
     var heap_len_obj: u8 = 0;
     var heap_len_count: usize = 0;
     var saw_heap_len = false;
     var saw_stack_len = false;
+    var followed_jump = false;
     var position_independent = true;
     var stack_loads: [17]StackLoad = @splat(.{});
     for (0..8) |_| {
         if (offset >= code.len) return null;
-        const step = decoder.decode(code[offset..], rejoin + offset) catch return null;
+        const step = decoder.decode(code[offset..], cur_addr + offset) catch return null;
+        if (step.flow == .jump and !followed_jump) {
+            const target = step.branch_target orelse return null;
+            if (target <= rejoin or target - rejoin > 64) return null;
+            code = (try elf.codeAt(executable, target)) orelse return null;
+            base_file_offset = @intFromPtr(code.ptr) - @intFromPtr(executable.ptr);
+            cur_addr = target;
+            offset = 0;
+            followed_jump = true;
+            position_independent = false;
+            continue;
+        }
         if (step.flow != .next) return null;
         if (step.rip_relative_address != null) position_independent = false;
         const e = step.effects;
         if (e.destination_register != 0) {
             if (e.source_memory) |sm| {
                 if (sm.width == 8 and sm.base != 0) {
-                    ptr_load_base = sm.base;
-                    ptr_load_disp = sm.displacement;
                     stack_loads[e.destination_register] = .{ .base = sm.base, .disp = sm.displacement };
-                    if (len_store_base == sm.base and len_store_disp == sm.displacement + 8) {
-                        saw_stack_len = true;
-                    }
                 } else {
                     stack_loads[e.destination_register] = .{};
                 }
@@ -1010,9 +1016,7 @@ fn parseGeneralRejoin(
                 len_store_base = e.memory_base;
                 len_store_disp = e.displacement;
                 length_store_regs = e.registers_read & ~registers.registerBit(e.memory_base);
-                if (ptr_load_base == e.memory_base and e.displacement == ptr_load_disp + 8) {
-                    saw_stack_len = true;
-                }
+                saw_stack_len = true;
             }
         }
         if (e.indexed_write) |iw| {
@@ -1042,7 +1046,7 @@ fn parseGeneralRejoin(
                 return .{
                     .nul_disp_file_offset = base_file_offset + offset + step.length - 2,
                     .rejoin_file_offset = base_file_offset,
-                    .rejoin_end = rejoin + offset + step.length,
+                    .rejoin_end = cur_addr + offset + step.length,
                     .new_len_reg = new_len_reg,
                     .old_size_reg = old_size_reg,
                     .new_len_spill_base = spill.base,
