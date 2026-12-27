@@ -44,7 +44,7 @@ See [docs/project-structure.md](docs/project-structure.md) for a high-level repo
 - Avoid lines longer than 120 characters in code (not required for Markdown).
 - Avoid splitting string literals mid-word when wrapping; break at a space and keep the trailing space on the preceding line. For binary or test string literals containing escape bytes (such as `\x00`), keep the trailing bytes on the preceding line and move meaningful words to the next line.
 - In multiline boolean conditions, put each top-level operand on its own line, with the connecting
-  `and` or `or` at the end of the preceding line.
+  `and` or `or` at the start of the line before the next operand.
 - When a function declaration has more than four parameters, a function call passes more than four arguments,
   or a struct has more than four fields, add a trailing comma and run `zig fmt` so each parameter, argument,
   or field appears on its own line.

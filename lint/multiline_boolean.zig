@@ -1,5 +1,5 @@
 //! Enforces that multiline boolean conditions place each top-level operand on its own line
-//! with `and` or `or` at the end of the preceding line.
+//! with `and` or `or` at the start of the line before the next operand.
 
 const std = @import("std");
 const zlinter = @import("zlinter");
@@ -48,9 +48,9 @@ fn run(
         const lhs_end_tok = tree.lastToken(lhs);
         const rhs_start_tok = tree.firstToken(rhs);
 
-        const op_on_lhs_line = !hasNewlineBetween(tree, lhs_end_tok, op_tok);
-        const rhs_on_new_line = hasNewlineBetween(tree, op_tok, rhs_start_tok);
-        if (op_on_lhs_line and rhs_on_new_line) continue;
+        const op_on_new_line = hasNewlineBetween(tree, lhs_end_tok, op_tok);
+        const rhs_on_op_line = !hasNewlineBetween(tree, op_tok, rhs_start_tok);
+        if (op_on_new_line and rhs_on_op_line) continue;
 
         try lint_problems.append(session_arena, .{
             .rule_id = rule.rule_id,
@@ -59,7 +59,7 @@ fn run(
             .end = .endOfToken(tree, op_tok),
             .message = try session_arena.dupe(
                 u8,
-                "In multiline boolean conditions, put `and`/`or` at the end of the preceding line and the next operand on a new line",
+                "In multiline boolean conditions, put `and`/`or` at the start of the line before the next operand",
             ),
         });
     }
