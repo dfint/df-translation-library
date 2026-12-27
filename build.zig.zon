@@ -18,6 +18,11 @@
             .url = "git+https://github.com/kurtwagner/zlinter?ref=0.17.x#13c9aa94ce82d060af66f72dc9b69cc3afc0ea3d",
             .hash = "zlinter-0.0.1-OjQ08b1sFgBvVWCbfIWjwfgKw7zQ9FjKOWOeuZIj6X0z",
         },
+        .zig_args = .{
+            .url = "git+https://github.com/ikskuh/zig-args.git#ad3c89ecdb2979b8b5d52b43b78e79bf51293235",
+            .hash = "args-0.0.0-CiLiqmHiAABlN6icC9sZHdp8HVplOXDxuUNz2VUY_K2X",
+            .lazy = true,
+        },
     },
 
     .paths = .{

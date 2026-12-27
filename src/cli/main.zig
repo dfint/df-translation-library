@@ -106,22 +106,25 @@ pub fn main(init: std.process.Init) !void {
 /// Dispatches a parsed CLI verb to the corresponding library operation.
 fn runVerb(io: std.Io, allocator: std.mem.Allocator, verb: DevVerbs) !void {
     switch (verb) {
-        .patch_executable => |opts| try library.patchExecutableWithOptions(
-            io,
-            allocator,
-            .{
-                .source_path = opts.source orelse return error.MissingExecutablePath,
-                .dictionary_path = opts.dictionary orelse "dfint_dictionary.csv",
-                .output_path = opts.output,
-                .untranslated_path = opts.untranslated,
-                .show_timings = if (dev) opts.timings else false,
-                .coverage_path = if (dev) opts.coverage else null,
-                .analysis_path = if (dev) opts.analysis else null,
-                .skip_untranslated = if (dev) opts.skip_untranslated else false,
-                .dry_run = opts.dry_run,
-                .print_summary = true,
-            },
-        ),
+        .patch_executable => |opts| {
+            const show_timings = if (dev) opts.timings else false;
+            const summary = try library.patchExecutableWithOptions(
+                io,
+                allocator,
+                .{
+                    .source_path = opts.source orelse return error.MissingExecutablePath,
+                    .dictionary_path = opts.dictionary orelse "dfint_dictionary.csv",
+                    .output_path = opts.output,
+                    .untranslated_path = opts.untranslated,
+                    .show_timings = show_timings,
+                    .coverage_path = if (dev) opts.coverage else null,
+                    .analysis_path = if (dev) opts.analysis else null,
+                    .skip_untranslated = if (dev) opts.skip_untranslated else false,
+                    .dry_run = opts.dry_run,
+                },
+            );
+            try printPatchSummary(io, summary, show_timings);
+        },
         .restore_executable => |opts| try library.patch_executable.restoreExecutable(
             io,
             allocator,
@@ -131,7 +134,17 @@ fn runVerb(io: std.Io, allocator: std.mem.Allocator, verb: DevVerbs) !void {
         .restore_external_files => |opts| {
             try library.restoreExternalFiles(io, allocator, opts.game orelse return error.MissingGamePath);
         },
-        .translate_external_files => |opts| try library.translateGameFiles(io, allocator, opts, true),
+        .translate_external_files => |opts| {
+            var stats: library.TranslationStats = .{};
+            const result = library.translateGameFiles(io, allocator, opts, &stats);
+            if (result) |_| {} else |err| switch (err) {
+                error.MissingDictionaries, error.MissingGamePath => return err,
+                else => {},
+            }
+            const summary = printTranslationSummary(io, stats);
+            try result;
+            try summary;
+        },
         .extract_executable_strings => |opts| if (dev) try extractExecutableStrings(
             io,
             allocator,
@@ -153,4 +166,66 @@ fn runVerb(io: std.Io, allocator: std.mem.Allocator, verb: DevVerbs) !void {
             opts.skip_untranslated,
         ) else unreachable,
     }
+}
+
+/// Prints the executable patching summary and optional phase timings to stdout.
+fn printPatchSummary(io: std.Io, summary: library.PatchSummary, show_timings: bool) !void {
+    const stats = summary.stats;
+    const timings = summary.timings;
+    var stdout = std.Io.File.stdout().writer(io, &.{});
+    try stdout.interface.print(
+        "Processed executable strings: total {d}, patched {d} (using padding {d}, " ++
+            "relocated {d}), skipped {d} (too long {d}, ambiguous {d}, pointer table {d}, " ++
+            "interior reference {d}, lua {d}, comparison {d}, consumer {d})\n",
+        .{
+            stats.total(),
+            stats.patched,
+            stats.patched_with_padding,
+            stats.relocated,
+            stats.skipped(),
+            stats.too_long,
+            stats.ambiguous,
+            stats.pointer_table,
+            stats.protected_interior,
+            stats.protected_lua,
+            stats.protected_comparison,
+            stats.protected_consumer,
+        },
+    );
+    try stdout.interface.print(
+        "Shorter translations: padded with spaces {d}, without added spaces {d}\n",
+        .{ stats.shortened_with_spaces, stats.shortened_without_spaces },
+    );
+    if (stats.inline_copies != 0) try stdout.interface.print("Inline string copies: {d}\n", .{stats.inline_copies});
+    if (stats.out_of_line_copies != 0) try stdout.interface.print(
+        "Out-of-line string copies: {d}\n",
+        .{stats.out_of_line_copies},
+    );
+    if (show_timings) try stdout.interface.print(
+        "Patch timings (ms): dictionary {d}, literals {d}, references {d}, protection {d}, " ++
+            "branches {d}, checked_append {d}, traces {d}, intersections {d}, planning {d}, " ++
+            "extra_copies {d}, apply {d}\n",
+        .{
+            timings.dictionary.toMilliseconds(),
+            timings.literals.toMilliseconds(),
+            timings.references.toMilliseconds(),
+            timings.protection.toMilliseconds(),
+            timings.branches.toMilliseconds(),
+            timings.checked_append.toMilliseconds(),
+            timings.traces.toMilliseconds(),
+            timings.intersections.toMilliseconds(),
+            timings.planning.toMilliseconds(),
+            timings.extra_copies.toMilliseconds(),
+            timings.apply.toMilliseconds(),
+        },
+    );
+}
+
+/// Prints the external-file translation summary to stdout.
+fn printTranslationSummary(io: std.Io, stats: library.TranslationStats) !void {
+    var stdout = std.Io.File.stdout().writer(io, &.{});
+    try stdout.interface.print(
+        "Processed files: total {d}, failed {d}, succeeded by type: RAW {d}, TEXT_SET {d}, Lua {d}, Language {d}\n",
+        .{ stats.total(), stats.failed, stats.raw, stats.text_set, stats.lua, stats.language },
+    );
 }

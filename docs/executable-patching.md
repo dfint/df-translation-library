@@ -36,7 +36,7 @@ file offsets, virtual addresses, and branch displacements from the input executa
 
 ## CLI and analysis
 
-See the [CLI documentation](../cli/README.md#patch_executable) for in-place patching, backups, restore behavior,
+See the [CLI documentation](cli.md#patch_executable) for in-place patching, backups, restore behavior,
 and report options. Use `--output` to patch a separate copy without replacing the source, or `--dry_run` to plan
 edits and generate reports without modifying or writing an executable (reserved backup sidecar paths such as
 `.bak` and `.bak.patch-id` are still rejected for report outputs during dry runs).
@@ -49,9 +49,9 @@ traces even on no-resize or empty-dictionary early paths, and open the executabl
 Use the original executable or its backup as input when comparing against the source dictionary:
 
 ```sh
-cd cli && zig build run -Ddev=true -- patch_executable --dry_run \
+zig build run -Ddev=true -- patch_executable --dry_run \
   --source "path/to/Dwarf Fortress.exe.bak" \
-  --dictionary ../path/to/dictionary.csv \
+  --dictionary path/to/dictionary.csv \
   --analysis executable-analysis.jsonl
 ```
 

@@ -20,19 +20,19 @@ jobs:
         include:
           - artifact: release-linux-library
             target: x86_64-linux-gnu.2.28
-            directory: .
+            product: lib
             binary: lib/libdf_translation_library.so
           - artifact: release-linux-cli
             target: x86_64-linux-musl
-            directory: cli
+            product: cli
             binary: bin/df_translation_cli
           - artifact: release-windows-library
             target: x86_64-windows-gnu
-            directory: .
+            product: lib
             binary: bin/df_translation_library.dll
           - artifact: release-windows-cli
             target: x86_64-windows-gnu
-            directory: cli
+            product: cli
             binary: bin/df_translation_cli.exe
     steps:
       - uses: actions/checkout@v7
@@ -45,8 +45,7 @@ jobs:
         with:
           version: ${{ steps.manifest.outputs.minimum_zig_version }}
       - name: Build ${{ matrix.artifact }}
-        run: zig build -Doptimize=ReleaseSafe -Dtarget="${{ matrix.target }}" --prefix "$RUNNER_TEMP/package"
-        working-directory: ${{ matrix.directory }}
+        run: zig build ${{ matrix.product }} -Doptimize=ReleaseSafe -Dtarget="${{ matrix.target }}" --prefix "$RUNNER_TEMP/package"
       - name: Stage release binary
         run: |
           mkdir -p dist

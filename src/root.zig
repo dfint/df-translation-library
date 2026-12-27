@@ -17,6 +17,7 @@ pub const TranslationStats = batch.TranslationStats;
 pub const TranslationOptions = batch_command.Options;
 pub const patchExecutable = patch_command.patchExecutable;
 pub const PatchExecutableOptions = patch_command.Options;
+pub const PatchSummary = patch_command.PatchSummary;
 pub const patchExecutableWithOptions = patch_command.patchExecutableWithOptions;
 pub const translateGameFiles = batch_command.translateExternalFiles;
 pub const setLogPath = error_log.setLogPath;
@@ -71,7 +72,7 @@ fn patchExecutableAbi(
     output: ?[]const u8,
     untranslated: ?[]const u8,
 ) !void {
-    try patchExecutable(
+    _ = try patchExecutable(
         io,
         allocator,
         source,
@@ -80,7 +81,6 @@ fn patchExecutableAbi(
         untranslated,
         false,
         null,
-        false,
     );
 }
 
@@ -111,7 +111,7 @@ fn translateExternalFilesAbi(
         .text_set_dictionary = text_set_dictionary,
         .lua_dictionary = lua_dictionary,
         .strip_language_diacritics = strip_language_diacritics,
-    }, false);
+    }, null);
 }
 
 /// Patches an executable, returning 0 on success, 1 on failure, or 2 for a missing source.

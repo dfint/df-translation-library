@@ -6,7 +6,7 @@
 Zig library, C ABI shared library, and CLI for adding translations to Dwarf
 Fortress executables and translating external game files.
 
-- [CLI for the library](cli/)
+- [CLI for the library](docs/cli.md)
 - [Shared library C ABI](docs/c-abi.md)
 - [Project documentation](docs/index.md)
 - Reference implementations:

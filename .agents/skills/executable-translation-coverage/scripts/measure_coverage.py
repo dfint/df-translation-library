@@ -65,7 +65,7 @@ def main():
                     "--output", str(output / "patched"), "--coverage", str(output / "coverage.jsonl"),
                     "--untranslated", str(output / "skipped.csv"),
                 ],
-                cwd=REPO / "cli",
+                cwd=REPO,
                 stdout=sys.stderr,
                 check=True,
             )
