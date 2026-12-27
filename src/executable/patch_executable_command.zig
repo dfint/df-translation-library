@@ -5,6 +5,12 @@ const error_log = @import("../common/error_log.zig");
 const CsvRowWriter = @import("../dictionary/CsvRowWriter.zig");
 const patch_executable = @import("patch_executable.zig");
 
+/// Summary statistics and optional timings from an executable patch run.
+pub const PatchSummary = struct {
+    stats: patch_executable.Stats,
+    timings: patch_executable.Timings,
+};
+
 /// Options for the executable patching command.
 pub const Options = struct {
     source_path: []const u8,
@@ -16,7 +22,6 @@ pub const Options = struct {
     analysis_path: ?[]const u8 = null,
     skip_untranslated: bool = false,
     dry_run: bool = false,
-    print_summary: bool = true,
 };
 
 /// Patches an executable in place with a backup, or writes a separate copy.
@@ -29,8 +34,7 @@ pub fn patchExecutable(
     untranslated_path: ?[]const u8,
     show_timings: bool,
     coverage_path: ?[]const u8,
-    print_summary: bool,
-) !void {
+) !PatchSummary {
     return patchExecutableWithOptions(io, allocator, .{
         .source_path = source_path,
         .dictionary_path = dictionary_path,
@@ -38,7 +42,6 @@ pub fn patchExecutable(
         .untranslated_path = untranslated_path,
         .show_timings = show_timings,
         .coverage_path = coverage_path,
-        .print_summary = print_summary,
     });
 }
 
@@ -47,7 +50,7 @@ pub fn patchExecutableWithOptions(
     io: std.Io,
     allocator: std.mem.Allocator,
     options: Options,
-) !void {
+) !PatchSummary {
     const cwd = std.Io.Dir.cwd();
     const source_path = options.source_path;
     const dictionary_path = options.dictionary_path;
@@ -169,55 +172,7 @@ pub fn patchExecutableWithOptions(
         }
     }
 
-    if (options.print_summary) {
-        var stdout = std.Io.File.stdout().writer(io, &.{});
-        try stdout.interface.print(
-            "Processed executable strings: total {d}, patched {d} (using padding {d}, " ++
-                "relocated {d}), skipped {d} (too long {d}, ambiguous {d}, pointer table {d}, " ++
-                "interior reference {d}, lua {d}, comparison {d}, consumer {d})\n",
-            .{
-                stats.total(),
-                stats.patched,
-                stats.patched_with_padding,
-                stats.relocated,
-                stats.skipped(),
-                stats.too_long,
-                stats.ambiguous,
-                stats.pointer_table,
-                stats.protected_interior,
-                stats.protected_lua,
-                stats.protected_comparison,
-                stats.protected_consumer,
-            },
-        );
-        try stdout.interface.print(
-            "Shorter translations: padded with spaces {d}, without added spaces {d}\n",
-            .{ stats.shortened_with_spaces, stats.shortened_without_spaces },
-        );
-        if (stats.inline_copies != 0) try stdout.interface.print("Inline string copies: {d}\n", .{stats.inline_copies});
-        if (stats.out_of_line_copies != 0) try stdout.interface.print(
-            "Out-of-line string copies: {d}\n",
-            .{stats.out_of_line_copies},
-        );
-        if (options.show_timings) try stdout.interface.print(
-            "Patch timings (ms): dictionary {d}, literals {d}, references {d}, protection {d}, " ++
-                "branches {d}, checked_append {d}, traces {d}, intersections {d}, planning {d}, " ++
-                "extra_copies {d}, apply {d}\n",
-            .{
-                timings.dictionary.toMilliseconds(),
-                timings.literals.toMilliseconds(),
-                timings.references.toMilliseconds(),
-                timings.protection.toMilliseconds(),
-                timings.branches.toMilliseconds(),
-                timings.checked_append.toMilliseconds(),
-                timings.traces.toMilliseconds(),
-                timings.intersections.toMilliseconds(),
-                timings.planning.toMilliseconds(),
-                timings.extra_copies.toMilliseconds(),
-                timings.apply.toMilliseconds(),
-            },
-        );
-    }
+    return .{ .stats = stats, .timings = timings };
 }
 
 /// Rejects occupied report paths and paths shared with inputs, outputs, or backup sidecars.
@@ -299,7 +254,6 @@ test "patch_executable_command: rejects occupied and aliased untranslated paths 
         source,
         false,
         null,
-        false,
     ));
     try std.testing.expectError(error.ConflictingReportPath, patchExecutable(
         io,
@@ -310,7 +264,6 @@ test "patch_executable_command: rejects occupied and aliased untranslated paths 
         alias,
         false,
         null,
-        false,
     ));
     const reserved_names = [_][]const u8{ "game.bak", "game.bak.lock", "game.bak.patch-id", "game.patch-recovery" };
     for (reserved_names) |name| {
@@ -325,7 +278,6 @@ test "patch_executable_command: rejects occupied and aliased untranslated paths 
             sidecar,
             false,
             null,
-            false,
         ));
         try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, name, .{}));
     }
@@ -355,7 +307,6 @@ test "patch_executable_command: clean restores the original after the first patc
         null,
         false,
         null,
-        false,
     ));
     try clean_game.cleanGame(io, allocator, std.fs.path.dirname(source).?);
     const restored = try temp.dir.readFileAlloc(io, "game", allocator, .unlimited);
@@ -392,16 +343,14 @@ test "patch_executable_command: dry run writes reports without modifying source 
         .dictionary_path = dictionary,
         .output_path = coverage,
         .dry_run = true,
-        .print_summary = false,
     }));
 
-    try patchExecutableWithOptions(io, allocator, .{
+    _ = try patchExecutableWithOptions(io, allocator, .{
         .source_path = source,
         .dictionary_path = dictionary,
         .coverage_path = coverage,
         .analysis_path = analysis,
         .dry_run = true,
-        .print_summary = false,
     });
 
     const after = try temp.dir.readFileAlloc(io, "dwarfort", allocator, .unlimited);
