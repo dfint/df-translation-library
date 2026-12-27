@@ -223,7 +223,7 @@ Several generalizations were implemented and measured:
   `elf_allocated_copy.zig` uses CFG traversal for both `_ZdlPvm` cleanup (`findHeapStdStringDeleteViaCfg`)
   and pre-window inline-buffer alias tracking (`preWindowInlineAliasMask`). With `MAX_BLOCKS = 16384`, DF
   53.18 Linux (`dwarfort`) reaches `23,327` patched executable strings (`+129` over the `23,198` baseline;
-  `972` out-of-line copies, `923` `too_long`). Note: the remaining `cmpq $(len-1), [cap]; jbe slow` guards
+  `972` out-of-line copies, `923` `too_long`). Note: the remaining `cmp qword ptr [cap], len - 1; jbe slow` guards
   (e.g., `0x104e057`, `0x164f045`) belong to `std::string::assign` (`xor esi, esi`, constant length store in
   `rejoin`, and overlap checks) rather than `append`.
 

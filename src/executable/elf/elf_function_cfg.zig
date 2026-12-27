@@ -411,12 +411,15 @@ fn pltDeadMasksForName(name: []const u8) ?PltDeadMasks {
     if (std.mem.eql(u8, name, "__stack_chk_fail") or
         std.mem.eql(u8, name, "_ZSt17__throw_bad_allocv") or
         std.mem.eql(u8, name, "_ZSt28__throw_bad_array_new_lengthv") or
-        std.mem.eql(u8, name, "abort") or
-        std.mem.eql(u8, name, "_ZSt20__throw_length_errorPKc") or
+        std.mem.eql(u8, name, "abort"))
+    {
+        return .{ .gpr = CALLER_SAVED_GPRS, .xmm = 0xffff_ffff, .noreturn = true };
+    }
+    if (std.mem.eql(u8, name, "_ZSt20__throw_length_errorPKc") or
         std.mem.eql(u8, name, "_ZSt19__throw_logic_errorPKc") or
         std.mem.eql(u8, name, "_ZSt20__throw_out_of_rangePKc"))
     {
-        return .{ .gpr = CALLER_SAVED_GPRS, .xmm = 0xffff_ffff, .noreturn = true };
+        return .{ .gpr = CALLER_SAVED_GPRS & ~Gpr.rdi.mask(), .xmm = 0xffff_ffff, .noreturn = true };
     }
     if (std.mem.eql(u8, name, "strlen") or
         std.mem.eql(u8, name, "_Znwm") or
