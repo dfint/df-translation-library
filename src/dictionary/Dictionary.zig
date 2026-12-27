@@ -13,6 +13,7 @@ pub const DictionaryKey = struct {
 
 /// Hashing context is necessary to make it possible to use DictionaryKey as a key of HashMap.
 const HashingContext = struct {
+    /// Computes a hash for a `DictionaryKey` including its optional context.
     pub fn hash(_: HashingContext, key: DictionaryKey) u64 {
         var hasher = std.hash.Wyhash.init(0);
 
@@ -30,6 +31,7 @@ const HashingContext = struct {
         return hasher.final();
     }
 
+    /// Compares two `DictionaryKey` values for equality, including their optional context.
     pub fn eql(_: HashingContext, a: DictionaryKey, b: DictionaryKey) bool {
         if (!std.mem.eql(u8, a.original_string, b.original_string)) return false;
 

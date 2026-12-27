@@ -76,6 +76,7 @@ const DeferredAllocation = struct {
 
 const MenuTail = struct { offset: usize, width: usize };
 
+/// Recognized heap-allocated ELF string construction candidate eligible for relocation.
 pub const Candidate = struct {
     block: u64,
     address: u64,
@@ -2925,6 +2926,7 @@ pub fn find(
     );
 }
 
+/// Scans an ELF64 executable for heap-allocated string constructions, reusing `cfg_cache` when given.
 pub fn findWithCfgCache(
     allocator: std.mem.Allocator,
     branches: *BranchIndex,

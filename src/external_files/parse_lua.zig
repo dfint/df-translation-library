@@ -9,6 +9,7 @@ const ignored_strings = [_][]const u8{
     "cond", "glitchstuff", "buggy", "glitch demon:glitch demons:glitch demon", "unique",
 };
 
+/// Double-quoted Lua string literal extracted with its source location and context.
 pub const Token = struct {
     /// Byte offset of the literal's contents within the input.
     offset: usize,
@@ -26,6 +27,7 @@ pub const Token = struct {
 
 pub const ParseError = error{ UnterminatedLuaLiteral, EscapedLuaQuote };
 
+/// Iterates over double-quoted string literals in a Lua source buffer.
 pub const Iterator = struct {
     raw: []const u8,
     position: usize = 0,

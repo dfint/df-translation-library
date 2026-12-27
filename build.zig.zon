@@ -14,6 +14,10 @@
             .url = "git+https://github.com/zyantific/zycore-c.git#74620eefd233bec20daeb66e78e744ff06e273b7",
             .hash = "N-V-__8AAOV4BwAQKJ-oHUpZyjV4gxIQJ58HDu3MsYzRq5FP",
         },
+        .zlinter = .{
+            .url = "git+https://github.com/kurtwagner/zlinter?ref=0.17.x#13c9aa94ce82d060af66f72dc9b69cc3afc0ea3d",
+            .hash = "zlinter-0.0.1-OjQ08b1sFgBvVWCbfIWjwfgKw7zQ9FjKOWOeuZIj6X0z",
+        },
     },
 
     .paths = .{

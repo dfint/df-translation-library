@@ -11,6 +11,7 @@ pub const Row = struct {
     allocator: std.mem.Allocator,
     values: [][]u8,
 
+    /// Frees every field slice and the row slice itself.
     pub fn deinit(self: *Row) void {
         for (self.values) |value| self.allocator.free(value);
         self.allocator.free(self.values);

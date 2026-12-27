@@ -3,11 +3,13 @@
 const std = @import("std");
 const decoder = @import("x86_decoder.zig");
 
+/// Single instruction step recorded along a traced execution path.
 pub const Step = struct {
     address: u64,
     instruction: decoder.Instruction,
 };
 
+/// Reason a traced execution path terminated.
 pub const End = enum {
     call,
     ret,
@@ -19,17 +21,20 @@ pub const End = enum {
     stop,
 };
 
+/// Sequence of decoded instructions from a start address to a termination point.
 pub const Path = struct {
     steps: []const Step,
     end: End,
     end_address: u64,
 };
 
+/// Limits controlling bounded control-flow tracing.
 pub const Options = struct {
     max_instructions_per_path: usize = 256,
     max_paths: usize = 64,
 };
 
+/// Collection of execution paths produced by bounded control-flow tracing.
 pub const Trace = struct {
     paths: []const Path,
 

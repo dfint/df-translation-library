@@ -58,6 +58,7 @@ const SETCC_LEA_R8_SPAN = x86.RIP_LEA_SIZE + SETCC_LEA_R8_AFTER_RDX;
 const SETCC_LEA_R8_STUB_SIZE = pe.R8D_LOAD_SIZE + MOV_REG_IMM32_SIZE + CMOV_SIZE +
     SETCC_LEA_R8_SPAN + NEAR_JUMP_SIZE;
 
+/// Recognized `cmov`/`setcc` conditional length-selection pattern in PE code.
 pub const Kind = enum {
     paired,
     setcc,
@@ -66,6 +67,7 @@ pub const Kind = enum {
     setcc_lea_r8,
 };
 
+/// Recognized conditional-length PE string candidate eligible for stub redirection.
 pub const Candidate = struct {
     first: padding.Reference,
     alternate_source: u64,

@@ -11,6 +11,7 @@ const pe_heap = @import("pe/pe_heap_copy.zig");
 const pe_inline = @import("pe/pe_inline_copy.zig");
 const pe_menu = @import("pe/pe_menu_copy.zig");
 
+/// Accepted string candidate with its file offset and raw bytes.
 pub const Candidate = struct {
     offset: usize,
     text: []const u8,
@@ -26,6 +27,7 @@ pub const Candidate = struct {
     }
 };
 
+/// Accumulator of filtered string candidates discovered in an executable.
 pub const Candidates = struct {
     allocator: std.mem.Allocator,
     executable: []const u8,
@@ -173,6 +175,7 @@ fn collectCode(
     try pe_append.collectOriginals(allocator, branches, executable, section, candidates);
 }
 
+/// Result of scanning an executable for string candidates, references, and branches.
 pub const ScanResult = struct {
     section: executable_layout.Section,
     refs: []const padding_patch.Reference,
@@ -184,6 +187,7 @@ pub const ScanResult = struct {
 pub fn scanExecutableStrings(allocator: std.mem.Allocator, executable: []const u8) !ScanResult {
     const section = try pe.stringSection(executable);
     var direct_branches: std.ArrayList(branch_index.DirectBranch) = .empty;
+    errdefer direct_branches.deinit(allocator);
     const refs = try padding_patch.collectReferencesAndBranches(
         allocator,
         executable,

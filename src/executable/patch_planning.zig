@@ -30,6 +30,7 @@ const x86_constants = @import("x86/x86_constants.zig");
 
 const LiteralIterator = @import("common/LiteralIterator.zig");
 
+/// Final classification assigned to a dictionary literal during patch planning.
 pub const LiteralDecision = enum {
     ambiguous,
     pointer_table,
@@ -128,6 +129,7 @@ pub const PatchPlanningContext = struct {
     dictionary: *const Dictionary,
 };
 
+/// Per-stage timing measurements collected during executable patching.
 pub const Timings = struct {
     io: std.Io,
     dictionary: std.Io.Duration = .zero,
@@ -281,6 +283,7 @@ fn planEdits(
     };
 }
 
+/// Summary counters for every literal outcome during patch planning.
 pub const Stats = struct {
     patched: usize = 0,
     patched_with_padding: usize = 0,
@@ -567,6 +570,7 @@ fn planPeMenuCopies(
     }
 }
 
+/// Planned update to a relocated string's stored length fields.
 pub const ShorteningEdit = struct { fields: padding_patch.RelocationLengths, length: u32 };
 
 /// Plans code and data edits against the original bytes before any writes.

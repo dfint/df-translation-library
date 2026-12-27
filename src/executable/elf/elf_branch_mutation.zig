@@ -323,6 +323,7 @@ fn gprFromSlot(slot: u8) ?Gpr {
     return @fromBackingInt(@intCast(slot - 1));
 }
 
+/// Recognized ELF branch-mutation candidate with fast/slow paths and frame edits.
 pub const Candidate = struct {
     ref: padding.Reference,
     slow: u64,
@@ -657,6 +658,7 @@ pub const RejectionReason = enum {
     live_scratch_register,
 };
 
+/// Searches for an ELF branch-mutation candidate at `ref` using the supplied dictionary and intersections.
 pub fn find(
     allocator: std.mem.Allocator,
     executable: []const u8,
@@ -692,10 +694,12 @@ pub const MutatePrologueCache = struct {
 
     pub const empty: MutatePrologueCache = .{};
 
+    /// Returns the active CFG cache (external if provided, otherwise the internal cache).
     pub fn cfgCache(self: *MutatePrologueCache) *function_cfg.CfgCache {
         return self.external_cfg orelse &self.cfg;
     }
 
+    /// Releases the cached prologue results and internal function CFGs.
     pub fn deinit(self: *MutatePrologueCache, allocator: std.mem.Allocator) void {
         self.prologues.deinit(allocator);
         self.cfg.deinit(allocator);
@@ -726,6 +730,7 @@ fn isMutateTargetCached(
     return matched;
 }
 
+/// Searches for an ELF branch-mutation candidate at `ref` and optionally records a rejection reason.
 pub fn findDiagnosed(
     allocator: std.mem.Allocator,
     executable: []const u8,

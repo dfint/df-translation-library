@@ -7,6 +7,7 @@ pub const CodeSectionLookup = *const fn ([]const u8, u64) layout.FormatError!?la
 
 pub const options: tracer.Options = .{ .max_paths = 8, .max_instructions_per_path = 48 };
 
+/// Identifies a traced reference site that owns a set of instruction spans.
 pub const Owner = struct {
     address: u64,
     text: []const u8,
@@ -41,6 +42,7 @@ const Event = struct {
     }
 };
 
+/// Half-open address interval `[start, end_exclusive)` shared by multiple traced owners.
 pub const Intersection = struct {
     start: u64,
     end_exclusive: u64,
@@ -53,6 +55,7 @@ const InstructionOverlap = union(enum) {
     exact_instruction,
 };
 
+/// Collects traced instruction address spans across reference sites for overlap detection.
 pub const Index = struct {
     spans: std.ArrayList(Span) = .empty,
     max_span_length: u64 = 0,
@@ -267,6 +270,7 @@ pub const Index = struct {
 
 const Active = struct { owner: Owner, count: usize = 0 };
 
+/// Sweep-line iterator yielding address intervals shared by more than one owner.
 pub const Iterator = struct {
     events: []Event,
     allocator: std.mem.Allocator,

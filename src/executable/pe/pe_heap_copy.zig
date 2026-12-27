@@ -52,6 +52,7 @@ const loads = [_]LoadShape{
     .{ .opcode_prefix = encoder.movzxRipPrefix(.rdx, 1), .byte_width = 1, .scalar_register = .rdx },
 };
 
+/// Recognized PE heap-allocated `std::string` construction candidate.
 pub const Candidate = struct {
     block: u64,
     address: u64,

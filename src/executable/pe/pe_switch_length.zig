@@ -43,6 +43,7 @@ pub const SHARED_LENGTH_STUB_SIZE = x86_constants.RIP_LEA_SIZE + pe.R8D_LOAD_SIZ
 
 const ChoiceGuard = struct { start: u64, overwritten_owner: u64 };
 
+/// Recognized PE switch-tail string selection sharing a length setup.
 pub const Candidate = struct {
     ref: padding.Reference,
     init: u64,

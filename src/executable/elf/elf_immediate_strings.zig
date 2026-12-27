@@ -10,12 +10,14 @@ const Gpr = registers.Gpr;
 pub const MAX_TEXT = 15;
 pub const MAX_FRAGMENTS = 4;
 
+/// Immediate byte store fragment contributing to an inline stack string.
 pub const Fragment = struct {
     file_offset: usize,
     string_offset: u8,
     size: u8,
 };
 
+/// Reconstructed GCC inline stack string together with its immediate store fragments.
 pub const Match = struct {
     code_address: u64,
     code_file_offset: usize,

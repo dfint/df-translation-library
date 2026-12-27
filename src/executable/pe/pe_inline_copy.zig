@@ -29,6 +29,7 @@ const CONSUMER_STRING_USE =
     "\x48\x8b\xf9" ++ // mov rdi, rcx
     "\x48\x83\x7a\x10\x00"; // cmp QWORD PTR [rdx+0x10], 0x0
 
+/// Recognized PE inline stack-string construction candidate.
 pub const Candidate = struct {
     address: u64,
     file_offset: usize,
@@ -778,6 +779,7 @@ fn encodeObjectLea(base_register: u8, slot: i64, buf: *[8]u8) ![]const u8 {
     return buf[0..lea.len];
 }
 
+/// File and virtual bounds of an emitted PE heap-copy stub.
 pub const StubTarget = struct {
     address: u64,
     offset: usize,

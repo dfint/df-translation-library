@@ -117,6 +117,7 @@ const PeBranchMutation = struct {
     stub_offset: usize,
 };
 
+/// Recorded rejection reason for an uncovered dictionary entry.
 pub const Rejection = struct {
     original: []const u8,
     source: u64,
@@ -124,11 +125,13 @@ pub const Rejection = struct {
     reason: []const u8,
 };
 
+/// Tracks covered dictionary keys and rejection reasons when coverage reporting is enabled.
 pub const Coverage = struct {
     dictionary: *const Dictionary,
     keys: std.StringHashMapUnmanaged(void) = .empty,
     rejections: std.ArrayList(Rejection) = .empty,
 
+    /// Releases the tracked coverage keys and rejection list.
     pub fn deinit(self: *Coverage, allocator: std.mem.Allocator) void {
         self.keys.deinit(allocator);
         self.rejections.deinit(allocator);
@@ -140,6 +143,7 @@ fn trimLegacyCenterPadding(translation: []const u8) []const u8 {
     return std.mem.trim(u8, translation, " ");
 }
 
+/// Mutable relocation plan accumulating payload bytes, stubs, and code/data edits.
 pub const Plan = struct {
     coverage: ?*Coverage = null,
     allocator: std.mem.Allocator,
@@ -174,7 +178,7 @@ pub const Plan = struct {
     /// Records an accepted dictionary original using the dictionary's stable storage.
     pub fn recordKey(self: *Plan, original: []const u8) !void {
         const coverage = self.coverage orelse return;
-        const entry = coverage.dictionary.entries.getEntry(.{ .original_string = original }) orelse unreachable;
+        const entry = coverage.dictionary.entries.getEntry(.{ .original_string = original }).?;
         try coverage.keys.put(self.allocator, entry.key_ptr.original_string, {});
     }
 
@@ -452,6 +456,7 @@ pub const Plan = struct {
         return .valid;
     }
 
+    /// Classification of an ELF string reference that could not be relocated.
     pub const ElfReferenceAssessment = enum {
         pointer_table,
         unsupported_reference,
@@ -1482,11 +1487,11 @@ pub const Plan = struct {
                 (copy.candidate.inline_paragraph == null and
                     copy.candidate.inline_object == null))
             {
-                if (decoder.decode(executable[copy.candidate.load_file_offset..], source_addr)) |step| {
+                if (decoder.decode(executable[copy.candidate.load_file_offset..], source_addr) catch null) |step| {
                     if (step.rip_relative_address) |target| {
                         try allocated_originals.put(target, copy.candidate.original);
                     }
-                } else |_| {}
+                }
             }
         }
         for (self.pe_heap_copies.items) |copy| {
@@ -1551,6 +1556,7 @@ fn recordRedirectedSpan(
     }
 }
 
+/// Classification of a PE string reference for relocation eligibility or rejection.
 pub const PeReferenceAssessment = union(enum) {
     supported: padding.RelocationLengths,
     pointer_table,
@@ -1651,6 +1657,7 @@ pub fn assessPeTargetCached(
     };
 }
 
+/// Evaluates whether a PE reference to `target` can be relocated without shared-code conflicts.
 pub fn assessPeTarget(
     executable: []const u8,
     ref: padding.Reference,

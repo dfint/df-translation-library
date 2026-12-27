@@ -13,24 +13,32 @@ pub fn isRipLea(code: []const u8) bool {
         code[1] == x86.LEA_OPCODE and code[2] & 0xc7 == 0x05;
 }
 
+/// Immediate operand decoded from an instruction with its byte offset and width.
 pub const Immediate = struct {
     value: u64,
     byte_offset: u8,
     bit_size: u8,
 };
 
+/// Control-flow effect of an instruction.
 pub const Flow = enum { next, call, ret, jump, conditional, stop };
 
+/// Base-plus-displacement memory address expression.
 pub const BaseAddress = struct { register: u8, displacement: i64 };
 
+/// Memory read operand descriptor with base register, displacement, and bit width.
 pub const MemoryRead = struct { base: u8, displacement: i64, width: u16 };
 
+/// Indexed memory write operand descriptor (`base + index * scale + displacement`).
 pub const IndexedMemoryWrite = struct { base: u8, index: u8, displacement: i64, width: u16 };
 
+/// Arithmetic operation kind tracked for length and offset analysis.
 pub const AluKind = enum { add, sub };
 
+/// Register-to-register ALU operation descriptor.
 pub const AluOp = struct { kind: AluKind, source_register: u8 };
 
+/// Register and memory side effects extracted from a decoded instruction.
 pub const Effects = struct {
     base_address: ?BaseAddress = null,
     source_memory: ?MemoryRead = null,
@@ -55,6 +63,7 @@ pub const Effects = struct {
     zero_source: bool = false,
 };
 
+/// Decoded x86-64 instruction with length, control flow, and operand effects.
 pub const Instruction = struct {
     length: u8,
     flow: Flow = .next,
@@ -65,6 +74,7 @@ pub const Instruction = struct {
     immediates: [2]?Immediate = @splat(null),
 };
 
+/// Vector register read/write and memory transfer effects for an instruction.
 pub const VectorEffects = struct {
     read: u32 = 0,
     written: u32 = 0,
@@ -104,6 +114,7 @@ fn decodeVectorEffects(decoded: *const c.ZbDecodedInstruction) VectorEffects {
     return result;
 }
 
+/// Lightweight decoded instruction summary containing only length and target addresses.
 pub const InstructionAddresses = struct {
     length: u8,
     branch_target: ?u64,

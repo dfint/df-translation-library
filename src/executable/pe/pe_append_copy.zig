@@ -131,6 +131,7 @@ const Family = struct {
     }
 };
 
+/// Planned inline replacement for a PE string append sequence and optional payload load.
 pub const Edit = struct {
     original: [FRAGMENT_BUFFER_SIZE]u8,
     original_len: usize,

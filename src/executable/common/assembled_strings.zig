@@ -14,6 +14,7 @@ const MIN_TEXT_LENGTH = 2;
 const Scalar = [8]?u8;
 const unknown_scalar: Scalar = @splat(null);
 
+/// Straight-line sequence of constant byte writes forming a string literal on the stack.
 pub const Match = struct {
     text: []const u8,
     translation_bytes: usize,

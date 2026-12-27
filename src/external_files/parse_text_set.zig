@@ -1,6 +1,7 @@
 const std = @import("std");
 const parse_raws = @import("parse_raws.zig");
 
+/// Single line of a `TEXT_SET` file with its line ending and translatability flag.
 pub const Line = struct {
     text: []const u8,
     ending: []const u8,

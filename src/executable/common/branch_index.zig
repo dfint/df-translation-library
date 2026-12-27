@@ -22,6 +22,7 @@ pub fn scan(
     }
 }
 
+/// Direct jump or call edge `(source -> target)` decoded from executable code.
 pub const DirectBranch = struct {
     source: u64,
     target: u64,
@@ -98,6 +99,7 @@ test "branch_index: scanForwardFunctionBounds decodes reachable zeros and intra-
     try std.testing.expectEqual(@as(u64, 0x1009), jump_bounds.end);
 }
 
+/// Lazily built index of sorted direct branches and instruction start offsets.
 pub const BranchIndex = struct {
     branches: ?[]DirectBranch = null,
     text_instruction_starts: ?std.DynamicBitSetUnmanaged = null,

@@ -1,5 +1,7 @@
 const std = @import("std");
+const zlinter = @import("zlinter");
 
+/// Builds the shared library, unit tests, and linter steps.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -96,4 +98,43 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_lib_unit_tests.step);
+
+    const lint_cmd = b.step("lint", "Lint source code.");
+    lint_cmd.dependOn(step: {
+        var builder = zlinter.builder(b, .{});
+        builder.addPaths(.{
+            .exclude_files = &.{b.path("test_runner.zig")},
+        });
+        builder.addRule(.{ .builtin = .require_fmt }, .{ .severity = .@"error" });
+        builder.addRule(.{
+            .custom = .{
+                .name = "df.require_doc_comment",
+                .path = "lint/require_doc_comment.zig",
+            },
+        }, .{
+            .public_severity = .@"error",
+            .private_severity = .off,
+            .file_severity = .off,
+        });
+        builder.addRule(.{ .builtin = .no_unused }, .{ .container_declaration = .@"error" });
+        builder.addRule(.{ .builtin = .no_deprecated }, .{});
+        builder.addRule(.{ .builtin = .no_swallow_error }, .{
+            .detect_catch_unreachable = .@"error",
+            .detect_empty_catch = .@"error",
+            .detect_empty_else = .@"error",
+            .detect_else_unreachable = .@"error",
+        });
+        builder.addRule(.{ .builtin = .no_orelse_unreachable }, .{ .severity = .@"error" });
+        builder.addRule(.{ .builtin = .no_unsafe_undefined }, .{
+            .return_value = .@"error",
+            .break_value = .@"error",
+            .const_value = .@"error",
+            .optional_value = .@"error",
+            .pointer_value = .@"error",
+            .enum_or_union_value = .@"error",
+            .primitive_scalar_value = .@"error",
+        });
+        builder.addRule(.{ .builtin = .require_errdefer_dealloc }, .{ .severity = .@"error" });
+        break :step builder.build();
+    });
 }

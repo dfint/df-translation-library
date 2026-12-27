@@ -54,6 +54,7 @@ const chunks = [_]Chunk{
     .{ .load = encoder.movzxRipPrefix(.rax, 1), .store = "\x88\x43\x20", .width = 1, .offset = 32 },
 };
 
+/// Recognized PE menu-text stack buffer copy candidate.
 pub const Candidate = struct {
     address: u64,
     file_offset: usize,

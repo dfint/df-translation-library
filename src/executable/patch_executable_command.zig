@@ -5,6 +5,7 @@ const error_log = @import("../common/error_log.zig");
 const CsvRowWriter = @import("../dictionary/CsvRowWriter.zig");
 const patch_executable = @import("patch_executable.zig");
 
+/// Options for the executable patching command.
 pub const Options = struct {
     source_path: []const u8,
     dictionary_path: []const u8,

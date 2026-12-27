@@ -1,5 +1,6 @@
 const std = @import("std");
 
+/// NUL-terminated string literal slice and its offset within a section buffer.
 pub const Literal = struct { offset: usize, text: []const u8 };
 
 data: []const u8,

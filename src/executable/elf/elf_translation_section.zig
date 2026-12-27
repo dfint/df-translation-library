@@ -7,6 +7,7 @@ const Program = std.elf.Elf64.Phdr;
 const Section = std.elf.Elf64.Shdr;
 const page_size = 4096;
 
+/// Modified ELF image bytes and virtual/file bounds of appended translation and code segments.
 pub const Result = struct {
     bytes: []u8,
     section: executable_layout.Section,
@@ -23,6 +24,7 @@ const Tables = struct {
     memory_end: u64,
 };
 
+/// Virtual base addresses reserved for appended ELF translation data and optional copy code.
 pub const PayloadAddresses = struct {
     data_only: ?u64 = null,
     with_code: ?u64 = null,

@@ -586,6 +586,7 @@ fn tryProtectStringTable(
     return true;
 }
 
+/// Scans PE or ELF executables for Lua keyword, library, and type-name tables to protect from patching.
 pub fn findProtected(
     allocator: std.mem.Allocator,
     executable: []const u8,

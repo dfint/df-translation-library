@@ -244,6 +244,7 @@ const append_after_strlen =
     "\x48\x29\xf0" ++ // sub rax, rsi
     "\x4c\x39\xc0"; // cmp rax, r8
 
+/// Resolved GOT/PLT import addresses for C string and libstdc++ functions in an ELF64 image.
 pub const CStringImports = struct {
     strlen: ?u64 = null,
     ostream_insert: ?u64 = null,

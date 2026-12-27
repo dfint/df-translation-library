@@ -76,6 +76,7 @@ pub fn stringSection(bytes: []const u8) executable_layout.FormatError!executable
     return found orelse error.MissingStringSection;
 }
 
+/// RIP-relative reference into an ELF string section with nearby register-length hints.
 pub const CrossReference = struct {
     source_address: u64,
     source_file_offset: usize,

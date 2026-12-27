@@ -13,6 +13,7 @@ const executable_layout = @import("executable_layout.zig");
 
 // lea rcx, [rip + disp32] (operand follows)
 
+/// Discovered reference to a string literal together with nearby register-length hints.
 pub const Reference = struct {
     kind: enum { rip_relative, dir64 },
     source: u64,
@@ -307,12 +308,15 @@ pub fn fits(bytes: []const u8, start: usize, old_length: usize, new_length: usiz
         old_length ..][0 .. new_length - old_length + 1], &.{0}) == null;
 }
 
+/// File offset and virtual address of a single executable patch site.
 pub const Edit = struct {
     file_offset: usize,
     address: u64,
 };
 
+/// Offsets of stored string length fields updated when relocating a string consumer.
 pub const RelocationLengths = struct {
+    /// Offsets of the size field and trailing terminator byte for a string-object finalization.
     pub const Finalization = struct { size: usize, terminator: usize };
     argument: ?usize = null,
     finalization: ?Finalization = null,
@@ -396,7 +400,7 @@ pub fn elfReplaceLengthOperand(
             if (window.len >= back and window.ptr == executable[off..].ptr and
                 std.mem.startsWith(u8, window, encoder.movImm32Prefix(.r8)))
             {
-                if (decoder.decode(window, addr)) |mov| {
+                if (decoder.decode(window, addr) catch null) |mov| {
                     if (mov.immediates[0]) |immediate| {
                         if (mov.length == 6 and immediate.bit_size == 32 and immediate.value == old_length and
                             reachesLeaWithoutClobber(window[6..back], addr + 6))
@@ -408,7 +412,7 @@ pub fn elfReplaceLengthOperand(
                             };
                         }
                     }
-                } else |_| {}
+                }
             }
         }
     }

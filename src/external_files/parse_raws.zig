@@ -36,6 +36,7 @@ pub const TagPartsIterator = struct {
     }
 };
 
+/// Classification of a RAW tag as an object header, definition, or regular tag.
 pub const ContextTagInfo = union(enum) {
     header: ?[]const u8,
     object_definition: []const u8,

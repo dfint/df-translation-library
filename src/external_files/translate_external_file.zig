@@ -9,6 +9,7 @@ const translate_lua = @import("translate_lua.zig");
 const translate_raw = @import("translate_raw.zig");
 const translate_text_set = @import("translate_text_set.zig");
 
+/// Supported external game file formats.
 pub const FileType = enum { raw, text_set, lua, language };
 const FileTypeDetection = union(enum) { needs_contents, unsupported, known: FileType };
 

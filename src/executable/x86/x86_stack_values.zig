@@ -3,9 +3,10 @@
 const std = @import("std");
 const trace = @import("x86_trace.zig");
 
-// One-based slots in Zydis general-purpose register order.
+/// One-based base register slot in Zydis general-purpose register order.
 pub const StackBase = enum(u8) { rsp = 5, rbp = 6 };
 
+/// Recovered byte value on the stack together with its store and immediate origin addresses.
 pub const Byte = struct {
     value: u8,
     store_address: ?u64 = null,

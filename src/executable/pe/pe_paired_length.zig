@@ -20,6 +20,7 @@ const NEAR_JUMP_SIZE = x86_constants.NEAR_JUMP_SIZE;
 const STUB_ARM_SIZE = RIP_LEA_SIZE + pe.R8D_LOAD_SIZE + NEAR_JUMP_SIZE;
 pub const STUB_SIZE = TEST_SIZE + SHORT_BRANCH_SIZE + 2 * STUB_ARM_SIZE;
 
+/// Recognized PE two-branch string selection sharing a single length operand.
 pub const Candidate = struct {
     first: padding.Reference,
     second: padding.Reference,

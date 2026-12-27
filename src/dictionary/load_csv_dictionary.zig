@@ -3,6 +3,7 @@ const std = @import("std");
 const Dictionary = @import("Dictionary.zig");
 const parse_csv = @import("parse_csv.zig");
 
+/// Column layout of a CSV dictionary file.
 pub const Layout = enum { contextual, context_free };
 
 const CsvDictionaryIterator = struct {

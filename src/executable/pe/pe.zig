@@ -77,6 +77,7 @@ pub const R8D_LOAD_SIZE = 6;
 pub const LENGTH_SETUP_WINDOW = 96;
 pub const LENGTH_REGISTERS: u16 = Gpr.maskOf(&.{ .rdx, .r8 });
 
+/// Direct or relocated reference into a PE string section with nearby register-length hints.
 pub const CrossReference = struct {
     kind: enum { rip_relative, dir64 },
     source_rva: u32,
@@ -930,6 +931,7 @@ fn isR8UiLabelWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
 
 pub const CALLEE_SAVED_MASK: u16 = Gpr.maskOf(&.{ .rbx, .rbp, .rsi, .rdi, .r12, .r13, .r14, .r15 });
 
+/// Classification of a PE C-string reference site for relocation eligibility or rejection.
 pub const CStringPath = enum {
     recognized,
     lua_field_lookup,
@@ -2150,6 +2152,7 @@ test "pe: relocates a concatenation prefix only when the measured length reaches
     }
 }
 
+/// Placement offsets and virtual addresses for an appended PE translation section.
 pub const TranslationLayout = struct {
     header_offset: usize,
     section_offset: usize,
@@ -2443,6 +2446,7 @@ pub fn leafFunctionBoundsAt(
     return .{ .begin = bounds.begin, .end = bounds.end };
 }
 
+/// Address span of a PE stub or code region with optional secondary entry and unwind allowance.
 pub const StubRange = struct {
     origin: u64,
     second_entry: ?u64 = null,

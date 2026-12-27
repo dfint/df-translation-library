@@ -1,6 +1,7 @@
 const std = @import("std");
 const batch = @import("translate_external_files.zig");
 
+/// Command options for translating external game files.
 pub const Options = struct {
     game: ?[]const u8 = null,
     raw_dictionary: ?[]const u8 = null,

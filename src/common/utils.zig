@@ -36,6 +36,7 @@ test "utils: ArrayIterator handles an empty slice" {
 /// Collect items from iterator into ArrayList
 pub fn collectIterator(comptime T: type, allocator: std.mem.Allocator, iterator: anytype) !std.ArrayList(T) {
     var array: std.ArrayList(T) = .empty;
+    errdefer array.deinit(allocator);
 
     while (iterator.next()) |token| {
         try array.append(allocator, token);

@@ -1,5 +1,6 @@
 const std = @import("std");
 
+/// Classification of files discovered under external game directories.
 pub const FileKind = enum {
     source,
     backup,
@@ -19,6 +20,7 @@ pub const FileKind = enum {
     }
 };
 
+/// Recursively iterates over translatable or auxiliary external files in a directory.
 pub const Iterator = struct {
     walker: std.Io.Dir.Walker,
     includes_objects: bool,

@@ -68,6 +68,7 @@ fn invalidArgument(err: argsParser.Error) anyerror!void {
     return error.InvalidArguments;
 }
 
+/// Entry point for the `df_translation_cli` command-line tool.
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
 

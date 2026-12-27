@@ -7,6 +7,7 @@ const external = @import("external_file_paths.zig");
 const translate_external_file = @import("translate_external_file.zig");
 const Dictionaries = translate_external_file.Dictionaries;
 
+/// Paths to optional CSV dictionaries and normalization options for external file translation.
 pub const DictionaryPaths = struct {
     raw: ?[]const u8 = null,
     text_set: ?[]const u8 = null,
@@ -14,6 +15,7 @@ pub const DictionaryPaths = struct {
     strip_language_diacritics: bool = false,
 };
 
+/// Per-format counters of processed and failed external files.
 pub const TranslationStats = struct {
     raw: usize = 0,
     text_set: usize = 0,

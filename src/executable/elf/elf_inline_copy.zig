@@ -61,6 +61,7 @@ const shapes = [_]Shape{
     },
 };
 
+/// Recognized ELF inline stack-string construction candidate.
 pub const Candidate = struct {
     block: u64,
     address: u64,
