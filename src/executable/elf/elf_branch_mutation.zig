@@ -1143,47 +1143,88 @@ fn findGeneralMutation(
     );
 }
 
-fn findGeneralMutationDiagnosed(
+/// Window and matched `ja slow` branch information for general ELF branch mutation.
+const GeneralBranchWindow = struct {
+    active_window: []const u8,
+    active_window_addr: u64,
+    active_window_file_offset: usize,
+    active_fast_end_pos: usize,
+    active_fast_total_end: u64,
+    ja_pos: usize,
+    ja: decoder.Instruction,
+    slow: u64,
+    slow_info: SlowPathInfo,
+};
+
+/// Matched guard `lea` and optional spill-store offset before `ja slow`.
+const GeneralGuardMatch = struct {
+    guard_pos: usize,
+    new_len_guard_reg: u8,
+    spill_store_pos: ?usize,
+};
+
+/// Verified linear fast-copy slice and addressing registers.
+const GeneralFastCopyRegion = struct {
+    copy_pos: usize,
+    fast_copy: u64,
+    addr_base: ?Gpr,
+    addr_index: ?Gpr,
+    saw_first_add: bool,
+};
+
+/// Optional SSO-bypass branch bounds found between the guard `lea` and `ja slow`.
+const GeneralSsoInfo = struct {
+    sso_return: u64 = 0,
+    sso_je_addr: u64 = 0,
+    sso_block: u64 = 0,
+    sso_block_end: u64 = 0,
+    sso_jmp_addr: u64 = 0,
+};
+
+/// Checks right after `lea rcx, [rip+...]` for a `_M_mutate` call followed by a `rejoin` jump.
+fn findGeneralRejoinAddress(
     mutate_cache: ?*MutatePrologueCache,
     allocator: std.mem.Allocator,
     executable: []const u8,
-    strings: executable_layout.Section,
     ref: padding.Reference,
-    original: []const u8,
-    new_len: usize,
-    dictionary: *const Dictionary,
-    index: *const intersections.Index,
-    branches: []const branch_index.DirectBranch,
-    reason_out: ?*?RejectionReason,
-) !?Candidate {
-    // Check right after `lea rcx, [rip+...]` to reject non-_M_mutate references quickly.
+) !?u64 {
     if (ref.code_remaining <= x86.RIP_LEA_SIZE) return null;
     const after_ref = executable[ref.file_offset + x86.RIP_LEA_SIZE ..][0 .. ref.code_remaining - x86.RIP_LEA_SIZE];
     var probe_off: usize = 0;
-    var rejoin_opt: ?u64 = null;
     for (0..3) |_| {
         if (probe_off >= after_ref.len) break;
-        const step = decoder.decode(after_ref[probe_off..], ref.source + x86.RIP_LEA_SIZE + probe_off) catch break;
+        const step = decoder.decode(
+            after_ref[probe_off..],
+            ref.source + x86.RIP_LEA_SIZE + probe_off,
+        ) catch break;
         if (step.flow == .call) {
             if (step.length != CALL_SIZE) return null;
             const mutate_target = step.branch_target orelse return null;
             if (!try isMutateTargetCached(mutate_cache, allocator, executable, mutate_target)) return null;
             probe_off += step.length;
             if (probe_off >= after_ref.len) return null;
-            const exit = decoder.decode(after_ref[probe_off..], ref.source + x86.RIP_LEA_SIZE + probe_off) catch return null;
+            const exit = decoder.decode(
+                after_ref[probe_off..],
+                ref.source + x86.RIP_LEA_SIZE + probe_off,
+            ) catch return null;
             if (exit.flow != .jump) return null;
-            rejoin_opt = exit.branch_target;
-            break;
+            return exit.branch_target;
         }
         if (step.flow != .next) return null;
         probe_off += step.length;
     }
-    const rejoin = rejoin_opt orelse return null;
-    if (rejoin >= ref.source or rejoin < ENCODING_WINDOW) {
-        setRejection(reason_out, .invalid_bounds);
-        return null;
-    }
+    return null;
+}
 
+/// Locates `ja slow` and its surrounding fast-path window, falling back to branch index lookup.
+fn resolveGeneralBranchWindow(
+    executable: []const u8,
+    branches: []const branch_index.DirectBranch,
+    rejoin: u64,
+    ref_source: u64,
+    old_len: usize,
+    reason_out: ?*?RejectionReason,
+) !?GeneralBranchWindow {
     const window = (try elf.codeAt(executable, rejoin - ENCODING_WINDOW)) orelse {
         setRejection(reason_out, .window_unavailable);
         return null;
@@ -1195,7 +1236,6 @@ fn findGeneralMutationDiagnosed(
     const window_addr = rejoin - ENCODING_WINDOW;
     const window_file_offset = @intFromPtr(window.ptr) - @intFromPtr(executable.ptr);
 
-    // Locate `ja slow` in the window before `rejoin` whose target is a valid slow path.
     var branch_pos: ?usize = null;
     var branch_instr: ?decoder.Instruction = null;
     var matched_slow: ?SlowPathInfo = null;
@@ -1205,26 +1245,28 @@ fn findGeneralMutationDiagnosed(
         const step = decoder.decode(window[pos..ENCODING_WINDOW], window_addr + pos) catch continue;
         if (step.flow != .conditional) continue;
         const target = step.branch_target orelse continue;
-        if (target <= ref.source and ref.source - target <= 32) {
-            const slow_candidate = (try parseGeneralSlowPath(executable, target, ref.source, original.len)) orelse continue;
+        if (target <= ref_source and ref_source - target <= 32) {
+            const slow_candidate = (try parseGeneralSlowPath(executable, target, ref_source, old_len)) orelse continue;
             if (slow_candidate.rejoin != rejoin) continue;
             branch_pos = pos;
             branch_instr = step;
             matched_slow = slow_candidate;
         }
     }
+
     var active_window: []const u8 = window[0..ENCODING_WINDOW];
     var active_window_addr = window_addr;
     var active_window_file_offset = window_file_offset;
     var active_fast_end_pos: usize = ENCODING_WINDOW;
     var active_fast_total_end: u64 = rejoin;
+
     if (branch_pos == null) {
         if (try findGeneralBranchViaBranches(
             executable,
             branches,
             rejoin,
-            ref.source,
-            original.len,
+            ref_source,
+            old_len,
         )) |cfg_match| {
             const cfg_win_addr = cfg_match.fast_total_end_addr - ENCODING_WINDOW;
             const cfg_win = (try elf.codeAt(executable, cfg_win_addr)) orelse {
@@ -1245,43 +1287,83 @@ fn findGeneralMutationDiagnosed(
             matched_slow = cfg_match.slow_info;
         }
     }
-    var ja_pos = branch_pos orelse {
+
+    const ja_pos = branch_pos orelse {
         setRejection(reason_out, .ja_not_found);
         return null;
     };
     const ja = branch_instr orelse return null;
     const slow = ja.branch_target.?;
     const slow_info = matched_slow orelse return null;
-    const rejoin_info = (try parseGeneralRejoin(executable, rejoin, original.len)) orelse {
-        setRejection(reason_out, .rejoin_mismatch);
-        return null;
+    return .{
+        .active_window = active_window,
+        .active_window_addr = active_window_addr,
+        .active_window_file_offset = active_window_file_offset,
+        .active_fast_end_pos = active_fast_end_pos,
+        .active_fast_total_end = active_fast_total_end,
+        .ja_pos = ja_pos,
+        .ja = ja,
+        .slow = slow,
+        .slow_info = slow_info,
     };
+}
 
-    const cfg_cache: ?*function_cfg.CfgCache = if (mutate_cache) |c| c.cfgCache() else null;
-    const cfg_opt: ?function_cfg.FunctionCfg = if (cfg_cache) |c|
-        try c.getOrBuild(allocator, executable, rejoin)
-    else
-        null;
-    if (cfg_opt) |cfg| {
-        const ja_addr = active_window_addr + ja_pos;
-        if (earliestLinearPredecessor(cfg, ja_addr, 192)) |early_addr| {
-            if (early_addr < active_window_addr) {
-                const total_len: usize = @intCast(active_fast_total_end - early_addr);
-                if (try elf.codeAt(executable, early_addr)) |wide_code| {
-                    if (wide_code.len >= total_len) {
-                        const delta: usize = @intCast(active_window_addr - early_addr);
-                        active_window = wide_code[0..total_len];
-                        active_window_addr = early_addr;
-                        active_window_file_offset = @intFromPtr(wide_code.ptr) - @intFromPtr(executable.ptr);
-                        ja_pos += delta;
-                        active_fast_end_pos += delta;
-                    }
-                }
-            }
+/// Extends `win` backward to an earlier linear CFG predecessor when available.
+fn widenGeneralWindowIfNeeded(
+    executable: []const u8,
+    cfg_opt: ?function_cfg.FunctionCfg,
+    win: *GeneralBranchWindow,
+) !void {
+    const cfg = cfg_opt orelse return;
+    const ja_addr = win.active_window_addr + win.ja_pos;
+    const early_addr = earliestLinearPredecessor(cfg, ja_addr, 192) orelse return;
+    if (early_addr >= win.active_window_addr) return;
+    const total_len: usize = @intCast(win.active_fast_total_end - early_addr);
+    const wide_code = (try elf.codeAt(executable, early_addr)) orelse return;
+    if (wide_code.len < total_len) return;
+    const delta: usize = @intCast(win.active_window_addr - early_addr);
+    win.active_window = wide_code[0..total_len];
+    win.active_window_addr = early_addr;
+    win.active_window_file_offset = @intFromPtr(wide_code.ptr) - @intFromPtr(executable.ptr);
+    win.ja_pos += delta;
+    win.active_fast_end_pos += delta;
+}
+
+/// Searches up to four instructions after `start_pos` for a spill store of `reg_slot` to the rejoin spill slot.
+fn findGuardSpillStore(
+    active_window: []const u8,
+    active_window_addr: u64,
+    start_pos: usize,
+    ja_pos: usize,
+    reg_slot: u8,
+    rejoin_info: RejoinInfo,
+) ?usize {
+    if (rejoin_info.new_len_spill_base == 0) return null;
+    const reg_bit = registers.registerBit(reg_slot);
+    var sp = start_pos;
+    for (0..4) |_| {
+        if (sp >= ja_pos) break;
+        const sstep = decoder.decode(active_window[sp..ja_pos], active_window_addr + sp) catch break;
+        const se = sstep.effects;
+        if (se.writes_memory and se.memory_width == 8 and se.memory_base == rejoin_info.new_len_spill_base and se.displacement == rejoin_info.new_len_spill_disp and (se.registers_read & reg_bit) != 0) {
+            return sp;
         }
+        if ((se.registers_written & reg_bit) != 0) break;
+        sp += sstep.length;
     }
+    return null;
+}
 
-    // Locate `lea new_len_reg, [old_size_reg + old_len]` (or spilled temp) before `ja slow`.
+/// Locates `lea new_len_reg, [old_size_reg + old_len]` (or a spilled temp) before `ja slow`.
+fn findGeneralGuardLea(
+    cfg_opt: ?function_cfg.FunctionCfg,
+    executable: []const u8,
+    active_window: []const u8,
+    active_window_addr: u64,
+    ja_pos: usize,
+    old_len: usize,
+    rejoin_info: RejoinInfo,
+) ?GeneralGuardMatch {
     var lea_pos: ?usize = null;
     var new_len_guard_reg: u8 = rejoin_info.new_len_reg.slot();
     var spill_store_pos: ?usize = null;
@@ -1304,106 +1386,110 @@ fn findGeneralMutationDiagnosed(
         };
         pos_cursor += if (aligned_start != null) step.length else 1;
         const base = step.effects.base_address orelse continue;
-        if (base.register != rejoin_info.old_size_reg.slot() or base.displacement != original.len or active_window[pos + step.length - 1] != @as(u8, @intCast(original.len))) continue;
+        if (base.register != rejoin_info.old_size_reg.slot() or base.displacement != old_len or active_window[pos + step.length - 1] != @as(u8, @intCast(old_len))) continue;
+
         if (step.effects.destination_register == rejoin_info.new_len_reg.slot()) {
             lea_pos = pos;
             new_len_guard_reg = step.effects.destination_register;
-            spill_store_pos = null;
-            if (rejoin_info.new_len_spill_base != 0) {
-                const reg_bit = registers.registerBit(new_len_guard_reg);
-                var sp = pos + step.length;
-                for (0..4) |_| {
-                    if (sp >= ja_pos) break;
-                    const sstep = decoder.decode(active_window[sp..ja_pos], active_window_addr + sp) catch break;
-                    const se = sstep.effects;
-                    if (se.writes_memory and se.memory_width == 8 and se.memory_base == rejoin_info.new_len_spill_base and se.displacement == rejoin_info.new_len_spill_disp and (se.registers_read & reg_bit) != 0) {
-                        spill_store_pos = sp;
-                        break;
-                    }
-                    if ((se.registers_written & reg_bit) != 0) break;
-                    sp += sstep.length;
-                }
-            }
+            spill_store_pos = findGuardSpillStore(
+                active_window,
+                active_window_addr,
+                pos + step.length,
+                ja_pos,
+                new_len_guard_reg,
+                rejoin_info,
+            );
         } else if (rejoin_info.new_len_spill_base != 0 and step.effects.destination_register != 0) {
-            const tmp_bit = registers.registerBit(step.effects.destination_register);
-            var sp = pos + step.length;
-            for (0..4) |_| {
-                if (sp >= ja_pos) break;
-                const sstep = decoder.decode(active_window[sp..ja_pos], active_window_addr + sp) catch break;
-                const se = sstep.effects;
-                if (se.writes_memory and se.memory_width == 8 and se.memory_base == rejoin_info.new_len_spill_base and se.displacement == rejoin_info.new_len_spill_disp and (se.registers_read & tmp_bit) != 0) {
-                    lea_pos = pos;
-                    new_len_guard_reg = step.effects.destination_register;
-                    spill_store_pos = sp;
-                    break;
-                }
-                if ((se.registers_written & tmp_bit) != 0) break;
-                sp += sstep.length;
+            if (findGuardSpillStore(
+                active_window,
+                active_window_addr,
+                pos + step.length,
+                ja_pos,
+                step.effects.destination_register,
+                rejoin_info,
+            )) |sp| {
+                lea_pos = pos;
+                new_len_guard_reg = step.effects.destination_register;
+                spill_store_pos = sp;
             }
         }
     }
-    const guard_pos = lea_pos orelse {
-        setRejection(reason_out, .guard_not_found);
-        return null;
+    const guard_pos = lea_pos orelse return null;
+    return .{
+        .guard_pos = guard_pos,
+        .new_len_guard_reg = new_len_guard_reg,
+        .spill_store_pos = spill_store_pos,
     };
+}
 
-    // Optional overflow limit `cmp reg, old_len - 1` + `jbe` right before `guard_pos`.
-    var limit_pos: ?usize = null;
-    var effective_guard_pos = guard_pos;
-    if (original.len > 1 and guard_pos >= 10) {
-        const lim_start = if (guard_pos > 48) guard_pos - 48 else 0;
-        const aligned_lim = alignedWindowStart(
-            cfg_opt,
-            executable,
-            active_window_addr,
-            lim_start,
-            guard_pos,
-        );
-        var lim_cursor = aligned_lim orelse lim_start;
-        while (lim_cursor + 4 <= guard_pos) {
-            const pos = lim_cursor;
-            const step_for_advance = if (aligned_lim != null)
-                (decoder.decode(active_window[pos..guard_pos], active_window_addr + pos) catch break)
-            else
-                null;
-            lim_cursor += if (step_for_advance) |st| st.length else 1;
-            if (active_window[pos] == 0x48 and active_window[pos + 1] == 0x83 and (active_window[pos + 2] & 0xf8) == 0xf8 and active_window[pos + 3] == @as(u8, @intCast(original.len - 1)) and (active_window[pos + 4] == 0x76 or (pos + 6 <= guard_pos and active_window[pos + 4] == 0x0f and active_window[pos + 5] == 0x86))) {
-                const lim_step = step_for_advance orelse
-                    (decoder.decode(active_window[pos..guard_pos], active_window_addr + pos) catch continue);
-                if (lim_step.length != 4 or (lim_step.effects.registers_read & rejoin_info.old_size_reg.mask()) == 0)
-                    continue;
-                const jbe_pos = pos + lim_step.length;
-                const jbe_step = decoder.decode(
-                    active_window[jbe_pos..guard_pos],
-                    active_window_addr + jbe_pos,
-                ) catch continue;
-                if (jbe_step.flow != .conditional) continue;
-                var check_pos = jbe_pos + jbe_step.length;
-                var reaches_guard = true;
-                while (check_pos < guard_pos) {
-                    const mid_step = decoder.decode(
-                        active_window[check_pos..guard_pos],
-                        active_window_addr + check_pos,
-                    ) catch {
-                        reaches_guard = false;
-                        break;
-                    };
-                    if (mid_step.flow != .next or (mid_step.effects.registers_written & rejoin_info.old_size_reg.mask()) != 0) {
-                        reaches_guard = false;
-                        break;
-                    }
-                    check_pos += mid_step.length;
-                }
-                if (!reaches_guard or check_pos != guard_pos) continue;
-                limit_pos = pos + 3;
-                if (pos < effective_guard_pos) effective_guard_pos = pos;
+/// Locates an optional `cmp reg, old_len - 1` + `jbe` overflow guard immediately before `guard_pos`.
+fn findOptionalOverflowLimit(
+    cfg_opt: ?function_cfg.FunctionCfg,
+    executable: []const u8,
+    active_window: []const u8,
+    active_window_addr: u64,
+    guard_pos: usize,
+    old_len: usize,
+    old_size_reg: Gpr,
+) ?usize {
+    if (old_len <= 1 or guard_pos < 10) return null;
+    const lim_start = if (guard_pos > 48) guard_pos - 48 else 0;
+    const aligned_lim = alignedWindowStart(
+        cfg_opt,
+        executable,
+        active_window_addr,
+        lim_start,
+        guard_pos,
+    );
+    var lim_cursor = aligned_lim orelse lim_start;
+    while (lim_cursor + 4 <= guard_pos) {
+        const pos = lim_cursor;
+        const step_for_advance = if (aligned_lim != null)
+            (decoder.decode(active_window[pos..guard_pos], active_window_addr + pos) catch break)
+        else
+            null;
+        lim_cursor += if (step_for_advance) |st| st.length else 1;
+        const has_cmp_prefix = active_window[pos] == 0x48 and active_window[pos + 1] == 0x83 and (active_window[pos + 2] & 0xf8) == 0xf8 and active_window[pos + 3] == @as(u8, @intCast(old_len - 1));
+        const has_jbe = active_window[pos + 4] == 0x76 or (pos + 6 <= guard_pos and active_window[pos + 4] == 0x0f and active_window[pos + 5] == 0x86);
+        if (!has_cmp_prefix or !has_jbe) continue;
+
+        const lim_step = step_for_advance orelse
+            (decoder.decode(active_window[pos..guard_pos], active_window_addr + pos) catch continue);
+        if (lim_step.length != 4 or (lim_step.effects.registers_read & old_size_reg.mask()) == 0) continue;
+        const jbe_pos = pos + lim_step.length;
+        const jbe_step = decoder.decode(active_window[jbe_pos..guard_pos], active_window_addr + jbe_pos) catch continue;
+        if (jbe_step.flow != .conditional) continue;
+        var check_pos = jbe_pos + jbe_step.length;
+        var reaches_guard = true;
+        while (check_pos < guard_pos) {
+            const mid_step = decoder.decode(
+                active_window[check_pos..guard_pos],
+                active_window_addr + check_pos,
+            ) catch {
+                reaches_guard = false;
+                break;
+            };
+            if (mid_step.flow != .next or (mid_step.effects.registers_written & old_size_reg.mask()) != 0) {
+                reaches_guard = false;
                 break;
             }
+            check_pos += mid_step.length;
         }
+        if (reaches_guard and check_pos == guard_pos) return pos;
     }
+    return null;
+}
 
-    // Verify `fast_copy .. rejoin` reaches `rejoin` linearly without clobbering `new_len_reg`.
-    const fast_start_pos = ja_pos + ja.length;
+/// Verifies `fast_start_pos .. active_fast_end_pos` reaches `rejoin` linearly without clobbering `new_len_reg`.
+fn scanGeneralFastCopyRegion(
+    active_window: []const u8,
+    active_window_addr: u64,
+    fast_start_pos: usize,
+    active_fast_end_pos: usize,
+    active_fast_total_end: u64,
+    rejoin_info: RejoinInfo,
+    reason_out: ?*?RejectionReason,
+) ?GeneralFastCopyRegion {
     var copy_pos = fast_start_pos;
     var addr_base: ?Gpr = null;
     var addr_index: ?Gpr = null;
@@ -1425,9 +1511,8 @@ fn findGeneralMutationDiagnosed(
         }
         if (!saw_first_add) {
             if (step.effects.alu) |alu| {
-                if (alu.kind == .add and step.effects.destination_register != 0 and alu.source_register == rejoin_info.old_size_reg.slot() and (pre_add_written & (registers.registerBit(step.effects.destination_register) |
-                    rejoin_info.old_size_reg.mask())) == 0)
-                {
+                const mask = registers.registerBit(step.effects.destination_register) | rejoin_info.old_size_reg.mask();
+                if (alu.kind == .add and step.effects.destination_register != 0 and alu.source_register == rejoin_info.old_size_reg.slot() and (pre_add_written & mask) == 0) {
                     copy_pos = cur + step.length;
                     saw_first_add = true;
                     const dst = gprFromSlot(step.effects.destination_register);
@@ -1462,62 +1547,99 @@ fn findGeneralMutationDiagnosed(
         setRejection(reason_out, .fast_copy_no_address);
         return null;
     }
+    return .{
+        .copy_pos = copy_pos,
+        .fast_copy = active_window_addr + copy_pos,
+        .addr_base = addr_base,
+        .addr_index = addr_index,
+        .saw_first_add = saw_first_add,
+    };
+}
 
-    const fast_copy = active_window_addr + copy_pos;
-    const guard = active_window_addr + effective_guard_pos;
-    var sso_return: u64 = 0;
-    var sso_je_addr: u64 = 0;
-    var sso_block: u64 = 0;
-    var sso_block_end: u64 = 0;
-    var sso_jmp_addr: u64 = 0;
+/// Inspects an optional `je` SSO-bypass block between the guard and `ja slow`.
+fn scanSsoBypassBlock(
+    executable: []const u8,
+    active_window_addr: u64,
+    scan_pos: usize,
+    ja_pos: usize,
+    target: u64,
+    new_len_guard_reg: u8,
+    rejoin_info: RejoinInfo,
+    sso: *GeneralSsoInfo,
+) !bool {
+    const sso_code = (try elf.codeAt(executable, target)) orelse return true;
+    var sso_off: usize = 0;
+    var sso_clobbered = false;
+    for (0..3) |_| {
+        if (sso_off >= sso_code.len) break;
+        const sso_step = decoder.decode(sso_code[sso_off..], target + sso_off) catch break;
+        if (sso_step.flow == .jump) {
+            if (sso_step.branch_target) |ret_target| {
+                if (ret_target > active_window_addr + scan_pos and ret_target <= active_window_addr + ja_pos) {
+                    if (sso_clobbered) return false;
+                    sso.sso_je_addr = active_window_addr + scan_pos;
+                    sso.sso_block = target;
+                    sso.sso_jmp_addr = target + sso_off;
+                    sso.sso_block_end = target + sso_off + sso_step.length;
+                    sso.sso_return = ret_target;
+                }
+            }
+            break;
+        }
+        if (sso_step.flow != .next) break;
+        const sso_writes_new_len = (sso_step.effects.registers_written &
+            registers.registerBit(new_len_guard_reg)) != 0;
+        const sso_writes_spill = rejoin_info.new_len_spill_base != 0 and sso_step.effects.writes_memory and sso_step.effects.memory_base == rejoin_info.new_len_spill_base and sso_step.effects.displacement == rejoin_info.new_len_spill_disp;
+        if ((rejoin_info.new_len_spill_base == 0 and sso_writes_new_len) or sso_writes_spill) {
+            sso_clobbered = true;
+        }
+        sso_off += sso_step.length;
+    }
+    return true;
+}
+
+/// Verifies the capacity comparison before `ja slow` and records any SSO-bypass block.
+fn scanGeneralCapacityAndSso(
+    executable: []const u8,
+    active_window: []const u8,
+    active_window_addr: u64,
+    guard_match: GeneralGuardMatch,
+    ja_pos: usize,
+    rejoin_info: RejoinInfo,
+    reason_out: ?*?RejectionReason,
+) !?GeneralSsoInfo {
+    var sso: GeneralSsoInfo = .{};
     var last_cmp_pos: ?usize = null;
     var last_cmp_step: ?decoder.Instruction = null;
     var reg_clobbered = false;
     var spill_clobbered = false;
-    var scan_pos = guard_pos;
+    var scan_pos = guard_match.guard_pos;
     while (scan_pos < ja_pos) {
         const step = decoder.decode(active_window[scan_pos..ja_pos], active_window_addr + scan_pos) catch break;
-        if (scan_pos > guard_pos) {
-            if ((step.effects.registers_written & registers.registerBit(new_len_guard_reg)) != 0) {
+        if (scan_pos > guard_match.guard_pos) {
+            if ((step.effects.registers_written & registers.registerBit(guard_match.new_len_guard_reg)) != 0) {
                 reg_clobbered = true;
             }
-            if (rejoin_info.new_len_spill_base != 0 and scan_pos > (spill_store_pos orelse guard_pos) and step.effects.writes_memory and step.effects.memory_base == rejoin_info.new_len_spill_base and step.effects.displacement == rejoin_info.new_len_spill_disp) {
+            if (rejoin_info.new_len_spill_base != 0 and scan_pos > (guard_match.spill_store_pos orelse guard_match.guard_pos) and step.effects.writes_memory and step.effects.memory_base == rejoin_info.new_len_spill_base and step.effects.displacement == rejoin_info.new_len_spill_disp) {
                 spill_clobbered = true;
             }
         }
-        if (step.flow == .conditional and (active_window[scan_pos] == 0x74 or (step.length >= 2 and active_window[scan_pos] == 0x0f and active_window[scan_pos + 1] == 0x84))) {
+        const is_je = step.flow == .conditional and (active_window[scan_pos] == 0x74 or (step.length >= 2 and active_window[scan_pos] == 0x0f and active_window[scan_pos + 1] == 0x84));
+        if (is_je) {
             if (step.branch_target) |target| {
-                if (try elf.codeAt(executable, target)) |sso_code| {
-                    var sso_off: usize = 0;
-                    var sso_clobbered = false;
-                    for (0..3) |_| {
-                        if (sso_off >= sso_code.len) break;
-                        const sso_step = decoder.decode(sso_code[sso_off..], target + sso_off) catch break;
-                        if (sso_step.flow == .jump) {
-                            if (sso_step.branch_target) |ret_target| {
-                                if (ret_target > active_window_addr + scan_pos and ret_target <= active_window_addr + ja_pos) {
-                                    if (sso_clobbered) {
-                                        setRejection(reason_out, .capacity_check_not_found);
-                                        return null;
-                                    }
-                                    sso_je_addr = active_window_addr + scan_pos;
-                                    sso_block = target;
-                                    sso_jmp_addr = target + sso_off;
-                                    sso_block_end = target + sso_off + sso_step.length;
-                                    sso_return = ret_target;
-                                }
-                            }
-                            break;
-                        }
-                        if (sso_step.flow != .next) break;
-                        const sso_writes_new_len = (sso_step.effects.registers_written &
-                            registers.registerBit(new_len_guard_reg)) != 0;
-                        const sso_writes_spill = rejoin_info.new_len_spill_base != 0 and sso_step.effects.writes_memory and sso_step.effects.memory_base == rejoin_info.new_len_spill_base and sso_step.effects.displacement == rejoin_info.new_len_spill_disp;
-                        if ((rejoin_info.new_len_spill_base == 0 and sso_writes_new_len) or sso_writes_spill) {
-                            sso_clobbered = true;
-                        }
-                        sso_off += sso_step.length;
-                    }
+                const ok = try scanSsoBypassBlock(
+                    executable,
+                    active_window_addr,
+                    scan_pos,
+                    ja_pos,
+                    target,
+                    guard_match.new_len_guard_reg,
+                    rejoin_info,
+                    &sso,
+                );
+                if (!ok) {
+                    setRejection(reason_out, .capacity_check_not_found);
+                    return null;
                 }
             }
         }
@@ -1540,7 +1662,7 @@ fn findGeneralMutationDiagnosed(
         const modrm = active_window[cmp_pos + 2];
         const reg_enc = (((rex >> 2) & 1) << 3) | ((modrm >> 3) & 7);
         const rm_enc = ((rex & 1) << 3) | (modrm & 7);
-        const new_len_enc = (gprFromSlot(new_len_guard_reg) orelse break :blk false).encoding();
+        const new_len_enc = (gprFromSlot(guard_match.new_len_guard_reg) orelse break :blk false).encoding();
         const left_is_reg = !reg_clobbered and ((cmp_op == 0x3b and reg_enc == new_len_enc) or (cmp_op == 0x39 and (modrm >> 6) == 3 and rm_enc == new_len_enc));
         const left_is_spill = !spill_clobbered and rejoin_info.new_len_spill_base != 0 and cmp_op == 0x39 and (modrm >> 6) != 3 and if (cmp_step.effects.memory_read) |mem|
             mem.base == rejoin_info.new_len_spill_base and mem.displacement == rejoin_info.new_len_spill_disp and mem.width == 8
@@ -1552,63 +1674,124 @@ fn findGeneralMutationDiagnosed(
         setRejection(reason_out, .capacity_check_not_found);
         return null;
     }
+    return sso;
+}
 
-    const fast_copy_slice = active_window[copy_pos..active_fast_end_pos];
-    const copy_base_reg: Gpr = if (saw_first_add) (addr_base orelse .rax) else addr_base.?;
-    if (!validGeneralFastCopy(
-        fast_copy_slice,
-        fast_copy,
-        original.len,
-        copy_base_reg,
-        addr_index,
-    )) {
-        setRejection(reason_out, .fast_copy_invalid);
-        return null;
+/// Verifies that the fast-copy sequence reconstructs `original`.
+fn verifyGeneralFastCopyText(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    strings: executable_layout.Section,
+    win: GeneralBranchWindow,
+    fast_start_pos: usize,
+    fast_region: GeneralFastCopyRegion,
+    copy_base_reg: Gpr,
+    original: []const u8,
+    dictionary: *const Dictionary,
+) !bool {
+    const fast_copy_slice = win.active_window[fast_region.copy_pos..win.active_fast_end_pos];
+    if (fast_region.addr_index == null) {
+        var matches: std.ArrayList(assembled.Match) = .empty;
+        defer matches.deinit(allocator);
+        try assembled.scanCode(
+            allocator,
+            win.active_window[fast_start_pos..win.active_fast_end_pos],
+            win.active_window_addr + fast_start_pos,
+            executable[strings.offset..][0..strings.size],
+            strings.address,
+            dictionary,
+            &matches,
+        );
+        for (matches.items) |match| {
+            if (match.base_register_slot == copy_base_reg.slot() and match.displacement == 0 and std.mem.eql(u8, match.text, original)) {
+                return true;
+            }
+        }
+        return false;
     }
+    return indexedGeneralFastCopyMatchesText(
+        allocator,
+        executable,
+        strings,
+        win.active_window[fast_start_pos..fast_region.copy_pos],
+        win.active_window_addr + fast_start_pos,
+        fast_copy_slice,
+        fast_region.fast_copy,
+        original,
+    );
+}
 
+/// Safety metadata computed after validating branch entries, ownership, and live scratch registers.
+const GeneralRegionSafety = struct {
+    private_rejoin_len: u8,
+    preserve_registers: bool,
+};
+
+/// Validates interior branch entries, owner isolation, and scratch-register liveness.
+fn validateGeneralMutationSafety(
+    allocator: std.mem.Allocator,
+    cfg_cache: ?*function_cfg.CfgCache,
+    executable: []const u8,
+    ref: padding.Reference,
+    new_len: usize,
+    rejoin: u64,
+    rejoin_info: RejoinInfo,
+    win: GeneralBranchWindow,
+    fast_start_pos: usize,
+    fast_region: GeneralFastCopyRegion,
+    guard: u64,
+    sso: GeneralSsoInfo,
+    index: *const intersections.Index,
+    branches: []const branch_index.DirectBranch,
+    reason_out: ?*?RejectionReason,
+) !?GeneralRegionSafety {
+    const fast_copy_slice = win.active_window[fast_region.copy_pos..win.active_fast_end_pos];
     var private_rejoin_len: u8 = 0;
     if (hasUnexpectedInteriorEntry(
         branches,
         guard + 1,
-        active_fast_total_end,
-        slow_info.slow_exit,
+        win.active_fast_total_end,
+        win.slow_info.slow_exit,
         rejoin,
-        sso_jmp_addr,
-        sso_return,
-    ) or branch_index.hasInteriorEntry(branches, slow + 1, slow_info.slow_end) or (sso_block != 0 and hasUnexpectedInteriorEntry(
+        sso.sso_jmp_addr,
+        sso.sso_return,
+    ) or branch_index.hasInteriorEntry(branches, win.slow + 1, win.slow_info.slow_end) or (sso.sso_block != 0 and hasUnexpectedInteriorEntry(
         branches,
-        sso_block,
-        sso_block_end,
-        sso_je_addr,
-        sso_block,
+        sso.sso_block,
+        sso.sso_block_end,
+        sso.sso_je_addr,
+        sso.sso_block,
         0,
         0,
     ))) {
         setRejection(reason_out, .interior_entry);
         return null;
     }
-    const allowed_rejoin_src = if (rejoin_info.followed_jump_src != 0) rejoin_info.followed_jump_src else sso_jmp_addr;
-    const allowed_rejoin_dst = if (rejoin_info.followed_jump_src != 0) rejoin_info.followed_jump_dst else sso_return;
+
+    const allowed_rejoin_src = if (rejoin_info.followed_jump_src != 0) rejoin_info.followed_jump_src else sso.sso_jmp_addr;
+    const allowed_rejoin_dst = if (rejoin_info.followed_jump_src != 0) rejoin_info.followed_jump_dst else sso.sso_return;
     if (hasUnexpectedInteriorEntry(
         branches,
         rejoin,
         rejoin_info.rejoin_end,
-        slow_info.slow_exit,
+        win.slow_info.slow_exit,
         rejoin,
         allowed_rejoin_src,
         allowed_rejoin_dst,
     )) {
         const rejoin_span = rejoin_info.rejoin_end - rejoin;
-        if (!rejoin_info.is_position_independent or slow_info.slow_end - slow_info.slow_exit < JUMP_SIZE or rejoin_span == 0 or rejoin_span > 64) {
+        if (!rejoin_info.is_position_independent or win.slow_info.slow_end - win.slow_info.slow_exit < JUMP_SIZE or rejoin_span == 0 or rejoin_span > 64) {
             setRejection(reason_out, .interior_entry);
             return null;
         }
         private_rejoin_len = @intCast(rejoin_span);
     }
-    if (index.touchesOtherOwner(guard, @intCast(active_window_addr + fast_start_pos - guard), ref.target) or index.touchesOtherOwner(slow, @intCast(slow_info.slow_end - slow), ref.target)) {
+
+    if (index.touchesOtherOwner(guard, @intCast(win.active_window_addr + fast_start_pos - guard), ref.target) or index.touchesOtherOwner(win.slow, @intCast(win.slow_info.slow_end - win.slow), ref.target)) {
         setRejection(reason_out, .touches_other_owner);
         return null;
     }
+
     var preserve_registers = false;
     if (!try generalStubWritesAreDead(
         allocator,
@@ -1618,54 +1801,157 @@ fn findGeneralMutationDiagnosed(
         ref,
         new_len,
         fast_copy_slice,
-        fast_copy,
+        fast_region.fast_copy,
     )) {
-        if (addr_base == .rsp or addr_index == .rsp or !try fastCopyWritesNotRead(
+        if (fast_region.addr_base == .rsp or fast_region.addr_index == .rsp or !try fastCopyWritesNotRead(
             allocator,
             cfg_cache,
             executable,
             rejoin,
             ref,
             fast_copy_slice,
-            fast_copy,
+            fast_region.fast_copy,
         )) {
             setRejection(reason_out, .live_scratch_register);
             return null;
         }
         preserve_registers = true;
     }
-    if (addr_index == null) {
-        var matches: std.ArrayList(assembled.Match) = .empty;
-        defer matches.deinit(allocator);
-        try assembled.scanCode(
-            allocator,
-            active_window[fast_start_pos..active_fast_end_pos],
-            active_window_addr + fast_start_pos,
-            executable[strings.offset..][0..strings.size],
-            strings.address,
-            dictionary,
-            &matches,
-        );
-        var matched_text = false;
-        for (matches.items) |match| {
-            if (match.base_register_slot == copy_base_reg.slot() and match.displacement == 0 and std.mem.eql(u8, match.text, original)) {
-                matched_text = true;
-                break;
-            }
-        }
-        if (!matched_text) {
-            setRejection(reason_out, .fast_copy_text_mismatch);
-            return null;
-        }
-    } else if (!try indexedGeneralFastCopyMatchesText(
+
+    return .{
+        .private_rejoin_len = private_rejoin_len,
+        .preserve_registers = preserve_registers,
+    };
+}
+
+/// Recognizes a general ELF branch-mutation candidate and optionally records why it was rejected.
+fn findGeneralMutationDiagnosed(
+    mutate_cache: ?*MutatePrologueCache,
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    strings: executable_layout.Section,
+    ref: padding.Reference,
+    original: []const u8,
+    new_len: usize,
+    dictionary: *const Dictionary,
+    index: *const intersections.Index,
+    branches: []const branch_index.DirectBranch,
+    reason_out: ?*?RejectionReason,
+) !?Candidate {
+    const rejoin = (try findGeneralRejoinAddress(mutate_cache, allocator, executable, ref)) orelse return null;
+    if (rejoin >= ref.source or rejoin < ENCODING_WINDOW) {
+        setRejection(reason_out, .invalid_bounds);
+        return null;
+    }
+
+    var win = (try resolveGeneralBranchWindow(
+        executable,
+        branches,
+        rejoin,
+        ref.source,
+        original.len,
+        reason_out,
+    )) orelse return null;
+    const rejoin_info = (try parseGeneralRejoin(executable, rejoin, original.len)) orelse {
+        setRejection(reason_out, .rejoin_mismatch);
+        return null;
+    };
+
+    const cfg_cache: ?*function_cfg.CfgCache = if (mutate_cache) |c| c.cfgCache() else null;
+    const cfg_opt: ?function_cfg.FunctionCfg = if (cfg_cache) |c|
+        try c.getOrBuild(allocator, executable, rejoin)
+    else
+        null;
+    try widenGeneralWindowIfNeeded(executable, cfg_opt, &win);
+
+    const guard_match = findGeneralGuardLea(
+        cfg_opt,
+        executable,
+        win.active_window,
+        win.active_window_addr,
+        win.ja_pos,
+        original.len,
+        rejoin_info,
+    ) orelse {
+        setRejection(reason_out, .guard_not_found);
+        return null;
+    };
+
+    const limit_pos = findOptionalOverflowLimit(
+        cfg_opt,
+        executable,
+        win.active_window,
+        win.active_window_addr,
+        guard_match.guard_pos,
+        original.len,
+        rejoin_info.old_size_reg,
+    );
+    const effective_guard_pos = limit_pos orelse guard_match.guard_pos;
+    const limit_imm_pos: ?usize = if (limit_pos) |lp| lp + 3 else null;
+
+    const fast_start_pos = win.ja_pos + win.ja.length;
+    const fast_region = scanGeneralFastCopyRegion(
+        win.active_window,
+        win.active_window_addr,
+        fast_start_pos,
+        win.active_fast_end_pos,
+        win.active_fast_total_end,
+        rejoin_info,
+        reason_out,
+    ) orelse return null;
+
+    const guard = win.active_window_addr + effective_guard_pos;
+    const sso = (try scanGeneralCapacityAndSso(
+        executable,
+        win.active_window,
+        win.active_window_addr,
+        guard_match,
+        win.ja_pos,
+        rejoin_info,
+        reason_out,
+    )) orelse return null;
+
+    const fast_copy_slice = win.active_window[fast_region.copy_pos..win.active_fast_end_pos];
+    const copy_base_reg: Gpr = if (fast_region.saw_first_add) (fast_region.addr_base orelse .rax) else fast_region.addr_base.?;
+    if (!validGeneralFastCopy(
+        fast_copy_slice,
+        fast_region.fast_copy,
+        original.len,
+        copy_base_reg,
+        fast_region.addr_index,
+    )) {
+        setRejection(reason_out, .fast_copy_invalid);
+        return null;
+    }
+
+    const safety = (try validateGeneralMutationSafety(
+        allocator,
+        cfg_cache,
+        executable,
+        ref,
+        new_len,
+        rejoin,
+        rejoin_info,
+        win,
+        fast_start_pos,
+        fast_region,
+        guard,
+        sso,
+        index,
+        branches,
+        reason_out,
+    )) orelse return null;
+
+    if (!try verifyGeneralFastCopyText(
         allocator,
         executable,
         strings,
-        active_window[fast_start_pos..copy_pos],
-        active_window_addr + fast_start_pos,
-        fast_copy_slice,
-        fast_copy,
+        win,
+        fast_start_pos,
+        fast_region,
+        copy_base_reg,
         original,
+        dictionary,
     )) {
         setRejection(reason_out, .fast_copy_text_mismatch);
         return null;
@@ -1673,37 +1959,37 @@ fn findGeneralMutationDiagnosed(
 
     return .{
         .ref = ref,
-        .slow = slow,
-        .slow_end = slow_info.slow_end,
+        .slow = win.slow,
+        .slow_end = win.slow_info.slow_end,
         .guard = guard,
-        .guard_file_offset = active_window_file_offset + effective_guard_pos,
-        .branch = active_window_addr + ja_pos,
+        .guard_file_offset = win.active_window_file_offset + effective_guard_pos,
+        .branch = win.active_window_addr + win.ja_pos,
         .sso_exit = 0,
-        .slow_exit = slow_info.slow_exit,
-        .fast_copy = fast_copy,
+        .slow_exit = win.slow_info.slow_exit,
+        .fast_copy = fast_region.fast_copy,
         .rejoin = rejoin,
         .general = .{
-            .argument_file_offset = slow_info.argument_file_offset,
-            .new_len_disp_file_offset = active_window_file_offset + guard_pos +
+            .argument_file_offset = win.slow_info.argument_file_offset,
+            .new_len_disp_file_offset = win.active_window_file_offset + guard_match.guard_pos +
                 (decoder.decode(
-                    active_window[guard_pos..ja_pos],
-                    active_window_addr + guard_pos,
+                    win.active_window[guard_match.guard_pos..win.ja_pos],
+                    win.active_window_addr + guard_match.guard_pos,
                 ) catch return null).length - 1,
             .rejoin_nul_disp_file_offset = rejoin_info.nul_disp_file_offset,
             .rejoin_file_offset = rejoin_info.rejoin_file_offset,
-            .fast_copy_len = @intCast(active_fast_total_end - fast_copy),
-            .private_rejoin_len = private_rejoin_len,
-            .limit_imm_file_offset = if (limit_pos) |lp| active_window_file_offset + lp else null,
+            .fast_copy_len = @intCast(win.active_fast_total_end - fast_region.fast_copy),
+            .private_rejoin_len = safety.private_rejoin_len,
+            .limit_imm_file_offset = if (limit_imm_pos) |lp| win.active_window_file_offset + lp else null,
             .rejoin_end = rejoin_info.rejoin_end,
             .followed_jump_src = rejoin_info.followed_jump_src,
             .followed_jump_dst = rejoin_info.followed_jump_dst,
-            .sso_return = sso_return,
-            .sso_je_addr = sso_je_addr,
-            .sso_block = sso_block,
-            .sso_block_end = sso_block_end,
-            .addr_base = addr_base,
-            .addr_index = addr_index,
-            .preserve_registers = preserve_registers,
+            .sso_return = sso.sso_return,
+            .sso_je_addr = sso.sso_je_addr,
+            .sso_block = sso.sso_block,
+            .sso_block_end = sso.sso_block_end,
+            .addr_base = fast_region.addr_base,
+            .addr_index = fast_region.addr_index,
+            .preserve_registers = safety.preserve_registers,
         },
     };
 }
