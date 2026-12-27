@@ -153,6 +153,12 @@ pub fn build(b: *std.Build) void {
                 .path = "lint/max_line_length.zig",
             },
         }, .{ .severity = .warning, .max = 120 });
+        builder.addRule(.{
+            .custom = .{
+                .name = "df.function_metrics",
+                .path = "lint/function_metrics.zig",
+            },
+        }, .{ .severity = .warning, .max_lines = 120, .max_nesting = 5 });
         builder.addRule(.{ .builtin = .require_fmt }, .{ .severity = .@"error" });
         builder.addRule(.{
             .custom = .{
