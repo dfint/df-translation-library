@@ -9,7 +9,7 @@ const elf = @import("elf.zig");
 const Gpr = registers.Gpr;
 const MAX_FUNCTION_SPAN: u64 = 256 * 1024;
 const MAX_BLOCKS: usize = 16384;
-const MAX_CALLEE_DEPTH: u8 = 2;
+const MAX_CALLEE_DEPTH: u8 = 3;
 const DEAD_GPRS_AT_RETURN = Gpr.maskOf(&.{ .rcx, .rsi, .rdi, .r8, .r9, .r10, .r11 });
 const CALLER_SAVED_GPRS = Gpr.maskOf(&.{ .rax, .rcx, .rdx, .rsi, .rdi, .r8, .r9, .r10, .r11 });
 
@@ -362,6 +362,7 @@ const PltDeadMasks = struct {
 fn pltDeadMasksForName(name: []const u8) ?PltDeadMasks {
     if (std.mem.eql(u8, name, "__stack_chk_fail") or
         std.mem.eql(u8, name, "_ZSt17__throw_bad_allocv") or
+        std.mem.eql(u8, name, "_ZSt28__throw_bad_array_new_lengthv") or
         std.mem.eql(u8, name, "abort") or
         std.mem.eql(u8, name, "_ZSt20__throw_length_errorPKc") or
         std.mem.eql(u8, name, "_ZSt19__throw_logic_errorPKc") or
@@ -369,15 +370,30 @@ fn pltDeadMasksForName(name: []const u8) ?PltDeadMasks {
     {
         return .{ .gpr = CALLER_SAVED_GPRS, .xmm = 0xffff_ffff };
     }
-    if (std.mem.eql(u8, name, "strlen")) {
+    if (std.mem.eql(u8, name, "strlen") or
+        std.mem.eql(u8, name, "_Znwm") or
+        std.mem.eql(u8, name, "_Znam") or
+        std.mem.eql(u8, name, "malloc") or
+        std.mem.eql(u8, name, "free") or
+        std.mem.eql(u8, name, "_ZdlPv") or
+        std.mem.eql(u8, name, "_ZdaPv"))
+    {
         return .{ .gpr = CALLER_SAVED_GPRS & ~Gpr.rdi.mask(), .xmm = 0xffff_ffff };
     }
-    if (std.mem.eql(u8, name, "_ZdlPvm")) {
+    if (std.mem.eql(u8, name, "_ZdlPvm") or
+        std.mem.eql(u8, name, "_ZdaPvm") or
+        std.mem.eql(u8, name, "strcmp") or
+        std.mem.eql(u8, name, "strcpy") or
+        std.mem.eql(u8, name, "calloc"))
+    {
         return .{ .gpr = CALLER_SAVED_GPRS & ~(Gpr.rdi.mask() | Gpr.rsi.mask()), .xmm = 0xffff_ffff };
     }
     if (std.mem.eql(u8, name, "memcpy") or
         std.mem.eql(u8, name, "memmove") or
-        std.mem.eql(u8, name, "memset"))
+        std.mem.eql(u8, name, "memset") or
+        std.mem.eql(u8, name, "memcmp") or
+        std.mem.eql(u8, name, "strncmp") or
+        std.mem.eql(u8, name, "strncpy"))
     {
         return .{ .gpr = Gpr.maskOf(&.{ .rcx, .r8, .r9, .r10, .r11 }), .xmm = 0xffff_ffff };
     }

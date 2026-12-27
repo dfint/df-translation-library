@@ -208,21 +208,24 @@ Several generalizations were implemented and measured:
   (`+63`, out-of-line copies `829 -> 896`, `too_long` `1,043 -> 982`).
 - **Bounded interprocedural callee & PLT liveness** (`src/executable/elf/elf_function_cfg.zig`,
   `src/executable/elf/elf_branch_mutation.zig`, `src/executable/elf/elf_allocated_copy.zig`):
-  `FunctionCfg.areDeadFrom` inspects direct intra-`.text` callees up to depth `2` (`MAX_CALLEE_DEPTH`)
+  `FunctionCfg.areDeadFrom` inspects direct intra-`.text` callees up to depth `3` (`MAX_CALLEE_DEPTH`)
   when caller-saved registers reach a `call`, and `CfgCache` caches built `FunctionCfg`s (building an
   address-seeded fallback when a `switch`/indirect jump leaves a `rejoin` unreachable from `bounds.begin`)
   alongside `.rela.plt` dead-register masks (`pltDeadMasks`) for known 0–3-argument runtime helpers
   (`__stack_chk_fail`, `_ZSt20__throw_length_errorPKc`, `_ZSt19__throw_logic_errorPKc`,
-  `_ZSt20__throw_out_of_rangePKc`, `_ZSt17__throw_bad_allocv`, `abort`, `strlen`, `_ZdlPvm`, `memcpy`,
-  `memmove`, `memset`) that do not read `rcx` or `xmm` registers. Liveness in `elf_branch_mutation.zig`
-  (`generalStubWritesAreDead`, `fastCopyWritesNotRead`, `fastCopyWritesAreDead`) is unified on
-  `FunctionCfg.areDeadFrom`, `guard_pos`/`limit_pos` scanning aligns to CFG block boundaries when available,
-  and `findHeapStdStringDeleteViaCfg` in `elf_allocated_copy.zig` extends `_ZdlPvm` cleanup search across
-  reachable CFG blocks. With `MAX_BLOCKS = 16384`, DF 53.18 Linux (`dwarfort`) reaches `23,311` patched
-  executable strings (`+113` over the `23,198` baseline; `952` out-of-line copies, `938` `too_long`, `230`
-  `live_scratch_register`). Note: the remaining `cmpq $(len-1), [cap]; jbe slow` guards (e.g., `0x104e057`,
-  `0x164f045`) belong to `std::string::assign` (`xor esi, esi`, constant length store in `rejoin`, and overlap
-  checks) rather than `append`.
+  `_ZSt20__throw_out_of_rangePKc`, `_ZSt17__throw_bad_allocv`, `_ZSt28__throw_bad_array_new_lengthv`,
+  `abort`, `strlen`, `_Znwm`, `_Znam`, `malloc`, `free`, `_ZdlPv`, `_ZdaPv`, `_ZdlPvm`, `_ZdaPvm`, `strcmp`,
+  `strcpy`, `calloc`, `memcpy`, `memmove`, `memset`, `memcmp`, `strncmp`, `strncpy`) that do not read
+  `rcx` or `xmm` registers. Liveness in `elf_branch_mutation.zig` (`generalStubWritesAreDead`,
+  `fastCopyWritesNotRead`, `fastCopyWritesAreDead`) is unified on `FunctionCfg.areDeadFrom`,
+  `guard_pos`/`limit_pos` scanning aligns to CFG block boundaries and widens up to 192 bytes across linear
+  CFG predecessors, `parseGeneralRejoin` supports interleaved stack loads and single-jump rejoin blocks, and
+  `elf_allocated_copy.zig` uses CFG traversal for both `_ZdlPvm` cleanup (`findHeapStdStringDeleteViaCfg`)
+  and pre-window inline-buffer alias tracking (`preWindowInlineAliasMask`). With `MAX_BLOCKS = 16384`, DF
+  53.18 Linux (`dwarfort`) reaches `23,327` patched executable strings (`+129` over the `23,198` baseline;
+  `972` out-of-line copies, `923` `too_long`). Note: the remaining `cmpq $(len-1), [cap]; jbe slow` guards
+  (e.g., `0x104e057`, `0x164f045`) belong to `std::string::assign` (`xor esi, esi`, constant length store in
+  `rejoin`, and overlap checks) rather than `append`.
 
 ## Analysis
 
