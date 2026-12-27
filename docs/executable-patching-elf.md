@@ -114,21 +114,13 @@ To cover compiler codegen variations without hardcoded byte prefixes:
   `matchSsoTail` rejects tails inside preceding instructions, indexed writes to the buffer base, overlapping
   fragment stores, and stack-base modifications.
 
-### Remaining blockers and known limitations (DF 53.18 Linux)
-
 - **Known limitation (`.eh_frame` FDEs for allocator stubs):** Generated ELF out-of-line stubs that call
   `_Znwm` or `_M_create` (`dialogue_heap`, `general_sso`, `general_heap`, `sso_allocator`) do not emit DWARF
   `.eh_frame` FDE records; if an allocation throws `std::bad_alloc` under out-of-memory conditions, stack
   unwinding cannot locate a handler and terminates the process.
-- **`protected_interior`**: GCC string tail-merging in `.rodata` creates interior references to shorter
-  suffixes alongside unverified references, preventing both in-place patching and full relocation.
-- **Non-`append` / non-branch `_M_mutate` sites**: Remaining `cmp qword ptr [cap], len - 1; jbe slow` guards
-  (e.g., `0x104e057`, `0x164f045`) belong to `std::string::assign` (`xor esi, esi`, constant length store in
-  `rejoin`, and overlap checks) rather than `append`, and non-`jmp` post-call `_M_mutate` sites are
-  straight-line initializations rather than branch-append mutations.
-- **Dead-end probes**: Relaxing `parseGeneralSlowPath` to accept `mov r8d, old_len` or `xor edx, edx` after
-  `lea rcx, [rip+...]` and widening `ref.source - target` from 32 to 64 bytes yielded `+0` matches on DF
-  53.18 Linux; remaining `ja_not_found` sites are mostly intermediate jumps or non-branching calls.
+
+See [ELF64 patching progress](executable-patching-elf-progress.md) for current DF 53.18 Linux coverage
+numbers, remaining blockers, and dead-end probes.
 
 ## Analysis
 
