@@ -108,8 +108,10 @@ fn isAllowedImport(tree: Ast, doc: *const zlinter.session.LintDocument, import_n
     if (tree.tokenTag(var_decl.ast.mut_token) != .keyword_const) return false;
 
     var decl_parent = ancestors.next() orelse return false;
+    if (decl_parent == .root) return true;
+
     while (true) {
-        if (decl_parent == .root or tree.nodeTag(decl_parent) == .test_decl) return true;
+        if (tree.nodeTag(decl_parent) == .test_decl) return true;
         if (isBoundaryNode(tree, decl_parent)) return false;
         decl_parent = ancestors.next() orelse return false;
     }

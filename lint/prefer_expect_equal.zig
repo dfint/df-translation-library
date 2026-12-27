@@ -52,6 +52,10 @@ fn run(
         if (isNullLiteral(tree, lhs) or isNullLiteral(tree, rhs)) continue;
         if (isPtrField(tree, lhs) or isPtrField(tree, rhs)) continue;
 
+        const skip_fix = tree.nodeTag(lhs) == .enum_literal or
+            tree.nodeTag(rhs) == .enum_literal or
+            tree.tokenTag(tree.lastToken(lhs)) == .multiline_string_literal_line or
+            tree.tokenTag(tree.lastToken(rhs)) == .multiline_string_literal_line;
         try lint_problems.append(session_arena, .{
             .rule_id = rule.rule_id,
             .severity = config.severity,
@@ -61,14 +65,17 @@ fn run(
                 u8,
                 "Prefer `std.testing.expectEqual(expected, actual)` over `std.testing.expect(a == b)`",
             ),
-            .fix = try buildFix(
-                session_arena,
-                tree,
-                node,
-                call.ast.fn_expr,
-                lhs,
-                rhs,
-            ),
+            .fix = if (skip_fix)
+                null
+            else
+                try buildFix(
+                    session_arena,
+                    tree,
+                    node,
+                    call.ast.fn_expr,
+                    lhs,
+                    rhs,
+                ),
         });
     }
 
@@ -147,21 +154,23 @@ fn findConstInit(
 ) ?Ast.Node.Index {
     var ancestors = doc.nodeAncestorIterator(anchor);
     var block_buf: [2]Ast.Node.Index = undefined;
+    var container_buf: [2]Ast.Node.Index = undefined;
     while (ancestors.next()) |anc| {
         if (tree.blockStatements(&block_buf, anc)) |statements| {
-            for (statements) |stmt| {
-                const var_decl = tree.fullVarDecl(stmt) orelse continue;
-                if (tree.tokenTag(var_decl.ast.mut_token) != .keyword_const) continue;
-                if (std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token + 1), name)) {
-                    return var_decl.ast.init_node.unwrap();
-                }
-            }
+            if (findConstInNodes(tree, statements, name)) |init_node| return init_node;
+        } else if (tree.fullContainerDecl(&container_buf, anc)) |container| {
+            if (findConstInNodes(tree, container.ast.members, name)) |init_node| return init_node;
         } else if (tree.nodeTag(anc) == .fn_decl) {
             break;
         }
     }
-    for (tree.rootDecls()) |decl| {
-        const var_decl = tree.fullVarDecl(decl) orelse continue;
+    return findConstInNodes(tree, tree.rootDecls(), name);
+}
+
+/// Searches `nodes` for `const <name> = <init>` and returns its initializer expression.
+fn findConstInNodes(tree: Ast, nodes: []const Ast.Node.Index, name: []const u8) ?Ast.Node.Index {
+    for (nodes) |node| {
+        const var_decl = tree.fullVarDecl(node) orelse continue;
         if (tree.tokenTag(var_decl.ast.mut_token) != .keyword_const) continue;
         if (std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token + 1), name)) {
             return var_decl.ast.init_node.unwrap();
