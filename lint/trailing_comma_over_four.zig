@@ -5,12 +5,13 @@ const std = @import("std");
 const zlinter = @import("zlinter");
 const Ast = std.zig.Ast;
 
-const MAX_INLINE_ITEMS = 4;
-
 /// Config for `df.trailing_comma_over_four` rule.
 pub const Config = struct {
     /// Severity (`off`, `warning`, `error`).
     severity: zlinter.rules.LintProblemSeverity = .warning,
+
+    /// Maximum parameters, arguments, or struct fields allowed without a trailing comma.
+    max_inline_items: usize = 4,
 };
 
 /// Builds and returns the `df.trailing_comma_over_four` rule.
@@ -48,7 +49,7 @@ fn run(
         const node, _ = tuple;
 
         if (tree.fullFnProto(&fn_buf, node)) |fn_proto| {
-            if (fn_proto.ast.params.len > MAX_INLINE_ITEMS) {
+            if (fn_proto.ast.params.len > config.max_inline_items) {
                 const last_param = fn_proto.ast.params[fn_proto.ast.params.len - 1];
                 if (!hasTrailingComma(tree, last_param)) {
                     try appendProblem(
@@ -58,7 +59,10 @@ fn run(
                         config.severity,
                         tree,
                         last_param,
-                        "Function declaration with >4 parameters must have a trailing comma",
+                        try session_arena.print(
+                            "Function declaration with >{d} parameters must have a trailing comma",
+                            .{config.max_inline_items},
+                        ),
                     );
                 }
             }
@@ -66,7 +70,7 @@ fn run(
         }
 
         if (tree.fullCall(&call_buf, node)) |call| {
-            if (call.ast.params.len > MAX_INLINE_ITEMS) {
+            if (call.ast.params.len > config.max_inline_items) {
                 const last_arg = call.ast.params[call.ast.params.len - 1];
                 if (!hasTrailingComma(tree, last_arg)) {
                     try appendProblem(
@@ -76,7 +80,10 @@ fn run(
                         config.severity,
                         tree,
                         last_arg,
-                        "Function call with >4 arguments must have a trailing comma",
+                        try session_arena.print(
+                            "Function call with >{d} arguments must have a trailing comma",
+                            .{config.max_inline_items},
+                        ),
                     );
                 }
             }
@@ -86,7 +93,7 @@ fn run(
         if (tree.fullContainerDecl(&container_buf, node)) |container| {
             if (tree.tokenTag(container.ast.main_token) != .keyword_struct) continue;
             const fields = countStructFields(tree, container.ast.members);
-            if (fields.count > MAX_INLINE_ITEMS) {
+            if (fields.count > config.max_inline_items) {
                 const last_field = fields.last_field.?;
                 if (!hasTrailingComma(tree, last_field)) {
                     try appendProblem(
@@ -96,7 +103,10 @@ fn run(
                         config.severity,
                         tree,
                         last_field,
-                        "Struct with >4 fields must have a trailing comma",
+                        try session_arena.print(
+                            "Struct with >{d} fields must have a trailing comma",
+                            .{config.max_inline_items},
+                        ),
                     );
                 }
             }
@@ -154,7 +164,7 @@ fn appendProblem(
         .severity = severity,
         .start = .startOfNode(tree, node),
         .end = .endOfNode(tree, node),
-        .message = try session_arena.dupe(u8, message),
+        .message = message,
         .fix = .{
             .start = end_byte,
             .end = end_byte,

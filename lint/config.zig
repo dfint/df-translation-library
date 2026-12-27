@@ -33,7 +33,7 @@ pub fn buildStep(b: *std.Build) *std.Build.Step {
             .name = "df.trailing_comma_over_four",
             .path = "lint/trailing_comma_over_four.zig",
         },
-    }, .{ .severity = .@"error" });
+    }, .{ .severity = .@"error", .max_inline_items = 4 });
     builder.addRule(.{
         .custom = .{
             .name = "df.multiline_boolean",
