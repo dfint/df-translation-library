@@ -690,7 +690,7 @@ fn buildWithBounds(
     }
 
     const DecodedInsn = struct {
-        rel: u32,
+        rel: usize,
         length: u8,
         flow: decoder.Flow,
         zero_source: bool,
@@ -734,7 +734,7 @@ fn buildWithBounds(
             const rel: usize = @intCast(pc - bounds.begin);
             const step = decoder.decode(func_code[rel..], pc) catch break;
             try decoded_insns.append(allocator, .{
-                .rel = @intCast(rel),
+                .rel = rel,
                 .length = step.length,
                 .flow = step.flow,
                 .zero_source = step.effects.zero_source,
@@ -805,7 +805,7 @@ fn buildWithBounds(
             .file_offset = base_file_offset + @as(usize, @intCast(start_pc - bounds.begin)),
         };
         while (pc < limit_pc) {
-            const rel: u32 = @intCast(pc - bounds.begin);
+            const rel: usize = @intCast(pc - bounds.begin);
             while (insn_idx < insns.len and insns[insn_idx].rel < rel) insn_idx += 1;
             if (insn_idx >= insns.len or insns[insn_idx].rel != rel) {
                 blk.term_flow = .stop;
