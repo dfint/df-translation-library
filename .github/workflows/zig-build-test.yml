@@ -12,7 +12,9 @@ on:
     branches: [ "main" ]
     paths:
       - '**.zig'
+      - '**/build.zig'
       - '**/build.zig.zon'
+      - 'lint/**'
       - 'test_data/**'
       - '.github/**.yml'
 
@@ -20,7 +22,9 @@ on:
     branches: [ "main" ]
     paths:
       - '**.zig'
+      - '**/build.zig'
       - '**/build.zig.zon'
+      - 'lint/**'
       - 'test_data/**'
       - '.github/**.yml'
 
@@ -50,6 +54,9 @@ jobs:
           curl -fsSL https://github.com/DonIsaac/zlint/releases/download/v0.11.0/zlint-linux-x86_64 > zlint
           chmod +x zlint
           ./zlint --deny-warnings
+
+      - name: Run zlinter
+        run: zig build lint
 
       - name: Run tests
         run: zig build test

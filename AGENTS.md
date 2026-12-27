@@ -15,9 +15,10 @@ See [docs/project-structure.md](docs/project-structure.md) for a high-level repo
 - If any required utility cannot be started, stop the work and report it as a critical problem; do not continue as if the check passed.
 - When multiple change conditions require the same command, run it once for that set of changes. Rerun it after fixing a failure or making further relevant changes.
 - If `test_runner.zig` needs updating, it may be updated from the matching file in Karl Seguin's gist at https://gist.github.com/karlseguin. Always ask the user first and get approval before updating it; never update it silently.
-- After changing Zig files or `build.zig.zon`:
-    - Format all Zig files in the repository with `zig fmt .`.
+- After changing Zig files, `build.zig`, or `build.zig.zon`:
+    - Format Zig files with `zig fmt src lint cli build.zig`.
     - Run `zig build test`.
+    - Run `zig build lint` (fix any errors and any warnings introduced in changed code; `zig build lint -- --fix` can autofix supported rules).
     - Run `zlint . --deny-warnings`.
     - Build the CLI with `cd cli && zig build`.
 - After changing files under `test_data/`, run `zig build test`, even if no Zig files changed.
@@ -41,27 +42,17 @@ See [docs/project-structure.md](docs/project-structure.md) for a high-level repo
 - Specific addresses and offsets may appear in analysis notes and tests for particular binaries.
 
 ## Style guide
+Automated style checks (`require_fmt`, `df.module_level_imports`, `df.prefer_expect_equal`, `df.test_name_prefix`, `df.trailing_comma_over_four`, `df.multiline_boolean`, `df.no_tuple_types`, `df.no_large_inline_for_list`, `df.require_doc_comment`, `df.max_line_length`, `df.function_metrics`) are enforced by `zig build lint`. Keep the following guidelines in mind during implementation and review:
+
 - Avoid lines longer than 120 characters in code (not required for Markdown).
 - Avoid splitting string literals mid-word when wrapping; break at a space and keep the trailing space on the preceding line. For binary or test string literals containing escape bytes (such as `\x00`), keep the trailing bytes on the preceding line and move meaningful words to the next line.
-- In multiline boolean conditions, put each top-level operand on its own line, with the connecting
-  `and` or `or` at the start of the line before the next operand.
-- When a function declaration has more than four parameters, a function call passes more than four arguments,
-  or a struct has more than four fields, add a trailing comma and run `zig fmt` so each parameter, argument,
-  or field appears on its own line.
-- Declare Zig imports at module scope. A `test` block may import modules used only by that test. Put each test import in its own local `const` declaration on a separate line.
-- Prefer structs with descriptive field names over tuples when grouping values with different meanings.
-- Prefer declaring large multiline iteration lists, such as lists of structs, as named constants before the loop.
 - Prefer Zig for implementation code whenever practical. Keep C adapters as thin as possible and limit them to interoperability. Implement in Zig any logic that can reasonably be expressed there.
 - Follow DRY (Don't Repeat Yourself): when you find duplicated functionality, such as similar functions or structures, or substantial similar code blocks, suggest consolidating it or extracting it into a suitable shared module (for example, `utils.zig`) when feasible. Do not extract a helper solely to wrap a few trivial lines or an existing abstraction if it merely forwards many parameters without simplifying call sites or encapsulating non-trivial logic.
-- Add documentation for every new function.
+- Add documentation for every new function (including private functions).
 - Prefer implementing pure, easily testable functions.
 - Add tests for new functions when their behavior can be meaningfully tested in isolation.
-- Prefer `std.testing.expectEqual(expected, actual)` over `std.testing.expect(actual == expected)` for value equality.
-  For pointer-identity checks, prefer `std.testing.expect(left.ptr == right.ptr)` to avoid unhelpful
-  address diagnostics.
-  Keep `std.testing.expect(value == null)` or `std.testing.expect(value != null)` for null checks.
+- Prefer `std.testing.expect(left.ptr == right.ptr)` for pointer-identity checks, and keep `std.testing.expect(value == null)` or `std.testing.expect(value != null)` for null checks.
 - Prefer breaking large, complex functions into smaller, clear functions.
-- Prefix test names with the module name (without the `.zig` extension) and a colon, for example `parse_csv: ...`.
 - Avoid unnecessary memory allocations when a simpler allocation-free approach is practical.
 - Prefer iterators over accumulating values in an `ArrayList` when the data can be processed incrementally.
 - Prefer returning slices of strings instead of making copies of their fragments.
