@@ -14,6 +14,7 @@ const elf = @import("elf/elf.zig");
 const allocated_copy = @import("elf/elf_allocated_copy.zig");
 const mutation_copy = @import("elf/elf_branch_mutation.zig");
 const checked_append = @import("elf/elf_checked_append.zig");
+const elf_function_cfg = @import("elf/elf_function_cfg.zig");
 const inline_copy = @import("elf/elf_inline_copy.zig");
 const elf_relocation = @import("elf/elf_relocation_patch.zig");
 const elf_translation_section = @import("elf/elf_translation_section.zig");
@@ -186,6 +187,8 @@ fn planEdits(
     const relocation_plan = if (allow_relocation and can_relocate) plan else null;
     var lua_protected: lua_protection.Protected = .{};
     defer lua_protected.deinit(allocator);
+    var elf_cfg_cache: elf_function_cfg.CfgCache = .empty;
+    defer elf_cfg_cache.deinit(allocator);
     const extra_relocations = try planLiteralEdits(
         allocator,
         context,
@@ -193,6 +196,7 @@ fn planEdits(
         relocation_plan,
         &plan.pe_cstring_cache,
         &plan.elf_cstring_cache,
+        &elf_cfg_cache,
         allow_relocation and !is_elf,
         &lua_protected,
         timings,
@@ -202,7 +206,7 @@ fn planEdits(
     const extra_started = timestamp(timings);
     if (is_elf and relocation_plan != null) {
         try planInlineCopies(allocator, context, plan, &lua_protected);
-        try planAllocatedCopies(allocator, context, plan, &lua_protected);
+        try planAllocatedCopies(allocator, context, plan, &lua_protected, &elf_cfg_cache);
         discardUnreachableMirrors(context, entries, plan);
     }
     if (plan.pe_layout != null) {
@@ -485,13 +489,15 @@ fn planAllocatedCopies(
     context: *const PatchPlanningContext,
     plan: *relocation.Plan,
     lua_protected: *const lua_protection.Protected,
+    elf_cfg_cache: *elf_function_cfg.CfgCache,
 ) !void {
-    const candidates = try allocated_copy.find(
+    const candidates = try allocated_copy.findWithCfgCache(
         allocator,
         context.branches,
         context.executable,
         context.section,
         context.dictionary,
+        elf_cfg_cache,
     );
     defer allocator.free(candidates);
     for (candidates) |candidate| {
@@ -565,6 +571,7 @@ fn planLiteralEdits(
     relocation_plan: ?*relocation.Plan,
     pe_cache: ?*pe.CStringClassificationCache,
     elf_cache: ?*elf_relocation.CStringCache,
+    elf_cfg_cache: *elf_function_cfg.CfgCache,
     needs_lua_protection: bool,
     lua_protected: *lua_protection.Protected,
     timings: ?*Timings,
@@ -737,6 +744,7 @@ fn planLiteralEdits(
                 &index,
                 entries,
                 plan,
+                elf_cfg_cache,
             );
             try planElfRemainingLongLiterals(
                 context,
@@ -1314,6 +1322,7 @@ fn planBranchMutations(
     index: *const trace_intersections.Index,
     entries: *Entries,
     plan: *relocation.Plan,
+    elf_cfg_cache: *elf_function_cfg.CfgCache,
 ) !void {
     const branches = context.branches;
     const executable = context.executable;
@@ -1321,7 +1330,7 @@ fn planBranchMutations(
     const dictionary = context.dictionary;
     var candidates: std.ArrayList(mutation_copy.Candidate) = .empty;
     defer candidates.deinit(allocator);
-    var mutate_cache: mutation_copy.MutatePrologueCache = .empty;
+    var mutate_cache: mutation_copy.MutatePrologueCache = .{ .external_cfg = elf_cfg_cache };
     defer mutate_cache.deinit(allocator);
     var iterator = entries.iterator();
     while (iterator.next()) |item| {

@@ -688,8 +688,13 @@ pub fn find(
 pub const MutatePrologueCache = struct {
     prologues: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     cfg: function_cfg.CfgCache = .empty,
+    external_cfg: ?*function_cfg.CfgCache = null,
 
     pub const empty: MutatePrologueCache = .{};
+
+    pub fn cfgCache(self: *MutatePrologueCache) *function_cfg.CfgCache {
+        return self.external_cfg orelse &self.cfg;
+    }
 
     pub fn deinit(self: *MutatePrologueCache, allocator: std.mem.Allocator) void {
         self.prologues.deinit(allocator);
@@ -1284,7 +1289,7 @@ fn findGeneralMutationDiagnosed(
         return null;
     };
 
-    const cfg_cache: ?*function_cfg.CfgCache = if (mutate_cache) |c| &c.cfg else null;
+    const cfg_cache: ?*function_cfg.CfgCache = if (mutate_cache) |c| c.cfgCache() else null;
     const cfg_opt: ?function_cfg.FunctionCfg = if (cfg_cache) |c|
         try c.getOrBuild(allocator, executable, rejoin)
     else

@@ -36,6 +36,7 @@ pub const CfgCache = struct {
 
     entries: std.AutoHashMapUnmanaged(Key, ?FunctionCfg) = .empty,
     plt_got_masks: std.AutoHashMapUnmanaged(u64, PltDeadMasks) = .empty,
+    last_cfg: ?FunctionCfg = null,
     plt_initialized: bool = false,
 
     pub const empty: CfgCache = .{};
@@ -59,25 +60,37 @@ pub const CfgCache = struct {
         executable: []const u8,
         address: u64,
     ) !?FunctionCfg {
+        if (self.last_cfg) |cfg| {
+            if (address >= cfg.begin and address < cfg.end and cfg.blockAt(address) != null) {
+                return cfg;
+            }
+        }
         const bounds = (try elf.functionBoundsAt(executable, address, true)) orelse return null;
         if (bounds.end <= bounds.begin or address < bounds.begin or address >= bounds.end) return null;
         const base_root = if (bounds.end - bounds.begin > MAX_FUNCTION_SPAN) address else bounds.begin;
         const base_key: Key = .{ .begin = bounds.begin, .root = base_root };
         if (self.entries.get(base_key)) |entry| {
             if (entry) |cfg| {
-                if (cfg.blockAt(address) != null) return cfg;
+                if (cfg.blockAt(address) != null) {
+                    self.last_cfg = cfg;
+                    return cfg;
+                }
             } else {
                 return null;
             }
         }
         const addr_key: Key = .{ .begin = bounds.begin, .root = address };
         if (addr_key.root != base_key.root) {
-            if (self.entries.get(addr_key)) |entry| return entry;
+            if (self.entries.get(addr_key)) |entry| {
+                if (entry) |cfg| self.last_cfg = cfg;
+                return entry;
+            }
         }
         var built = try buildWithBounds(allocator, executable, address, bounds);
         errdefer if (built) |*cfg| cfg.deinit(allocator);
         const store_key = if (self.entries.contains(base_key)) addr_key else base_key;
         try self.entries.put(allocator, store_key, built);
+        if (built) |cfg| self.last_cfg = cfg;
         return built;
     }
 
@@ -629,46 +642,90 @@ fn buildWithBounds(
     const func_code = base_code[0..func_len];
     const base_file_offset = @intFromPtr(base_code.ptr) - @intFromPtr(executable.ptr);
 
-    var leaders: std.AutoHashMapUnmanaged(u64, void) = .empty;
-    defer leaders.deinit(allocator);
+    const FLAG_LEADER: u8 = 1;
+    const FLAG_VISITED: u8 = 2;
+    const FLAG_DECODED: u8 = 4;
+
+    var stack_flags: [4096]u8 = undefined;
+    const heap_flags = if (func_len > stack_flags.len) try allocator.alloc(u8, func_len) else null;
+    defer if (heap_flags) |buf| allocator.free(buf);
+    const flags = heap_flags orelse stack_flags[0..func_len];
+    @memset(flags, 0);
+
+    const DecodedInsn = struct {
+        rel: u32,
+        length: u8,
+        flow: decoder.Flow,
+        zero_source: bool,
+        gpr_read: u16,
+        gpr_written: u16,
+        xmm_read: u32,
+        xmm_written: u32,
+        branch_target: ?u64,
+    };
+
+    var starts_list: std.ArrayList(u64) = .empty;
+    defer starts_list.deinit(allocator);
     var work: std.ArrayList(u64) = .empty;
     defer work.deinit(allocator);
+    var decoded_insns: std.ArrayList(DecodedInsn) = .empty;
+    defer decoded_insns.deinit(allocator);
 
     // For huge functions (>256 KiB), build only the subgraph reachable from `address`.
     if (bounds.end - bounds.begin <= MAX_FUNCTION_SPAN) {
-        try leaders.put(allocator, bounds.begin, {});
+        flags[0] |= FLAG_LEADER;
+        try starts_list.append(allocator, bounds.begin);
         try work.append(allocator, bounds.begin);
     }
     if (address != bounds.begin or bounds.end - bounds.begin > MAX_FUNCTION_SPAN) {
-        try leaders.put(allocator, address, {});
+        const addr_rel: usize = @intCast(address - bounds.begin);
+        if ((flags[addr_rel] & FLAG_LEADER) == 0) {
+            flags[addr_rel] |= FLAG_LEADER;
+            try starts_list.append(allocator, address);
+        }
         try work.append(allocator, address);
     }
 
     // Pass 1: discover all reachable basic-block leaders within `[bounds.begin, bounds.end)`.
-    var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
-    defer visited.deinit(allocator);
-    var decoded_pcs: std.AutoHashMapUnmanaged(u64, void) = .empty;
-    defer decoded_pcs.deinit(allocator);
     while (work.pop()) |blk_start| {
-        if (visited.contains(blk_start)) continue;
-        try visited.put(allocator, blk_start, {});
-        if (leaders.count() > MAX_BLOCKS) return null;
+        const blk_rel: usize = @intCast(blk_start - bounds.begin);
+        if ((flags[blk_rel] & FLAG_VISITED) != 0) continue;
+        flags[blk_rel] |= FLAG_VISITED;
+        if (starts_list.items.len > MAX_BLOCKS) return null;
 
         var pc = blk_start;
         while (pc < bounds.end) {
-            if (decoded_pcs.contains(pc)) {
-                try leaders.put(allocator, pc, {});
+            const rel: usize = @intCast(pc - bounds.begin);
+            if ((flags[rel] & FLAG_DECODED) != 0) {
+                if ((flags[rel] & FLAG_LEADER) == 0) {
+                    flags[rel] |= FLAG_LEADER;
+                    try starts_list.append(allocator, pc);
+                }
                 break;
             }
-            try decoded_pcs.put(allocator, pc, {});
-            const rel: usize = @intCast(pc - bounds.begin);
+            flags[rel] |= FLAG_DECODED;
             const step = decoder.decode(func_code[rel..], pc) catch break;
+            try decoded_insns.append(allocator, .{
+                .rel = @intCast(rel),
+                .length = step.length,
+                .flow = step.flow,
+                .zero_source = step.effects.zero_source,
+                .gpr_read = step.effects.registers_read,
+                .gpr_written = step.effects.registers_fully_written,
+                .xmm_read = step.vector.read,
+                .xmm_written = step.vector.written,
+                .branch_target = step.branch_target,
+            });
             const next_pc = pc + step.length;
             switch (step.flow) {
                 .next => pc = next_pc,
                 .call => {
                     if (next_pc < bounds.end) {
-                        try leaders.put(allocator, next_pc, {});
+                        const next_rel: usize = @intCast(next_pc - bounds.begin);
+                        if ((flags[next_rel] & FLAG_LEADER) == 0) {
+                            flags[next_rel] |= FLAG_LEADER;
+                            try starts_list.append(allocator, next_pc);
+                        }
                         try work.append(allocator, next_pc);
                     }
                     break;
@@ -676,7 +733,11 @@ fn buildWithBounds(
                 .jump => {
                     if (step.branch_target) |target| {
                         if (target >= bounds.begin and target < bounds.end) {
-                            try leaders.put(allocator, target, {});
+                            const target_rel: usize = @intCast(target - bounds.begin);
+                            if ((flags[target_rel] & FLAG_LEADER) == 0) {
+                                flags[target_rel] |= FLAG_LEADER;
+                                try starts_list.append(allocator, target);
+                            }
                             try work.append(allocator, target);
                         }
                     }
@@ -685,12 +746,20 @@ fn buildWithBounds(
                 .conditional => {
                     if (step.branch_target) |target| {
                         if (target >= bounds.begin and target < bounds.end) {
-                            try leaders.put(allocator, target, {});
+                            const target_rel: usize = @intCast(target - bounds.begin);
+                            if ((flags[target_rel] & FLAG_LEADER) == 0) {
+                                flags[target_rel] |= FLAG_LEADER;
+                                try starts_list.append(allocator, target);
+                            }
                             try work.append(allocator, target);
                         }
                     }
                     if (next_pc < bounds.end) {
-                        try leaders.put(allocator, next_pc, {});
+                        const next_rel: usize = @intCast(next_pc - bounds.begin);
+                        if ((flags[next_rel] & FLAG_LEADER) == 0) {
+                            flags[next_rel] |= FLAG_LEADER;
+                            try starts_list.append(allocator, next_pc);
+                        }
                         try work.append(allocator, next_pc);
                     }
                     break;
@@ -700,18 +769,21 @@ fn buildWithBounds(
         }
     }
 
-    // Sort unique block start addresses.
-    var starts = try allocator.alloc(u64, leaders.count());
-    defer allocator.free(starts);
-    var lit = leaders.keyIterator();
-    var si: usize = 0;
-    while (lit.next()) |k| : (si += 1) starts[si] = k.*;
+    // Sort unique block start addresses and decoded instructions.
+    const starts = starts_list.items;
     std.mem.sort(u64, starts, {}, std.sort.asc(u64));
+    const insns = decoded_insns.items;
+    std.mem.sort(DecodedInsn, insns, {}, struct {
+        fn lessThan(_: void, a: DecodedInsn, b: DecodedInsn) bool {
+            return a.rel < b.rel;
+        }
+    }.lessThan);
 
     var blocks = try allocator.alloc(BasicBlock, starts.len);
     errdefer allocator.free(blocks);
 
-    // Pass 2: decode each block up to the next leader or terminator and compute read/write summaries.
+    // Pass 2: aggregate cached decoded instructions into per-block read/write summaries.
+    var insn_idx: usize = 0;
     for (starts, 0..) |start_pc, idx| {
         const limit_pc = if (idx + 1 < starts.len) starts[idx + 1] else bounds.end;
         var pc = start_pc;
@@ -721,26 +793,29 @@ fn buildWithBounds(
             .file_offset = base_file_offset + @as(usize, @intCast(start_pc - bounds.begin)),
         };
         while (pc < limit_pc) {
-            const rel: usize = @intCast(pc - bounds.begin);
-            const step = decoder.decode(func_code[rel..], pc) catch {
+            const rel: u32 = @intCast(pc - bounds.begin);
+            while (insn_idx < insns.len and insns[insn_idx].rel < rel) insn_idx += 1;
+            if (insn_idx >= insns.len or insns[insn_idx].rel != rel) {
                 blk.term_flow = .stop;
                 break;
-            };
+            }
+            const step = insns[insn_idx];
             if (pc + step.length > limit_pc) {
                 blk.term_flow = .stop;
                 break;
             }
-            const effective_read = if (step.effects.zero_source)
-                step.effects.registers_read & ~step.effects.registers_fully_written
+            const effective_read = if (step.zero_source)
+                step.gpr_read & ~step.gpr_written
             else
-                step.effects.registers_read;
+                step.gpr_read;
             blk.gpr_read_before_write |= effective_read & ~blk.gpr_fully_written;
-            blk.gpr_fully_written |= step.effects.registers_fully_written;
-            blk.xmm_read_before_write |= step.vector.read & ~blk.xmm_written;
-            blk.xmm_written |= step.vector.written;
+            blk.gpr_fully_written |= step.gpr_written;
+            blk.xmm_read_before_write |= step.xmm_read & ~blk.xmm_written;
+            blk.xmm_written |= step.xmm_written;
             pc += step.length;
             blk.term_flow = step.flow;
             blk.branch_target = step.branch_target;
+            insn_idx += 1;
             if (step.flow != .next) break;
         }
         blk.end = pc;
