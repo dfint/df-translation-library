@@ -16,8 +16,8 @@ See [docs/project-structure.md](docs/project-structure.md) for a high-level repo
 - When multiple change conditions require the same command, run it once for that set of changes. Rerun it after fixing a failure or making further relevant changes.
 - If `test_runner.zig` needs updating, it may be updated from the matching file in Karl Seguin's gist at https://gist.github.com/karlseguin. Always ask the user first and get approval before updating it; never update it silently.
 - After changing Zig files, `build.zig`, or `build.zig.zon`:
-    - Format Zig files with `zig fmt src lint cli build.zig`.
-    - Run `./scripts/check.sh` (or run `zlint . --deny-warnings`, `zig build lint`, `zig build test`, and `cd cli && zig build test && zig build`). Fix any errors and any warnings introduced in changed code (`zig build lint -- --fix` can autofix supported rules).
+    - Format Zig files with `zig fmt src lint build.zig`.
+    - Run `./scripts/check.sh` (or run `zlint . --deny-warnings`, `zig build lint`, `zig build test`, `zig build`, and `zig build -Ddev=true`). Fix any errors and any warnings introduced in changed code (`zig build lint -- --fix` can autofix supported rules).
 - After changing files under `test_data/`, run `zig build test`, even if no Zig files changed.
 - After implementing a feature and before running final code review or creating a PR:
     - Update the documentation for that feature (describe the new behavior, update or remove notes that still describe it as unimplemented or obsolete, etc.).

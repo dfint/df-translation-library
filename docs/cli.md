@@ -1,7 +1,6 @@
 # CLI for df_translation_library
 
-Run commands from the cli directory. Build the standard CLI with `zig build`. Use `zig build -Ddev=true`
-for developer diagnostics. Either build accepts the usual `-Doptimize` option.
+Run commands from the repository root. Build both the library and the standard CLI with `zig build`, or build only the CLI with `zig build cli`. Use `zig build -Ddev=true` (or `zig build cli -Ddev=true`) for developer diagnostics. Either build accepts the usual `-Doptimize` option.
 
 Pass `--log_file path/to/error.log` before the command verb to append operation failures with ISO 8601 UTC timestamps to a log file. Without `--log_file`, no log file is written.
 
@@ -47,7 +46,7 @@ cleanup again after success is safe. The persistent `.bak.lock` files allow conc
 
 Patch strings in a Windows PE32+ or Linux ELF64 game executable. The dictionary has two columns, original and translation. If omitted, `--dictionary` defaults to `dfint_dictionary.csv` in the current directory.
 
-See [Linux kernel compatibility](../docs/executable-patching-elf.md#linux-kernel-compatibility)
+See [Linux kernel compatibility](executable-patching-elf.md#linux-kernel-compatibility)
 for running patched Linux executables.
 
 Without `--output`, the command creates a backup next to the source before replacing it. For example, `Dwarf Fortress.exe` gets a backup named `Dwarf Fortress.exe.bak`. Subsequent runs read the original bytes from the existing backup and apply the current dictionary from scratch.
@@ -65,7 +64,7 @@ that should remain installed. Remove the empty recovery directory before retryin
 
 ```shell
 zig build run -- patch_executable --source "path/to/Dwarf Fortress.exe" \
-  --dictionary ../dfint_dictionary.csv
+  --dictionary dfint_dictionary.csv
 ```
 
 Pass `--output path/to/copy` to write a separate copy. The copy mode requires a new output path and leaves the source untouched. Pass `--dry_run` to plan patches and write any requested reports without modifying `--source`, creating a backup, or writing an output executable (cannot be combined with `--output`).
@@ -144,7 +143,7 @@ This developer-only command inspects a PE32+ or ELF64 executable and writes a JS
 ```shell
 zig build run -Ddev=true -Doptimize=ReleaseFast -- analyze_executable \
   --source "path/to/Dwarf Fortress.exe.bak" \
-  --dictionary ../dfint_dictionary.csv > executable-analysis.jsonl
+  --dictionary dfint_dictionary.csv > executable-analysis.jsonl
 ```
 
 The report lists dictionary matches and printable ASCII literals, with separate records for references, local

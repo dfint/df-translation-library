@@ -16,8 +16,8 @@ zig build lint
 echo "==> zig build test"
 zig build test
 
-echo "==> cli: zig build test"
-(cd cli && zig build test)
+echo "==> zig build"
+zig build
 
-echo "==> cli: zig build"
-(cd cli && zig build)
+echo "==> zig build -Ddev=true"
+zig build -Ddev=true

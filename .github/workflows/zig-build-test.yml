@@ -61,10 +61,8 @@ jobs:
       - name: Run tests
         run: zig build test
 
-      - name: Run CLI tests
-        run: zig build test
-        working-directory: cli
-
-      - name: Build CLI
+      - name: Build library and CLI
         run: zig build
-        working-directory: cli
+
+      - name: Build library and dev CLI
+        run: zig build -Ddev=true
