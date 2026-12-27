@@ -1731,6 +1731,72 @@ pub fn usesNullTerminatorWithImports(executable: []const u8, ref: padding.Refere
     );
 }
 
+/// Checks whether `target` is a recognized `std::string` or C-string consumer/measurement callee.
+fn isRecognizedCStringConsumerTarget(
+    executable: []const u8,
+    target: u64,
+    imports: CStringImports,
+    is_call: bool,
+    from_rdx: bool,
+) !bool {
+    const body = (try elf.codeAt(executable, target)) orelse return false;
+    if (!from_rdx) {
+        if (try isHealthDescriptionConsumer(executable, target, body, imports) or try isOrdersAppend(executable, target, body, imports) or try isCStringAssign(executable, target, body, imports) or (is_call and std.mem.startsWith(u8, body, elf_constants.C_STRING_CONSTRUCTOR_PREFIX))) {
+            return true;
+        }
+        if (imports.checked_append) |slot| {
+            if (try elf.isImportThunk(executable, target, slot)) return true;
+        }
+        if (imports.ostream_insert) |slot| {
+            if (try elf.isImportThunk(executable, target, slot)) return true;
+        }
+    }
+    if (imports.strlen != null) {
+        return try measuresCString(
+            executable,
+            target,
+            body,
+            imports,
+            from_rdx,
+        );
+    }
+    return false;
+}
+
+/// Resolves whether a call or jump target consumes a null-terminated C-string, consulting `cache` for calls.
+fn resolveCStringCallee(
+    cache: ?*CStringCache,
+    allocator: ?std.mem.Allocator,
+    executable: []const u8,
+    target: u64,
+    imports: CStringImports,
+    is_call: bool,
+    from_rdx: bool,
+) !bool {
+    const callee_map = if (is_call)
+        if (cache) |c|
+            if (from_rdx) &c.rdx_callees else &c.other_callees
+        else
+            null
+    else
+        null;
+    const callee_key: CStringCacheKey = .{ .address = target, .imports = imports };
+    if (callee_map) |map| {
+        if (map.get(callee_key)) |cached| return cached;
+    }
+    const recognized = try isRecognizedCStringConsumerTarget(
+        executable,
+        target,
+        imports,
+        is_call,
+        from_rdx,
+    );
+    if (callee_map) |map| {
+        if (allocator) |alloc| try map.put(alloc, callee_key, recognized);
+    }
+    return recognized;
+}
+
 fn usesNullTerminatorWithImportsUncached(
     cache: ?*CStringCache,
     allocator: ?std.mem.Allocator,
@@ -1753,62 +1819,16 @@ fn usesNullTerminatorWithImportsUncached(
             const from_rsi = (tracked_mask & Gpr.rsi.mask()) != 0;
             const from_rdx = !from_rsi and (tracked_mask & Gpr.rdx.mask()) != 0;
             if (!from_rsi and !from_rdx) return false;
-            var recognized = false;
             const arg_mask = if (from_rsi) Gpr.rsi.mask() else Gpr.rdx.mask();
-            const callee_map = if (step.flow == .call)
-                if (cache) |c|
-                    if (from_rdx) &c.rdx_callees else &c.other_callees
-                else
-                    null
-            else
-                null;
-            const callee_key: CStringCacheKey = .{ .address = target, .imports = imports };
-            var resolved_from_cache = false;
-            if (callee_map) |map| {
-                if (map.get(callee_key)) |cached| {
-                    if (cached) {
-                        recognized = true;
-                        resolved_from_cache = true;
-                    } else {
-                        if (step.flow != .jump or target == current_address) return false;
-                        current_code = (try elf.codeAt(executable, target)) orelse return false;
-                        current_address = target;
-                        continue;
-                    }
-                }
-            }
-            if (!resolved_from_cache) {
-                const body = (try elf.codeAt(executable, target)) orelse return false;
-                if (!from_rdx) {
-                    if (try isHealthDescriptionConsumer(executable, target, body, imports) or try isOrdersAppend(executable, target, body, imports) or try isCStringAssign(executable, target, body, imports) or (step.flow == .call and std.mem.startsWith(
-                        u8,
-                        body,
-                        elf_constants.C_STRING_CONSTRUCTOR_PREFIX,
-                    ))) {
-                        recognized = true;
-                    } else if (imports.checked_append) |slot| {
-                        if (try elf.isImportThunk(executable, target, slot)) recognized = true;
-                    }
-                    if (!recognized) {
-                        if (imports.ostream_insert) |slot| {
-                            if (try elf.isImportThunk(executable, target, slot)) recognized = true;
-                        }
-                    }
-                }
-                if (!recognized and imports.strlen != null) {
-                    if (try measuresCString(
-                        executable,
-                        target,
-                        body,
-                        imports,
-                        from_rdx,
-                    )) recognized = true;
-                }
-                if (callee_map) |map| {
-                    if (allocator) |alloc| try map.put(alloc, callee_key, recognized);
-                }
-            }
-            if (recognized) {
+            if (try resolveCStringCallee(
+                cache,
+                allocator,
+                executable,
+                target,
+                imports,
+                step.flow == .call,
+                from_rdx,
+            )) {
                 const surviving_callee_saved = (tracked_mask & ~arg_mask) & CALLEE_SAVED_GPRS;
                 if (surviving_callee_saved == 0) return true;
                 return step.flow == .call and calleeSavedAliasDiesAfterCall(

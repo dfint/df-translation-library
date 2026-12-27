@@ -2550,6 +2550,188 @@ fn findHeapStdStringDeleteViaCfg(
 }
 
 /// Locates `_Znwm`-backed `std::string` constructions passed to arbitrary consumers with verified `_ZdlPvm` cleanup.
+const GeneralHeapBody = struct {
+    consumer_call_off: usize,
+    call_end_off: usize,
+    frame: bool,
+    object: i32,
+    length_operand: usize,
+    capacity_operand: usize,
+    nop_count: u8,
+    nop_spans: [12]HeapNopSpan,
+};
+
+/// Returns whether a dialogue heap candidate already owns `alloc_imm_offset`.
+fn hasDialogueHeapAllocation(candidates: []const Candidate, alloc_imm_offset: usize) bool {
+    for (candidates) |c| {
+        if (c.dialogue_heap) |dh| {
+            if (dh.allocation == alloc_imm_offset) return true;
+        }
+    }
+    return false;
+}
+
+/// Finds the allocation import call following a `mov edi, imm32` size setup.
+fn findGeneralHeapAllocCall(
+    executable: []const u8,
+    code: []const u8,
+    text: executable_layout.Section,
+    start: usize,
+    allocate_import: u64,
+) !?struct { call_off: usize, target: u64 } {
+    var probe = start + 1 + FIELD_SIZE;
+    for (0..4) |_| {
+        if (probe >= code.len) return null;
+        const step = decoder.decode(code[probe..], text.address + probe) catch return null;
+        if (step.flow == .call) {
+            if (step.length != CALL_SIZE or code[probe] != x86.CALL_REL32_OPCODE) return null;
+            const target = step.branch_target orelse return null;
+            if (!try elf.isImportThunk(executable, target, allocate_import)) return null;
+            return .{ .call_off = probe, .target = target };
+        }
+        if (step.flow != .next or step.effects.registers_written & Gpr.rdi.mask() != 0) return null;
+        probe += step.length;
+    }
+    return null;
+}
+
+/// Computes the next tracked allocation-relative register alias produced by `e`.
+fn nextGeneralHeapAlias(e: decoder.Effects, alloc_offsets: [17]?i64) ?struct { reg: u8, off: i64 } {
+    if (e.move_width == 8 and e.source_register != 0 and alloc_offsets[e.source_register] != null and e.destination_register != 0) {
+        return .{ .reg = e.destination_register, .off = alloc_offsets[e.source_register].? };
+    }
+    if (e.destination_register == 0 or (e.registers_written & registers.registerBit(e.destination_register)) == 0) {
+        return null;
+    }
+    const ba = e.base_address orelse return null;
+    const base_off = alloc_offsets[ba.register] orelse return null;
+    return .{ .reg = e.destination_register, .off = base_off + ba.displacement };
+}
+
+/// Scans the post-allocation body up to the consumer call and extracts `std::string` operands.
+fn scanGeneralHeapBody(
+    code: []const u8,
+    text: executable_layout.Section,
+    body_start: usize,
+    request: u32,
+) ?GeneralHeapBody {
+    const body_limit = @min(code.len, body_start + DIALOGUE_CALL_WINDOW);
+    var pos = body_start;
+    var alloc_offsets: [17]?i64 = @splat(null);
+    alloc_offsets[Gpr.rax.slot()] = 0;
+    var ptr_base: u8 = 0;
+    var ptr_disp: i64 = 0;
+    var ptr_count: usize = 0;
+    var imm_fields: [8]HeapImmField = undefined;
+    var imm_count: usize = 0;
+    var nop_spans: [12]HeapNopSpan = @splat(.{});
+    var nop_count: u8 = 0;
+    var consumer_call_off: ?usize = null;
+    var consumer_call_len: usize = 0;
+    var saw_rsp_write = false;
+
+    while (pos < body_limit) {
+        const step = decoder.decode(code[pos..], text.address + pos) catch return null;
+        if (step.flow == .call) {
+            consumer_call_off = pos;
+            consumer_call_len = step.length;
+            break;
+        }
+        if (step.flow != .next) return null;
+        const e = step.effects;
+        if (e.registers_written & Gpr.rsp.mask() != 0) saw_rsp_write = true;
+        if (e.writes_memory) {
+            if (e.memory_base != 0 and alloc_offsets[e.memory_base] != null) {
+                if (e.indexed_write != null) return null;
+                const write_off = alloc_offsets[e.memory_base].? + e.displacement;
+                if (write_off < 0 or write_off + e.memory_width > request) return null;
+                if (nop_count >= nop_spans.len) return null;
+                nop_spans[nop_count] = .{ .file_offset = text.offset + pos, .len = step.length };
+                nop_count += 1;
+            } else if (e.memory_width == 8 and (e.memory_base == Gpr.rbp.slot() or e.memory_base == Gpr.rsp.slot())) {
+                if (!e.immediate_source and e.source_register != 0 and alloc_offsets[e.source_register] == 0) {
+                    ptr_base = e.memory_base;
+                    ptr_disp = e.displacement;
+                    ptr_count += 1;
+                } else if (e.immediate_source) {
+                    if (step.immediates[0]) |imm| {
+                        if (imm.bit_size == 32 and imm.value == request - 1 and imm_count < imm_fields.len) {
+                            imm_fields[imm_count] = .{
+                                .base = e.memory_base,
+                                .disp = e.displacement,
+                                .imm_file_offset = text.offset + pos + imm.byte_offset,
+                            };
+                            imm_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        const next_alias = nextGeneralHeapAlias(e, alloc_offsets);
+        for (1..alloc_offsets.len) |slot| {
+            if ((e.registers_written & registers.registerBit(@intCast(slot))) != 0) {
+                alloc_offsets[slot] = null;
+            }
+        }
+        if (next_alias) |alias| alloc_offsets[alias.reg] = alias.off;
+        pos += step.length;
+    }
+
+    const call_off = consumer_call_off orelse return null;
+    if (ptr_count != 1 or nop_count == 0) return null;
+    const frame = ptr_base == Gpr.rbp.slot();
+    if (!frame and saw_rsp_write) return null;
+    const object = std.math.cast(i32, ptr_disp) orelse return null;
+    if ((frame and object >= -32) or (!frame and object < 0)) return null;
+
+    var length_operand: ?usize = null;
+    var capacity_operand: ?usize = null;
+    for (imm_fields[0..imm_count]) |field| {
+        if (field.base != ptr_base) continue;
+        if (field.disp == ptr_disp + 8) length_operand = field.imm_file_offset;
+        if (field.disp == ptr_disp + 16) capacity_operand = field.imm_file_offset;
+    }
+    return .{
+        .consumer_call_off = call_off,
+        .call_end_off = call_off + consumer_call_len,
+        .frame = frame,
+        .object = object,
+        .length_operand = length_operand orelse return null,
+        .capacity_operand = capacity_operand orelse return null,
+        .nop_count = nop_count,
+        .nop_spans = nop_spans,
+    };
+}
+
+/// Scans `code_slice` for a terminated `rax` string matching `request - 1` bytes.
+fn findGeneralHeapMatchedText(
+    allocator: std.mem.Allocator,
+    code_slice: []const u8,
+    base_address: u64,
+    literals: []const u8,
+    strings_address: u64,
+    dictionary: *const Dictionary,
+    recovered: *std.ArrayList(assembled.Match),
+    request: u32,
+) !?[]const u8 {
+    recovered.clearRetainingCapacity();
+    try assembled.scanCode(
+        allocator,
+        code_slice,
+        base_address,
+        literals,
+        strings_address,
+        dictionary,
+        recovered,
+    );
+    for (recovered.items) |match| {
+        if (!match.terminated or match.base_register_slot != Gpr.rax.slot() or match.displacement != 0 or match.text.len != request - 1) continue;
+        return match.text;
+    }
+    return null;
+}
+
+/// Collects general `_Znwm`-backed `std::string` heap allocation candidates in `.text`.
 fn collectGeneralHeap(
     executable: []const u8,
     text: executable_layout.Section,
@@ -2571,185 +2753,58 @@ fn collectGeneralHeap(
         const request = std.mem.readInt(u32, code[start + 1 ..][0..FIELD_SIZE], .little);
         if (request <= PAYLOAD_SIZE or request > MAX_ALLOCATION_SIZE) continue;
         const alloc_imm_offset = text.offset + start + 1;
-        for (candidates.items[0..existing]) |c| {
-            if (c.dialogue_heap) |dh| {
-                if (dh.allocation == alloc_imm_offset) break;
-            }
-        } else {
-            var probe = start + 1 + FIELD_SIZE;
-            var alloc_call_off: ?usize = null;
-            var alloc_target: u64 = 0;
-            for (0..4) |_| {
-                if (probe >= code.len) break;
-                const step = decoder.decode(code[probe..], text.address + probe) catch break;
-                if (step.flow == .call) {
-                    if (step.length == CALL_SIZE and code[probe] == x86.CALL_REL32_OPCODE) {
-                        const target = step.branch_target orelse break;
-                        if (try elf.isImportThunk(executable, target, imports.allocate)) {
-                            alloc_call_off = probe;
-                            alloc_target = target;
-                        }
-                    }
-                    break;
-                }
-                if (step.flow != .next or step.effects.registers_written & Gpr.rdi.mask() != 0) break;
-                probe += step.length;
-            }
-            const call_off = alloc_call_off orelse continue;
-            const body_start = call_off + CALL_SIZE;
-            const body_limit = @min(code.len, body_start + DIALOGUE_CALL_WINDOW);
-            var pos = body_start;
-            var alloc_offsets: [17]?i64 = @splat(null);
-            alloc_offsets[Gpr.rax.slot()] = 0;
-            var ptr_base: u8 = 0;
-            var ptr_disp: i64 = 0;
-            var ptr_count: usize = 0;
-            var imm_fields: [8]HeapImmField = undefined;
-            var imm_count: usize = 0;
-            var nop_spans: [12]HeapNopSpan = @splat(.{});
-            var nop_count: u8 = 0;
-            var consumer_call_off: ?usize = null;
-            var consumer_call_len: usize = 0;
-            var saw_rsp_write = false;
-            var ok = true;
-            while (pos < body_limit) {
-                const step = decoder.decode(code[pos..], text.address + pos) catch {
-                    ok = false;
-                    break;
-                };
-                if (step.flow == .call) {
-                    consumer_call_off = pos;
-                    consumer_call_len = step.length;
-                    break;
-                }
-                if (step.flow != .next) {
-                    ok = false;
-                    break;
-                }
-                const e = step.effects;
-                if (e.registers_written & Gpr.rsp.mask() != 0) saw_rsp_write = true;
-                if (e.writes_memory) {
-                    if (e.memory_base != 0 and alloc_offsets[e.memory_base] != null) {
-                        if (e.indexed_write != null) {
-                            ok = false;
-                            break;
-                        }
-                        const write_off = alloc_offsets[e.memory_base].? + e.displacement;
-                        if (write_off >= 0 and write_off + e.memory_width <= request) {
-                            if (nop_count >= nop_spans.len) {
-                                ok = false;
-                                break;
-                            }
-                            nop_spans[nop_count] = .{ .file_offset = text.offset + pos, .len = step.length };
-                            nop_count += 1;
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    } else if (e.memory_width == 8 and (e.memory_base == Gpr.rbp.slot() or e.memory_base == Gpr.rsp.slot())) {
-                        if (!e.immediate_source and e.source_register != 0 and alloc_offsets[e.source_register] == 0) {
-                            ptr_base = e.memory_base;
-                            ptr_disp = e.displacement;
-                            ptr_count += 1;
-                        } else if (e.immediate_source) {
-                            if (step.immediates[0]) |imm| {
-                                if (imm.bit_size == 32 and imm.value == request - 1 and imm_count < imm_fields.len) {
-                                    imm_fields[imm_count] = .{
-                                        .base = e.memory_base,
-                                        .disp = e.displacement,
-                                        .imm_file_offset = text.offset + pos + imm.byte_offset,
-                                    };
-                                    imm_count += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                const next_alias: ?struct { reg: u8, off: i64 } = if (e.move_width == 8 and e.source_register != 0 and alloc_offsets[e.source_register] != null and e.destination_register != 0)
-                    .{ .reg = e.destination_register, .off = alloc_offsets[e.source_register].? }
-                else if (e.destination_register != 0 and (e.registers_written & registers.registerBit(e.destination_register)) != 0)
-                    if (e.base_address) |ba|
-                        if (alloc_offsets[ba.register]) |base_off|
-                            .{ .reg = e.destination_register, .off = base_off + ba.displacement }
-                        else
-                            null
-                    else
-                        null
-                else
-                    null;
-                for (1..alloc_offsets.len) |slot| {
-                    if ((e.registers_written & registers.registerBit(@intCast(slot))) != 0) {
-                        alloc_offsets[slot] = null;
-                    }
-                }
-                if (next_alias) |alias| alloc_offsets[alias.reg] = alias.off;
-                pos += step.length;
-            }
-            const call_end_off = (consumer_call_off orelse continue) + consumer_call_len;
-            if (!ok or ptr_count != 1 or nop_count == 0) continue;
-            const frame = ptr_base == Gpr.rbp.slot();
-            if (!frame and saw_rsp_write) continue;
-            const object = std.math.cast(i32, ptr_disp) orelse continue;
-            if ((frame and object >= -32) or (!frame and object < 0)) continue;
-            var length_operand: ?usize = null;
-            var capacity_operand: ?usize = null;
-            for (imm_fields[0..imm_count]) |field| {
-                if (field.base != ptr_base) continue;
-                if (field.disp == ptr_disp + 8) length_operand = field.imm_file_offset;
-                if (field.disp == ptr_disp + 16) capacity_operand = field.imm_file_offset;
-            }
-            const len_op = length_operand orelse continue;
-            const cap_op = capacity_operand orelse continue;
-            recovered.clearRetainingCapacity();
-            try assembled.scanCode(
-                allocator,
-                code[body_start..consumer_call_off.?],
-                text.address + body_start,
-                literals,
-                imports.strings.address,
-                dictionary,
-                recovered,
-            );
-            var matched_text: ?[]const u8 = null;
-            for (recovered.items) |match| {
-                if (!match.terminated or match.base_register_slot != Gpr.rax.slot() or match.displacement != 0 or match.text.len != request - 1) continue;
-                matched_text = match.text;
-                break;
-            }
-            const original_text = matched_text orelse continue;
-            const del_ok = try findHeapStdStringDelete(
-                allocator,
-                cfg_cache,
-                executable,
-                code,
-                starts,
-                text.address,
-                call_end_off,
-                frame,
-                object,
-                imports.delete,
-            );
-            if (!del_ok) continue;
-            try candidates.append(allocator, .{
-                .block = text.address + start,
-                .address = text.address + call_off,
-                .span = call_end_off - call_off,
-                .load_file_offset = text.offset + call_off,
-                .length_file_offset = len_op,
-                .original = original_text,
-                .growable = true,
-                .general_heap = .{
-                    .alloc_imm_offset = alloc_imm_offset,
-                    .alloc_call_offset = text.offset + call_off,
-                    .alloc_call_address = text.address + call_off,
-                    .alloc_target = alloc_target,
-                    .capacity_operand = cap_op,
-                    .length_operand = len_op,
-                    .nop_count = nop_count,
-                    .nop_spans = nop_spans,
-                },
-            });
-        }
+        if (hasDialogueHeapAllocation(candidates.items[0..existing], alloc_imm_offset)) continue;
+        const alloc_call = (try findGeneralHeapAllocCall(
+            executable,
+            code,
+            text,
+            start,
+            imports.allocate,
+        )) orelse continue;
+        const body_start = alloc_call.call_off + CALL_SIZE;
+        const body = scanGeneralHeapBody(code, text, body_start, request) orelse continue;
+        const original_text = (try findGeneralHeapMatchedText(
+            allocator,
+            code[body_start..body.consumer_call_off],
+            text.address + body_start,
+            literals,
+            imports.strings.address,
+            dictionary,
+            recovered,
+            request,
+        )) orelse continue;
+        const del_ok = try findHeapStdStringDelete(
+            allocator,
+            cfg_cache,
+            executable,
+            code,
+            starts,
+            text.address,
+            body.call_end_off,
+            body.frame,
+            body.object,
+            imports.delete,
+        );
+        if (!del_ok) continue;
+        try candidates.append(allocator, .{
+            .block = text.address + start,
+            .address = text.address + alloc_call.call_off,
+            .span = body.call_end_off - alloc_call.call_off,
+            .load_file_offset = text.offset + alloc_call.call_off,
+            .length_file_offset = body.length_operand,
+            .original = original_text,
+            .growable = true,
+            .general_heap = .{
+                .alloc_imm_offset = alloc_imm_offset,
+                .alloc_call_offset = text.offset + alloc_call.call_off,
+                .alloc_call_address = text.address + alloc_call.call_off,
+                .alloc_target = alloc_call.target,
+                .capacity_operand = body.capacity_operand,
+                .length_operand = body.length_operand,
+                .nop_count = body.nop_count,
+                .nop_spans = body.nop_spans,
+            },
+        });
     }
 }
 

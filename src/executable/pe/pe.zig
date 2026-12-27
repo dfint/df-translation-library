@@ -1102,6 +1102,185 @@ fn combineBranchOutcomes(left: CStringOutcome, right: CStringOutcome) CStringOut
 }
 
 /// Explores bounded local paths until every live arm reaches a recognized consumer or overwrites the pointer.
+/// Evaluates a conditional branch during C-string path exploration and memoizes the combined outcome.
+fn exploreCStringConditional(
+    explorer: *CStringExplorer,
+    initial: CStringPathState,
+    state: CStringPathState,
+    step: decoder.Instruction,
+) anyerror!CStringOutcome {
+    const ptr_mask = registers.registerBit(state.ptr_slot);
+    if (step.effects.registers_accessed & ptr_mask != 0) {
+        return .{
+            .terminal = if (state.pre_transfer or state.ptr_slot == Gpr.r9.slot())
+                .unsupported_pointer
+            else
+                pointerOverwriteFailure(state.ptr_slot),
+        };
+    }
+    if (state.alt_register != 0 and step.effects.registers_accessed & state.alt_register != 0) {
+        return .{ .terminal = .unsupported_pointer };
+    }
+    if (state.choices_left == 0) {
+        explorer.storeMemo(initial, .{ .terminal = .control_flow });
+        return .{ .terminal = .control_flow };
+    }
+
+    var fallthrough_state = state;
+    fallthrough_state.address += step.length;
+    fallthrough_state.choices_left -= 1;
+    const fallthrough_outcome = try exploreCStringPath(explorer, fallthrough_state);
+
+    const taken_outcome: CStringOutcome = if (step.branch_target) |target| blk: {
+        _ = (try codeAt(explorer.bytes, target)) orelse
+            break :blk .{ .terminal = .control_flow };
+        var taken_state = state;
+        taken_state.address = target;
+        taken_state.choices_left -= 1;
+        break :blk try exploreCStringPath(explorer, taken_state);
+    } else .{ .terminal = .control_flow };
+
+    const combined = combineBranchOutcomes(fallthrough_outcome, taken_outcome);
+    explorer.storeMemo(initial, combined);
+    return combined;
+}
+
+/// Evaluates a `call` or unconditional `jump` step during C-string path exploration.
+/// Returns `null` when following a jump and updates `state` in place.
+fn stepCStringCallOrJump(
+    explorer: *CStringExplorer,
+    state: *CStringPathState,
+    step: decoder.Instruction,
+) !?CStringOutcome {
+    const target = step.branch_target orelse return .{ .terminal = .control_flow };
+    const body = (try codeAt(explorer.bytes, target)) orelse return .{ .terminal = .control_flow };
+    if (state.pre_transfer) {
+        if (step.flow == .call and state.ptr_slot == Gpr.rcx.slot() and try isRcxCStringLogger(explorer.bytes, target, body)) {
+            return .{ .terminal = .protected_consumer };
+        }
+        if (step.flow != .jump) return .{ .terminal = .unsupported_pointer };
+        state.address = target;
+        state.steps_left -= 1;
+        return null;
+    }
+    if (state.ptr_slot == Gpr.r8.slot()) {
+        const kind = try classifyR8Callee(
+            explorer.bytes,
+            target,
+            body,
+            explorer.cache,
+            explorer.cache_allocator,
+        );
+        if (kind == .lua_field) return .{ .terminal = .lua_field_lookup };
+        if (kind == .protected_consumer) return .{ .terminal = .protected_consumer };
+        if (kind == .recognized) {
+            if (state.alt_register & CALLEE_SAVED_MASK != 0) return .{ .terminal = .unsupported_pointer };
+            return .{ .terminal = .recognized };
+        }
+    } else if (state.ptr_slot == Gpr.r9.slot()) {
+        if (step.flow == .call and std.mem.startsWith(u8, body, STRING_FIND_PREFIX)) {
+            return .{ .terminal = .comparison_lookup };
+        }
+        if (step.flow != .jump) return .{ .terminal = .unsupported_pointer };
+    } else {
+        if (step.flow == .call and (isRdxMemcmpThunk(explorer.bytes, target, body) or isRdxStringEquals(explorer.bytes, target, body))) {
+            return .{ .terminal = .comparison_lookup };
+        }
+        if (step.flow == .call and isRdxZlibErrorHandler(body)) {
+            return .{ .terminal = .protected_consumer };
+        }
+        if (try isRdxCStringCallee(
+            explorer.bytes,
+            target,
+            body,
+            explorer.cache,
+            explorer.cache_allocator,
+        )) {
+            if (state.alt_register & CALLEE_SAVED_MASK != 0) return .{ .terminal = .unsupported_pointer };
+            return .{ .terminal = .recognized };
+        }
+    }
+    if (step.flow != .jump) return .{ .terminal = .unsupported_consumer };
+    state.address = target;
+    state.steps_left -= 1;
+    return null;
+}
+
+/// Advances `state` for `pre_transfer` or `r9` register transfers and pointer overwrites.
+fn stepCStringPointerTransfer(
+    state: *CStringPathState,
+    step: decoder.Instruction,
+    reset_on_transfer: bool,
+) ?CStringOutcome {
+    const ptr_mask = registers.registerBit(state.ptr_slot);
+    if (!step.effects.writes_memory and step.effects.source_register == state.ptr_slot and step.effects.move_width == 8 and (step.effects.destination_register == Gpr.rdx.slot() or step.effects.destination_register == Gpr.r8.slot())) {
+        state.alt_register = ptr_mask;
+        state.ptr_slot = step.effects.destination_register;
+        state.address += step.length;
+        if (reset_on_transfer) {
+            state.pre_transfer = false;
+            state.steps_left = CONSUMER_STEP_LIMIT;
+        } else {
+            state.steps_left -= 1;
+        }
+        return null;
+    }
+    if (step.effects.registers_accessed & ptr_mask != 0) {
+        if (step.effects.registers_read & ptr_mask == 0 and step.effects.registers_fully_written & ptr_mask != 0) {
+            return .dead;
+        }
+        return .{ .terminal = .unsupported_pointer };
+    }
+    state.address += step.length;
+    state.steps_left -= 1;
+    return null;
+}
+
+/// Advances `state` across a sequential instruction during C-string path exploration.
+fn stepCStringNext(
+    state: *CStringPathState,
+    code: []const u8,
+    step: decoder.Instruction,
+) ?CStringOutcome {
+    const ptr_mask = registers.registerBit(state.ptr_slot);
+    if (state.pre_transfer) {
+        if (step.length == 4 and isCmovRdxFrom(code, state.ptr_slot)) {
+            state.alt_register = ptr_mask;
+            state.ptr_slot = Gpr.rdx.slot();
+            state.seen_cmov = true;
+            state.pre_transfer = false;
+            state.address += step.length;
+            state.steps_left = CONSUMER_STEP_LIMIT;
+            return null;
+        }
+        return stepCStringPointerTransfer(state, step, true);
+    }
+    if (state.ptr_slot == Gpr.r9.slot()) {
+        return stepCStringPointerTransfer(state, step, false);
+    }
+    if (state.alt_register != 0 and step.effects.registers_accessed & state.alt_register != 0) {
+        if (step.effects.registers_read & state.alt_register != 0 or step.effects.registers_fully_written & state.alt_register == 0) {
+            return .{ .terminal = .unsupported_pointer };
+        }
+        state.alt_register = 0;
+    }
+    if (step.effects.registers_accessed & ptr_mask != 0) {
+        if (state.ptr_slot == Gpr.rdx.slot() and !state.seen_cmov and step.length == 4 and isCmovRdx(code)) {
+            state.seen_cmov = true;
+            state.address += step.length;
+            state.steps_left -= 1;
+            return null;
+        }
+        if (state.alt_register == 0 and step.effects.registers_read & ptr_mask == 0 and step.effects.registers_fully_written & ptr_mask != 0) {
+            return .dead;
+        }
+        return .{ .terminal = pointerOverwriteFailure(state.ptr_slot) };
+    }
+    state.address += step.length;
+    state.steps_left -= 1;
+    return null;
+}
+
 fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CStringOutcome {
     if (explorer.lookupMemo(initial)) |cached| return cached;
     if (explorer.visited >= MAX_CSTRING_EXPLORE_STATES) return .{ .terminal = .control_flow };
@@ -1117,179 +1296,16 @@ fn exploreCStringPath(explorer: *CStringExplorer, initial: CStringPathState) !CS
             explorer.storeMemo(initial, .{ .terminal = .control_flow });
             return .{ .terminal = .control_flow };
         };
-        const ptr_mask = registers.registerBit(state.ptr_slot);
 
         if (step.flow == .conditional) {
-            if (step.effects.registers_accessed & ptr_mask != 0) {
-                return .{
-                    .terminal = if (state.pre_transfer or state.ptr_slot == Gpr.r9.slot())
-                        .unsupported_pointer
-                    else
-                        pointerOverwriteFailure(state.ptr_slot),
-                };
-            }
-            if (state.alt_register != 0 and step.effects.registers_accessed & state.alt_register != 0) {
-                return .{ .terminal = .unsupported_pointer };
-            }
-            if (state.choices_left == 0) {
-                explorer.storeMemo(initial, .{ .terminal = .control_flow });
-                return .{ .terminal = .control_flow };
-            }
-
-            var fallthrough_state = state;
-            fallthrough_state.address += step.length;
-            fallthrough_state.choices_left -= 1;
-            const fallthrough_outcome = try exploreCStringPath(explorer, fallthrough_state);
-
-            const taken_outcome: CStringOutcome = if (step.branch_target) |target| blk: {
-                _ = (try codeAt(explorer.bytes, target)) orelse
-                    break :blk .{ .terminal = .control_flow };
-                var taken_state = state;
-                taken_state.address = target;
-                taken_state.choices_left -= 1;
-                break :blk try exploreCStringPath(explorer, taken_state);
-            } else .{ .terminal = .control_flow };
-
-            const combined = combineBranchOutcomes(fallthrough_outcome, taken_outcome);
-            explorer.storeMemo(initial, combined);
-            return combined;
+            return try exploreCStringConditional(explorer, initial, state, step);
         }
-
         if (step.flow == .call or step.flow == .jump) {
-            const target = step.branch_target orelse return .{ .terminal = .control_flow };
-            const body = (try codeAt(explorer.bytes, target)) orelse return .{ .terminal = .control_flow };
-            if (state.pre_transfer) {
-                if (step.flow == .call and state.ptr_slot == Gpr.rcx.slot() and try isRcxCStringLogger(explorer.bytes, target, body)) {
-                    return .{ .terminal = .protected_consumer };
-                }
-                if (step.flow != .jump) return .{ .terminal = .unsupported_pointer };
-                state.address = target;
-                state.steps_left -= 1;
-                continue;
-            }
-            if (state.ptr_slot == Gpr.r8.slot()) {
-                const kind = try classifyR8Callee(
-                    explorer.bytes,
-                    target,
-                    body,
-                    explorer.cache,
-                    explorer.cache_allocator,
-                );
-                if (kind == .lua_field) {
-                    return .{ .terminal = .lua_field_lookup };
-                }
-                if (kind == .protected_consumer) {
-                    return .{ .terminal = .protected_consumer };
-                }
-                if (kind == .recognized) {
-                    if (state.alt_register & CALLEE_SAVED_MASK != 0) {
-                        return .{ .terminal = .unsupported_pointer };
-                    }
-                    return .{ .terminal = .recognized };
-                }
-            } else if (state.ptr_slot == Gpr.r9.slot()) {
-                if (step.flow == .call and std.mem.startsWith(u8, body, STRING_FIND_PREFIX)) {
-                    return .{ .terminal = .comparison_lookup };
-                }
-                if (step.flow != .jump) return .{ .terminal = .unsupported_pointer };
-            } else {
-                if (step.flow == .call and (isRdxMemcmpThunk(explorer.bytes, target, body) or isRdxStringEquals(explorer.bytes, target, body))) {
-                    return .{ .terminal = .comparison_lookup };
-                }
-                if (step.flow == .call and isRdxZlibErrorHandler(body)) {
-                    return .{ .terminal = .protected_consumer };
-                }
-                if (try isRdxCStringCallee(
-                    explorer.bytes,
-                    target,
-                    body,
-                    explorer.cache,
-                    explorer.cache_allocator,
-                )) {
-                    if (state.alt_register & CALLEE_SAVED_MASK != 0) {
-                        return .{ .terminal = .unsupported_pointer };
-                    }
-                    return .{ .terminal = .recognized };
-                }
-            }
-            if (step.flow != .jump) return .{ .terminal = .unsupported_consumer };
-            state.address = target;
-            state.steps_left -= 1;
+            if (try stepCStringCallOrJump(explorer, &state, step)) |outcome| return outcome;
             continue;
         }
-
         if (step.flow != .next) return .{ .terminal = .control_flow };
-
-        if (state.pre_transfer) {
-            if (step.length == 4 and isCmovRdxFrom(code, state.ptr_slot)) {
-                state.alt_register = ptr_mask;
-                state.ptr_slot = Gpr.rdx.slot();
-                state.seen_cmov = true;
-                state.pre_transfer = false;
-                state.address += step.length;
-                state.steps_left = CONSUMER_STEP_LIMIT;
-                continue;
-            }
-            if (!step.effects.writes_memory and step.effects.source_register == state.ptr_slot and step.effects.move_width == 8 and (step.effects.destination_register == Gpr.rdx.slot() or step.effects.destination_register == Gpr.r8.slot())) {
-                state.alt_register = ptr_mask;
-                state.ptr_slot = step.effects.destination_register;
-                state.pre_transfer = false;
-                state.address += step.length;
-                state.steps_left = CONSUMER_STEP_LIMIT;
-                continue;
-            }
-            if (step.effects.registers_accessed & ptr_mask != 0) {
-                if (step.effects.registers_read & ptr_mask == 0 and step.effects.registers_fully_written & ptr_mask != 0) {
-                    return .dead;
-                }
-                return .{ .terminal = .unsupported_pointer };
-            }
-            state.address += step.length;
-            state.steps_left -= 1;
-            continue;
-        }
-
-        if (state.ptr_slot == Gpr.r9.slot()) {
-            if (!step.effects.writes_memory and step.effects.source_register == state.ptr_slot and step.effects.move_width == 8 and (step.effects.destination_register == Gpr.rdx.slot() or step.effects.destination_register == Gpr.r8.slot())) {
-                state.alt_register = ptr_mask;
-                state.ptr_slot = step.effects.destination_register;
-                state.address += step.length;
-                state.steps_left -= 1;
-                continue;
-            }
-            if (step.effects.registers_accessed & ptr_mask != 0) {
-                if (step.effects.registers_read & ptr_mask == 0 and step.effects.registers_fully_written & ptr_mask != 0) {
-                    return .dead;
-                }
-                return .{ .terminal = .unsupported_pointer };
-            }
-            state.address += step.length;
-            state.steps_left -= 1;
-            continue;
-        }
-
-        if (state.alt_register != 0 and step.effects.registers_accessed & state.alt_register != 0) {
-            if (step.effects.registers_read & state.alt_register != 0 or step.effects.registers_fully_written & state.alt_register == 0) {
-                return .{ .terminal = .unsupported_pointer };
-            }
-            state.alt_register = 0;
-        }
-
-        if (step.effects.registers_accessed & ptr_mask != 0) {
-            if (state.ptr_slot == Gpr.rdx.slot() and !state.seen_cmov and step.length == 4 and isCmovRdx(code)) {
-                state.seen_cmov = true;
-                state.address += step.length;
-                state.steps_left -= 1;
-                continue;
-            }
-            if (state.alt_register == 0 and step.effects.registers_read & ptr_mask == 0 and step.effects.registers_fully_written & ptr_mask != 0) {
-                return .dead;
-            }
-            return .{ .terminal = pointerOverwriteFailure(state.ptr_slot) };
-        }
-
-        state.address += step.length;
-        state.steps_left -= 1;
+        if (stepCStringNext(&state, code, step)) |outcome| return outcome;
     }
 
     const timeout_result: CStringPath = if (state.pre_transfer) .unsupported_pointer else .control_flow;
