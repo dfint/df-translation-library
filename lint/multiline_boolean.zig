@@ -61,6 +61,7 @@ fn run(
                 u8,
                 "In multiline boolean conditions, put `and`/`or` at the start of the line before the next operand",
             ),
+            .fix = try buildFix(session_arena, tree, lhs_end_tok, op_tok, rhs_start_tok),
         });
     }
 
@@ -68,6 +69,29 @@ fn run(
         try zlinter.results.LintResult.init(doc.file_id, lint_problems.items)
     else
         null;
+}
+
+/// Builds an autofix moving `and`/`or` to the start of the line before the next operand,
+/// or returns `null` when a comment lies between the operands.
+fn buildFix(
+    session_arena: std.mem.Allocator,
+    tree: Ast,
+    lhs_end_tok: Ast.TokenIndex,
+    op_tok: Ast.TokenIndex,
+    rhs_start_tok: Ast.TokenIndex,
+) !?zlinter.results.LintProblemFix {
+    const start_byte = tree.tokenStart(lhs_end_tok) + tree.tokenSlice(lhs_end_tok).len;
+    const end_byte = tree.tokenStart(rhs_start_tok);
+    if (end_byte <= start_byte) return null;
+
+    if (std.mem.find(u8, tree.source[start_byte..end_byte], "//") != null) return null;
+
+    const op_slice = tree.tokenSlice(op_tok);
+    return .{
+        .start = start_byte,
+        .end = end_byte,
+        .text = try std.fmt.allocPrint(session_arena, "\n{s} ", .{op_slice}),
+    };
 }
 
 /// Returns true when `node` is a `.bool_and` or `.bool_or` expression.
