@@ -147,6 +147,12 @@ pub fn build(b: *std.Build) void {
                 .path = "lint/no_large_inline_for_list.zig",
             },
         }, .{ .severity = .@"error" });
+        builder.addRule(.{
+            .custom = .{
+                .name = "df.max_line_length",
+                .path = "lint/max_line_length.zig",
+            },
+        }, .{ .severity = .warning, .max = 120 });
         builder.addRule(.{ .builtin = .require_fmt }, .{ .severity = .@"error" });
         builder.addRule(.{
             .custom = .{
