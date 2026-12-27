@@ -129,6 +129,12 @@ pub fn build(b: *std.Build) void {
                 .path = "lint/trailing_comma_over_four.zig",
             },
         }, .{ .severity = .warning });
+        builder.addRule(.{
+            .custom = .{
+                .name = "df.multiline_boolean",
+                .path = "lint/multiline_boolean.zig",
+            },
+        }, .{ .severity = .warning });
         builder.addRule(.{ .builtin = .require_fmt }, .{ .severity = .@"error" });
         builder.addRule(.{
             .custom = .{
