@@ -9,5 +9,5 @@
 ## Executable patching
 
 - [Overview and shared behavior](executable-patching.md)
-- [ELF64 on Linux](executable-patching-elf.md)
-- [PE32+ on Windows](executable-patching-pe.md)
+- [ELF64 on Linux](executable-patching-elf.md) ([progress & blockers](executable-patching-elf-progress.md))
+- [PE32+ on Windows](executable-patching-pe.md) ([progress & blockers](executable-patching-pe-progress.md))
