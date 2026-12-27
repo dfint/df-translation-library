@@ -136,8 +136,8 @@ fn findConstInit(tree: Ast, doc: *const zlinter.session.LintDocument, anchor: As
     var ancestors = doc.nodeAncestorIterator(anchor);
     var block_buf: [2]Ast.Node.Index = undefined;
     while (ancestors.next()) |anc| {
-        if (tree.fullBlock(&block_buf, anc)) |block| {
-            for (block.ast.statements) |stmt| {
+        if (tree.blockStatements(&block_buf, anc)) |statements| {
+            for (statements) |stmt| {
                 const var_decl = tree.fullVarDecl(stmt) orelse continue;
                 if (tree.tokenTag(var_decl.ast.mut_token) != .keyword_const) continue;
                 if (std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token + 1), name)) {
