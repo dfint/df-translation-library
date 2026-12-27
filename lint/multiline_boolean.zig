@@ -1,5 +1,5 @@
-//! Enforces that multiline boolean conditions place each top-level operand on its own line
-//! with `and` or `or` at the start of the line before the next operand.
+//! Enforces that line breaks around `and` or `or` place the operator at the start of the new line
+//! before the next operand (compatible with `zig fmt`).
 
 const std = @import("std");
 const zlinter = @import("zlinter");
@@ -41,12 +41,11 @@ fn run(
     while (try it.next()) |tuple| {
         const node, _ = tuple;
         if (!isBoolOp(tree, node)) continue;
-        if (!isInMultilineBoolChain(tree, doc, node)) continue;
-
         const lhs, const rhs = tree.nodeData(node).node_and_node;
         const op_tok = tree.nodeMainToken(node);
         const lhs_end_tok = tree.lastToken(lhs);
         const rhs_start_tok = tree.firstToken(rhs);
+        if (!hasNewlineBetween(tree, lhs_end_tok, rhs_start_tok)) continue;
 
         const op_on_new_line = hasNewlineBetween(tree, lhs_end_tok, op_tok);
         const rhs_on_op_line = !hasNewlineBetween(tree, op_tok, rhs_start_tok);
@@ -100,17 +99,6 @@ fn isBoolOp(tree: Ast, node: Ast.Node.Index) bool {
         .bool_and, .bool_or => true,
         else => false,
     };
-}
-
-/// Returns true when `node` itself or its enclosing unparenthesized boolean chain spans multiple lines.
-fn isInMultilineBoolChain(tree: Ast, doc: *const zlinter.session.LintDocument, node: Ast.Node.Index) bool {
-    var top = node;
-    var ancestors = doc.nodeAncestorIterator(node);
-    while (ancestors.next()) |parent| {
-        if (!isBoolOp(tree, parent)) break;
-        top = parent;
-    }
-    return hasNewlineBetween(tree, tree.firstToken(top), tree.lastToken(top));
 }
 
 /// Returns true when there is at least one newline character between `start_tok` and `end_tok`.

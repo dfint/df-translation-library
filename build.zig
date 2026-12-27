@@ -134,7 +134,7 @@ pub fn build(b: *std.Build) void {
                 .name = "df.multiline_boolean",
                 .path = "lint/multiline_boolean.zig",
             },
-        }, .{ .severity = .warning });
+        }, .{ .severity = .@"error" });
         builder.addRule(.{
             .custom = .{
                 .name = "df.no_tuple_types",
