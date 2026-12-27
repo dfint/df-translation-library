@@ -45,17 +45,6 @@ See [CLI and analysis](executable-patching.md#cli-and-analysis) for `--dry_run`,
 The `analyze_pe_patch_candidates.py`, `analyze_pe_too_long.py`, and `analyze_assembled_strings.py` scripts in
 `scripts/` can be used to inspect further PE candidates and group `too_long` skips.
 
-## Tested versions
-
-Measured against the Russian `dictionary.csv` (~25,735 matched executable strings per build):
-
-| Build | Covered keys | Full | Partial | Coverage | Untranslated | Protected |
-| --- | --- | --- | --- | --- | --- | --- |
-| DF 53.15 win64 | 24,649 / 25,704 | 24,007 (93.40%) | 642 (2.50%) | 95.90% | 903 | 152 |
-| DF 53.16 win64 | 24,665 / 25,739 | 24,022 (93.33%) | 643 (2.50%) | 95.83% | 922 | 152 |
-| DF 53.17 win64 | 24,651 / 25,735 | 24,005 (93.28%) | 646 (2.51%) | 95.79% | 924 | 160 |
-| DF 53.18 win64 | 24,650 / 25,734 | 24,008 (93.29%) | 642 (2.49%) | 95.79% | 925 | 159 |
-
 ## Implemented patterns and protected consumers
 
 - **PE merged-branch splitting (`pe_branch_mutation.zig`)**: Splits merged `std::string::assign` / `std::string::append` arms (such as `lea rdx/rcx; ...; jmp merge` with a verified `old_length` load into `r8` before or after `lea`) by redirecting the `lea` to a non-calling `.dfcp` stub (with chained `.pdata` unwind support via `allow_handlers = true` for non-faulting replays) that loads the translated pointer and length, replays non-RIP-relative setup instructions, and jumps to the `call` in `.text`.
