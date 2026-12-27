@@ -573,6 +573,120 @@ fn planPeMenuCopies(
 /// Planned update to a relocated string's stored length fields.
 pub const ShorteningEdit = struct { fields: padding_patch.RelocationLengths, length: u32 };
 
+/// Populates `AnalysisData` with trace intersections when no resizing or relocation edits are needed.
+fn populateAnalysisOnlyData(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    section: executable_layout.Section,
+    is_elf: bool,
+    refs: []const padding_patch.Reference,
+    imports: CStringImports,
+    keep_refs: *bool,
+    analysis_data: ?*AnalysisData,
+) !void {
+    const out = analysis_data orelse return;
+    out.refs = refs;
+    out.imports = imports;
+    keep_refs.* = true;
+    try collectPaddingTraces(
+        allocator,
+        executable,
+        section,
+        is_elf,
+        refs,
+        &out.trace_index,
+        &out.immediate_matches,
+    );
+}
+
+/// Plans format-specific relocations (ELF branch mutations/long literals or PE switch/pair/branch edits).
+fn planFormatSpecificRelocations(
+    allocator: std.mem.Allocator,
+    context: *const PatchPlanningContext,
+    is_elf: bool,
+    refs: []const padding_patch.Reference,
+    index: *const trace_intersections.Index,
+    shared: *const std.AutoHashMap(u64, void),
+    imports: CStringImports,
+    entries: *Entries,
+    analysis: *const LiteralAnalysis,
+    plan: *relocation.Plan,
+    elf_cfg_cache: *elf_function_cfg.CfgCache,
+    lua_protected: *const lua_protection.Protected,
+) !usize {
+    if (is_elf) {
+        if (plan.allowsElfCode()) {
+            try planBranchMutations(
+                allocator,
+                context,
+                refs,
+                index,
+                entries,
+                plan,
+                elf_cfg_cache,
+            );
+        }
+        try planElfRemainingLongLiterals(context, analysis, entries, plan);
+        return planSuffixes(
+            context,
+            refs,
+            index,
+            shared,
+            plan,
+            imports,
+            entries,
+            lua_protected,
+        );
+    }
+
+    try planSwitchArms(
+        allocator,
+        context,
+        refs,
+        index,
+        entries,
+        plan,
+    );
+    try planPePairs(
+        allocator,
+        context,
+        refs,
+        entries,
+        plan,
+    );
+    try planPeCmovPairs(
+        allocator,
+        context,
+        refs,
+        entries,
+        plan,
+    );
+    const selected = try planPeSetccPairs(
+        allocator,
+        context,
+        refs,
+        plan,
+        lua_protected,
+    );
+    try planPeBranchMutations(
+        context,
+        refs,
+        index,
+        entries,
+        plan,
+    );
+    return selected + try planSuffixes(
+        context,
+        refs,
+        index,
+        shared,
+        plan,
+        imports,
+        entries,
+        lua_protected,
+    );
+}
+
 /// Plans code and data edits against the original bytes before any writes.
 fn planLiteralEdits(
     allocator: std.mem.Allocator,
@@ -596,6 +710,7 @@ fn planLiteralEdits(
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     const needs_resize = relocation_plan != null or hasResizeCandidates(data, entries);
     if (relocation_plan == null and entries.count() == 0 and !needs_lua_protection and analysis_data == null) return 0;
+
     var started = timestamp(timings);
     var direct_branches: std.ArrayList(branch_index.DirectBranch) = .empty;
     defer direct_branches.deinit(allocator);
@@ -610,25 +725,25 @@ fn planLiteralEdits(
     var keep_refs = false;
     defer if (!keep_refs) allocator.free(refs);
     if (timings) |profile| profile.references = started.durationTo(timestamp(timings));
+
     started = timestamp(timings);
     lua_protected.* = try lua_protection.findProtected(allocator, executable, section, refs);
     if (relocation_plan == null and entries.count() == 0) {
-        if (analysis_data) |out| {
-            out.refs = refs;
-            out.imports = try findCStringImports(executable);
-            keep_refs = true;
-            try collectPaddingTraces(
+        if (analysis_data != null) {
+            try populateAnalysisOnlyData(
                 allocator,
                 executable,
                 section,
                 is_elf,
                 refs,
-                &out.trace_index,
-                &out.immediate_matches,
+                try findCStringImports(executable),
+                &keep_refs,
+                analysis_data,
             );
         }
         return 0;
     }
+
     const imports = try findCStringImports(executable);
     markLuaProtectedEntries(section, lua_protected, refs, entries);
     try markLuaFieldLookups(
@@ -643,7 +758,7 @@ fn planLiteralEdits(
     );
     markTableEntries(section, is_elf, refs, entries);
     markAmbiguousExternalRefs(
-        executable[section.offset..][0..section.size],
+        data,
         section,
         lua_protected,
         refs,
@@ -651,25 +766,23 @@ fn planLiteralEdits(
     );
     if (timings) |profile| profile.protection = started.durationTo(timestamp(timings));
     if (!needs_resize) {
-        if (analysis_data) |out| {
-            out.refs = refs;
-            out.imports = imports;
-            keep_refs = true;
-            try collectPaddingTraces(
-                allocator,
-                executable,
-                section,
-                is_elf,
-                refs,
-                &out.trace_index,
-                &out.immediate_matches,
-            );
-        }
+        try populateAnalysisOnlyData(
+            allocator,
+            executable,
+            section,
+            is_elf,
+            refs,
+            imports,
+            &keep_refs,
+            analysis_data,
+        );
         return 0;
     }
+
     started = timestamp(timings);
     if (is_elf or (relocation_plan != null and section.size != 0)) try branches.adopt(allocator, &direct_branches);
     if (timings) |profile| profile.branches = started.durationTo(timestamp(timings));
+
     if (relocation_plan) |plan| {
         started = timestamp(timings);
         if (is_elf) try checked_append.plan(
@@ -682,6 +795,7 @@ fn planLiteralEdits(
         );
         if (timings) |profile| profile.checked_append = started.durationTo(timestamp(timings));
     }
+
     var index: trace_intersections.Index = .{};
     var keep_index = false;
     defer if (!keep_index) index.deinit(allocator);
@@ -696,10 +810,12 @@ fn planLiteralEdits(
         if (analysis_data) |out| &out.immediate_matches else null,
     );
     if (timings) |profile| profile.traces = started.durationTo(timestamp(timings));
+
     started = timestamp(timings);
     var shared = try collectSharedAddresses(allocator, &index);
     defer shared.deinit();
     if (timings) |profile| profile.intersections = started.durationTo(timestamp(timings));
+
     started = timestamp(timings);
     defer if (timings) |profile| {
         profile.planning = started.durationTo(timestamp(timings));
@@ -719,6 +835,7 @@ fn planLiteralEdits(
             .throw_length_error = imports.throw_length_error,
         };
     }
+
     const analysis: LiteralAnalysis = .{
         .refs = refs,
         .index = &index,
@@ -741,83 +858,25 @@ fn planLiteralEdits(
             short_edits,
         );
     }
-    var extra_relocations: usize = 0;
-    if (is_elf) {
-        if (relocation_plan) |plan| {
-            if (plan.allowsElfCode()) try planBranchMutations(
-                allocator,
-                context,
-                refs,
-                &index,
-                entries,
-                plan,
-                elf_cfg_cache,
-            );
-            try planElfRemainingLongLiterals(
-                context,
-                &analysis,
-                entries,
-                plan,
-            );
-            extra_relocations = try planSuffixes(
-                context,
-                refs,
-                &index,
-                &shared,
-                plan,
-                imports,
-                entries,
-                lua_protected,
-            );
-        }
-    } else if (relocation_plan) |plan| {
-        try planSwitchArms(
+
+    const extra_relocations = if (relocation_plan) |plan|
+        try planFormatSpecificRelocations(
             allocator,
             context,
-            refs,
-            &index,
-            entries,
-            plan,
-        );
-        try planPePairs(
-            allocator,
-            context,
-            refs,
-            entries,
-            plan,
-        );
-        try planPeCmovPairs(
-            allocator,
-            context,
-            refs,
-            entries,
-            plan,
-        );
-        const selected = try planPeSetccPairs(
-            allocator,
-            context,
-            refs,
-            plan,
-            lua_protected,
-        );
-        try planPeBranchMutations(
-            context,
-            refs,
-            &index,
-            entries,
-            plan,
-        );
-        extra_relocations = selected + try planSuffixes(
-            context,
+            is_elf,
             refs,
             &index,
             &shared,
-            plan,
             imports,
             entries,
+            &analysis,
+            plan,
+            elf_cfg_cache,
             lua_protected,
-        );
-    }
+        )
+    else
+        0;
+
     if (analysis_data) |out| {
         out.refs = refs;
         out.trace_index = index;

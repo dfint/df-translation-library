@@ -152,6 +152,137 @@ pub const FunctionCfg = struct {
         );
     }
 
+    const LivenessState = struct { block_idx: u32, gprs: u16, xmms: u32 };
+
+    /// Checks register liveness inside the entry block starting at `start_addr`.
+    fn checkEntryBlockLiveness(
+        allocator: std.mem.Allocator,
+        cache: ?*CfgCache,
+        executable: []const u8,
+        first: BasicBlock,
+        start_addr: u64,
+        dead_at_call_gprs: u16,
+        callee_depth: u8,
+        live_gpr: *u16,
+        live_xmm: *u32,
+    ) enum { dead, alive, continue_cfg } {
+        if (start_addr > first.start) {
+            const offset = start_addr - first.start;
+            const code = executable[first.file_offset + offset ..][0 .. first.end - start_addr];
+            var cursor: usize = 0;
+            while (cursor < code.len and (live_gpr.* != 0 or live_xmm.* != 0)) {
+                const step = decoder.decode(code[cursor..], start_addr + cursor) catch return .alive;
+                const effective_read = if (step.effects.zero_source)
+                    step.effects.registers_read & ~step.effects.registers_fully_written
+                else
+                    step.effects.registers_read;
+                if ((effective_read & live_gpr.*) != 0) return .alive;
+                if ((step.vector.read & live_xmm.*) != 0) return .alive;
+                live_gpr.* &= ~step.effects.registers_fully_written;
+                live_xmm.* &= ~step.vector.written;
+                if (step.flow == .call) {
+                    const res = callPreservesDead(
+                        allocator,
+                        cache,
+                        executable,
+                        step.branch_target,
+                        live_gpr.*,
+                        live_xmm.*,
+                        dead_at_call_gprs,
+                        callee_depth,
+                        false,
+                    );
+                    switch (res) {
+                        .blocked => return .alive,
+                        .noreturn => return .dead,
+                        .continues => {},
+                    }
+                }
+                cursor += step.length;
+            }
+            return if (live_gpr.* == 0 and live_xmm.* == 0) .dead else .continue_cfg;
+        }
+
+        if ((first.gpr_read_before_write & live_gpr.*) != 0) return .alive;
+        if ((first.xmm_read_before_write & live_xmm.*) != 0) return .alive;
+        live_gpr.* &= ~first.gpr_fully_written;
+        live_xmm.* &= ~first.xmm_written;
+        if (live_gpr.* == 0 and live_xmm.* == 0) return .dead;
+        if (first.term_flow == .call) {
+            const res = callPreservesDead(
+                allocator,
+                cache,
+                executable,
+                first.branch_target,
+                live_gpr.*,
+                live_xmm.*,
+                dead_at_call_gprs,
+                callee_depth,
+                false,
+            );
+            switch (res) {
+                .blocked => return .alive,
+                .noreturn => return .dead,
+                .continues => {},
+            }
+        }
+        return .continue_cfg;
+    }
+
+    /// Validates block termination or enqueues successor blocks into the liveness worklist.
+    fn pushExitOrSucc(
+        alloc: std.mem.Allocator,
+        cfg_cache: ?*CfgCache,
+        exe: []const u8,
+        blk: BasicBlock,
+        gprs: u16,
+        xmms: u32,
+        work_buf: *std.ArrayList(LivenessState),
+        depth: u8,
+        callee_mode: bool,
+    ) bool {
+        if (gprs == 0 and xmms == 0) return true;
+        switch (blk.term_flow) {
+            .ret => {
+                if (callee_mode) return (gprs & ~CALLER_SAVED_GPRS) == 0;
+                return (gprs & ~DEAD_GPRS_AT_RETURN) == 0 and xmms == 0;
+            },
+            .jump => {
+                if (blk.succs[0]) |succ| {
+                    work_buf.append(alloc, .{ .block_idx = succ, .gprs = gprs, .xmms = xmms }) catch return false;
+                    return true;
+                }
+                if (callee_mode) return false;
+                // External tail-call jump: verify the target directly; never assume return semantics.
+                return callPreservesDead(
+                    alloc,
+                    cfg_cache,
+                    exe,
+                    blk.branch_target,
+                    gprs,
+                    xmms,
+                    0,
+                    depth,
+                    true,
+                ) != .blocked;
+            },
+            .conditional => {
+                for (blk.succs) |succ_opt| {
+                    const succ = succ_opt orelse return false;
+                    work_buf.append(alloc, .{ .block_idx = succ, .gprs = gprs, .xmms = xmms }) catch return false;
+                }
+                return true;
+            },
+            .next, .call => {
+                const succ = blk.succs[0] orelse return false;
+                work_buf.append(alloc, .{ .block_idx = succ, .gprs = gprs, .xmms = xmms }) catch return false;
+                return true;
+            },
+            .stop => return false,
+        }
+    }
+
+    /// Traverses the CFG from `start_addr` to verify `gpr_mask` and `xmm_mask` are dead before any read.
     fn areDeadFromImpl(
         self: *const FunctionCfg,
         allocator: std.mem.Allocator,
@@ -170,69 +301,23 @@ pub const FunctionCfg = struct {
 
         var live_gpr = gpr_mask;
         var live_xmm = xmm_mask;
-        if (start_addr > first.start) {
-            const offset = start_addr - first.start;
-            const code = executable[first.file_offset + offset ..][0 .. first.end - start_addr];
-            var cursor: usize = 0;
-            while (cursor < code.len and (live_gpr != 0 or live_xmm != 0)) {
-                const step = decoder.decode(code[cursor..], start_addr + cursor) catch return false;
-                const effective_read = if (step.effects.zero_source)
-                    step.effects.registers_read & ~step.effects.registers_fully_written
-                else
-                    step.effects.registers_read;
-                if ((effective_read & live_gpr) != 0) return false;
-                if ((step.vector.read & live_xmm) != 0) return false;
-                live_gpr &= ~step.effects.registers_fully_written;
-                live_xmm &= ~step.vector.written;
-                if (step.flow == .call) {
-                    const res = callPreservesDead(
-                        allocator,
-                        cache,
-                        executable,
-                        step.branch_target,
-                        live_gpr,
-                        live_xmm,
-                        dead_at_call_gprs,
-                        callee_depth,
-                        false,
-                    );
-                    switch (res) {
-                        .blocked => return false,
-                        .noreturn => return true,
-                        .continues => {},
-                    }
-                }
-                cursor += step.length;
-            }
-            if (live_gpr == 0 and live_xmm == 0) return true;
-        } else {
-            if ((first.gpr_read_before_write & live_gpr) != 0) return false;
-            if ((first.xmm_read_before_write & live_xmm) != 0) return false;
-            live_gpr &= ~first.gpr_fully_written;
-            live_xmm &= ~first.xmm_written;
-            if (live_gpr == 0 and live_xmm == 0) return true;
-            if (first.term_flow == .call) {
-                const res = callPreservesDead(
-                    allocator,
-                    cache,
-                    executable,
-                    first.branch_target,
-                    live_gpr,
-                    live_xmm,
-                    dead_at_call_gprs,
-                    callee_depth,
-                    false,
-                );
-                switch (res) {
-                    .blocked => return false,
-                    .noreturn => return true,
-                    .continues => {},
-                }
-            }
+        switch (checkEntryBlockLiveness(
+            allocator,
+            cache,
+            executable,
+            first,
+            start_addr,
+            dead_at_call_gprs,
+            callee_depth,
+            &live_gpr,
+            &live_xmm,
+        )) {
+            .dead => return true,
+            .alive => return false,
+            .continue_cfg => {},
         }
 
-        const State = struct { block_idx: u32, gprs: u16, xmms: u32 };
-        var worklist: std.ArrayList(State) = .empty;
+        var worklist: std.ArrayList(LivenessState) = .empty;
         defer worklist.deinit(allocator);
         const seen_gpr = allocator.alloc(u16, self.blocks.len) catch return false;
         defer allocator.free(seen_gpr);
@@ -240,60 +325,6 @@ pub const FunctionCfg = struct {
         const seen_xmm = allocator.alloc(u32, self.blocks.len) catch return false;
         defer allocator.free(seen_xmm);
         @memset(seen_xmm, 0);
-
-        const pushExitOrSucc = struct {
-            fn push(
-                alloc: std.mem.Allocator,
-                cfg_cache: ?*CfgCache,
-                exe: []const u8,
-                blk: BasicBlock,
-                gprs: u16,
-                xmms: u32,
-                work_buf: *std.ArrayList(State),
-                depth: u8,
-                callee_mode: bool,
-            ) bool {
-                if (gprs == 0 and xmms == 0) return true;
-                switch (blk.term_flow) {
-                    .ret => {
-                        if (callee_mode) return (gprs & ~CALLER_SAVED_GPRS) == 0;
-                        return (gprs & ~DEAD_GPRS_AT_RETURN) == 0 and xmms == 0;
-                    },
-                    .jump => {
-                        if (blk.succs[0]) |succ| {
-                            work_buf.append(alloc, .{ .block_idx = succ, .gprs = gprs, .xmms = xmms }) catch return false;
-                            return true;
-                        }
-                        if (callee_mode) return false;
-                        // External tail-call jump: verify the target directly; never assume return semantics.
-                        return callPreservesDead(
-                            alloc,
-                            cfg_cache,
-                            exe,
-                            blk.branch_target,
-                            gprs,
-                            xmms,
-                            0,
-                            depth,
-                            true,
-                        ) != .blocked;
-                    },
-                    .conditional => {
-                        for (blk.succs) |succ_opt| {
-                            const succ = succ_opt orelse return false;
-                            work_buf.append(alloc, .{ .block_idx = succ, .gprs = gprs, .xmms = xmms }) catch return false;
-                        }
-                        return true;
-                    },
-                    .next, .call => {
-                        const succ = blk.succs[0] orelse return false;
-                        work_buf.append(alloc, .{ .block_idx = succ, .gprs = gprs, .xmms = xmms }) catch return false;
-                        return true;
-                    },
-                    .stop => return false,
-                }
-            }
-        }.push;
 
         if (!pushExitOrSucc(
             allocator,
@@ -608,122 +639,95 @@ pub fn build(
     return buildWithBounds(allocator, executable, address, bounds);
 }
 
-fn buildWithBounds(
-    allocator: std.mem.Allocator,
-    executable: []const u8,
-    address: u64,
-    bounds: elf.FunctionBounds,
-) !?FunctionCfg {
-    if (bounds.end <= bounds.begin) return null;
-    if (address < bounds.begin or address >= bounds.end) return null;
-    const base_code = (try elf.codeAt(executable, bounds.begin)) orelse return null;
-    const func_len: usize = @intCast(bounds.end - bounds.begin);
-    if (base_code.len < func_len) return null;
-    const func_code = base_code[0..func_len];
-    const base_file_offset = @intFromPtr(base_code.ptr) - @intFromPtr(executable.ptr);
-
+/// Per-address leader/visited/decoded flags used during CFG discovery.
+const DiscoveryFlags = struct {
+    const Self = @This();
+    const FLAG_LEADER: u8 = 1;
     const FLAG_VISITED: u8 = 2;
     const FLAG_DECODED: u8 = 4;
 
-    const DiscoveryFlags = struct {
-        const Self = @This();
-        const FLAG_LEADER: u8 = 1;
+    dense: ?[]u8 = null,
+    heap_dense: ?[]u8 = null,
+    sparse: std.AutoHashMapUnmanaged(u64, u8) = .empty,
+    begin: u64,
 
-        dense: ?[]u8 = null,
-        heap_dense: ?[]u8 = null,
-        sparse: std.AutoHashMapUnmanaged(u64, u8) = .empty,
-        begin: u64,
-
-        fn deinit(self: *Self, alloc: std.mem.Allocator) void {
-            if (self.heap_dense) |buf| alloc.free(buf);
-            self.sparse.deinit(alloc);
-        }
-
-        fn get(self: *const Self, pc: u64) u8 {
-            if (self.dense) |buf| return buf[@intCast(pc - self.begin)];
-            return self.sparse.get(pc) orelse 0;
-        }
-
-        fn addFlag(self: *Self, alloc: std.mem.Allocator, pc: u64, flag: u8) !void {
-            if (self.dense) |buf| {
-                buf[@intCast(pc - self.begin)] |= flag;
-                return;
-            }
-            const gop = try self.sparse.getOrPut(alloc, pc);
-            if (!gop.found_existing) gop.value_ptr.* = 0;
-            gop.value_ptr.* |= flag;
-        }
-
-        fn markLeader(
-            self: *Self,
-            alloc: std.mem.Allocator,
-            starts_out: *std.ArrayList(u64),
-            pc: u64,
-        ) !void {
-            if ((self.get(pc) & FLAG_LEADER) == 0) {
-                try self.addFlag(alloc, pc, FLAG_LEADER);
-                try starts_out.append(alloc, pc);
-            }
-        }
-    };
-
-    var stack_flags: [4096]u8 = undefined;
-    var flags: DiscoveryFlags = .{ .begin = bounds.begin };
-    defer flags.deinit(allocator);
-    if (func_len <= MAX_FUNCTION_SPAN) {
-        const dense = if (func_len <= stack_flags.len)
-            stack_flags[0..func_len]
-        else blk: {
-            const buf = try allocator.alloc(u8, func_len);
-            flags.heap_dense = buf;
-            break :blk buf;
-        };
-        @memset(dense, 0);
-        flags.dense = dense;
+    /// Releases heap-backed dense or sparse flag storage.
+    fn deinit(self: *Self, alloc: std.mem.Allocator) void {
+        if (self.heap_dense) |buf| alloc.free(buf);
+        self.sparse.deinit(alloc);
     }
 
-    const DecodedInsn = struct {
-        rel: usize,
-        length: u8,
-        flow: decoder.Flow,
-        zero_source: bool,
-        gpr_read: u16,
-        gpr_written: u16,
-        xmm_read: u32,
-        xmm_written: u32,
-        branch_target: ?u64,
-    };
-
-    var starts_list: std.ArrayList(u64) = .empty;
-    defer starts_list.deinit(allocator);
-    var work: std.ArrayList(u64) = .empty;
-    defer work.deinit(allocator);
-    var decoded_insns: std.ArrayList(DecodedInsn) = .empty;
-    defer decoded_insns.deinit(allocator);
-
-    // For huge functions (>256 KiB), build only the subgraph reachable from `address`.
-    if (bounds.end - bounds.begin <= MAX_FUNCTION_SPAN) {
-        try flags.markLeader(allocator, &starts_list, bounds.begin);
-        try work.append(allocator, bounds.begin);
-    }
-    if (address != bounds.begin or bounds.end - bounds.begin > MAX_FUNCTION_SPAN) {
-        try flags.markLeader(allocator, &starts_list, address);
-        try work.append(allocator, address);
+    /// Reads the bitmask recorded for `pc`.
+    fn get(self: *const Self, pc: u64) u8 {
+        if (self.dense) |buf| return buf[@intCast(pc - self.begin)];
+        return self.sparse.get(pc) orelse 0;
     }
 
-    // Pass 1: discover all reachable basic-block leaders within `[bounds.begin, bounds.end)`.
+    /// Sets `flag` in the bitmask for `pc`.
+    fn addFlag(self: *Self, alloc: std.mem.Allocator, pc: u64, flag: u8) !void {
+        if (self.dense) |buf| {
+            buf[@intCast(pc - self.begin)] |= flag;
+            return;
+        }
+        const gop = try self.sparse.getOrPut(alloc, pc);
+        if (!gop.found_existing) gop.value_ptr.* = 0;
+        gop.value_ptr.* |= flag;
+    }
+
+    /// Marks `pc` as a basic-block leader and appends it to `starts_out` if not already seen.
+    fn markLeader(
+        self: *Self,
+        alloc: std.mem.Allocator,
+        starts_out: *std.ArrayList(u64),
+        pc: u64,
+    ) !void {
+        if ((self.get(pc) & FLAG_LEADER) == 0) {
+            try self.addFlag(alloc, pc, FLAG_LEADER);
+            try starts_out.append(alloc, pc);
+        }
+    }
+};
+
+/// Cached instruction summary produced during Pass 1 of CFG construction.
+const DecodedInsn = struct {
+    rel: usize,
+    length: u8,
+    flow: decoder.Flow,
+    zero_source: bool,
+    gpr_read: u16,
+    gpr_written: u16,
+    xmm_read: u32,
+    xmm_written: u32,
+    branch_target: ?u64,
+
+    /// Orders decoded instructions by relative offset within the function.
+    fn lessThan(_: void, a: DecodedInsn, b: DecodedInsn) bool {
+        return a.rel < b.rel;
+    }
+};
+
+/// Pass 1: discovers reachable basic-block leaders and decodes instructions within `bounds`.
+fn discoverBasicBlockLeaders(
+    allocator: std.mem.Allocator,
+    func_code: []const u8,
+    bounds: elf.FunctionBounds,
+    flags: *DiscoveryFlags,
+    starts_list: *std.ArrayList(u64),
+    work: *std.ArrayList(u64),
+    decoded_insns: *std.ArrayList(DecodedInsn),
+) !bool {
     while (work.pop()) |blk_start| {
-        if ((flags.get(blk_start) & FLAG_VISITED) != 0) continue;
-        try flags.addFlag(allocator, blk_start, FLAG_VISITED);
-        if (starts_list.items.len > MAX_BLOCKS) return null;
+        if ((flags.get(blk_start) & DiscoveryFlags.FLAG_VISITED) != 0) continue;
+        try flags.addFlag(allocator, blk_start, DiscoveryFlags.FLAG_VISITED);
+        if (starts_list.items.len > MAX_BLOCKS) return false;
 
         var pc = blk_start;
         while (pc < bounds.end) {
-            if ((flags.get(pc) & FLAG_DECODED) != 0) {
-                try flags.markLeader(allocator, &starts_list, pc);
+            if ((flags.get(pc) & DiscoveryFlags.FLAG_DECODED) != 0) {
+                try flags.markLeader(allocator, starts_list, pc);
                 break;
             }
-            try flags.addFlag(allocator, pc, FLAG_DECODED);
+            try flags.addFlag(allocator, pc, DiscoveryFlags.FLAG_DECODED);
             const rel: usize = @intCast(pc - bounds.begin);
             const step = decoder.decode(func_code[rel..], pc) catch break;
             try decoded_insns.append(allocator, .{
@@ -742,7 +746,7 @@ fn buildWithBounds(
                 .next => pc = next_pc,
                 .call => {
                     if (next_pc < bounds.end) {
-                        try flags.markLeader(allocator, &starts_list, next_pc);
+                        try flags.markLeader(allocator, starts_list, next_pc);
                         try work.append(allocator, next_pc);
                     }
                     break;
@@ -750,7 +754,7 @@ fn buildWithBounds(
                 .jump => {
                     if (step.branch_target) |target| {
                         if (target >= bounds.begin and target < bounds.end) {
-                            try flags.markLeader(allocator, &starts_list, target);
+                            try flags.markLeader(allocator, starts_list, target);
                             try work.append(allocator, target);
                         }
                     }
@@ -759,12 +763,12 @@ fn buildWithBounds(
                 .conditional => {
                     if (step.branch_target) |target| {
                         if (target >= bounds.begin and target < bounds.end) {
-                            try flags.markLeader(allocator, &starts_list, target);
+                            try flags.markLeader(allocator, starts_list, target);
                             try work.append(allocator, target);
                         }
                     }
                     if (next_pc < bounds.end) {
-                        try flags.markLeader(allocator, &starts_list, next_pc);
+                        try flags.markLeader(allocator, starts_list, next_pc);
                         try work.append(allocator, next_pc);
                     }
                     break;
@@ -773,21 +777,20 @@ fn buildWithBounds(
             }
         }
     }
+    return true;
+}
 
-    // Sort unique block start addresses and decoded instructions.
-    const starts = starts_list.items;
-    std.mem.sort(u64, starts, {}, std.sort.asc(u64));
-    const insns = decoded_insns.items;
-    std.mem.sort(DecodedInsn, insns, {}, struct {
-        fn lessThan(_: void, a: DecodedInsn, b: DecodedInsn) bool {
-            return a.rel < b.rel;
-        }
-    }.lessThan);
-
-    var blocks = try allocator.alloc(BasicBlock, starts.len);
+/// Pass 2: aggregates decoded instructions into per-block read/write summaries.
+fn buildBasicBlocks(
+    allocator: std.mem.Allocator,
+    bounds: elf.FunctionBounds,
+    base_file_offset: usize,
+    starts: []const u64,
+    insns: []const DecodedInsn,
+) ![]BasicBlock {
+    const blocks = try allocator.alloc(BasicBlock, starts.len);
     errdefer allocator.free(blocks);
 
-    // Pass 2: aggregate cached decoded instructions into per-block read/write summaries.
     var insn_idx: usize = 0;
     for (starts, 0..) |start_pc, idx| {
         const limit_pc = if (idx + 1 < starts.len) starts[idx + 1] else bounds.end;
@@ -826,8 +829,11 @@ fn buildWithBounds(
         blk.end = pc;
         blocks[idx] = blk;
     }
+    return blocks;
+}
 
-    var cfg: FunctionCfg = .{ .begin = bounds.begin, .end = bounds.end, .blocks = blocks };
+/// Populates successor block indices for each basic block in `cfg`.
+fn linkCfgEdges(cfg: *FunctionCfg, bounds: elf.FunctionBounds) void {
     for (cfg.blocks) |*blk| {
         switch (blk.term_flow) {
             .next, .call => {
@@ -847,6 +853,77 @@ fn buildWithBounds(
             .ret, .stop => {},
         }
     }
+}
+
+/// Builds a `FunctionCfg` for `address` within `bounds`.
+fn buildWithBounds(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    address: u64,
+    bounds: elf.FunctionBounds,
+) !?FunctionCfg {
+    if (bounds.end <= bounds.begin) return null;
+    if (address < bounds.begin or address >= bounds.end) return null;
+    const base_code = (try elf.codeAt(executable, bounds.begin)) orelse return null;
+    const func_len: usize = @intCast(bounds.end - bounds.begin);
+    if (base_code.len < func_len) return null;
+    const func_code = base_code[0..func_len];
+    const base_file_offset = @intFromPtr(base_code.ptr) - @intFromPtr(executable.ptr);
+
+    var stack_flags: [4096]u8 = undefined;
+    var flags: DiscoveryFlags = .{ .begin = bounds.begin };
+    defer flags.deinit(allocator);
+    if (func_len <= MAX_FUNCTION_SPAN) {
+        const dense = if (func_len <= stack_flags.len)
+            stack_flags[0..func_len]
+        else blk: {
+            const buf = try allocator.alloc(u8, func_len);
+            flags.heap_dense = buf;
+            break :blk buf;
+        };
+        @memset(dense, 0);
+        flags.dense = dense;
+    }
+
+    var starts_list: std.ArrayList(u64) = .empty;
+    defer starts_list.deinit(allocator);
+    var work: std.ArrayList(u64) = .empty;
+    defer work.deinit(allocator);
+    var decoded_insns: std.ArrayList(DecodedInsn) = .empty;
+    defer decoded_insns.deinit(allocator);
+
+    // For huge functions (>256 KiB), build only the subgraph reachable from `address`.
+    if (bounds.end - bounds.begin <= MAX_FUNCTION_SPAN) {
+        try flags.markLeader(allocator, &starts_list, bounds.begin);
+        try work.append(allocator, bounds.begin);
+    }
+    if (address != bounds.begin or bounds.end - bounds.begin > MAX_FUNCTION_SPAN) {
+        try flags.markLeader(allocator, &starts_list, address);
+        try work.append(allocator, address);
+    }
+
+    if (!try discoverBasicBlockLeaders(
+        allocator,
+        func_code,
+        bounds,
+        &flags,
+        &starts_list,
+        &work,
+        &decoded_insns,
+    )) return null;
+
+    std.mem.sort(u64, starts_list.items, {}, std.sort.asc(u64));
+    std.mem.sort(DecodedInsn, decoded_insns.items, {}, DecodedInsn.lessThan);
+
+    const blocks = try buildBasicBlocks(
+        allocator,
+        bounds,
+        base_file_offset,
+        starts_list.items,
+        decoded_insns.items,
+    );
+    var cfg: FunctionCfg = .{ .begin = bounds.begin, .end = bounds.end, .blocks = blocks };
+    linkCfgEdges(&cfg, bounds);
     return cfg;
 }
 

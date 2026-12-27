@@ -2812,33 +2812,23 @@ pub fn find(
     );
 }
 
-/// Scans an ELF64 executable for heap-allocated string constructions, reusing `cfg_cache` when given.
-pub fn findWithCfgCache(
+/// Scans direct `_Znwm` allocation sites for heap-allocated string construction candidates.
+fn collectDirectAllocatedCandidates(
     allocator: std.mem.Allocator,
-    branches: *BranchIndex,
     executable: []const u8,
+    code_section: executable_layout.Section,
     strings: executable_layout.Section,
     dictionary: *const Dictionary,
-    cfg_cache: ?*function_cfg.CfgCache,
-) ![]Candidate {
-    var owned_cfg_cache: function_cfg.CfgCache = .empty;
-    defer owned_cfg_cache.deinit(allocator);
-    const active_cfg_cache = cfg_cache orelse &owned_cfg_cache;
-    const new_slot = try elf.findImportSlot(executable, "_Znwm");
-    const delete_import = try elf.findImportSlot(executable, "_ZdlPvm");
-    const code_section = (try elf.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
-    var slots: [consumers.len]?u64 = undefined;
-    for (consumers, &slots) |name, *slot| slot.* = try elf.findImportSlot(executable, name);
-
+    new_slot: u64,
+    delete_import: ?u64,
+    slots: [consumers.len]?u64,
+    recovered: *std.ArrayList(assembled.Match),
+    candidates: *std.ArrayList(Candidate),
+) !void {
     const code = executable[code_section.offset..][0..code_section.size];
     const literals = executable[strings.offset..][0..strings.size];
-    var candidates: std.ArrayList(Candidate) = .empty;
-    defer candidates.deinit(allocator);
-    var recovered: std.ArrayList(assembled.Match) = .empty;
-    defer recovered.deinit(allocator);
-
     var cursor: usize = 0;
-    while (new_slot != null) {
+    while (true) {
         const start = std.mem.indexOfScalarPos(u8, code, cursor, x86.MOV_EDI_IMM32_OPCODE) orelse break;
         cursor = start + 1;
         const available = code[start..];
@@ -2864,7 +2854,10 @@ pub fn findWithCfgCache(
         const notification_call = notification != null;
         const call_offset = direct_call orelse if (deferred) |site|
             site.call_offset
-        else if (notification) |site| site.call else continue;
+        else if (notification) |site|
+            site.call
+        else
+            continue;
         const allocation_end = call_offset + CALL_SIZE;
         const initializes_inline = std.mem.startsWith(u8, body[CALL_SIZE..], ALLOCATION[0 .. ALLOCATION.len - 1]);
         const preserved_constants = direct_call != null and initializes_inline and call_offset > LOAD_OFFSET - CALL_SIZE;
@@ -2872,7 +2865,7 @@ pub fn findWithCfgCache(
         const original_length = capacity - 1;
         const allocation = decoder.decode(body[call_offset..], address + call_offset) catch continue;
         const allocation_target = allocation.branch_target orelse continue;
-        if (!try elf.isImportThunk(executable, allocation_target, new_slot.?)) continue;
+        if (!try elf.isImportThunk(executable, allocation_target, new_slot)) continue;
         if (deferred) |*site| site.target = allocation_target;
 
         const rep_candidate = if (!legacy or preserved_constants) null else matchRepCopy(
@@ -2886,12 +2879,11 @@ pub fn findWithCfgCache(
         if (rep_candidate) |candidate| {
             const call = decoder.decode(body[candidate.span..], address + candidate.span) catch continue;
             const slot = slots[0] orelse continue;
-            if (call.flow != .call or !try elf.isImportThunk(executable, call.branch_target orelse
-                continue, slot)) continue;
-            if (try dictionary.get(.{ .original_string = candidate.original }) != null) try candidates.append(
-                allocator,
-                candidate,
-            );
+            if (call.flow != .call or !try elf.isImportThunk(executable, call.branch_target orelse continue, slot))
+                continue;
+            if (try dictionary.get(.{ .original_string = candidate.original }) != null) {
+                try candidates.append(allocator, candidate);
+            }
             continue;
         }
         const load_offset = findHeadLoad(body, address, original_length, allocation_end) orelse continue;
@@ -2969,13 +2961,13 @@ pub fn findWithCfgCache(
         recovered.clearRetainingCapacity();
         var with_constants: [MAX_BODY_SIZE]u8 = undefined;
         const scan_start: usize = if (preserved_constants) 0 else allocation_end;
-        const scan_code = if (preserved_constants) code: {
+        const scan_code = if (preserved_constants) code_blk: {
             // Only the explicitly loaded callee-saved constants survive this verified allocator call.
             const constants_start = LOAD_OFFSET - CALL_SIZE;
             @memcpy(with_constants[0..shape.end], body[0..shape.end]);
             @memset(with_constants[0..constants_start], x86.NOP_OPCODE);
             @memset(with_constants[call_offset..allocation_end], x86.NOP_OPCODE);
-            break :code with_constants[0..shape.end];
+            break :code_blk with_constants[0..shape.end];
         } else body[allocation_end..shape.end];
         try assembled.scanCodeWithBackfill(
             allocator,
@@ -2984,7 +2976,7 @@ pub fn findWithCfgCache(
             literals,
             strings.address,
             dictionary,
-            &recovered,
+            recovered,
             if (verified_early_nul or late_length_ok) Gpr.rax.slot() else null,
         );
         for (recovered.items) |match| {
@@ -3009,7 +3001,24 @@ pub fn findWithCfgCache(
             });
         }
     }
+}
 
+/// Scans paragraph, menu-label, SSO, dialogue, and general heap construction sites.
+fn collectRemainingAllocatedCandidates(
+    allocator: std.mem.Allocator,
+    branches: *BranchIndex,
+    executable: []const u8,
+    code_section: executable_layout.Section,
+    strings: executable_layout.Section,
+    dictionary: *const Dictionary,
+    new_slot: ?u64,
+    delete_import: ?u64,
+    slots: [consumers.len]?u64,
+    active_cfg_cache: *function_cfg.CfgCache,
+    recovered: *std.ArrayList(assembled.Match),
+    candidates: *std.ArrayList(Candidate),
+) !void {
+    const code = executable[code_section.offset..][0..code_section.size];
     if (slots[0]) |paragraph_slot| {
         if (delete_import) |delete_slot| {
             if (new_slot) |slot| if (try findAllocationThunk(executable, slot)) |allocator_thunk| {
@@ -3018,11 +3027,11 @@ pub fn findWithCfgCache(
                     code_section,
                     dictionary,
                     .{ .allocate = allocator_thunk, .delete = delete_slot, .paragraph = paragraph_slot },
-                    &recovered,
-                    &candidates,
+                    recovered,
+                    candidates,
                     allocator,
                 );
-                cursor = 0;
+                var cursor: usize = 0;
                 while (std.mem.indexOfPos(u8, code, cursor, SSO_COPY_COUNT)) |start| {
                     cursor = start + SSO_COPY_COUNT.len;
                     const candidate = (try matchParagraphSso(
@@ -3035,10 +3044,9 @@ pub fn findWithCfgCache(
                         paragraph_slot,
                         delete_slot,
                     )) orelse continue;
-                    if (try dictionary.get(.{ .original_string = candidate.original }) != null) try candidates.append(
-                        allocator,
-                        candidate,
-                    );
+                    if (try dictionary.get(.{ .original_string = candidate.original }) != null) {
+                        try candidates.append(allocator, candidate);
+                    }
                 }
             };
         }
@@ -3053,7 +3061,7 @@ pub fn findWithCfgCache(
             dictionary,
             slot,
             render_slot,
-            &candidates,
+            candidates,
         );
 
     var owned_starts: ?std.DynamicBitSetUnmanaged = if (branches.text_instruction_starts) |existing|
@@ -3076,7 +3084,7 @@ pub fn findWithCfgCache(
             dictionary,
             &render_slots,
             delete_slot,
-            &candidates,
+            candidates,
         );
     }
 
@@ -3088,7 +3096,7 @@ pub fn findWithCfgCache(
             dictionary,
             render_slot,
             delete_slot,
-            &candidates,
+            candidates,
         );
     }
 
@@ -3113,8 +3121,8 @@ pub fn findWithCfgCache(
             allocator_thunk,
             delete_import,
             active_cfg_cache,
-            &recovered,
-            &candidates,
+            recovered,
+            candidates,
             allocator,
         );
         try collectSplitSso(
@@ -3128,8 +3136,8 @@ pub fn findWithCfgCache(
             allocator_thunk,
             delete_import,
             active_cfg_cache,
-            &recovered,
-            &candidates,
+            recovered,
+            candidates,
             allocator,
         );
     }
@@ -3145,8 +3153,8 @@ pub fn findWithCfgCache(
         null,
         null,
         active_cfg_cache,
-        &recovered,
-        &candidates,
+        recovered,
+        candidates,
         allocator,
     );
 
@@ -3156,8 +3164,8 @@ pub fn findWithCfgCache(
             code_section,
             dictionary,
             .{ .allocate = allocate_slot, .delete = delete_slot, .strings = strings },
-            &recovered,
-            &candidates,
+            recovered,
+            candidates,
             allocator,
         );
         try collectGeneralHeap(
@@ -3167,11 +3175,65 @@ pub fn findWithCfgCache(
             dictionary,
             .{ .allocate = allocate_slot, .delete = delete_slot, .strings = strings },
             active_cfg_cache,
-            &recovered,
-            &candidates,
+            recovered,
+            candidates,
             allocator,
         );
     };
+}
+
+/// Scans an ELF64 executable for heap-allocated string constructions, reusing `cfg_cache` when given.
+pub fn findWithCfgCache(
+    allocator: std.mem.Allocator,
+    branches: *BranchIndex,
+    executable: []const u8,
+    strings: executable_layout.Section,
+    dictionary: *const Dictionary,
+    cfg_cache: ?*function_cfg.CfgCache,
+) ![]Candidate {
+    var owned_cfg_cache: function_cfg.CfgCache = .empty;
+    defer owned_cfg_cache.deinit(allocator);
+    const active_cfg_cache = cfg_cache orelse &owned_cfg_cache;
+    const new_slot = try elf.findImportSlot(executable, "_Znwm");
+    const delete_import = try elf.findImportSlot(executable, "_ZdlPvm");
+    const code_section = (try elf.namedCodeSection(executable, ".text")) orelse return allocator.alloc(Candidate, 0);
+    var slots: [consumers.len]?u64 = undefined;
+    for (consumers, &slots) |name, *slot| slot.* = try elf.findImportSlot(executable, name);
+
+    var candidates: std.ArrayList(Candidate) = .empty;
+    defer candidates.deinit(allocator);
+    var recovered: std.ArrayList(assembled.Match) = .empty;
+    defer recovered.deinit(allocator);
+
+    if (new_slot) |slot| {
+        try collectDirectAllocatedCandidates(
+            allocator,
+            executable,
+            code_section,
+            strings,
+            dictionary,
+            slot,
+            delete_import,
+            slots,
+            &recovered,
+            &candidates,
+        );
+    }
+
+    try collectRemainingAllocatedCandidates(
+        allocator,
+        branches,
+        executable,
+        code_section,
+        strings,
+        dictionary,
+        new_slot,
+        delete_import,
+        slots,
+        active_cfg_cache,
+        &recovered,
+        &candidates,
+    );
 
     if (candidates.items.len != 0)
         try branches.markInlineBranchEntries(allocator, executable, Candidate, candidates.items);

@@ -1203,6 +1203,196 @@ pub const Plan = struct {
         return stubs.toOwnedSlice(self.allocator);
     }
 
+    /// Returns the virtual and file bounds for an emitted stub at `offset` within `code`.
+    fn stubSection(code: executable_layout.Section, offset: usize, size: usize) executable_layout.Section {
+        return .{
+            .address = code.address + offset,
+            .offset = code.offset + offset,
+            .size = size,
+        };
+    }
+
+    /// Applies direct reference replacements and inline/PE-copy edits to `out_bytes`.
+    fn applyInlineAndPeEdits(
+        self: Plan,
+        out_bytes: []u8,
+        base_address: u64,
+        code_section: ?executable_layout.Section,
+    ) !void {
+        const codeAt = if (self.pe_layout != null) &pe.codeAt else &elf.codeAt;
+        for (self.replacements.items) |replacement| {
+            const address = try std.math.add(u64, base_address, replacement.payload_offset);
+            for (replacement.edits) |edit| {
+                const ref = edit.reference;
+                const mapped = (try codeAt(out_bytes, ref.source)) orelse return error.InvalidStringReference;
+                try encoder.redirectRipLea(
+                    out_bytes,
+                    mapped,
+                    ref.source,
+                    ref.file_offset,
+                    ref.target,
+                    address,
+                );
+                edit.lengths.apply(out_bytes, replacement.length);
+            }
+        }
+        for (self.inline_copies.items) |copy| {
+            const address = try std.math.add(u64, base_address, copy.payload_offset);
+            if (copy.stub_offset) |offset| {
+                try inline_copy.writeStub(
+                    out_bytes,
+                    copy.candidate,
+                    address,
+                    copy.width,
+                    stubSection(code_section.?, offset, inline_copy.stubSize(copy.candidate, copy.width)),
+                );
+            } else {
+                try inline_copy.write(out_bytes, copy.candidate, address, copy.width);
+            }
+        }
+        for (self.pe_heap_copies.items) |copy| {
+            const address = base_address + copy.payload_offset;
+            if (copy.stub_offset) |offset| {
+                try pe_heap.write(
+                    out_bytes,
+                    copy.candidate,
+                    address,
+                    copy.length,
+                    stubSection(code_section.?, offset, pe_heap.stubSize(copy.candidate)),
+                );
+            } else try pe_heap.writeInline(out_bytes, copy.candidate, address, copy.length);
+        }
+        for (self.pe_inline_copies.items) |copy| {
+            const address = try std.math.add(u64, base_address, copy.payload_offset);
+            if (copy.stub_offset) |offset| {
+                const code = code_section.?;
+                try pe_inline.writeStub(
+                    out_bytes,
+                    copy.candidate,
+                    address,
+                    copy.length,
+                    .{
+                        .address = code.address + offset,
+                        .offset = code.offset + offset,
+                        .size = pe_inline.stubSize(copy.candidate),
+                    },
+                );
+            } else try pe_inline.write(out_bytes, copy.candidate, address, copy.length);
+        }
+        for (self.pe_menu_copies.items) |copy| {
+            const address = try std.math.add(u64, base_address, copy.payload_offset);
+            try pe_menu.write(out_bytes, copy.candidate, address, copy.width);
+        }
+        for (self.pe_append_stubs.items) |stub| {
+            try pe_append.writeStub(
+                out_bytes,
+                stub.edit,
+                stubSection(code_section.?, stub.offset, pe_append.stubSize(stub.edit)),
+            );
+        }
+    }
+
+    /// Applies allocated-copy, branch-mutation, pair-stub, and switch-arm edits to `out_bytes`.
+    fn applyStubAndAllocatedEdits(
+        self: Plan,
+        out_bytes: []u8,
+        base_address: u64,
+        code_section: ?executable_layout.Section,
+    ) !void {
+        for (self.allocated_copies.items) |copy| {
+            const address = try std.math.add(u64, base_address, copy.payload_offset);
+            if (copy.stub_offset) |offset| {
+                const code = code_section.?;
+                if (copy.candidate.sso_allocator != null) {
+                    try allocated_copy.writeParagraphStub(
+                        out_bytes,
+                        copy.candidate,
+                        address,
+                        copy.length,
+                        stubSection(code, offset, allocated_copy.paragraphStubSize(copy.candidate, copy.length)),
+                    );
+                } else {
+                    try allocated_copy.writeStub(
+                        out_bytes,
+                        copy.candidate,
+                        address,
+                        copy.length,
+                        stubSection(code, offset, allocated_copy.stubSize(copy.candidate, copy.length)),
+                    );
+                }
+            } else if (copy.candidate.sso_immediate) {
+                try allocated_copy.writeImmediateSso(
+                    out_bytes,
+                    copy.candidate,
+                    self.payload.items[copy.payload_offset..][0..copy.length],
+                );
+            } else {
+                try allocated_copy.write(out_bytes, copy.candidate, address, copy.length);
+                allocated_copy.writeMenuOperands(
+                    out_bytes,
+                    copy.candidate,
+                    self.payload.items[copy.payload_offset..][0..copy.length],
+                );
+            }
+        }
+        for (self.mutation_copies.items) |copy| {
+            const address = try std.math.add(u64, base_address, copy.payload_offset);
+            try mutation_copy.write(
+                out_bytes,
+                copy.candidate,
+                address,
+                self.payload.items[copy.payload_offset..][0..copy.length],
+                stubSection(code_section.?, copy.stub_offset, copy.candidate.stubSize(copy.length)),
+            );
+        }
+        for (self.pe_pair_stubs.items) |copy| {
+            const targets = [2]u64{
+                try std.math.add(u64, base_address, copy.offsets[0]),
+                try std.math.add(u64, base_address, copy.offsets[1]),
+            };
+            const stub = stubSection(code_section.?, copy.stub_offset, copy.selection.stubSize());
+            switch (copy.selection) {
+                .branch => |candidate| try pe_pair.writeStub(
+                    out_bytes,
+                    candidate,
+                    targets,
+                    copy.lengths,
+                    stub,
+                ),
+                .cmov => |candidate| try pe_cmov.writeStub(
+                    out_bytes,
+                    candidate,
+                    targets,
+                    copy.lengths,
+                    stub,
+                ),
+            }
+        }
+        for (self.switch_arms.items) |arm| {
+            const target = base_address + arm.offset;
+            if (arm.stub_offset) |offset| {
+                try arm.candidate.writeSharedLengthStub(
+                    out_bytes,
+                    target,
+                    arm.length,
+                    stubSection(code_section.?, offset, arm.candidate.sharedStubSize()),
+                );
+            } else {
+                try arm.candidate.write(out_bytes, target, arm.length);
+            }
+        }
+        for (self.pe_branch_mutations.items) |entry| {
+            const target = try std.math.add(u64, base_address, entry.payload_offset);
+            try pe_branch_mutation.writeStub(
+                out_bytes,
+                entry.candidate,
+                target,
+                entry.length,
+                stubSection(code_section.?, entry.stub_offset, entry.candidate.stubSize()),
+            );
+        }
+    }
+
     /// Creates the format-specific section and applies the confirmed edits.
     pub fn apply(self: Plan, bytes: []const u8) !?[]u8 {
         if (self.payload.items.len == 0) return null;
@@ -1232,203 +1422,8 @@ pub const Plan = struct {
             break :image .{ .bytes = result.bytes, .address = result.section.address, .code = result.code };
         };
         errdefer self.allocator.free(image.bytes);
-        const codeAt = if (self.pe_layout != null) &pe.codeAt else &elf.codeAt;
-        for (self.replacements.items) |replacement| {
-            const address = try std.math.add(u64, image.address, replacement.payload_offset);
-            for (replacement.edits) |edit| {
-                const ref = edit.reference;
-                const mapped = (try codeAt(image.bytes, ref.source)) orelse return error.InvalidStringReference;
-                try encoder.redirectRipLea(
-                    image.bytes,
-                    mapped,
-                    ref.source,
-                    ref.file_offset,
-                    ref.target,
-                    address,
-                );
-                edit.lengths.apply(image.bytes, replacement.length);
-            }
-        }
-        for (self.inline_copies.items) |copy| {
-            const address = try std.math.add(u64, image.address, copy.payload_offset);
-            if (copy.stub_offset) |offset| {
-                const code = image.code.?;
-                try inline_copy.writeStub(
-                    image.bytes,
-                    copy.candidate,
-                    address,
-                    copy.width,
-                    .{
-                        .address = code.address + offset,
-                        .offset = code.offset + offset,
-                        .size = inline_copy.stubSize(copy.candidate, copy.width),
-                    },
-                );
-            } else {
-                try inline_copy.write(image.bytes, copy.candidate, address, copy.width);
-            }
-        }
-        for (self.pe_heap_copies.items) |copy| {
-            const address = image.address + copy.payload_offset;
-            if (copy.stub_offset) |offset| {
-                const code = image.code.?;
-                try pe_heap.write(
-                    image.bytes,
-                    copy.candidate,
-                    address,
-                    copy.length,
-                    .{
-                        .address = code.address + offset,
-                        .offset = code.offset + offset,
-                        .size = pe_heap.stubSize(copy.candidate),
-                    },
-                );
-            } else try pe_heap.writeInline(image.bytes, copy.candidate, address, copy.length);
-        }
-        for (self.pe_inline_copies.items) |copy| {
-            const address = try std.math.add(u64, image.address, copy.payload_offset);
-            if (copy.stub_offset) |offset| {
-                const code = image.code.?;
-                try pe_inline.writeStub(
-                    image.bytes,
-                    copy.candidate,
-                    address,
-                    copy.length,
-                    .{
-                        .address = code.address + offset,
-                        .offset = code.offset + offset,
-                        .size = pe_inline.stubSize(copy.candidate),
-                    },
-                );
-            } else try pe_inline.write(image.bytes, copy.candidate, address, copy.length);
-        }
-        for (self.pe_menu_copies.items) |copy| {
-            const address = try std.math.add(u64, image.address, copy.payload_offset);
-            try pe_menu.write(image.bytes, copy.candidate, address, copy.width);
-        }
-        for (self.pe_append_stubs.items) |stub| {
-            const code = image.code.?;
-            try pe_append.writeStub(image.bytes, stub.edit, .{
-                .address = code.address + stub.offset,
-                .offset = code.offset + stub.offset,
-                .size = pe_append.stubSize(stub.edit),
-            });
-        }
-        for (self.allocated_copies.items) |copy| {
-            const address = try std.math.add(u64, image.address, copy.payload_offset);
-            if (copy.stub_offset) |offset| {
-                const code = image.code.?;
-                if (copy.candidate.sso_allocator != null) {
-                    try allocated_copy.writeParagraphStub(
-                        image.bytes,
-                        copy.candidate,
-                        address,
-                        copy.length,
-                        .{
-                            .address = code.address + offset,
-                            .offset = code.offset + offset,
-                            .size = allocated_copy.paragraphStubSize(copy.candidate, copy.length),
-                        },
-                    );
-                } else {
-                    try allocated_copy.writeStub(
-                        image.bytes,
-                        copy.candidate,
-                        address,
-                        copy.length,
-                        .{
-                            .address = code.address + offset,
-                            .offset = code.offset + offset,
-                            .size = allocated_copy.stubSize(copy.candidate, copy.length),
-                        },
-                    );
-                }
-            } else if (copy.candidate.sso_immediate) {
-                try allocated_copy.writeImmediateSso(
-                    image.bytes,
-                    copy.candidate,
-                    self.payload.items[copy.payload_offset..][0..copy.length],
-                );
-            } else {
-                try allocated_copy.write(image.bytes, copy.candidate, address, copy.length);
-                allocated_copy.writeMenuOperands(
-                    image.bytes,
-                    copy.candidate,
-                    self.payload.items[copy.payload_offset..][0..copy.length],
-                );
-            }
-        }
-        for (self.mutation_copies.items) |copy| {
-            const code = image.code.?;
-            const address = try std.math.add(u64, image.address, copy.payload_offset);
-            try mutation_copy.write(
-                image.bytes,
-                copy.candidate,
-                address,
-                self.payload.items[copy.payload_offset..][0..copy.length],
-                .{
-                    .address = code.address + copy.stub_offset,
-                    .offset = code.offset + copy.stub_offset,
-                    .size = copy.candidate.stubSize(copy.length),
-                },
-            );
-        }
-        for (self.pe_pair_stubs.items) |copy| {
-            const code = image.code.?;
-            const targets = [2]u64{
-                try std.math.add(u64, image.address, copy.offsets[0]),
-                try std.math.add(u64, image.address, copy.offsets[1]),
-            };
-            const stub: executable_layout.Section = .{
-                .address = code.address + copy.stub_offset,
-                .offset = code.offset + copy.stub_offset,
-                .size = copy.selection.stubSize(),
-            };
-            switch (copy.selection) {
-                .branch => |candidate| try pe_pair.writeStub(
-                    image.bytes,
-                    candidate,
-                    targets,
-                    copy.lengths,
-                    stub,
-                ),
-                .cmov => |candidate| try pe_cmov.writeStub(
-                    image.bytes,
-                    candidate,
-                    targets,
-                    copy.lengths,
-                    stub,
-                ),
-            }
-        }
-        for (self.switch_arms.items) |arm| {
-            const target = image.address + arm.offset;
-            if (arm.stub_offset) |offset| {
-                const code = image.code.?;
-                try arm.candidate.writeSharedLengthStub(image.bytes, target, arm.length, .{
-                    .address = code.address + offset,
-                    .offset = code.offset + offset,
-                    .size = arm.candidate.sharedStubSize(),
-                });
-            } else {
-                try arm.candidate.write(image.bytes, target, arm.length);
-            }
-        }
-        for (self.pe_branch_mutations.items) |entry| {
-            const code = image.code.?;
-            const target = try std.math.add(u64, image.address, entry.payload_offset);
-            try pe_branch_mutation.writeStub(
-                image.bytes,
-                entry.candidate,
-                target,
-                entry.length,
-                .{
-                    .address = code.address + entry.stub_offset,
-                    .offset = code.offset + entry.stub_offset,
-                    .size = entry.candidate.stubSize(),
-                },
-            );
-        }
+        try self.applyInlineAndPeEdits(image.bytes, image.address, image.code);
+        try self.applyStubAndAllocatedEdits(image.bytes, image.address, image.code);
         return image.bytes;
     }
 
