@@ -276,7 +276,7 @@ fn checkReportPath(
     }
 }
 
-test "patch_executable: rejects occupied and aliased untranslated paths before creating a backup" {
+test "patch_executable_command: rejects occupied and aliased untranslated paths before creating a backup" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var temp = std.testing.tmpDir(.{});
@@ -333,7 +333,7 @@ test "patch_executable: rejects occupied and aliased untranslated paths before c
     try std.testing.expectError(error.FileNotFound, temp.dir.statFile(io, "report.csv", .{}));
 }
 
-test "patch_executable: clean restores the original after the first patch fails" {
+test "patch_executable_command: clean restores the original after the first patch fails" {
     const clean_game = @import("../external_files/clean_game.zig");
     const io = std.testing.io;
     const allocator = std.testing.allocator;

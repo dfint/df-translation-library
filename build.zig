@@ -117,6 +117,12 @@ pub fn build(b: *std.Build) void {
                 .path = "lint/prefer_expect_equal.zig",
             },
         }, .{ .severity = .@"error" });
+        builder.addRule(.{
+            .custom = .{
+                .name = "df.test_name_prefix",
+                .path = "lint/test_name_prefix.zig",
+            },
+        }, .{ .severity = .@"error" });
         builder.addRule(.{ .builtin = .require_fmt }, .{ .severity = .@"error" });
         builder.addRule(.{
             .custom = .{
