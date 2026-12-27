@@ -142,11 +142,7 @@ fn findTable(executable: []const u8, code: []const u8, address: u64) !?[]const u
     const base_offset = branch_offset + 6;
     const table_offset = base_offset + x86.RIP_LEA_SIZE;
     const jump_offset = table_offset + x86.MOV_ECX_R9_RCX_SCALE4_DISP32_PREFIX.len + @sizeOf(u32);
-    if (code.len < jump_offset + TABLE_JUMP.len or code[limit_offset] >= DISPATCH_LIMIT or
-        !std.mem.startsWith(u8, code[branch_offset..], x86.JA_REL32_PREFIX) or
-        !std.mem.startsWith(u8, code[base_offset..], encoder.leaRipPrefix(.r9)) or
-        !std.mem.startsWith(u8, code[table_offset..], x86.MOV_ECX_R9_RCX_SCALE4_DISP32_PREFIX) or
-        !std.mem.startsWith(u8, code[jump_offset..], TABLE_JUMP)) return null;
+    if (code.len < jump_offset + TABLE_JUMP.len or code[limit_offset] >= DISPATCH_LIMIT or !std.mem.startsWith(u8, code[branch_offset..], x86.JA_REL32_PREFIX) or !std.mem.startsWith(u8, code[base_offset..], encoder.leaRipPrefix(.r9)) or !std.mem.startsWith(u8, code[table_offset..], x86.MOV_ECX_R9_RCX_SCALE4_DISP32_PREFIX) or !std.mem.startsWith(u8, code[jump_offset..], TABLE_JUMP)) return null;
     const base = decoder.decode(code[base_offset..], address + base_offset) catch return null;
     if (base.rip_relative_address != 0) return null;
     const table_operand = table_offset + x86.MOV_ECX_R9_RCX_SCALE4_DISP32_PREFIX.len;
@@ -171,8 +167,7 @@ fn recover(
         const chunk = matchChunk(code[cursor..], length) orelse break;
         const instruction = decoder.decode(code[cursor..], address + cursor) catch return null;
         const target = instruction.rip_relative_address orelse return null;
-        if (target < data_rva or target - data_rva > data.len or chunk.width > data.len - (target - data_rva) or
-            chunk.width > original.len - length) return null;
+        if (target < data_rva or target - data_rva > data.len or chunk.width > data.len - (target - data_rva) or chunk.width > original.len - length) return null;
         @memcpy(original[length..][0..chunk.width], data[@intCast(target - data_rva)..][0..chunk.width]);
         length += chunk.width;
         cursor += instruction.length + chunk.store.len;
@@ -192,9 +187,7 @@ fn recover(
 fn matchChunk(code: []const u8, offset: usize) ?Chunk {
     for (chunks) |chunk| {
         const load_size = chunk.load.len + @sizeOf(i32);
-        if (chunk.offset == offset and code.len >= load_size + chunk.store.len and
-            std.mem.startsWith(u8, code, chunk.load) and
-            std.mem.startsWith(u8, code[load_size..], chunk.store)) return chunk;
+        if (chunk.offset == offset and code.len >= load_size + chunk.store.len and std.mem.startsWith(u8, code, chunk.load) and std.mem.startsWith(u8, code[load_size..], chunk.store)) return chunk;
     }
     return null;
 }
@@ -205,16 +198,12 @@ fn verifyTail(executable: []const u8, code: []const u8, address: u64) !bool {
     var cursor: usize = NUL_SCAN.len;
     const padding = decoder.decode(code[cursor..], address + cursor) catch return false;
     const instruction = code[cursor..][0..padding.length];
-    if (std.mem.eql(u8, instruction, x86.NOP_1_BYTE) or
-        std.mem.eql(u8, instruction, x86.NOP_2_BYTES) or
-        std.mem.startsWith(u8, instruction, x86.MULTIBYTE_NOP_PREFIX) or
-        std.mem.startsWith(u8, instruction, x86.NOP_6_BYTES[0..3]))
+    if (std.mem.eql(u8, instruction, x86.NOP_1_BYTE) or std.mem.eql(u8, instruction, x86.NOP_2_BYTES) or std.mem.startsWith(u8, instruction, x86.MULTIBYTE_NOP_PREFIX) or std.mem.startsWith(u8, instruction, x86.NOP_6_BYTES[0..3]))
         cursor += padding.length;
     if (!std.mem.startsWith(u8, code[cursor..], NUL_SCAN_LOOP ++ CENTER_LABEL_CODE ++
         encoder.leaRipPrefix(.rcx))) return false;
     cursor += NUL_SCAN_LOOP.len + CENTER_LABEL_CODE.len + x86.RIP_LEA_SIZE + CALL_SIZE;
-    if (cursor >= code.len or code.len - cursor <= CONSTRUCT.len or
-        !std.mem.startsWith(u8, code[cursor..], CONSTRUCT)) return false;
+    if (cursor >= code.len or code.len - cursor <= CONSTRUCT.len or !std.mem.startsWith(u8, code[cursor..], CONSTRUCT)) return false;
     cursor += CONSTRUCT.len;
     const slot = readFrameSlot(code, &cursor, .rcx) orelse return false;
     const constructor_address = callTarget(code, address, cursor) orelse return false;

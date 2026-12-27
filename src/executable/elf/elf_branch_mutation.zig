@@ -379,10 +379,8 @@ pub const Candidate = struct {
         if (self.general) |general| {
             if (target > self.guard and target < general.rejoin_end) {
                 if (target == self.rejoin and source == self.slow_exit) return false;
-                if (general.sso_return != 0 and target == general.sso_return and
-                    source >= general.sso_block and source < general.sso_block_end) return false;
-                if (general.followed_jump_src != 0 and source == general.followed_jump_src and
-                    target == general.followed_jump_dst) return false;
+                if (general.sso_return != 0 and target == general.sso_return and source >= general.sso_block and source < general.sso_block_end) return false;
+                if (general.followed_jump_src != 0 and source == general.followed_jump_src and target == general.followed_jump_dst) return false;
                 return true;
             }
             if (target >= self.slow and target < self.slow_end)
@@ -413,8 +411,7 @@ pub const Candidate = struct {
             return target != sso_entry or source != self.guard + head.len + 1 + 3;
         const protected_end = self.rejoin + if (self.shape == .rsi_indexed) @as(usize, 0) else final.len + 2;
         if (target > guard_start and target < protected_end)
-            return !(target == self.guard + compare_offset and source == self.sso_exit) and
-                !(target == self.rejoin and source == self.slow_exit);
+            return !(target == self.guard + compare_offset and source == self.sso_exit) and !(target == self.rejoin and source == self.slow_exit);
         if (target >= self.slow and target < self.slow_end)
             return target != self.slow or source != self.branch;
         return false;
@@ -455,9 +452,7 @@ pub const Candidate = struct {
 
 /// Verifies the unchanged stack capacity check for a fixed-width append.
 fn stackMirrorGuard(code: []const u8, slot: i32, width: usize, shape: MirrorGuard) bool {
-    if (code.len < shape.prefixSize() or !std.mem.startsWith(u8, code, shape.pointer) or
-        std.mem.readInt(i32, code[shape.pointer.len..][0..4], .little) != slot or
-        !std.mem.startsWith(u8, code[shape.pointer.len + 4 ..], shape.capacity)) return false;
+    if (code.len < shape.prefixSize() or !std.mem.startsWith(u8, code, shape.pointer) or std.mem.readInt(i32, code[shape.pointer.len..][0..4], .little) != slot or !std.mem.startsWith(u8, code[shape.pointer.len + 4 ..], shape.capacity)) return false;
     const width_offset = shape.pointer.len + 4 + shape.capacity.len;
     const encoded_width = if (shape.length_bytes == 1)
         @as(i32, @as(i8, @bitCast(code[width_offset])))
@@ -465,9 +460,7 @@ fn stackMirrorGuard(code: []const u8, slot: i32, width: usize, shape: MirrorGuar
         std.mem.readInt(i32, code[width_offset..][0..4], .little);
     const compare_offset = width_offset + shape.length_bytes;
     const capacity_slot = compare_offset + shape.compare.len;
-    return encoded_width == width and std.mem.startsWith(u8, code[compare_offset..], shape.compare) and
-        std.mem.readInt(i32, code[capacity_slot..][0..4], .little) == @as(i64, slot) + 16 and
-        std.mem.startsWith(u8, code[capacity_slot + 4 ..], shape.branch);
+    return encoded_width == width and std.mem.startsWith(u8, code[compare_offset..], shape.compare) and std.mem.readInt(i32, code[capacity_slot..][0..4], .little) == @as(i64, slot) + 16 and std.mem.startsWith(u8, code[capacity_slot + 4 ..], shape.branch);
 }
 
 const MirrorHook = struct { offset: usize, load_target: ?u64 };
@@ -488,9 +481,7 @@ fn stackMirrorHook(code: []const u8, address: u64, width: usize, destination: re
                 return null;
             destination_ready = true;
         }
-        if (effects.writes_memory and
-            (!destination_ready or effects.memory_base != destination.slot() or effects.displacement < 0 or
-                effects.displacement + effects.memory_width > width)) return null;
+        if (effects.writes_memory and (!destination_ready or effects.memory_base != destination.slot() or effects.displacement < 0 or effects.displacement + effects.memory_width > width)) return null;
         if (instruction.rip_relative_address != null) {
             if (destination == .rdx) return null;
             trailing_load = if (std.mem.startsWith(u8, code[cursor..], x86.MOVDQA_XMM0_RIP_PREFIX))
@@ -509,8 +500,7 @@ fn stackMirrorHook(code: []const u8, address: u64, width: usize, destination: re
     if (!destination_ready or last <= load_offset) return null;
     const load = decoder.decode(code[load_offset..], address + load_offset) catch return null;
     const store = decoder.decode(code[last..], address + last) catch return null;
-    if (load.length != STACK_MIRROR_VECTOR_LOAD_SIZE or
-        store.vector.store_register != registers.Xmm.xmm0.slot()) return null;
+    if (load.length != STACK_MIRROR_VECTOR_LOAD_SIZE or store.vector.store_register != registers.Xmm.xmm0.slot()) return null;
     return .{ .offset = load_offset, .load_target = load.rip_relative_address orelse return null };
 }
 
@@ -543,19 +533,12 @@ pub fn findStackMirror(
     branches: []const branch_index.DirectBranch,
 ) !?Candidate {
     const width = original.len;
-    if (width == 0 or width > 255 or ref.kind != .rip_relative or
-        ref.instruction_length != x86.RIP_LEA_SIZE or ref.source < STACK_MIRROR_SLOW_PREFIX or
-        ref.file_offset < STACK_MIRROR_SLOW_PREFIX) return null;
+    if (width == 0 or width > 255 or ref.kind != .rip_relative or ref.instruction_length != x86.RIP_LEA_SIZE or ref.source < STACK_MIRROR_SLOW_PREFIX or ref.file_offset < STACK_MIRROR_SLOW_PREFIX) return null;
     const slow = ref.source - STACK_MIRROR_SLOW_PREFIX;
     const body = (try elf.codeAt(executable, slow)) orelse return null;
     const call = STACK_MIRROR_SLOW_PREFIX + x86.RIP_LEA_SIZE + encoder.movRegToRm(.rdi, .r12).len;
     const exit = call + CALL_SIZE;
-    if (body.len < exit + JUMP_SIZE or body.ptr != executable[ref.file_offset - STACK_MIRROR_SLOW_PREFIX ..].ptr or
-        !std.mem.startsWith(u8, body, x86.LEA_R12_RSP_DISP32_PREFIX) or
-        !std.mem.startsWith(u8, body[STACK_MIRROR_SLOW_LENGTH..], encoder.movImm32Prefix(.r8)) or
-        std.mem.readInt(u32, body[STACK_MIRROR_SLOW_COUNT..][0..4], .little) != width or
-        !std.mem.startsWith(u8, body[STACK_MIRROR_SLOW_ARGUMENTS..], STACK_MIRROR_SLOW_ARGS) or
-        !std.mem.startsWith(u8, body[call - encoder.movRegToRm(.rdi, .r12).len ..], encoder.movRegToRm(.rdi, .r12))) return null;
+    if (body.len < exit + JUMP_SIZE or body.ptr != executable[ref.file_offset - STACK_MIRROR_SLOW_PREFIX ..].ptr or !std.mem.startsWith(u8, body, x86.LEA_R12_RSP_DISP32_PREFIX) or !std.mem.startsWith(u8, body[STACK_MIRROR_SLOW_LENGTH..], encoder.movImm32Prefix(.r8)) or std.mem.readInt(u32, body[STACK_MIRROR_SLOW_COUNT..][0..4], .little) != width or !std.mem.startsWith(u8, body[STACK_MIRROR_SLOW_ARGUMENTS..], STACK_MIRROR_SLOW_ARGS) or !std.mem.startsWith(u8, body[call - encoder.movRegToRm(.rdi, .r12).len ..], encoder.movRegToRm(.rdi, .r12))) return null;
     const slot = std.mem.readInt(i32, body[x86.LEA_R12_RSP_DISP32_PREFIX.len..][0..4], .little);
     if (slot < 0) return null;
     const invoke = decoder.decode(body[call..], slow + call) catch return null;
@@ -568,12 +551,8 @@ pub fn findStackMirror(
     const rejoin = jump.branch_target orelse return null;
     if (rejoin >= slow) return null;
     const final = (try elf.codeAt(executable, rejoin)) orelse return null;
-    if (final.len < 2 * STACK_MIRROR_POINTER_SIZE or
-        !std.mem.startsWith(u8, final, x86.MOV_RAX_RSP_DISP32_PREFIX) or
-        std.mem.readInt(i32, final[x86.MOV_RAX_RSP_DISP32_PREFIX.len..][0..4], .little) != slot or
-        !std.mem.startsWith(u8, final[STACK_MIRROR_POINTER_SIZE..], x86.MOV_RSP_DISP32_R15_PREFIX) or
-        std.mem.readInt(i32, final[STACK_MIRROR_POINTER_SIZE +
-            x86.MOV_RSP_DISP32_R15_PREFIX.len ..][0..4], .little) != @as(i64, slot) + 8) return null;
+    if (final.len < 2 * STACK_MIRROR_POINTER_SIZE or !std.mem.startsWith(u8, final, x86.MOV_RAX_RSP_DISP32_PREFIX) or std.mem.readInt(i32, final[x86.MOV_RAX_RSP_DISP32_PREFIX.len..][0..4], .little) != slot or !std.mem.startsWith(u8, final[STACK_MIRROR_POINTER_SIZE..], x86.MOV_RSP_DISP32_R15_PREFIX) or std.mem.readInt(i32, final[STACK_MIRROR_POINTER_SIZE +
+        x86.MOV_RSP_DISP32_R15_PREFIX.len ..][0..4], .little) != @as(i64, slot) + 8) return null;
 
     const branch_size = x86.JA_REL32_PREFIX.len + @sizeOf(i32);
     const shape = if (width < copied.PAYLOAD_SIZE)
@@ -589,8 +568,7 @@ pub fn findStackMirror(
         if (edge.source < guard_prefix or edge.source + branch_size >= rejoin or rejoin - edge.source > 256) continue;
         const guard = edge.source - guard_prefix;
         const code = (try elf.codeAt(executable, guard)) orelse continue;
-        if (code.len < rejoin - guard or !stackMirrorGuard(code, slot, width, shape) or
-            !std.mem.startsWith(u8, code[guard_prefix..], x86.JA_REL32_PREFIX)) continue;
+        if (code.len < rejoin - guard or !stackMirrorGuard(code, slot, width, shape) or !std.mem.startsWith(u8, code[guard_prefix..], x86.JA_REL32_PREFIX)) continue;
         const start = guard_prefix + branch_size;
         const fast = code[start..@intCast(rejoin - guard)];
         const fast_address = guard + start;
@@ -615,8 +593,7 @@ pub fn findStackMirror(
             shape.destination.slot(),
         );
         for (matches.items) |match| {
-            if (match.base_register_slot != shape.destination.slot() or match.displacement != 0 or
-                !std.mem.eql(u8, match.text, original)) continue;
+            if (match.base_register_slot != shape.destination.slot() or match.displacement != 0 or !std.mem.eql(u8, match.text, original)) continue;
             return .{
                 .ref = ref,
                 .slow = slow,
@@ -775,9 +752,7 @@ pub fn findDiagnosedCached(
     branches: []const branch_index.DirectBranch,
     reason_out: ?*?RejectionReason,
 ) !?Candidate {
-    if (original.len > 127 or translation.len == 0 or translation.len > 127 or
-        std.mem.indexOfScalar(u8, translation, 0) != null or ref.kind != .rip_relative or
-        ref.instruction_length != x86.RIP_LEA_SIZE or ref.source < SLOW_SIZE or ref.file_offset < SLOW_SIZE)
+    if (original.len > 127 or translation.len == 0 or translation.len > 127 or std.mem.indexOfScalar(u8, translation, 0) != null or ref.kind != .rip_relative or ref.instruction_length != x86.RIP_LEA_SIZE or ref.source < SLOW_SIZE or ref.file_offset < SLOW_SIZE)
         return null;
 
     if (try findFrameMutation(
@@ -835,8 +810,7 @@ fn findFixedMutation(
     branches: []const branch_index.DirectBranch,
 ) !?Candidate {
     const rbx_slow_size = encoder.movImm32Prefix(.r8).len + 4 + RBX_SLOW_SETUP.len;
-    const rbx = ref.file_offset >= rbx_slow_size and ref.source >= rbx_slow_size and
-        std.mem.startsWith(u8, executable[ref.file_offset - RBX_SLOW_SETUP.len ..], RBX_SLOW_SETUP);
+    const rbx = ref.file_offset >= rbx_slow_size and ref.source >= rbx_slow_size and std.mem.startsWith(u8, executable[ref.file_offset - RBX_SLOW_SETUP.len ..], RBX_SLOW_SETUP);
     const slow_size = if (rbx) rbx_slow_size else SLOW_SIZE;
     const indexed = !rbx and std.mem.startsWith(
         u8,
@@ -851,10 +825,7 @@ fn findFixedMutation(
         MUTATE_ARGUMENT_SETUP ++ encoder.leaRipPrefix(.rcx);
     const slow_offset = ref.file_offset - slow_size;
     const raw_tail = executable[slow_offset..];
-    if (raw_tail.len < slow_size + x86.RIP_LEA_SIZE + CALL_SIZE + 2 or
-        !std.mem.startsWith(u8, raw_tail, encoder.movImm32Prefix(.r8)) or
-        std.mem.readInt(u32, raw_tail[encoder.movImm32Prefix(.r8).len..][0..4], .little) != original.len or
-        !std.mem.startsWith(u8, raw_tail[encoder.movImm32Prefix(.r8).len + 4 ..], arguments)) return null;
+    if (raw_tail.len < slow_size + x86.RIP_LEA_SIZE + CALL_SIZE + 2 or !std.mem.startsWith(u8, raw_tail, encoder.movImm32Prefix(.r8)) or std.mem.readInt(u32, raw_tail[encoder.movImm32Prefix(.r8).len..][0..4], .little) != original.len or !std.mem.startsWith(u8, raw_tail[encoder.movImm32Prefix(.r8).len + 4 ..], arguments)) return null;
     const slow = ref.source - slow_size;
     const code = (try elf.codeAt(executable, slow)) orelse return null;
     if (code.ptr != raw_tail.ptr or code.len < slow_size + x86.RIP_LEA_SIZE + CALL_SIZE + 2) return null;
@@ -873,15 +844,13 @@ fn findFixedMutation(
     if (rejoin >= slow or rejoin < ENCODING_WINDOW) return null;
     const final = (try elf.codeAt(executable, rejoin)) orelse return null;
     const finalize = if (indexed) RSI_INDEXED_FINALIZE else if (rbx) RBX_FINALIZE else FINALIZE;
-    if (final.len < finalize.len + 2 or !std.mem.startsWith(u8, final, finalize) or
-        final[finalize.len] != original.len or final[finalize.len + 1] != 0) return null;
+    if (final.len < finalize.len + 2 or !std.mem.startsWith(u8, final, finalize) or final[finalize.len] != original.len or final[finalize.len + 1] != 0) return null;
 
     const start_address = rejoin - ENCODING_WINDOW;
     const window = (try elf.codeAt(executable, start_address)) orelse return null;
     if (window.len < ENCODING_WINDOW) return null;
     for ([_]GuardShape{ .legacy, .rbx, .rbp_cached, .rsi_indexed }) |shape| {
-        if ((shape == .rbx) != rbx or (shape == .rsi_indexed) != indexed or
-            (shape == .legacy and !unique)) continue;
+        if ((shape == .rbx) != rbx or (shape == .rsi_indexed) != indexed or (shape == .legacy and !unique)) continue;
         const head = shape.head();
         const limit_size = shape.limitSize();
         var next: usize = limit_size;
@@ -904,8 +873,7 @@ fn findFixedMutation(
                 guard - limit_size,
                 @intCast(candidate.assembly_offset + limit_size),
                 ref.target,
-            ) or
-                index.touchesOtherOwner(slow, @intCast(exit_offset + exit.length), ref.target)) continue;
+            ) or index.touchesOtherOwner(slow, @intCast(exit_offset + exit.length), ref.target)) continue;
             const fast = window[position + candidate.copy_offset .. ENCODING_WINDOW];
             const assembly = window[position + candidate.assembly_offset .. ENCODING_WINDOW];
             if (indexed) {
@@ -915,16 +883,15 @@ fn findFixedMutation(
                     guard - limit_size,
                 )) continue;
                 // The replacement uses only RAX, which the verified join immediately reloads.
-            } else if (!validFastInstructions(fast, guard + candidate.copy_offset, original.len) or
-                !try fastCopyWritesAreDead(
-                    allocator,
-                    executable,
-                    fast,
-                    rejoin,
-                    ref,
-                    translation.len,
-                    false,
-                )) continue;
+            } else if (!validFastInstructions(fast, guard + candidate.copy_offset, original.len) or !try fastCopyWritesAreDead(
+                allocator,
+                executable,
+                fast,
+                rejoin,
+                ref,
+                translation.len,
+                false,
+            )) continue;
             const result: Candidate = .{
                 .ref = ref,
                 .slow = slow,
@@ -951,8 +918,7 @@ fn findFixedMutation(
                 &matches,
             );
             for (matches.items) |match| {
-                if (match.base_register_slot != Gpr.rax.slot() or match.displacement != 0 or
-                    !std.mem.eql(u8, match.text, original)) continue;
+                if (match.base_register_slot != Gpr.rax.slot() or match.displacement != 0 or !std.mem.eql(u8, match.text, original)) continue;
                 return result;
             }
         }
@@ -1041,18 +1007,13 @@ fn parseGeneralRejoin(
         }
         if (e.indexed_write) |iw| {
             const zero_imm = if (step.immediates[0]) |imm| imm.bit_size == 8 and imm.value == 0 else false;
-            if (zero_imm and iw.width == 1 and iw.displacement == old_len and
-                step.length >= 2 and code[offset + step.length - 1] == 0 and
-                code[offset + step.length - 2] == @as(u8, @intCast(old_len)))
-            {
+            if (zero_imm and iw.width == 1 and iw.displacement == old_len and step.length >= 2 and code[offset + step.length - 1] == 0 and code[offset + step.length - 2] == @as(u8, @intCast(old_len))) {
                 if (@popCount(length_store_regs) != 1) return null;
                 const nul_ptr_src = stack_loads[iw.base];
                 if (saw_heap_len) {
                     if (heap_len_count != 1 or nul_ptr_src.base != heap_len_obj or nul_ptr_src.disp != 0)
                         return null;
-                } else if (!saw_stack_len or nul_ptr_src.base != len_store_base or
-                    len_store_disp != nul_ptr_src.disp + 8)
-                {
+                } else if (!saw_stack_len or nul_ptr_src.base != len_store_base or len_store_disp != nul_ptr_src.disp + 8) {
                     return null;
                 }
                 const old_size_reg = gprFromSlot(iw.index) orelse return null;
@@ -1104,9 +1065,7 @@ fn parseGeneralSlowPath(
         if (offset >= code.len) return null;
         const step = decoder.decode(code[offset..], slow + offset) catch return null;
         if (step.flow != .next) return null;
-        if (std.mem.startsWith(u8, code[offset..], encoder.movImm32Prefix(.r8)) and step.length == 6 and
-            std.mem.readInt(u32, code[offset + 2 ..][0..4], .little) == old_len)
-        {
+        if (std.mem.startsWith(u8, code[offset..], encoder.movImm32Prefix(.r8)) and step.length == 6 and std.mem.readInt(u32, code[offset + 2 ..][0..4], .little) == old_len) {
             argument_file_offset = base_file_offset + offset + 2;
         } else if (step.effects.registers_written & Gpr.r8.mask() != 0) {
             argument_file_offset = null;
@@ -1121,8 +1080,7 @@ fn parseGeneralSlowPath(
     if (slow + offset != ref_source or argument_file_offset == null or !saw_zero_rdx) return null;
     if (offset + x86.RIP_LEA_SIZE > code.len) return null;
     const ref_step = decoder.decode(code[offset..], slow + offset) catch return null;
-    if (ref_step.length != x86.RIP_LEA_SIZE or ref_step.effects.destination_register != Gpr.rcx.slot() or
-        ref_step.rip_relative_address == null) return null;
+    if (ref_step.length != x86.RIP_LEA_SIZE or ref_step.effects.destination_register != Gpr.rcx.slot() or ref_step.rip_relative_address == null) return null;
     offset += x86.RIP_LEA_SIZE;
     // Allow up to 2 setup instructions after `lea rcx, [rip+...]` before `call _M_mutate`.
     var call_step: ?decoder.Instruction = null;
@@ -1134,8 +1092,7 @@ fn parseGeneralSlowPath(
             offset += step.length;
             break;
         }
-        if (step.flow != .next or
-            (step.effects.registers_written & Gpr.maskOf(&.{ .rcx, .rdx, .r8 })) != 0) return null;
+        if (step.flow != .next or (step.effects.registers_written & Gpr.maskOf(&.{ .rcx, .rdx, .r8 })) != 0) return null;
         offset += step.length;
     }
     const call = call_step orelse return null;
@@ -1347,9 +1304,7 @@ fn findGeneralMutationDiagnosed(
         };
         pos_cursor += if (aligned_start != null) step.length else 1;
         const base = step.effects.base_address orelse continue;
-        if (base.register != rejoin_info.old_size_reg.slot() or
-            base.displacement != original.len or
-            active_window[pos + step.length - 1] != @as(u8, @intCast(original.len))) continue;
+        if (base.register != rejoin_info.old_size_reg.slot() or base.displacement != original.len or active_window[pos + step.length - 1] != @as(u8, @intCast(original.len))) continue;
         if (step.effects.destination_register == rejoin_info.new_len_reg.slot()) {
             lea_pos = pos;
             new_len_guard_reg = step.effects.destination_register;
@@ -1361,11 +1316,7 @@ fn findGeneralMutationDiagnosed(
                     if (sp >= ja_pos) break;
                     const sstep = decoder.decode(active_window[sp..ja_pos], active_window_addr + sp) catch break;
                     const se = sstep.effects;
-                    if (se.writes_memory and se.memory_width == 8 and
-                        se.memory_base == rejoin_info.new_len_spill_base and
-                        se.displacement == rejoin_info.new_len_spill_disp and
-                        (se.registers_read & reg_bit) != 0)
-                    {
+                    if (se.writes_memory and se.memory_width == 8 and se.memory_base == rejoin_info.new_len_spill_base and se.displacement == rejoin_info.new_len_spill_disp and (se.registers_read & reg_bit) != 0) {
                         spill_store_pos = sp;
                         break;
                     }
@@ -1380,11 +1331,7 @@ fn findGeneralMutationDiagnosed(
                 if (sp >= ja_pos) break;
                 const sstep = decoder.decode(active_window[sp..ja_pos], active_window_addr + sp) catch break;
                 const se = sstep.effects;
-                if (se.writes_memory and se.memory_width == 8 and
-                    se.memory_base == rejoin_info.new_len_spill_base and
-                    se.displacement == rejoin_info.new_len_spill_disp and
-                    (se.registers_read & tmp_bit) != 0)
-                {
+                if (se.writes_memory and se.memory_width == 8 and se.memory_base == rejoin_info.new_len_spill_base and se.displacement == rejoin_info.new_len_spill_disp and (se.registers_read & tmp_bit) != 0) {
                     lea_pos = pos;
                     new_len_guard_reg = step.effects.destination_register;
                     spill_store_pos = sp;
@@ -1420,12 +1367,7 @@ fn findGeneralMutationDiagnosed(
             else
                 null;
             lim_cursor += if (step_for_advance) |st| st.length else 1;
-            if (active_window[pos] == 0x48 and active_window[pos + 1] == 0x83 and
-                (active_window[pos + 2] & 0xf8) == 0xf8 and
-                active_window[pos + 3] == @as(u8, @intCast(original.len - 1)) and
-                (active_window[pos + 4] == 0x76 or
-                    (pos + 6 <= guard_pos and active_window[pos + 4] == 0x0f and active_window[pos + 5] == 0x86)))
-            {
+            if (active_window[pos] == 0x48 and active_window[pos + 1] == 0x83 and (active_window[pos + 2] & 0xf8) == 0xf8 and active_window[pos + 3] == @as(u8, @intCast(original.len - 1)) and (active_window[pos + 4] == 0x76 or (pos + 6 <= guard_pos and active_window[pos + 4] == 0x0f and active_window[pos + 5] == 0x86))) {
                 const lim_step = step_for_advance orelse
                     (decoder.decode(active_window[pos..guard_pos], active_window_addr + pos) catch continue);
                 if (lim_step.length != 4 or (lim_step.effects.registers_read & rejoin_info.old_size_reg.mask()) == 0)
@@ -1446,9 +1388,7 @@ fn findGeneralMutationDiagnosed(
                         reaches_guard = false;
                         break;
                     };
-                    if (mid_step.flow != .next or
-                        (mid_step.effects.registers_written & rejoin_info.old_size_reg.mask()) != 0)
-                    {
+                    if (mid_step.flow != .next or (mid_step.effects.registers_written & rejoin_info.old_size_reg.mask()) != 0) {
                         reaches_guard = false;
                         break;
                     }
@@ -1479,18 +1419,14 @@ fn findGeneralMutationDiagnosed(
             setRejection(reason_out, .fast_copy_not_linear);
             return null;
         }
-        if (rejoin_info.new_len_spill_base == 0 and
-            (step.effects.registers_written & rejoin_info.new_len_reg.mask()) != 0)
-        {
+        if (rejoin_info.new_len_spill_base == 0 and (step.effects.registers_written & rejoin_info.new_len_reg.mask()) != 0) {
             setRejection(reason_out, .fast_copy_not_linear);
             return null;
         }
         if (!saw_first_add) {
             if (step.effects.alu) |alu| {
-                if (alu.kind == .add and step.effects.destination_register != 0 and
-                    alu.source_register == rejoin_info.old_size_reg.slot() and
-                    (pre_add_written & (registers.registerBit(step.effects.destination_register) |
-                        rejoin_info.old_size_reg.mask())) == 0)
+                if (alu.kind == .add and step.effects.destination_register != 0 and alu.source_register == rejoin_info.old_size_reg.slot() and (pre_add_written & (registers.registerBit(step.effects.destination_register) |
+                    rejoin_info.old_size_reg.mask())) == 0)
                 {
                     copy_pos = cur + step.length;
                     saw_first_add = true;
@@ -1545,16 +1481,11 @@ fn findGeneralMutationDiagnosed(
             if ((step.effects.registers_written & registers.registerBit(new_len_guard_reg)) != 0) {
                 reg_clobbered = true;
             }
-            if (rejoin_info.new_len_spill_base != 0 and scan_pos > (spill_store_pos orelse guard_pos) and
-                step.effects.writes_memory and step.effects.memory_base == rejoin_info.new_len_spill_base and
-                step.effects.displacement == rejoin_info.new_len_spill_disp)
-            {
+            if (rejoin_info.new_len_spill_base != 0 and scan_pos > (spill_store_pos orelse guard_pos) and step.effects.writes_memory and step.effects.memory_base == rejoin_info.new_len_spill_base and step.effects.displacement == rejoin_info.new_len_spill_disp) {
                 spill_clobbered = true;
             }
         }
-        if (step.flow == .conditional and (active_window[scan_pos] == 0x74 or
-            (step.length >= 2 and active_window[scan_pos] == 0x0f and active_window[scan_pos + 1] == 0x84)))
-        {
+        if (step.flow == .conditional and (active_window[scan_pos] == 0x74 or (step.length >= 2 and active_window[scan_pos] == 0x0f and active_window[scan_pos + 1] == 0x84))) {
             if (step.branch_target) |target| {
                 if (try elf.codeAt(executable, target)) |sso_code| {
                     var sso_off: usize = 0;
@@ -1564,9 +1495,7 @@ fn findGeneralMutationDiagnosed(
                         const sso_step = decoder.decode(sso_code[sso_off..], target + sso_off) catch break;
                         if (sso_step.flow == .jump) {
                             if (sso_step.branch_target) |ret_target| {
-                                if (ret_target > active_window_addr + scan_pos and
-                                    ret_target <= active_window_addr + ja_pos)
-                                {
+                                if (ret_target > active_window_addr + scan_pos and ret_target <= active_window_addr + ja_pos) {
                                     if (sso_clobbered) {
                                         setRejection(reason_out, .capacity_check_not_found);
                                         return null;
@@ -1583,10 +1512,7 @@ fn findGeneralMutationDiagnosed(
                         if (sso_step.flow != .next) break;
                         const sso_writes_new_len = (sso_step.effects.registers_written &
                             registers.registerBit(new_len_guard_reg)) != 0;
-                        const sso_writes_spill = rejoin_info.new_len_spill_base != 0 and
-                            sso_step.effects.writes_memory and
-                            sso_step.effects.memory_base == rejoin_info.new_len_spill_base and
-                            sso_step.effects.displacement == rejoin_info.new_len_spill_disp;
+                        const sso_writes_spill = rejoin_info.new_len_spill_base != 0 and sso_step.effects.writes_memory and sso_step.effects.memory_base == rejoin_info.new_len_spill_base and sso_step.effects.displacement == rejoin_info.new_len_spill_disp;
                         if ((rejoin_info.new_len_spill_base == 0 and sso_writes_new_len) or sso_writes_spill) {
                             sso_clobbered = true;
                         }
@@ -1607,8 +1533,7 @@ fn findGeneralMutationDiagnosed(
         setRejection(reason_out, .capacity_check_not_found);
         return null;
     };
-    const is_cmp64 = cmp_step.length >= 3 and (active_window[cmp_pos] & 0xf8) == 0x48 and
-        (active_window[cmp_pos + 1] == 0x39 or active_window[cmp_pos + 1] == 0x3b);
+    const is_cmp64 = cmp_step.length >= 3 and (active_window[cmp_pos] & 0xf8) == 0x48 and (active_window[cmp_pos + 1] == 0x39 or active_window[cmp_pos + 1] == 0x3b);
     const cmp_reads_new_len = if (is_cmp64) blk: {
         const rex = active_window[cmp_pos];
         const cmp_op = active_window[cmp_pos + 1];
@@ -1616,22 +1541,14 @@ fn findGeneralMutationDiagnosed(
         const reg_enc = (((rex >> 2) & 1) << 3) | ((modrm >> 3) & 7);
         const rm_enc = ((rex & 1) << 3) | (modrm & 7);
         const new_len_enc = (gprFromSlot(new_len_guard_reg) orelse break :blk false).encoding();
-        const left_is_reg = !reg_clobbered and
-            ((cmp_op == 0x3b and reg_enc == new_len_enc) or
-                (cmp_op == 0x39 and (modrm >> 6) == 3 and rm_enc == new_len_enc));
-        const left_is_spill = !spill_clobbered and rejoin_info.new_len_spill_base != 0 and
-            cmp_op == 0x39 and (modrm >> 6) != 3 and
-            if (cmp_step.effects.memory_read) |mem|
-                mem.base == rejoin_info.new_len_spill_base and
-                    mem.displacement == rejoin_info.new_len_spill_disp and
-                    mem.width == 8
-            else
-                false;
+        const left_is_reg = !reg_clobbered and ((cmp_op == 0x3b and reg_enc == new_len_enc) or (cmp_op == 0x39 and (modrm >> 6) == 3 and rm_enc == new_len_enc));
+        const left_is_spill = !spill_clobbered and rejoin_info.new_len_spill_base != 0 and cmp_op == 0x39 and (modrm >> 6) != 3 and if (cmp_step.effects.memory_read) |mem|
+            mem.base == rejoin_info.new_len_spill_base and mem.displacement == rejoin_info.new_len_spill_disp and mem.width == 8
+        else
+            false;
         break :blk left_is_reg or left_is_spill;
     } else false;
-    if (scan_pos != ja_pos or !is_cmp64 or cmp_step.effects.writes_memory or
-        cmp_step.effects.registers_written != 0 or !cmp_reads_new_len)
-    {
+    if (scan_pos != ja_pos or !is_cmp64 or cmp_step.effects.writes_memory or cmp_step.effects.registers_written != 0 or !cmp_reads_new_len) {
         setRejection(reason_out, .capacity_check_not_found);
         return null;
     }
@@ -1658,17 +1575,15 @@ fn findGeneralMutationDiagnosed(
         rejoin,
         sso_jmp_addr,
         sso_return,
-    ) or branch_index.hasInteriorEntry(branches, slow + 1, slow_info.slow_end) or
-        (sso_block != 0 and hasUnexpectedInteriorEntry(
-            branches,
-            sso_block,
-            sso_block_end,
-            sso_je_addr,
-            sso_block,
-            0,
-            0,
-        )))
-    {
+    ) or branch_index.hasInteriorEntry(branches, slow + 1, slow_info.slow_end) or (sso_block != 0 and hasUnexpectedInteriorEntry(
+        branches,
+        sso_block,
+        sso_block_end,
+        sso_je_addr,
+        sso_block,
+        0,
+        0,
+    ))) {
         setRejection(reason_out, .interior_entry);
         return null;
     }
@@ -1684,18 +1599,13 @@ fn findGeneralMutationDiagnosed(
         allowed_rejoin_dst,
     )) {
         const rejoin_span = rejoin_info.rejoin_end - rejoin;
-        if (!rejoin_info.is_position_independent or
-            slow_info.slow_end - slow_info.slow_exit < JUMP_SIZE or
-            rejoin_span == 0 or rejoin_span > 64)
-        {
+        if (!rejoin_info.is_position_independent or slow_info.slow_end - slow_info.slow_exit < JUMP_SIZE or rejoin_span == 0 or rejoin_span > 64) {
             setRejection(reason_out, .interior_entry);
             return null;
         }
         private_rejoin_len = @intCast(rejoin_span);
     }
-    if (index.touchesOtherOwner(guard, @intCast(active_window_addr + fast_start_pos - guard), ref.target) or
-        index.touchesOtherOwner(slow, @intCast(slow_info.slow_end - slow), ref.target))
-    {
+    if (index.touchesOtherOwner(guard, @intCast(active_window_addr + fast_start_pos - guard), ref.target) or index.touchesOtherOwner(slow, @intCast(slow_info.slow_end - slow), ref.target)) {
         setRejection(reason_out, .touches_other_owner);
         return null;
     }
@@ -1710,17 +1620,15 @@ fn findGeneralMutationDiagnosed(
         fast_copy_slice,
         fast_copy,
     )) {
-        if (addr_base == .rsp or addr_index == .rsp or
-            !try fastCopyWritesNotRead(
-                allocator,
-                cfg_cache,
-                executable,
-                rejoin,
-                ref,
-                fast_copy_slice,
-                fast_copy,
-            ))
-        {
+        if (addr_base == .rsp or addr_index == .rsp or !try fastCopyWritesNotRead(
+            allocator,
+            cfg_cache,
+            executable,
+            rejoin,
+            ref,
+            fast_copy_slice,
+            fast_copy,
+        )) {
             setRejection(reason_out, .live_scratch_register);
             return null;
         }
@@ -1740,9 +1648,7 @@ fn findGeneralMutationDiagnosed(
         );
         var matched_text = false;
         for (matches.items) |match| {
-            if (match.base_register_slot == copy_base_reg.slot() and match.displacement == 0 and
-                std.mem.eql(u8, match.text, original))
-            {
+            if (match.base_register_slot == copy_base_reg.slot() and match.displacement == 0 and std.mem.eql(u8, match.text, original)) {
                 matched_text = true;
                 break;
             }
@@ -1808,10 +1714,7 @@ fn earliestLinearPredecessor(cfg: function_cfg.FunctionCfg, ja_addr: u64, max_ba
     for (0..2) |_| {
         var found: ?u32 = null;
         for (cfg.blocks, 0..) |blk, idx| {
-            if (blk.end == earliest and
-                (blk.succs[0] == cur_idx or blk.succs[1] == cur_idx) and
-                ja_addr - blk.start <= max_back)
-            {
+            if (blk.end == earliest and (blk.succs[0] == cur_idx or blk.succs[1] == cur_idx) and ja_addr - blk.start <= max_back) {
                 found = @intCast(idx);
                 break;
             }
@@ -1949,17 +1852,13 @@ fn validGeneralFastCopy(
         if (effects.writes_memory) {
             const valid_dest = if (index_register) |ir|
                 if (effects.indexed_write) |iw|
-                    iw.base == base_register.slot() and iw.index == ir.slot() and
-                        iw.displacement >= 0 and iw.displacement + iw.width <= length
+                    iw.base == base_register.slot() and iw.index == ir.slot() and iw.displacement >= 0 and iw.displacement + iw.width <= length
                 else
                     false
             else
-                effects.memory_base == base_register.slot() and effects.displacement >= 0 and
-                    effects.displacement + effects.memory_width <= length;
-            if (!valid_dest or !(effects.immediate_source or effects.source_register != 0 or
-                instruction.vector.store_register != 0)) return false;
-        } else if (instruction.vector.load_register == 0 and !(effects.destination_register != 0 and
-            effects.immediate_source)) return false;
+                effects.memory_base == base_register.slot() and effects.displacement >= 0 and effects.displacement + effects.memory_width <= length;
+            if (!valid_dest or !(effects.immediate_source or effects.source_register != 0 or instruction.vector.store_register != 0)) return false;
+        } else if (instruction.vector.load_register == 0 and !(effects.destination_register != 0 and effects.immediate_source)) return false;
         cursor += instruction.length;
     }
     return cursor == code.len;
@@ -1994,9 +1893,7 @@ fn indexedGeneralFastCopyMatchesText(
         ) void {
             if (step.vector.load_register != 0 and step.vector.width > 0 and step.vector.width <= 16) {
                 if (step.rip_relative_address) |rip| {
-                    if (rip >= str_sec.address and
-                        rip - str_sec.address + step.vector.width <= str_sec.size)
-                    {
+                    if (rip >= str_sec.address and rip - str_sec.address + step.vector.width <= str_sec.size) {
                         var vec: [16]u8 = @splat(0);
                         const src_off = str_sec.offset + @as(usize, @intCast(rip - str_sec.address));
                         @memcpy(vec[0..step.vector.width], exec[src_off..][0..step.vector.width]);
@@ -2209,9 +2106,7 @@ fn hasUnexpectedInteriorEntry(
 /// Matches a complete indexed dword copy followed only by alignment padding.
 fn matchesIndexedDword(code: []const u8, original: []const u8) bool {
     const prefix = x86.MOV_DWORD_RAX_RBP_IMM32_PREFIX;
-    if (original.len != @sizeOf(u32) or !std.mem.startsWith(u8, code, prefix) or
-        code.len < prefix.len + original.len or
-        !std.mem.eql(u8, code[prefix.len..][0..original.len], original)) return false;
+    if (original.len != @sizeOf(u32) or !std.mem.startsWith(u8, code, prefix) or code.len < prefix.len + original.len or !std.mem.eql(u8, code[prefix.len..][0..original.len], original)) return false;
     const tail = code[prefix.len + original.len ..];
     return tail.len == 0 or isFastCopyPadding(tail);
 }
@@ -2238,8 +2133,7 @@ fn precededByJump(executable: []const u8, branches: []const branch_index.DirectB
         const instruction = decoder.decode(code, branch.source) catch continue;
         if (instruction.flow != .jump or instruction.length > size or instruction.branch_target == entry) continue;
         const padding_bytes = code[instruction.length..size];
-        if ((padding_bytes.len == 0 or isFastCopyPadding(padding_bytes)) and
-            !branch_index.hasInteriorEntry(branches, branch.source, entry)) return true;
+        if ((padding_bytes.len == 0 or isFastCopyPadding(padding_bytes)) and !branch_index.hasInteriorEntry(branches, branch.source, entry)) return true;
     }
     return false;
 }
@@ -2255,11 +2149,8 @@ fn hasIndexedReceiverAlias(
     if (!try precededByJump(executable, branches, guard)) return false;
     for (branches) |entry| {
         const dispatch = entry.target;
-        if (dispatch > dispatch_branch or dispatch_branch - dispatch > 96 or
-            entry.source >= dispatch or dispatch - entry.source > 512) continue;
-        if (soleDirectEntry(branches, dispatch, dispatch_branch + 1) != entry.source or
-            !try preservesReceiverAlias(executable, dispatch, dispatch_branch, false) or
-            !try precededByJump(executable, branches, dispatch)) continue;
+        if (dispatch > dispatch_branch or dispatch_branch - dispatch > 96 or entry.source >= dispatch or dispatch - entry.source > 512) continue;
+        if (soleDirectEntry(branches, dispatch, dispatch_branch + 1) != entry.source or !try preservesReceiverAlias(executable, dispatch, dispatch_branch, false) or !try precededByJump(executable, branches, dispatch)) continue;
 
         const section = (try elf.codeSectionAt(executable, entry.source)) orelse continue;
         const start = @max(section.address, entry.source -| 96);
@@ -2297,25 +2188,12 @@ fn preservesReceiverAlias(executable: []const u8, start: u64, end: u64, establis
 
 /// Verifies the frame slot, length and capacity checks for a CMOV-based branch.
 fn frameGuard(code: []const u8, slot: u8, length: usize) bool {
-    return code.len >= FRAME_BRANCH_OFFSET + 6 and std.mem.startsWith(u8, code, FRAME_MAX_LENGTH) and
-        code[FRAME_MAX_LENGTH.len] == slot +% 8 and
-        std.mem.startsWith(u8, code[FRAME_MAX_LENGTH.len + 1 ..], FRAME_MAX_COMPARE) and
-        code[FRAME_MAX_OPERAND] == length - 1 and
-        std.mem.startsWith(u8, code[FRAME_MAX_OPERAND + 1 ..], x86.JBE_REL32_PREFIX) and
-        std.mem.startsWith(u8, code[FRAME_POINTER_OFFSET..], x86.MOV_RDX_RBP_DISP8_PREFIX) and
-        code[FRAME_POINTER_OFFSET + x86.MOV_RDX_RBP_DISP8_PREFIX.len] == slot and
-        std.mem.startsWith(
-            u8,
-            code[FRAME_POINTER_OFFSET + x86.MOV_RDX_RBP_DISP8_PREFIX.len + 1 ..],
-            FRAME_DEFAULT_CAPACITY ++ x86.CMP_RDX_RBP_DISP32_PREFIX,
-        ) and
-        std.mem.readInt(i32, code[FRAME_LENGTH_OFFSET - 4 ..][0..4], .little) ==
-            @as(i32, @as(i8, @bitCast(slot))) + 16 and
-        std.mem.startsWith(u8, code[FRAME_LENGTH_OFFSET..], x86.LEA_RDI_RBX_DISP8_PREFIX) and
-        code[FRAME_LENGTH_OFFSET + x86.LEA_RDI_RBX_DISP8_PREFIX.len] == length and
-        std.mem.startsWith(u8, code[FRAME_CAPACITY_OFFSET..], x86.CMOVNE_RAX_RBP_DISP8_PREFIX) and
-        code[FRAME_CAPACITY_OFFSET + x86.CMOVNE_RAX_RBP_DISP8_PREFIX.len] == slot +% 16 and
-        std.mem.startsWith(u8, code[FRAME_CAPACITY_COMPARE_OFFSET..], FRAME_COMPARE_CAPACITY);
+    return code.len >= FRAME_BRANCH_OFFSET + 6 and std.mem.startsWith(u8, code, FRAME_MAX_LENGTH) and code[FRAME_MAX_LENGTH.len] == slot +% 8 and std.mem.startsWith(u8, code[FRAME_MAX_LENGTH.len + 1 ..], FRAME_MAX_COMPARE) and code[FRAME_MAX_OPERAND] == length - 1 and std.mem.startsWith(u8, code[FRAME_MAX_OPERAND + 1 ..], x86.JBE_REL32_PREFIX) and std.mem.startsWith(u8, code[FRAME_POINTER_OFFSET..], x86.MOV_RDX_RBP_DISP8_PREFIX) and code[FRAME_POINTER_OFFSET + x86.MOV_RDX_RBP_DISP8_PREFIX.len] == slot and std.mem.startsWith(
+        u8,
+        code[FRAME_POINTER_OFFSET + x86.MOV_RDX_RBP_DISP8_PREFIX.len + 1 ..],
+        FRAME_DEFAULT_CAPACITY ++ x86.CMP_RDX_RBP_DISP32_PREFIX,
+    ) and std.mem.readInt(i32, code[FRAME_LENGTH_OFFSET - 4 ..][0..4], .little) ==
+        @as(i32, @as(i8, @bitCast(slot))) + 16 and std.mem.startsWith(u8, code[FRAME_LENGTH_OFFSET..], x86.LEA_RDI_RBX_DISP8_PREFIX) and code[FRAME_LENGTH_OFFSET + x86.LEA_RDI_RBX_DISP8_PREFIX.len] == length and std.mem.startsWith(u8, code[FRAME_CAPACITY_OFFSET..], x86.CMOVNE_RAX_RBP_DISP8_PREFIX) and code[FRAME_CAPACITY_OFFSET + x86.CMOVNE_RAX_RBP_DISP8_PREFIX.len] == slot +% 16 and std.mem.startsWith(u8, code[FRAME_CAPACITY_COMPARE_OFFSET..], FRAME_COMPARE_CAPACITY);
 }
 
 /// Finds the frame-based variant with a conditional capacity load and a copy through RDX.
@@ -2336,14 +2214,11 @@ fn findFrameMutation(
     const code = executable[offset..];
     const call_offset = FRAME_SLOW_PREFIX + x86.RIP_LEA_SIZE + encoder.movRegToRm(.rdi, .r13).len;
     const exit_offset = call_offset + CALL_SIZE;
-    if (code.len < exit_offset + JUMP_SIZE or !std.mem.startsWith(u8, code, x86.LEA_R13_RBP_DISP8_PREFIX) or
-        !std.mem.startsWith(u8, code[FRAME_SLOW_LENGTH_LOAD..], encoder.movImm32Prefix(.r8))) return null;
+    if (code.len < exit_offset + JUMP_SIZE or !std.mem.startsWith(u8, code, x86.LEA_R13_RBP_DISP8_PREFIX) or !std.mem.startsWith(u8, code[FRAME_SLOW_LENGTH_LOAD..], encoder.movImm32Prefix(.r8))) return null;
     const slot = code[x86.LEA_R13_RBP_DISP8_PREFIX.len];
     if (slot < 0x80 or slot > 0xef) return null;
     const argument = FRAME_SLOW_LENGTH_LOAD + encoder.movImm32Prefix(.r8).len;
-    if (std.mem.readInt(u32, code[argument..][0..4], .little) != original.len or
-        !std.mem.startsWith(u8, code[argument + 4 ..], FRAME_SLOW_ARGUMENTS ++ encoder.leaRipPrefix(.rcx)) or
-        !std.mem.startsWith(u8, code[FRAME_SLOW_PREFIX + x86.RIP_LEA_SIZE ..], encoder.movRegToRm(.rdi, .r13))) return null;
+    if (std.mem.readInt(u32, code[argument..][0..4], .little) != original.len or !std.mem.startsWith(u8, code[argument + 4 ..], FRAME_SLOW_ARGUMENTS ++ encoder.leaRipPrefix(.rcx)) or !std.mem.startsWith(u8, code[FRAME_SLOW_PREFIX + x86.RIP_LEA_SIZE ..], encoder.movRegToRm(.rdi, .r13))) return null;
     const call = decoder.decode(code[call_offset..], slow + call_offset) catch return null;
     if (call.flow != .call or call.length != CALL_SIZE) return null;
     const mutate_target = call.branch_target orelse return null;
@@ -2353,12 +2228,7 @@ fn findFrameMutation(
     const rejoin = exit.branch_target orelse return null;
     if (rejoin >= slow or rejoin < ENCODING_WINDOW) return null;
     const final = (try elf.codeAt(executable, rejoin)) orelse return null;
-    if (final.len < FRAME_FINAL_SIZE or !std.mem.startsWith(u8, final, x86.MOV_RAX_RBP_DISP8_PREFIX) or
-        final[x86.MOV_RAX_RBP_DISP8_PREFIX.len] != slot or
-        !std.mem.startsWith(u8, final[FRAME_FINAL_LENGTH_OFFSET..], x86.MOV_RBP_DISP8_R12_PREFIX) or
-        final[FRAME_FINAL_NUL_OFFSET - 1] != slot +% 8 or
-        !std.mem.startsWith(u8, final[FRAME_FINAL_NUL_OFFSET..], x86.MOV_BYTE_RAX_RBX_DISP8_IMM8_PREFIX) or
-        final[FRAME_FINAL_SIZE - 2] != original.len or final[FRAME_FINAL_SIZE - 1] != 0) return null;
+    if (final.len < FRAME_FINAL_SIZE or !std.mem.startsWith(u8, final, x86.MOV_RAX_RBP_DISP8_PREFIX) or final[x86.MOV_RAX_RBP_DISP8_PREFIX.len] != slot or !std.mem.startsWith(u8, final[FRAME_FINAL_LENGTH_OFFSET..], x86.MOV_RBP_DISP8_R12_PREFIX) or final[FRAME_FINAL_NUL_OFFSET - 1] != slot +% 8 or !std.mem.startsWith(u8, final[FRAME_FINAL_NUL_OFFSET..], x86.MOV_BYTE_RAX_RBX_DISP8_IMM8_PREFIX) or final[FRAME_FINAL_SIZE - 2] != original.len or final[FRAME_FINAL_SIZE - 1] != 0) return null;
 
     const window_start = rejoin - ENCODING_WINDOW;
     const window = (try elf.codeAt(executable, window_start)) orelse return null;
@@ -2377,18 +2247,16 @@ fn findFrameMutation(
         if (!std.mem.startsWith(u8, guard[after_branch..], encoder.addReg(.rdx, .rbx))) continue;
         const fast = after_branch + encoder.addReg(.rdx, .rbx).len;
         const copy = guard[fast..];
-        if (copy.len < JUMP_SIZE or !validFastCopy(copy, address + fast, original.len, .rdx) or
-            !try fastCopyWritesAreDead(
-                allocator,
-                executable,
-                copy,
-                rejoin,
-                ref,
-                translation_len,
-                true,
-            )) continue;
-        if (index.touchesOtherOwner(address, @intCast(fast), ref.target) or
-            index.touchesOtherOwner(slow, @intCast(exit_offset + exit.length), ref.target)) continue;
+        if (copy.len < JUMP_SIZE or !validFastCopy(copy, address + fast, original.len, .rdx) or !try fastCopyWritesAreDead(
+            allocator,
+            executable,
+            copy,
+            rejoin,
+            ref,
+            translation_len,
+            true,
+        )) continue;
+        if (index.touchesOtherOwner(address, @intCast(fast), ref.target) or index.touchesOtherOwner(slow, @intCast(exit_offset + exit.length), ref.target)) continue;
 
         var matches: std.ArrayList(assembled.Match) = .empty;
         defer matches.deinit(allocator);
@@ -2402,8 +2270,7 @@ fn findFrameMutation(
             &matches,
         );
         for (matches.items) |match| {
-            if (match.base_register_slot != Gpr.rdx.slot() or match.displacement != 0 or
-                !std.mem.eql(u8, match.text, original)) continue;
+            if (match.base_register_slot != Gpr.rdx.slot() or match.displacement != 0 or !std.mem.eql(u8, match.text, original)) continue;
             return .{
                 .ref = ref,
                 .slow = slow,
@@ -2428,9 +2295,7 @@ const LOAD_SSO_CAPACITY = "\xba\x0f\x00\x00\x00";
 /// Verifies the length-limit comparison that precedes this register-based append.
 fn hasLimit(code: []const u8, length: usize, shape: GuardShape) bool {
     const prefix = shape.limit();
-    return code.len == shape.limitSize() and prefix.len != 0 and length != 0 and
-        std.mem.startsWith(u8, code, prefix) and code[prefix.len] == length - 1 and
-        std.mem.startsWith(u8, code[prefix.len + 1 ..], x86.JBE_REL32_PREFIX);
+    return code.len == shape.limitSize() and prefix.len != 0 and length != 0 and std.mem.startsWith(u8, code, prefix) and code[prefix.len] == length - 1 and std.mem.startsWith(u8, code[prefix.len + 1 ..], x86.JBE_REL32_PREFIX);
 }
 
 /// Verifies the heap/SSO capacity join and the branch to the matching slow block.
@@ -2453,9 +2318,7 @@ fn matchGuard(
     const sso_check = head.len + 1;
     const compare_offset = sso_check + sso_compare.len + 4 + 4;
     const branch_offset = compare_offset + 3;
-    if (code.len < branch_offset + 2 or
-        code[head.len] != length or !std.mem.startsWith(u8, code[sso_check..], sso_compare) or
-        !std.mem.startsWith(u8, code[compare_offset - 4 ..], capacity)) return null;
+    if (code.len < branch_offset + 2 or code[head.len] != length or !std.mem.startsWith(u8, code[sso_check..], sso_compare) or !std.mem.startsWith(u8, code[compare_offset - 4 ..], capacity)) return null;
     const sso_jump = decoder.decode(code[sso_check + 3 ..], address + sso_check + 3) catch return null;
     const sso = sso_jump.branch_target orelse return null;
     const sso_code = (try elf.codeAt(executable, sso)) orelse return null;
@@ -2493,8 +2356,7 @@ fn fastDestinationOffset(code: []const u8, destination: []const u8) ?usize {
         x86.MOVDQA_XMM0_RIP_PREFIX.len + @sizeOf(i32)
     else
         0;
-    if (code.len < offset + destination.len + JUMP_SIZE or
-        !std.mem.startsWith(u8, code[offset..], destination)) return null;
+    if (code.len < offset + destination.len + JUMP_SIZE or !std.mem.startsWith(u8, code[offset..], destination)) return null;
     return offset;
 }
 
@@ -2542,16 +2404,11 @@ fn validFastCopy(code: []const u8, address: u64, length: usize, base_register: G
             continue;
         }
         const effects = instruction.effects;
-        if (instruction.flow != .next or
-            effects.registers_written & (~FAST_COPY_SCRATCH_MASK | base_register.mask()) != 0)
+        if (instruction.flow != .next or effects.registers_written & (~FAST_COPY_SCRATCH_MASK | base_register.mask()) != 0)
             return false;
         if (effects.writes_memory) {
-            if (effects.memory_base != base_register.slot() or effects.displacement < 0 or
-                effects.displacement + effects.memory_width > length or
-                !(effects.immediate_source or effects.source_register != 0 or
-                    instruction.vector.store_register != 0)) return false;
-        } else if (instruction.vector.load_register == 0 and !(effects.destination_register != 0 and
-            effects.immediate_source)) return false;
+            if (effects.memory_base != base_register.slot() or effects.displacement < 0 or effects.displacement + effects.memory_width > length or !(effects.immediate_source or effects.source_register != 0 or instruction.vector.store_register != 0)) return false;
+        } else if (instruction.vector.load_register == 0 and !(effects.destination_register != 0 and effects.immediate_source)) return false;
         cursor += instruction.length;
     }
     return true;
@@ -2618,9 +2475,7 @@ pub fn canWriteMirror(candidate: Candidate, stub: u64, payload: u64) bool {
         if (mirrorLoadDisplacement(stub, target) == null) return false;
     }
     const exit = std.math.add(u64, stub, mirror.span + mirror.overwriteSize()) catch return false;
-    return encoder.nearJumpDisplacement(candidate.fast_copy, stub) != null and
-        encoder.nearJumpDisplacement(exit, candidate.rejoin) != null and
-        encoder.ripLeaDisplacement(candidate.ref.source, payload) != null;
+    return encoder.nearJumpDisplacement(candidate.fast_copy, stub) != null and encoder.nearJumpDisplacement(exit, candidate.rejoin) != null and encoder.ripLeaDisplacement(candidate.ref.source, payload) != null;
 }
 
 /// Replays the final original vector load and store, then overwrites the proven literal width.

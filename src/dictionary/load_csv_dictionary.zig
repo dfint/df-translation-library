@@ -30,8 +30,7 @@ const CsvDictionaryIterator = struct {
             const translation = values[1];
             if (original.len == 0 or translation.len == 0)
                 return .{ .key = .{ .original_string = "" }, .value = "" };
-            if (std.mem.indexOfScalar(u8, original, 0) != null or
-                std.mem.indexOfScalar(u8, translation, 0) != null)
+            if (std.mem.indexOfScalar(u8, original, 0) != null or std.mem.indexOfScalar(u8, translation, 0) != null)
                 return error.InvalidCsvDictionaryRow;
             return .{ .key = .{ .original_string = original }, .value = translation };
         }

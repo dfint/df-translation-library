@@ -93,9 +93,7 @@ const ContextIndex = struct {
         const strings = self.func_strings.get(func);
         if (strings != null and strings.?.count() > 1) {
             const anchor = self.bestAnchorInFunc(func, null) orelse return "";
-            if (std.mem.startsWith(u8, anchor, "caller: ") or
-                std.mem.startsWith(u8, anchor, "literal: "))
-            {
+            if (std.mem.startsWith(u8, anchor, "caller: ") or std.mem.startsWith(u8, anchor, "literal: ")) {
                 return std.fmt.allocPrint(allocator, "literal: {s}", .{anchor});
             }
             return anchor;
@@ -200,9 +198,7 @@ pub fn extractContextStrings(
     var ordered_texts: std.ArrayList([]const u8) = .empty;
     errdefer ordered_texts.deinit(scratch);
     for (scan.candidates.items.items) |candidate| {
-        if (candidate.offset >= scan.section.offset and
-            candidate.offset - scan.section.offset < scan.section.size)
-        {
+        if (candidate.offset >= scan.section.offset and candidate.offset - scan.section.offset < scan.section.size) {
             _ = try valid_offsets.getOrPutValue(scratch, candidate.offset, candidate.text);
         }
         const entry = try valid_texts.getOrPut(scratch, candidate.text);
@@ -226,8 +222,7 @@ pub fn extractContextStrings(
     }
 
     for (scan.candidates.items.items) |candidate| {
-        if (candidate.offset >= scan.section.offset and
-            candidate.offset - scan.section.offset < scan.section.size) continue;
+        if (candidate.offset >= scan.section.offset and candidate.offset - scan.section.offset < scan.section.size) continue;
         const rva = (try pe.codeOffsetToRva(executable, candidate.offset)) orelse continue;
         const bounds = (try pe.runtimeFunctionBounds(executable, rva)) orelse continue;
         try ctx_index.addRelation(.{ .begin = bounds.begin, .end = bounds.end }, candidate.text);

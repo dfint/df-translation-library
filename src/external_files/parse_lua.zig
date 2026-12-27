@@ -220,8 +220,7 @@ fn isTranslatableText(text: []const u8) bool {
                 brackets -= 1;
             },
             ':' => has_tag_colon = brackets > 0,
-            '_' => if (index > 0 and index + 1 < text.len and
-                std.ascii.isLower(text[index - 1]) and std.ascii.isLower(text[index + 1])) return false,
+            '_' => if (index > 0 and index + 1 < text.len and std.ascii.isLower(text[index - 1]) and std.ascii.isLower(text[index + 1])) return false,
             else => if (brackets == 0 and std.ascii.isLower(byte)) {
                 has_lowercase = true;
             },

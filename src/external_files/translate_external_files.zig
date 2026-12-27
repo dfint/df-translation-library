@@ -49,10 +49,7 @@ pub fn translateExternalFiles(
     stats: ?*TranslationStats,
 ) !void {
     if (stats) |counts| counts.* = .{};
-    if (paths.raw == null and
-        paths.text_set == null and
-        paths.lua == null and
-        !paths.strip_language_diacritics)
+    if (paths.raw == null and paths.text_set == null and paths.lua == null and !paths.strip_language_diacritics)
         return error.MissingDictionaries;
 
     var raw: ?Dictionary = if (paths.raw) |path|

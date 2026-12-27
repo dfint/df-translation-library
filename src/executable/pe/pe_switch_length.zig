@@ -76,8 +76,7 @@ pub const Candidate = struct {
             const start = self.ref.source - self.prefix_size;
             return target > start and target - start < self.shared_arm_size;
         }
-        if (target > self.init and target < self.dispatch_end and (source < self.init or
-            source >= self.dispatch_end)) return true;
+        if (target > self.init and target < self.dispatch_end and (source < self.init or source >= self.dispatch_end)) return true;
         const arm = self.ref.source - 3;
         return target >= arm and target < arm + arm_size;
     }
@@ -162,8 +161,7 @@ pub fn recognizeSharedLength(bytes: []const u8, ref: padding.Reference, length: 
 /// Recognizes the fallthrough arm whose immediate length is also a direct branch target.
 pub fn recognizeFallthroughSharedLength(bytes: []const u8, ref: padding.Reference, length: usize) !?Candidate {
     const span = x86_constants.RIP_LEA_SIZE;
-    if (ref.code_remaining < span or ref.next_entry_distance != span or
-        !std.mem.startsWith(u8, bytes[ref.file_offset..][0..span], encoder.leaRipPrefix(.rdx))) return null;
+    if (ref.code_remaining < span or ref.next_entry_distance != span or !std.mem.startsWith(u8, bytes[ref.file_offset..][0..span], encoder.leaRipPrefix(.rdx))) return null;
     const shared = (try sharedLengthContinuation(bytes, ref.source + span, length)) orelse return null;
     return .{
         .ref = ref,
@@ -179,11 +177,9 @@ pub fn recognizeFallthroughSharedLength(bytes: []const u8, ref: padding.Referenc
 /// Separates a preceding length load from shared append paths without editing the common code.
 pub fn recognizeBeforeLength(bytes: []const u8, ref: padding.Reference, length: usize) !?Candidate {
     const prefix = pe.R8D_LOAD_SIZE;
-    if (ref.preceding_r8d_distance != prefix or ref.file_offset < prefix or ref.source < prefix or
-        ref.code_remaining <= x86_constants.RIP_LEA_SIZE) return null;
+    if (ref.preceding_r8d_distance != prefix or ref.file_offset < prefix or ref.source < prefix or ref.code_remaining <= x86_constants.RIP_LEA_SIZE) return null;
     const load = bytes[ref.file_offset - prefix .. ref.file_offset];
-    if (!std.mem.startsWith(u8, load, pe.R8D_LOAD_PREFIX) or
-        std.mem.readInt(u32, load[pe.R8D_LOAD_PREFIX.len..][0..4], .little) != length) return null;
+    if (!std.mem.startsWith(u8, load, pe.R8D_LOAD_PREFIX) or std.mem.readInt(u32, load[pe.R8D_LOAD_PREFIX.len..][0..4], .little) != length) return null;
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
     if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx))) return null;
 
@@ -213,9 +209,7 @@ pub fn recognizeAfterLength(bytes: []const u8, ref: padding.Reference, length: u
     const span = x86_constants.RIP_LEA_SIZE + pe.R8D_LOAD_SIZE;
     if (ref.code_remaining <= span) return null;
     const code = bytes[ref.file_offset..][0..ref.code_remaining];
-    if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx)) or
-        !std.mem.startsWith(u8, code[x86_constants.RIP_LEA_SIZE..], pe.R8D_LOAD_PREFIX) or
-        std.mem.readInt(u32, code[x86_constants.RIP_LEA_SIZE + pe.R8D_LOAD_PREFIX.len ..][0..4], .little) != length)
+    if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx)) or !std.mem.startsWith(u8, code[x86_constants.RIP_LEA_SIZE..], pe.R8D_LOAD_PREFIX) or std.mem.readInt(u32, code[x86_constants.RIP_LEA_SIZE + pe.R8D_LOAD_PREFIX.len ..][0..4], .little) != length)
         return null;
     if (!try reachesStringConsumer(bytes, code, ref.source, span)) return null;
     return .{
@@ -231,8 +225,7 @@ pub fn recognizeAfterLength(bytes: []const u8, ref: padding.Reference, length: u
 /// Finds a fallthrough literal in a conditional choice that inherits one immediate length.
 pub fn recognizeChoiceFallthrough(bytes: []const u8, ref: padding.Reference, length: usize) !?Candidate {
     const join_jump = x86_constants.RIP_LEA_SIZE;
-    if (ref.source < CHOICE_PRELUDE_SIZE or ref.file_offset < CHOICE_PRELUDE_SIZE or
-        ref.code_remaining < join_jump + NEAR_JUMP_SIZE) return null;
+    if (ref.source < CHOICE_PRELUDE_SIZE or ref.file_offset < CHOICE_PRELUDE_SIZE or ref.code_remaining < join_jump + NEAR_JUMP_SIZE) return null;
     const start = ref.source - CHOICE_PRELUDE_SIZE;
     const mapped = (try pe.codeAt(bytes, start)) orelse return null;
     const position = ref.file_offset - CHOICE_PRELUDE_SIZE;
@@ -246,12 +239,10 @@ pub fn recognizeChoiceFallthrough(bytes: []const u8, ref: padding.Reference, len
     if (overwritten_owner == ref.target) return null;
     const branch = decoder.decode(code[branch_offset..], start + branch_offset) catch return null;
     const tail = bytes[ref.file_offset..][0..ref.code_remaining];
-    if (branch.flow != .conditional or branch.length != NEAR_CONDITIONAL_SIZE or
-        !std.mem.startsWith(u8, tail, encoder.leaRipPrefix(.rdx))) return null;
+    if (branch.flow != .conditional or branch.length != NEAR_CONDITIONAL_SIZE or !std.mem.startsWith(u8, tail, encoder.leaRipPrefix(.rdx))) return null;
     const jump = decoder.decode(tail[join_jump..], ref.source + join_jump) catch return null;
     const join = jump.branch_target orelse return null;
-    if (jump.flow != .jump or jump.length != NEAR_JUMP_SIZE or branch.branch_target != join or
-        join < ref.source + join_jump + jump.length) return null;
+    if (jump.flow != .jump or jump.length != NEAR_JUMP_SIZE or branch.branch_target != join or join < ref.source + join_jump + jump.length) return null;
     const continuation = (try pe.codeAt(bytes, join)) orelse return null;
     if (!try reachesStringConsumer(bytes, continuation, join, 0)) return null;
     return .{
@@ -267,10 +258,7 @@ pub fn recognizeChoiceFallthrough(bytes: []const u8, ref: padding.Reference, len
 
 /// Checks the shared length and the first literal's load before the conditional branch.
 fn hasChoicePrelude(code: []const u8, length: usize) bool {
-    return std.mem.startsWith(u8, code, pe.R8D_LOAD_PREFIX) and
-        std.mem.readInt(u32, code[pe.R8D_LOAD_PREFIX.len..][0..4], .little) == length and
-        std.mem.startsWith(u8, code[pe.R8D_LOAD_SIZE..], x86_constants.CMP_EDX_IMM8_PREFIX) and
-        std.mem.startsWith(u8, code[pe.R8D_LOAD_SIZE + CMP_EDX_IMM8_SIZE ..], encoder.leaRipPrefix(.rdx));
+    return std.mem.startsWith(u8, code, pe.R8D_LOAD_PREFIX) and std.mem.readInt(u32, code[pe.R8D_LOAD_PREFIX.len..][0..4], .little) == length and std.mem.startsWith(u8, code[pe.R8D_LOAD_SIZE..], x86_constants.CMP_EDX_IMM8_PREFIX) and std.mem.startsWith(u8, code[pe.R8D_LOAD_SIZE + CMP_EDX_IMM8_SIZE ..], encoder.leaRipPrefix(.rdx));
 }
 
 /// Recognizes branches that preserve their original length register while overriding the outgoing R8 length.
@@ -329,9 +317,7 @@ fn parseMovReg32Imm32(code: []const u8, address: u64, expected_len: usize) ?stru
     if (!is_base and !is_ext) return null;
     const step = decoder.decode(code, address) catch return null;
     const reg_slot = step.effects.destination_register;
-    if (step.flow != .next or step.effects.writes_memory or step.effects.move_width != 4 or
-        step.effects.registers_read != 0 or reg_slot == 0 or
-        reg_slot == Gpr.rdx.slot() or reg_slot == Gpr.r8.slot() or reg_slot == Gpr.rsp.slot()) return null;
+    if (step.flow != .next or step.effects.writes_memory or step.effects.move_width != 4 or step.effects.registers_read != 0 or reg_slot == 0 or reg_slot == Gpr.rdx.slot() or reg_slot == Gpr.r8.slot() or reg_slot == Gpr.rsp.slot()) return null;
     if (step.length != 5 and step.length != 6) return null;
     if (std.mem.readInt(u32, code[step.length - 4 ..][0..4], .little) != expected_len) return null;
     return .{ .reg_slot = reg_slot, .size = @intCast(step.length) };
@@ -352,22 +338,12 @@ fn recognizeJoinSetup(
         if (cursor >= tail.len) return null;
         const step = decoder.decode(tail[cursor..], join + cursor) catch return null;
         if (step.flow != .next) return null;
-        if (!step.effects.writes_memory and
-            step.effects.destination_register == Gpr.r8.slot() and
-            step.effects.source_register == temp_reg_slot and
-            (step.effects.move_width == 8 or step.effects.move_width == 4) and
-            step.effects.source_size == step.effects.move_width)
-        {
+        if (!step.effects.writes_memory and step.effects.destination_register == Gpr.r8.slot() and step.effects.source_register == temp_reg_slot and (step.effects.move_width == 8 or step.effects.move_width == 4) and step.effects.source_size == step.effects.move_width) {
             const transfer_end = cursor + step.length;
             if (!try reachesStringConsumer(bytes, tail, join, transfer_end)) return null;
             return transfer_end;
         }
-        if (step.rip_relative_address != null or
-            step.effects.reads_memory or
-            step.effects.writes_memory or
-            (step.effects.immediate_source and step.effects.move_width == 8) or
-            step.effects.registers_accessed & forbidden != 0 or
-            preserved.len + step.length > MAX_PRESERVED_SETUP) return null;
+        if (step.rip_relative_address != null or step.effects.reads_memory or step.effects.writes_memory or (step.effects.immediate_source and step.effects.move_width == 8) or step.effects.registers_accessed & forbidden != 0 or preserved.len + step.length > MAX_PRESERVED_SETUP) return null;
         @memcpy(preserved.bytes[preserved.len..][0..step.length], tail[cursor..][0..step.length]);
         preserved.len += @intCast(step.length);
         cursor += step.length;
@@ -378,9 +354,7 @@ fn recognizeJoinSetup(
 /// Validates the common length load and its straight-line path to a string consumer.
 fn sharedLengthContinuation(bytes: []const u8, target: u64, length: usize) !?SharedContinuation {
     const tail = (try pe.codeAt(bytes, target)) orelse return null;
-    if (tail.len >= pe.R8D_LOAD_SIZE and std.mem.startsWith(u8, tail, pe.R8D_LOAD_PREFIX) and
-        std.mem.readInt(u32, tail[pe.R8D_LOAD_PREFIX.len..][0..4], .little) == length)
-    {
+    if (tail.len >= pe.R8D_LOAD_SIZE and std.mem.startsWith(u8, tail, pe.R8D_LOAD_PREFIX) and std.mem.readInt(u32, tail[pe.R8D_LOAD_PREFIX.len..][0..4], .little) == length) {
         if (!try reachesStringConsumer(bytes, tail, target, pe.R8D_LOAD_SIZE)) return null;
         return .{ .continuation = target + pe.R8D_LOAD_SIZE };
     }
@@ -454,8 +428,7 @@ pub fn recognize(bytes: []const u8, ref: padding.Reference, length: usize) !?Can
     if (!std.mem.startsWith(u8, code, arm_prefix) or code[10] != x86_constants.JMP_REL32_OPCODE) return null;
     const exit = (decoder.decode(code[10..], arm + 10) catch return null).branch_target orelse return null;
     const previous = bytes[offset - 5 .. offset];
-    if (previous[0] != x86_constants.JMP_REL32_OPCODE or
-        (decoder.decode(previous, arm - 5) catch return null).branch_target != exit) return null;
+    if (previous[0] != x86_constants.JMP_REL32_OPCODE or (decoder.decode(previous, arm - 5) catch return null).branch_target != exit) return null;
     const tail = (try pe.codeAt(bytes, exit)) orelse return null;
     if (!std.mem.startsWith(u8, tail, LOAD_RCX_FROM_RSI_AND_CALL_PREFIX)) return null;
     const consumer = (decoder.decode(tail[3..], exit + 3) catch return null).branch_target orelse return null;
@@ -468,9 +441,7 @@ pub fn recognize(bytes: []const u8, ref: padding.Reference, length: usize) !?Can
     if (end < 27) return null;
     const dispatch = before[end - 27 ..][0..27];
     const start = arm - window + end - 27;
-    if (dispatch[0] != 0x3d or !std.mem.eql(u8, dispatch[5..7], x86_constants.JA_REL32_PREFIX) or
-        !std.mem.eql(u8, dispatch[11..16], SIGN_EXTEND_INDEX_AND_LOAD_IMAGE_BASE_PREFIX) or
-        !std.mem.eql(u8, dispatch[20..23], x86_constants.MOV_EAX_RCX_RAX_SCALE4_DISP32_PREFIX)) return null;
+    if (dispatch[0] != 0x3d or !std.mem.eql(u8, dispatch[5..7], x86_constants.JA_REL32_PREFIX) or !std.mem.eql(u8, dispatch[11..16], SIGN_EXTEND_INDEX_AND_LOAD_IMAGE_BASE_PREFIX) or !std.mem.eql(u8, dispatch[20..23], x86_constants.MOV_EAX_RCX_RAX_SCALE4_DISP32_PREFIX)) return null;
     const base = decoder.decode(dispatch[13..], start + 13) catch return null;
     if (base.rip_relative_address != 0) return null;
     const bound = std.mem.readInt(u32, dispatch[1..5], .little);
@@ -487,9 +458,7 @@ pub fn recognize(bytes: []const u8, ref: padding.Reference, length: usize) !?Can
         if (entry > arm and entry < arm + arm_size) return null;
         const distance = std.math.cast(i8, @as(i128, entry) + 13 - (arm + arm_size)) orelse continue;
         const other = (try pe.codeAt(bytes, entry)) orelse continue;
-        if (other.len < 18 or !std.mem.startsWith(u8, other, pe.R8D_LOAD_PREFIX) or
-            !std.mem.startsWith(u8, other[6..], arm_prefix[3..]) or
-            other[13] != x86_constants.JMP_REL32_OPCODE) continue;
+        if (other.len < 18 or !std.mem.startsWith(u8, other, pe.R8D_LOAD_PREFIX) or !std.mem.startsWith(u8, other[6..], arm_prefix[3..]) or other[13] != x86_constants.JMP_REL32_OPCODE) continue;
         const jump = decoder.decode(other[13..], entry + 13) catch continue;
         if (jump.branch_target == exit) relay = distance;
     }

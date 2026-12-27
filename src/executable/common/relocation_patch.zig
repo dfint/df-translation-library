@@ -255,8 +255,7 @@ pub const Plan = struct {
         translation: []const u8,
         imports: elf_consumer.CStringImports,
     ) !bool {
-        if (refs.len == 0 or translation.len > old_length or
-            std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        if (refs.len == 0 or translation.len > old_length or std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         return self.recordReferences(
             executable,
             refs,
@@ -305,8 +304,7 @@ pub const Plan = struct {
         translation: []const u8,
         lua_protected: ?*const lua_protection.Protected,
     ) !bool {
-        if (refs.len == 0 or refs[0].target < owner or
-            std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        if (refs.len == 0 or refs[0].target < owner or std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         return self.recordReferences(
             executable,
             refs,
@@ -335,8 +333,7 @@ pub const Plan = struct {
         old_length: usize,
         translation: []const u8,
     ) !bool {
-        if (refs.len == 0 or refs[0].target <= owner or self.pe_layout != null or
-            std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        if (refs.len == 0 or refs[0].target <= owner or self.pe_layout != null or std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         return self.recordReferences(
             executable,
             refs,
@@ -481,11 +478,7 @@ pub const Plan = struct {
     ) !ElfReferenceAssessment {
         if (ref.pointer_table) return .pointer_table;
         const width = x86_constants.RIP_LEA_SIZE;
-        if (ref.kind != .rip_relative or
-            ref.instruction_length != width or
-            ref.code_remaining < width or
-            !decoder.isRipLea(executable[ref.file_offset..][0..width]))
-        {
+        if (ref.kind != .rip_relative or ref.instruction_length != width or ref.code_remaining < width or !decoder.isRipLea(executable[ref.file_offset..][0..width])) {
             return .unsupported_reference;
         }
         const shared_pointer = index.touchesOtherOwner(ref.source, width, owner);
@@ -509,8 +502,7 @@ pub const Plan = struct {
         if (try padding.elfReplaceLengthOperand(executable, ref, old_length, &.{})) |operand| {
             if (try padding.elfReplaceLengthOperand(executable, ref, old_length, self.branches) == null)
                 return .alternate_length_entry;
-            if (new_length != old_length and
-                index.touchesOtherOwner(operand.address, @sizeOf(u32), owner))
+            if (new_length != old_length and index.touchesOtherOwner(operand.address, @sizeOf(u32), owner))
                 return .shared_length_operand;
         }
         if (shared_pointer and try self.sharedElfPointerLengths(
@@ -584,8 +576,7 @@ pub const Plan = struct {
         old_length: usize,
         translation: []const u8,
     ) !bool {
-        if (refs.len == 0 or translation.len > std.math.maxInt(u32) or
-            std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        if (refs.len == 0 or translation.len > std.math.maxInt(u32) or std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         const offset = self.payload.items.len;
         var edits = try self.allocator.alloc(ReferenceEdit, refs.len);
         var keep = false;
@@ -667,8 +658,7 @@ pub const Plan = struct {
             index,
         )) orelse return false;
         const approx_stub = try std.math.add(u64, layout.address, offset);
-        if (encoder.nearJumpDisplacement(candidate.source, approx_stub) == null or
-            encoder.nearJumpDisplacement(approx_stub, candidate.tail_address) == null)
+        if (encoder.nearJumpDisplacement(candidate.source, approx_stub) == null or encoder.nearJumpDisplacement(approx_stub, candidate.tail_address) == null)
             return false;
         if (!try self.canRecordPeStub(candidate.source, null, !candidate.may_fault)) return false;
         const code_size = try std.math.add(usize, self.inline_code_size, candidate.stubSize());
@@ -696,8 +686,7 @@ pub const Plan = struct {
         unique: bool,
         selection: ReferenceSelection,
     ) !?padding.RelocationLengths {
-        if (ref.target != address or ref.kind != .rip_relative or
-            ref.instruction_length != x86_constants.RIP_LEA_SIZE or ref.code_remaining < x86_constants.RIP_LEA_SIZE)
+        if (ref.target != address or ref.kind != .rip_relative or ref.instruction_length != x86_constants.RIP_LEA_SIZE or ref.code_remaining < x86_constants.RIP_LEA_SIZE)
             return null;
         const shared_pointer = index.touchesOtherOwner(ref.source, x86_constants.RIP_LEA_SIZE, owner);
         if (shared_pointer and self.pe_layout == null and selection == .elf_assign) return null;
@@ -740,8 +729,7 @@ pub const Plan = struct {
             selection != .elf_replace_suffix,
         );
         const counted_suffix = address > owner and (selection == .elf_replace_suffix or selection == .all);
-        const counted_independent = selection == .elf_assign or
-            (selection == .independent and (address == owner or new_length <= old_length));
+        const counted_independent = selection == .elf_assign or (selection == .independent and (address == owner or new_length <= old_length));
         if (counted_suffix or counted_independent) {
             if (try padding.elfReplaceLengthOperand(executable, ref, old_length, self.branches)) |operand| {
                 if (index.touchesOtherOwner(operand.address, @sizeOf(u32), owner)) return null;
@@ -840,12 +828,8 @@ pub const Plan = struct {
     ) !bool {
         const layout = self.pe_layout orelse return false;
         const needs_stub = candidate.continuation != null;
-        if (candidate.blocked or translation.len > std.math.maxInt(u32) or
-            std.mem.indexOfScalar(u8, translation, 0) != null or
-            (needs_stub and (!layout.has_code_header or
-                !try self.canRecordPeStub(candidate.ref.source - candidate.prefix_size, null, true))) or
-            (!needs_stub and encoder.ripLeaDisplacement(candidate.ref.source +
-                3, layout.address + self.payload.items.len) == null)) return false;
+        if (candidate.blocked or translation.len > std.math.maxInt(u32) or std.mem.indexOfScalar(u8, translation, 0) != null or (needs_stub and (!layout.has_code_header or !try self.canRecordPeStub(candidate.ref.source - candidate.prefix_size, null, true))) or (!needs_stub and encoder.ripLeaDisplacement(candidate.ref.source +
+            3, layout.address + self.payload.items.len) == null)) return false;
         const code_size = if (needs_stub)
             try std.math.add(usize, self.inline_code_size, candidate.sharedStubSize())
         else
@@ -893,14 +877,12 @@ pub const Plan = struct {
     /// Stages the two selected literals and their common length as one operation.
     pub fn recordPePair(self: *Plan, candidate: pe_pair.Candidate, first: []const u8, second: []const u8) !bool {
         const layout = self.pe_layout orelse return false;
-        if (candidate.blocked or @max(first.len, second.len) > std.math.maxInt(u32) or
-            std.mem.indexOfScalar(u8, first, 0) != null or std.mem.indexOfScalar(u8, second, 0) != null) return false;
+        if (candidate.blocked or @max(first.len, second.len) > std.math.maxInt(u32) or std.mem.indexOfScalar(u8, first, 0) != null or std.mem.indexOfScalar(u8, second, 0) != null) return false;
         const first_offset = self.payload.items.len;
         const second_offset = first_offset + first.len + 1;
         if (first.len != second.len) return self.recordPePairStub(.{ .branch = candidate }, first, second);
-        if (encoder.ripLeaDisplacement(candidate.first.source, @as(u64, layout.address) + first_offset) == null or
-            encoder.ripLeaDisplacement(candidate.second.source, @as(u64, layout.address) +
-                second_offset) == null) return false;
+        if (encoder.ripLeaDisplacement(candidate.first.source, @as(u64, layout.address) + first_offset) == null or encoder.ripLeaDisplacement(candidate.second.source, @as(u64, layout.address) +
+            second_offset) == null) return false;
         const first_edits = try self.allocator.dupe(ReferenceEdit, &.{.{
             .reference = candidate.first,
             .lengths = .{ .argument = candidate.operand.file_offset },
@@ -929,8 +911,7 @@ pub const Plan = struct {
 
     /// Stages both translated values for a verified conditional move.
     pub fn recordPeCmovPair(self: *Plan, candidate: pe_cmov.Candidate, first: []const u8, second: []const u8) !bool {
-        if (candidate.blocked or @max(first.len, second.len) > std.math.maxInt(u32) or
-            std.mem.indexOfScalar(u8, first, 0) != null or std.mem.indexOfScalar(u8, second, 0) != null) return false;
+        if (candidate.blocked or @max(first.len, second.len) > std.math.maxInt(u32) or std.mem.indexOfScalar(u8, first, 0) != null or std.mem.indexOfScalar(u8, second, 0) != null) return false;
         return self.recordPePairStub(.{ .cmov = candidate }, first, second);
     }
 
@@ -1007,16 +988,10 @@ pub const Plan = struct {
         const translation = if (candidate.menu != null) trimLegacyCenterPadding(raw_translation) else raw_translation;
         if (candidate.blocked or translation.len == 0 or (if (candidate.inline_object != null and !candidate.growable)
             translation.len >= allocated_copy.PAYLOAD_SIZE
-        else if (candidate.rep_copy or
-            candidate.sso_allocator != null or candidate.growable) translation.len >= std.math.maxInt(
+        else if (candidate.rep_copy or candidate.sso_allocator != null or candidate.growable) translation.len >= std.math.maxInt(
             i32,
-        ) else translation.len > candidate.original.len) or
-            std.mem.indexOfScalar(u8, translation, 0) != null) return false;
-        const out_of_line = candidate.inline_object != null or
-            candidate.inline_paragraph != null or
-            candidate.late_length_store != null or
-            candidate.general_heap != null or
-            (!candidate.rep_copy and candidate.menu == null and translation.len >= allocated_copy.PAYLOAD_SIZE);
+        ) else translation.len > candidate.original.len) or std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        const out_of_line = candidate.inline_object != null or candidate.inline_paragraph != null or candidate.late_length_store != null or candidate.general_heap != null or (!candidate.rep_copy and candidate.menu == null and translation.len >= allocated_copy.PAYLOAD_SIZE);
         const minimum_width: usize = if (candidate.rep_copy) 0 else allocated_copy.PAYLOAD_SIZE;
         const width = @max(translation.len + 1, minimum_width);
         if (out_of_line and !self.allowsElfCode()) return false;
@@ -1067,12 +1042,9 @@ pub const Plan = struct {
     /// Stages a complete heap-text copy and its code block.
     pub fn recordPeHeapCopy(self: *Plan, candidate: pe_heap.Candidate, translation: []const u8) !bool {
         const layout = self.pe_layout orelse return false;
-        if (candidate.blocked or translation.len == 0 or translation.len > 4079 or
-            std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        if (candidate.blocked or translation.len == 0 or translation.len > 4079 or std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         const in_place = pe_heap.canWriteInline(candidate, translation.len);
-        if (!in_place and (!layout.has_code_header or !try self.canRecordPeStub(candidate.address, null, true) or
-            ((!candidate.can_grow or (candidate.render_slot != null and !candidate.packed_fields)) and
-                translation.len > candidate.original_capacity))) return false;
+        if (!in_place and (!layout.has_code_header or !try self.canRecordPeStub(candidate.address, null, true) or ((!candidate.can_grow or (candidate.render_slot != null and !candidate.packed_fields)) and translation.len > candidate.original_capacity))) return false;
 
         const offset = self.payload.items.len;
         const code_size = if (in_place)
@@ -1097,12 +1069,9 @@ pub const Plan = struct {
     /// Records a PE copy whose translation fits in the original inline object.
     pub fn recordPeInlineCopy(self: *Plan, candidate: pe_inline.Candidate, translation: []const u8) !bool {
         const layout = self.pe_layout orelse return false;
-        if (candidate.blocked or translation.len == 0 or translation.len >= 4096 or
-            (translation.len >= pe_inline.PAYLOAD_SIZE and candidate.heap_constructor == null) or
-            std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+        if (candidate.blocked or translation.len == 0 or translation.len >= 4096 or (translation.len >= pe_inline.PAYLOAD_SIZE and candidate.heap_constructor == null) or std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         const offset = self.payload.items.len;
-        const needs_stub = translation.len >= pe_inline.PAYLOAD_SIZE and
-            candidate.span < pe_inline.heapSetupSize(candidate);
+        const needs_stub = translation.len >= pe_inline.PAYLOAD_SIZE and candidate.span < pe_inline.heapSetupSize(candidate);
         if (needs_stub) {
             if (!layout.has_code_header or candidate.span < pe_inline.JMP_REL32_SIZE) return false;
             if (!try self.canRecordPeStub(candidate.address, null, true)) return false;
@@ -1479,14 +1448,10 @@ pub const Plan = struct {
         for (self.allocated_copies.items) |copy| {
             if (copy.candidate.load_file_offset == 0) continue;
             const code_sec = (try elf.codeSectionAt(executable, copy.candidate.address)) orelse continue;
-            if (copy.candidate.load_file_offset < code_sec.offset or
-                copy.candidate.load_file_offset - code_sec.offset >= code_sec.size) continue;
+            if (copy.candidate.load_file_offset < code_sec.offset or copy.candidate.load_file_offset - code_sec.offset >= code_sec.size) continue;
             const source_addr = code_sec.address + (copy.candidate.load_file_offset - code_sec.offset);
             try redirects.put(source_addr, {});
-            if (copy.candidate.rep_copy or
-                (copy.candidate.inline_paragraph == null and
-                    copy.candidate.inline_object == null))
-            {
+            if (copy.candidate.rep_copy or (copy.candidate.inline_paragraph == null and copy.candidate.inline_object == null)) {
                 if (decoder.decode(executable[copy.candidate.load_file_offset..], source_addr) catch null) |step| {
                     if (step.rip_relative_address) |target| {
                         try allocated_originals.put(target, copy.candidate.original);
@@ -1607,28 +1572,20 @@ pub fn assessPeTargetCached(
     if (ref.pointer_table) return .pointer_table;
     if (ref.kind != .rip_relative) return .absolute_pointer;
     if (ref.target != target) return .interior_reference;
-    if (ref.instruction_length != x86_constants.RIP_LEA_SIZE or
-        ref.code_remaining < x86_constants.RIP_LEA_SIZE) return .unsupported_pointer;
+    if (ref.instruction_length != x86_constants.RIP_LEA_SIZE or ref.code_remaining < x86_constants.RIP_LEA_SIZE) return .unsupported_pointer;
     const code = executable[ref.file_offset..][0..ref.code_remaining];
     if (!decoder.isRipLea(code)) return .unsupported_pointer;
     if (index.touchesOtherOwner(ref.source, x86_constants.RIP_LEA_SIZE, owner)) {
-        if (index.touchesDifferentInstruction(ref.source, x86_constants.RIP_LEA_SIZE) or
-            branch_index.hasInteriorEntry(branches, ref.source, ref.source + x86_constants.RIP_LEA_SIZE))
+        if (index.touchesDifferentInstruction(ref.source, x86_constants.RIP_LEA_SIZE) or branch_index.hasInteriorEntry(branches, ref.source, ref.source + x86_constants.RIP_LEA_SIZE))
             return .shared_pointer_instruction;
         if (ref.preceding_r8d_distance == pe.R8D_LOAD_SIZE) {
             if (try padding.peLengthOperand(executable, ref, old_length)) |operand| {
                 const load_start = ref.source - pe.R8D_LOAD_SIZE;
-                if (operand.address == load_start + pe.R8D_LOAD_PREFIX.len and
-                    !index.touchesDifferentInstruction(load_start, pe.R8D_LOAD_SIZE) and
-                    !branch_index.hasInteriorEntry(branches, load_start, ref.source))
+                if (operand.address == load_start + pe.R8D_LOAD_PREFIX.len and !index.touchesDifferentInstruction(load_start, pe.R8D_LOAD_SIZE) and !branch_index.hasInteriorEntry(branches, load_start, ref.source))
                     return .{ .supported = .{ .argument = operand.file_offset } };
             }
         } else if (try padding.peLengthOperand(executable, ref, old_length)) |operand| {
-            if (operand.address >= ref.source + x86_constants.RIP_LEA_SIZE and
-                !index.touchesDifferentInstruction(ref.source, x86_constants.RIP_LEA_SIZE) and
-                !branch_index.hasInteriorEntry(branches, ref.source, ref.source + x86_constants.RIP_LEA_SIZE) and
-                !index.touchesOtherOwner(operand.address, 4, owner) and
-                !branch_index.hasInteriorEntry(branches, ref.source, operand.address + 4))
+            if (operand.address >= ref.source + x86_constants.RIP_LEA_SIZE and !index.touchesDifferentInstruction(ref.source, x86_constants.RIP_LEA_SIZE) and !branch_index.hasInteriorEntry(branches, ref.source, ref.source + x86_constants.RIP_LEA_SIZE) and !index.touchesOtherOwner(operand.address, 4, owner) and !branch_index.hasInteriorEntry(branches, ref.source, operand.address + 4))
                 return .{ .supported = .{ .argument = operand.file_offset } };
         }
         return switch (try pe.classifyCStringPathCached(

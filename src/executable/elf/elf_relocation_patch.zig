@@ -105,23 +105,16 @@ pub fn mutationLengths(
     const match = (try stackMutation(executable, ref, old_length, new_length)) orelse return null;
     const start = ref.source - MUTATION_PREFIX_SIZE;
     const end = ref.source + match.suffix_len;
-    if (branch_index.hasInteriorEntry(branches, start, end) or
-        index.touchesOtherOwner(start, @intCast(MUTATION_PREFIX_SIZE + match.suffix_len), owner)) return null;
+    if (branch_index.hasInteriorEntry(branches, start, end) or index.touchesOtherOwner(start, @intCast(MUTATION_PREFIX_SIZE + match.suffix_len), owner)) return null;
     return .{ .argument = match.argument, .finalization = match.finalization };
 }
 
 /// Matches an empty-range _M_mutate followed by direct finalization of the same stack object.
 fn stackMutation(bytes: []const u8, ref: padding.Reference, old_length: usize, new_length: usize) !?StackMutation {
-    if (old_length > std.math.maxInt(i8) or new_length > std.math.maxInt(i8) or
-        ref.source < MUTATION_PREFIX_SIZE or ref.file_offset < MUTATION_PREFIX_SIZE or
-        ref.code_remaining < MUTATION_SUFFIX_SIZE - 3) return null;
+    if (old_length > std.math.maxInt(i8) or new_length > std.math.maxInt(i8) or ref.source < MUTATION_PREFIX_SIZE or ref.file_offset < MUTATION_PREFIX_SIZE or ref.code_remaining < MUTATION_SUFFIX_SIZE - 3) return null;
     const start = ref.file_offset - MUTATION_PREFIX_SIZE;
     const raw = bytes[start..];
-    if (raw.len < MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE - 3 or
-        !std.mem.startsWith(u8, raw, x86.LEA_RDI_RSP_DISP32_PREFIX) or
-        !std.mem.eql(u8, raw[8..10], encoder.movImm32Prefix(.r8)) or
-        !std.mem.eql(u8, raw[14..21], MUTATION_ARGUMENT_SETUP_PREFIX) or
-        std.mem.readInt(u32, raw[10..14], .little) != old_length) return null;
+    if (raw.len < MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE - 3 or !std.mem.startsWith(u8, raw, x86.LEA_RDI_RSP_DISP32_PREFIX) or !std.mem.eql(u8, raw[8..10], encoder.movImm32Prefix(.r8)) or !std.mem.eql(u8, raw[14..21], MUTATION_ARGUMENT_SETUP_PREFIX) or std.mem.readInt(u32, raw[10..14], .little) != old_length) return null;
     const code = (try elf.codeAt(bytes, ref.source - MUTATION_PREFIX_SIZE)) orelse return null;
     if (code.ptr != raw.ptr or code.len < MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE - 3) return null;
     const call = decoder.decode(code[25..], ref.source + 7) catch return null;
@@ -132,20 +125,13 @@ fn stackMutation(bytes: []const u8, ref: padding.Reference, old_length: usize, n
 
     if (!std.mem.eql(u8, code[30..34], x86.MOV_RAX_RSP_DISP32_PREFIX)) return null;
     // Allow an optional self-XOR of a high register between the pointer load and the size store.
-    const has_high_xor = code.len >= MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE and
-        code[38] == 0x45 and code[39] == 0x31 and code[40] & 0xc0 == 0xc0 and
-        (code[40] >> 3) & 7 == code[40] & 7;
+    const has_high_xor = code.len >= MUTATION_PREFIX_SIZE + MUTATION_SUFFIX_SIZE and code[38] == 0x45 and code[39] == 0x31 and code[40] & 0xc0 == 0xc0 and (code[40] >> 3) & 7 == code[40] & 7;
     const size_store_off: usize = if (has_high_xor) 41 else 38;
     const suffix_len: usize = if (has_high_xor) MUTATION_SUFFIX_SIZE else MUTATION_SUFFIX_SIZE - 3;
     if (ref.code_remaining < suffix_len or code.len < MUTATION_PREFIX_SIZE + suffix_len) return null;
-    if (!std.mem.eql(u8, code[size_store_off..][0..4], x86.MOV_QWORD_RSP_DISP32_IMM32_PREFIX) or
-        !std.mem.eql(u8, code[size_store_off + 12 ..][0..2], x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX) or
-        code[size_store_off + 15] != 0) return null;
+    if (!std.mem.eql(u8, code[size_store_off..][0..4], x86.MOV_QWORD_RSP_DISP32_IMM32_PREFIX) or !std.mem.eql(u8, code[size_store_off + 12 ..][0..2], x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX) or code[size_store_off + 15] != 0) return null;
     const slot = std.mem.readInt(i32, code[4..8], .little);
-    if (std.mem.readInt(i32, code[34..38], .little) != slot or
-        std.mem.readInt(i32, code[size_store_off + 4 ..][0..4], .little) != @as(i64, slot) + 8 or
-        std.mem.readInt(u32, code[size_store_off + 8 ..][0..4], .little) != old_length or
-        code[size_store_off + 14] != old_length) return null;
+    if (std.mem.readInt(i32, code[34..38], .little) != slot or std.mem.readInt(i32, code[size_store_off + 4 ..][0..4], .little) != @as(i64, slot) + 8 or std.mem.readInt(u32, code[size_store_off + 8 ..][0..4], .little) != old_length or code[size_store_off + 14] != old_length) return null;
 
     return .{
         .argument = start + 10,
@@ -193,8 +179,7 @@ pub fn heapMutationLengths(
         x86.XOR_EDX_EDX ++ STORE_HEAP_OBJECT_POINTER
     else
         x86.XOR_EDX_EDX ++ HEAP_OBJECT_SETUP;
-    if ((!early_pointer and !std.mem.startsWith(u8, prefix, x86.XOR_ESI_ESI)) or
-        !std.mem.eql(u8, tail, expected_tail)) return null;
+    if ((!early_pointer and !std.mem.startsWith(u8, prefix, x86.XOR_ESI_ESI)) or !std.mem.eql(u8, tail, expected_tail)) return null;
     const code = (try elf.codeAt(executable, start)) orelse return null;
     if (code.len < prefix_size or code.ptr != raw.ptr) return null;
 
@@ -207,20 +192,12 @@ pub fn heapMutationLengths(
     const nul = length + 4 + x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX.len;
     const end = nul + 2;
     const initialization = encoder.movRegToRm(.rdi, .rbp) ++ INIT_EMPTY_HEAP_OBJECT ++ x86.MOV_RSP_DISP8_RBP_PREFIX;
-    if (code.len < end or !std.mem.startsWith(u8, code[prefix_size..], encoder.leaRipPrefix(.rcx)) or
-        !std.mem.startsWith(u8, code[setup_start..], setup) or
-        !std.mem.startsWith(u8, code[setup_start + setup.len ..], initialization) or
-        !std.mem.startsWith(u8, code[final..], LOAD_HEAP_OBJECT_POINTER ++ x86.MOV_QWORD_RBP_PLUS_8_IMM32_PREFIX) or
-        !std.mem.startsWith(u8, code[length + 4 ..], x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX) or
-        std.mem.readInt(u32, code[length..][0..4], .little) != old_length or code[nul] != old_length or
-        code[nul + 1] != 0) return null;
+    if (code.len < end or !std.mem.startsWith(u8, code[prefix_size..], encoder.leaRipPrefix(.rcx)) or !std.mem.startsWith(u8, code[setup_start..], setup) or !std.mem.startsWith(u8, code[setup_start + setup.len ..], initialization) or !std.mem.startsWith(u8, code[final..], LOAD_HEAP_OBJECT_POINTER ++ x86.MOV_QWORD_RBP_PLUS_8_IMM32_PREFIX) or !std.mem.startsWith(u8, code[length + 4 ..], x86.MOV_BYTE_AT_RAX_DISP8_IMM8_PREFIX) or std.mem.readInt(u32, code[length..][0..4], .little) != old_length or code[nul] != old_length or code[nul + 1] != 0) return null;
     const call = decoder.decode(code[call_offset..], start + call_offset) catch return null;
     if (call.flow != .call or call.length != 5) return null;
     const mutate_target = call.branch_target orelse return null;
     const consumer = (try elf.codeAt(executable, mutate_target)) orelse return null;
-    if (!elf.isMutatePrologue(consumer, mutate_target) or
-        branch_index.hasInteriorEntry(branches, start, start + end) or
-        index.touchesOtherOwner(start, @intCast(end), ref.target)) return null;
+    if (!elf.isMutatePrologue(consumer, mutate_target) or branch_index.hasInteriorEntry(branches, start, start + end) or index.touchesOtherOwner(start, @intCast(end), ref.target)) return null;
     return .{
         .argument = offset + argument,
         .finalization = .{ .size = offset + length, .terminator = offset + nul },
@@ -348,24 +325,17 @@ fn countedLengthOperand(
 
     var start = ref.source;
     var length: ?padding.Edit = null;
-    if (ref.preceding_edx_distance >= MOV_EDX_IMM32_SIZE and ref.file_offset >= ref.preceding_edx_distance and
-        ref.source >= ref.preceding_edx_distance)
-    {
+    if (ref.preceding_edx_distance >= MOV_EDX_IMM32_SIZE and ref.file_offset >= ref.preceding_edx_distance and ref.source >= ref.preceding_edx_distance) {
         const back: usize = ref.preceding_edx_distance;
         const off = ref.file_offset - back;
         const addr = ref.source - back;
         if (try elf.codeAt(bytes, addr)) |window| {
-            if (window.len >= back and window.ptr == bytes[off..].ptr and
-                matchesStreamLength(window[0..MOV_EDX_IMM32_SIZE], old_length) and
-                reachesCountedLeaWithoutClobber(window[MOV_EDX_IMM32_SIZE..back], addr + MOV_EDX_IMM32_SIZE))
-            {
+            if (window.len >= back and window.ptr == bytes[off..].ptr and matchesStreamLength(window[0..MOV_EDX_IMM32_SIZE], old_length) and reachesCountedLeaWithoutClobber(window[MOV_EDX_IMM32_SIZE..back], addr + MOV_EDX_IMM32_SIZE)) {
                 start = addr;
                 length = .{ .file_offset = off + 1, .address = addr + 1 };
             }
         }
-    } else if (ref.previous_instruction_length == MOV_EDX_IMM32_SIZE and ref.file_offset >= MOV_EDX_IMM32_SIZE and
-        ref.source >= MOV_EDX_IMM32_SIZE)
-    {
+    } else if (ref.previous_instruction_length == MOV_EDX_IMM32_SIZE and ref.file_offset >= MOV_EDX_IMM32_SIZE and ref.source >= MOV_EDX_IMM32_SIZE) {
         const previous = ref.file_offset - MOV_EDX_IMM32_SIZE;
         if (matchesStreamLength(bytes[previous..ref.file_offset], old_length)) {
             start -= MOV_EDX_IMM32_SIZE;
@@ -389,8 +359,7 @@ fn countedLengthOperand(
             const target = step.branch_target orelse return null;
             const matched = switch (consumer) {
                 .ostream => |slot| try elf.isImportThunk(bytes, target, slot),
-                .append => |slots| (try isCountedAppend(bytes, target, slots.memcpy)) or
-                    (try isFragmentAppend(bytes, target, slots.memcpy, slots.allocate)),
+                .append => |slots| (try isCountedAppend(bytes, target, slots.memcpy)) or (try isFragmentAppend(bytes, target, slots.memcpy, slots.allocate)),
             };
             if (matched) {
                 if (branch_index.hasInteriorEntry(branches, start, first_block_end.?)) return null;
@@ -404,9 +373,7 @@ fn countedLengthOperand(
             continue;
         }
         if (step.flow != .next) return null;
-        if (length == null and hops == 0 and step.length == MOV_EDX_IMM32_SIZE and
-            matchesStreamLength(code[offset..][0..step.length], old_length))
-        {
+        if (length == null and hops == 0 and step.length == MOV_EDX_IMM32_SIZE and matchesStreamLength(code[offset..][0..step.length], old_length)) {
             length = .{ .file_offset = file_base + offset + 1, .address = address + 1 };
         } else if (step.effects.registers_accessed & STREAM_TEXT_AND_LENGTH_REGISTERS != 0) return null;
         offset += step.length;
@@ -472,22 +439,15 @@ fn isCountedAppend(bytes: []const u8, address: u64, memcpy_slot: u64) !bool {
     const copy_setup = growth_edge + 2;
     const copy = copy_setup + counted_append_copy.len;
     const finish = copy + 5;
-    if (code.len < finish + counted_append_finish.len or
-        !std.mem.startsWith(u8, code, counted_append_setup) or
-        !std.mem.startsWith(u8, code[capacity..], counted_append_capacity) or
-        !std.mem.startsWith(u8, code[copy_setup..], counted_append_copy) or
-        !std.mem.startsWith(u8, code[finish..], counted_append_finish)) return false;
+    if (code.len < finish + counted_append_finish.len or !std.mem.startsWith(u8, code, counted_append_setup) or !std.mem.startsWith(u8, code[capacity..], counted_append_capacity) or !std.mem.startsWith(u8, code[copy_setup..], counted_append_copy) or !std.mem.startsWith(u8, code[finish..], counted_append_finish)) return false;
     const copy_target = directTarget(code, address, copy, .call) orelse return false;
     if (!try elf.isImportThunk(bytes, copy_target, memcpy_slot)) return false;
 
     const growth = directTarget(code, address, growth_edge, .conditional) orelse return false;
     const grow_code = (try elf.codeAt(bytes, growth)) orelse return false;
     const grow_finish = counted_append_growth.len + 5;
-    if (grow_code.len < grow_finish + counted_append_growth_finish.len or
-        !std.mem.startsWith(u8, grow_code, counted_append_growth) or
-        !std.mem.startsWith(u8, grow_code[grow_finish..], counted_append_growth_finish) or
-        directTarget(grow_code, growth, grow_finish + counted_append_growth_finish.len, .jump) != address +
-            finish + counted_append_growth_finish.len) return false;
+    if (grow_code.len < grow_finish + counted_append_growth_finish.len or !std.mem.startsWith(u8, grow_code, counted_append_growth) or !std.mem.startsWith(u8, grow_code[grow_finish..], counted_append_growth_finish) or directTarget(grow_code, growth, grow_finish + counted_append_growth_finish.len, .jump) != address +
+        finish + counted_append_growth_finish.len) return false;
     const mutate = directTarget(grow_code, growth, counted_append_growth.len, .call) orelse return false;
     return elf.isMutatePrologue((try elf.codeAt(bytes, mutate)) orelse return false, mutate);
 }
@@ -561,12 +521,7 @@ fn isFragmentAppend(bytes: []const u8, address: u64, memcpy_slot: u64, allocate_
     const copy_arguments = copy_setup + fragment_append_copy_setup.len + @sizeOf(i32);
     const copy = copy_arguments + fragment_append_copy_arguments.len;
     const finish = copy + 5;
-    if (code.len < finish + fragment_append_finish.len or
-        !std.mem.startsWith(u8, code, fragment_append_setup) or
-        !std.mem.startsWith(u8, code[capacity..], fragment_append_capacity) or
-        !std.mem.startsWith(u8, code[copy_setup..], fragment_append_copy_setup) or
-        !std.mem.startsWith(u8, code[copy_arguments..], fragment_append_copy_arguments) or
-        !std.mem.startsWith(u8, code[finish..], fragment_append_finish)) return false;
+    if (code.len < finish + fragment_append_finish.len or !std.mem.startsWith(u8, code, fragment_append_setup) or !std.mem.startsWith(u8, code[capacity..], fragment_append_capacity) or !std.mem.startsWith(u8, code[copy_setup..], fragment_append_copy_setup) or !std.mem.startsWith(u8, code[copy_arguments..], fragment_append_copy_arguments) or !std.mem.startsWith(u8, code[finish..], fragment_append_finish)) return false;
     if (!try elf.isImportThunk(bytes, directTarget(code, address, copy, .call) orelse
         return false, memcpy_slot)) return false;
 
@@ -576,11 +531,7 @@ fn isFragmentAppend(bytes: []const u8, address: u64, memcpy_slot: u64, allocate_
     const allocate = double + fragment_capacity_double.len + @sizeOf(i32);
     const save = allocate + fragment_capacity_allocate.len + @sizeOf(i32);
     const allocation_call = save + fragment_save_source.len;
-    if (growth.len < allocation_call + 5 or
-        !std.mem.startsWith(u8, growth, fragment_growth_setup) or
-        !std.mem.startsWith(u8, growth[double..], fragment_capacity_double) or
-        !std.mem.startsWith(u8, growth[allocate..], fragment_capacity_allocate) or
-        !std.mem.startsWith(u8, growth[save..], fragment_save_source)) return false;
+    if (growth.len < allocation_call + 5 or !std.mem.startsWith(u8, growth, fragment_growth_setup) or !std.mem.startsWith(u8, growth[double..], fragment_capacity_double) or !std.mem.startsWith(u8, growth[allocate..], fragment_capacity_allocate) or !std.mem.startsWith(u8, growth[save..], fragment_save_source)) return false;
     if (!try elf.isImportThunk(bytes, directTarget(growth, grow, allocation_call, .call) orelse
         return false, allocation)) return false;
     const search_start = allocation_call + 5;
@@ -693,10 +644,7 @@ fn measuresCString(
     const start: usize = if (std.mem.startsWith(u8, body, endbr)) endbr.len else 0;
     inline for (patterns) |pattern| {
         const call_offset = start + pattern.before_call.len;
-        if (from_rdx == pattern.from_rdx and std.mem.startsWith(u8, body[start..], pattern.before_call) and
-            body.len >= call_offset + 5 and
-            std.mem.startsWith(u8, body[call_offset + 5 ..], pattern.after_call))
-        {
+        if (from_rdx == pattern.from_rdx and std.mem.startsWith(u8, body[start..], pattern.before_call) and body.len >= call_offset + 5 and std.mem.startsWith(u8, body[call_offset + 5 ..], pattern.after_call)) {
             const call = decoder.decode(body[call_offset..], address + call_offset) catch return false;
             if (call.flow != .call or call.length != 5) return false;
             return elf.isImportThunk(executable, call.branch_target orelse return false, slot);
@@ -743,8 +691,7 @@ fn matchStrlenPrologue(
         }
         if (step.flow == .conditional) {
             const is_je = bytes[0] == x86.JE_REL8_OPCODE or std.mem.startsWith(u8, bytes, x86.JE_REL32_PREFIX);
-            if (!tested_input_null or !is_je or
-                step.effects.registers_written & (Gpr.rdi.mask() | input_mask) != 0)
+            if (!tested_input_null or !is_je or step.effects.registers_written & (Gpr.rdi.mask() | input_mask) != 0)
                 return null;
             tested_input_null = false;
             offset += step.length;
@@ -828,10 +775,7 @@ fn isCStringAssign(
         }
         switch (step.flow) {
             .next => {
-                saw_input_cmp = step.effects.registers_written == 0 and
-                    !step.effects.writes_memory and
-                    (step.effects.registers_read & input_mask) != 0 and
-                    (step.effects.registers_read & ~input_mask) != 0;
+                saw_input_cmp = step.effects.registers_written == 0 and !step.effects.writes_memory and (step.effects.registers_read & input_mask) != 0 and (step.effects.registers_read & ~input_mask) != 0;
                 saw_len_cmp = (step.effects.registers_read & len_mask) != 0;
                 offset += step.length;
             },
@@ -839,10 +783,7 @@ fn isCStringAssign(
                 const target = step.branch_target orelse return false;
                 const bytes = code[offset..][0..step.length];
                 const is_je = bytes[0] == x86.JE_REL8_OPCODE or std.mem.startsWith(u8, bytes, x86.JE_REL32_PREFIX);
-                const is_jbe_or_jb = bytes[0] == 0x76 or
-                    bytes[0] == 0x72 or
-                    std.mem.startsWith(u8, bytes, x86.JBE_REL32_PREFIX) or
-                    std.mem.startsWith(u8, bytes, "\x0f\x82");
+                const is_jbe_or_jb = bytes[0] == 0x76 or bytes[0] == 0x72 or std.mem.startsWith(u8, bytes, x86.JBE_REL32_PREFIX) or std.mem.startsWith(u8, bytes, "\x0f\x82");
                 if (saw_sso_lea and !saw_grow_check and is_je) {
                     const sso_code = (try elf.codeAt(executable, target)) orelse return false;
                     if (!verifiesAssignSsoBranch(target, sso_code, pc + offset + step.length)) return false;
@@ -958,9 +899,7 @@ fn verifiesAssignGrow(
                 if (saw_mutate) return false;
                 const target = step.branch_target orelse return false;
                 const body = (try elf.codeAt(executable, target)) orelse return false;
-                if (!elf.isMutatePrologue(body, target) or
-                    (len_mask & Gpr.r8.mask()) == 0 or
-                    (input_mask & Gpr.rcx.mask()) == 0) return false;
+                if (!elf.isMutatePrologue(body, target) or (len_mask & Gpr.r8.mask()) == 0 or (input_mask & Gpr.rcx.mask()) == 0) return false;
                 saw_mutate = true;
             },
             .ret => return saw_mutate,
@@ -991,10 +930,7 @@ const MeasuredBlock = struct {
 /// Updates a tracked register bitmask across a linear instruction.
 fn updateTrackedRegisterMask(mask: u16, effects: decoder.Effects) u16 {
     if (effects.destination_register != 0 and !effects.writes_memory) {
-        if (effects.source_register != 0 and
-            (registers.registerBit(effects.source_register) & mask != 0) and
-            effects.memory_base == 0)
-        {
+        if (effects.source_register != 0 and (registers.registerBit(effects.source_register) & mask != 0) and effects.memory_base == 0) {
             return mask | registers.registerBit(effects.destination_register);
         }
         if (effects.base_address) |base| {
@@ -1017,11 +953,7 @@ const VisitedState = struct {
 /// Returns whether the block has already been verified under the exact incoming state.
 fn hasVisitedState(visited: []const VisitedState, block: MeasuredBlock) bool {
     for (visited) |entry| {
-        if (entry.address == block.address and
-            entry.measured_mask == block.measured_mask and
-            entry.input_ptr_mask == block.input_ptr_mask and
-            entry.rax_read == block.rax_read and
-            entry.has_std_string_check == block.has_std_string_check)
+        if (entry.address == block.address and entry.measured_mask == block.measured_mask and entry.input_ptr_mask == block.input_ptr_mask and entry.rax_read == block.rax_read and entry.has_std_string_check == block.has_std_string_check)
             return true;
     }
     return false;
@@ -1088,8 +1020,7 @@ fn verifiesMeasuredStdString(
             else
                 false;
             const is_sso_cmp = std.mem.eql(u8, bytes, sso_cmp_rax_imm8);
-            const is_max_size = bytes.len >= max_size_bytes.len and
-                std.mem.indexOf(u8, bytes, max_size_bytes) != null;
+            const is_max_size = bytes.len >= max_size_bytes.len and std.mem.indexOf(u8, bytes, max_size_bytes) != null;
             if (is_sso_address or is_sso_cmp or is_max_size) has_std_string_check = true;
 
             switch (step.flow) {
@@ -1166,8 +1097,7 @@ fn verifiesMeasuredStdString(
                     }
                     if (imports.memcpy) |memcpy_slot| {
                         if (try elf.isImportThunk(executable, target, memcpy_slot)) {
-                            if ((input_ptr_mask & Gpr.rsi.mask()) != 0 and
-                                (measured_mask & Gpr.rdx.mask()) == 0) return false;
+                            if ((input_ptr_mask & Gpr.rsi.mask()) != 0 and (measured_mask & Gpr.rdx.mask()) == 0) return false;
                             measured_mask &= CALLEE_SAVED_GPRS;
                             input_ptr_mask &= CALLEE_SAVED_GPRS;
                             offset += step.length;
@@ -1176,8 +1106,7 @@ fn verifiesMeasuredStdString(
                     }
                     if (imports.memmove) |memmove_slot| {
                         if (try elf.isImportThunk(executable, target, memmove_slot)) {
-                            if ((input_ptr_mask & Gpr.rsi.mask()) != 0 and
-                                (measured_mask & Gpr.rdx.mask()) == 0) return false;
+                            if ((input_ptr_mask & Gpr.rsi.mask()) != 0 and (measured_mask & Gpr.rdx.mask()) == 0) return false;
                             measured_mask &= CALLEE_SAVED_GPRS;
                             input_ptr_mask &= CALLEE_SAVED_GPRS;
                             offset += step.length;
@@ -1185,9 +1114,7 @@ fn verifiesMeasuredStdString(
                         }
                     }
                     const target_body = (try elf.codeAt(executable, target)) orelse return false;
-                    if (elf.isMutatePrologue(target_body, target) or
-                        std.mem.startsWith(u8, target_body, padding.ELF_REPLACE_PREFIX))
-                    {
+                    if (elf.isMutatePrologue(target_body, target) or std.mem.startsWith(u8, target_body, padding.ELF_REPLACE_PREFIX)) {
                         if ((measured_mask & Gpr.r8.mask()) == 0) return false;
                         measured_mask &= CALLEE_SAVED_GPRS;
                         input_ptr_mask &= CALLEE_SAVED_GPRS;
@@ -1280,18 +1207,11 @@ fn isHealthDescriptionConsumer(bytes: []const u8, address: u64, body: []const u8
     const zero_length_test = "\x48\x85\xc0\x75";
     const copy_branch = zero_check + zero_length_test.len - 1;
     const finish = copy_branch + 2;
-    if (body.len < finish + health_finish.len or
-        !std.mem.startsWith(u8, body, health_allocate_setup) or
-        !std.mem.startsWith(u8, body[strlen_setup..], health_strlen_setup) or
-        !std.mem.startsWith(u8, body[length_check..], health_length_check) or
-        !std.mem.startsWith(u8, body[inline_setup..], inline_compare) or
-        !std.mem.startsWith(u8, body[zero_check..], zero_length_test) or
-        !std.mem.startsWith(u8, body[finish..], health_finish)) return false;
+    if (body.len < finish + health_finish.len or !std.mem.startsWith(u8, body, health_allocate_setup) or !std.mem.startsWith(u8, body[strlen_setup..], health_strlen_setup) or !std.mem.startsWith(u8, body[length_check..], health_length_check) or !std.mem.startsWith(u8, body[inline_setup..], inline_compare) or !std.mem.startsWith(u8, body[zero_check..], zero_length_test) or !std.mem.startsWith(u8, body[finish..], health_finish)) return false;
 
     if (!try elf.isImportThunk(bytes, directTarget(body, address, allocate, .call) orelse
-        return false, allocate_slot) or
-        !try elf.isImportThunk(bytes, directTarget(body, address, strlen, .call) orelse
-            return false, strlen_slot)) return false;
+        return false, allocate_slot) or !try elf.isImportThunk(bytes, directTarget(body, address, strlen, .call) orelse
+        return false, strlen_slot)) return false;
     const heap = directTarget(body, address, heap_branch, .conditional) orelse return false;
     const copy = directTarget(body, address, copy_branch, .conditional) orelse return false;
     const grow_code = (try elf.codeAt(bytes, heap)) orelse return false;
@@ -1301,22 +1221,14 @@ fn isHealthDescriptionConsumer(bytes: []const u8, address: u64, body: []const u8
     const single_branch = health_copy_check.len - 1;
     const copy_setup = single_branch + 2;
     const copy_call = copy_setup + health_copy_setup.len;
-    if (grow_code.len < grow_finish + health_grow_finish.len or
-        !std.mem.startsWith(u8, grow_code, health_grow_setup) or
-        !std.mem.startsWith(u8, grow_code[grow_finish..], health_grow_finish) or
-        copy_code.len < copy_call + 5 or !std.mem.startsWith(u8, copy_code, health_copy_check) or
-        !std.mem.startsWith(u8, copy_code[copy_setup..], health_copy_setup)) return false;
+    if (grow_code.len < grow_finish + health_grow_finish.len or !std.mem.startsWith(u8, grow_code, health_grow_setup) or !std.mem.startsWith(u8, grow_code[grow_finish..], health_grow_finish) or copy_code.len < copy_call + 5 or !std.mem.startsWith(u8, copy_code, health_copy_check) or !std.mem.startsWith(u8, copy_code[copy_setup..], health_copy_setup)) return false;
     const mutate = directTarget(grow_code, heap, grow_call, .call) orelse return false;
     const mutate_code = (try elf.codeAt(bytes, mutate)) orelse return false;
-    if (!elf.isMutatePrologue(mutate_code, mutate) or
-        !try elf.isImportThunk(bytes, directTarget(copy_code, copy, copy_call, .call) orelse
-            return false, memcpy_slot)) return false;
+    if (!elf.isMutatePrologue(mutate_code, mutate) or !try elf.isImportThunk(bytes, directTarget(copy_code, copy, copy_call, .call) orelse
+        return false, memcpy_slot)) return false;
     const single = directTarget(copy_code, copy, single_branch, .conditional) orelse return false;
     const single_code = (try elf.codeAt(bytes, single)) orelse return false;
-    return std.mem.startsWith(u8, single_code, health_single_byte_copy) and
-        directTarget(single_code, single, health_single_byte_copy.len, .jump) == address + finish and
-        directTarget(grow_code, heap, grow_finish + health_grow_finish.len, .jump) == address + finish and
-        directTarget(copy_code, copy, copy_call + 5, .jump) == address + finish;
+    return std.mem.startsWith(u8, single_code, health_single_byte_copy) and directTarget(single_code, single, health_single_byte_copy.len, .jump) == address + finish and directTarget(grow_code, heap, grow_finish + health_grow_finish.len, .jump) == address + finish and directTarget(copy_code, copy, copy_call + 5, .jump) == address + finish;
 }
 
 // GCC string assignment used for descriptions in the settings interface.
@@ -1381,29 +1293,19 @@ fn isSettingsAssignment(bytes: []const u8, target: u64, imports: CStringImports)
     const copy_arguments = copy_check + settings_copy_check.len + @sizeOf(i32);
     const copy = copy_arguments + settings_copy_arguments.len;
     const finish = copy + 5;
-    if (code.len < finish + settings_finish.len or
-        !std.mem.startsWith(u8, code, settings_assign_setup) or
-        !std.mem.startsWith(u8, code[capacity_setup..], settings_capacity_setup) or
-        !std.mem.startsWith(u8, code[heap_capacity..], settings_heap_capacity) or
-        !std.mem.startsWith(u8, code[copy_check..], settings_copy_check) or
-        !std.mem.startsWith(u8, code[copy_arguments..], settings_copy_arguments) or
-        !std.mem.startsWith(u8, code[finish..], settings_finish)) return false;
-    if (!try elf.isImportThunk(bytes, directTarget(code, target, strlen, .call) orelse return false, strlen_slot) or
-        !try elf.isImportThunk(bytes, directTarget(code, target, copy, .call) orelse
-            return false, memcpy_slot)) return false;
+    if (code.len < finish + settings_finish.len or !std.mem.startsWith(u8, code, settings_assign_setup) or !std.mem.startsWith(u8, code[capacity_setup..], settings_capacity_setup) or !std.mem.startsWith(u8, code[heap_capacity..], settings_heap_capacity) or !std.mem.startsWith(u8, code[copy_check..], settings_copy_check) or !std.mem.startsWith(u8, code[copy_arguments..], settings_copy_arguments) or !std.mem.startsWith(u8, code[finish..], settings_finish)) return false;
+    if (!try elf.isImportThunk(bytes, directTarget(code, target, strlen, .call) orelse return false, strlen_slot) or !try elf.isImportThunk(bytes, directTarget(code, target, copy, .call) orelse
+        return false, memcpy_slot)) return false;
 
     const growth = directTarget(code, target, growth_branch, .conditional) orelse return false;
     const grow_code = (try elf.codeAt(bytes, growth)) orelse return false;
     const mutate_call = settings_grow_setup.len;
     const grow_finish = mutate_call + 5;
-    if (grow_code.len < grow_finish + settings_grow_finish.len or
-        !std.mem.startsWith(u8, grow_code, settings_grow_setup) or
-        !std.mem.startsWith(u8, grow_code[grow_finish..], settings_grow_finish)) return false;
+    if (grow_code.len < grow_finish + settings_grow_finish.len or !std.mem.startsWith(u8, grow_code, settings_grow_setup) or !std.mem.startsWith(u8, grow_code[grow_finish..], settings_grow_finish)) return false;
     const mutate = directTarget(grow_code, growth, mutate_call, .call) orelse return false;
     const mutate_code = (try elf.codeAt(bytes, mutate)) orelse return false;
-    return elf.isMutatePrologue(mutate_code, mutate) and
-        directTarget(grow_code, growth, grow_finish + settings_grow_finish.len, .jump) == target +
-            finish + settings_grow_finish.len;
+    return elf.isMutatePrologue(mutate_code, mutate) and directTarget(grow_code, growth, grow_finish + settings_grow_finish.len, .jump) == target +
+        finish + settings_grow_finish.len;
 }
 
 /// Follows the longer straight-line setup for settings descriptions while preserving RSI.
@@ -1424,8 +1326,7 @@ pub fn usesSettingsAssignment(
         const step = decoder.decode(code[offset..], address) catch return false;
         if (step.flow == .call) {
             const target = step.branch_target orelse return false;
-            return !branch_index.hasInteriorEntry(branches, ref.source, address + step.length) and
-                try isSettingsAssignment(bytes, target, imports);
+            return !branch_index.hasInteriorEntry(branches, ref.source, address + step.length) and try isSettingsAssignment(bytes, target, imports);
         }
         if (step.flow != .next or step.effects.registers_accessed & Gpr.rsi.mask() != 0) return false;
         offset += step.length;
@@ -1502,24 +1403,14 @@ fn isOrdersAppend(bytes: []const u8, address: u64, code: []const u8, imports: CS
     const copy_check = heap_capacity + orders_heap_capacity.len + @sizeOf(i32);
     const copy_branch = copy_check + orders_copy_check.len + 2 + 2 + 6;
     const finish = copy_branch + orders_copy_branch.len + @sizeOf(i32);
-    if (code.len < finish + orders_finish.len or
-        !std.mem.startsWith(u8, code, orders_append_setup) or
-        !std.mem.startsWith(u8, code[capacity..], orders_capacity_setup) or
-        !std.mem.startsWith(u8, code[inline_storage..], orders_inline_storage) or
-        !std.mem.startsWith(u8, code[heap_capacity..], orders_heap_capacity) or
-        !std.mem.startsWith(u8, code[copy_check..], orders_copy_check) or
-        !std.mem.startsWith(u8, code[copy_branch..], orders_copy_branch) or
-        !std.mem.startsWith(u8, code[finish..], orders_finish)) return false;
+    if (code.len < finish + orders_finish.len or !std.mem.startsWith(u8, code, orders_append_setup) or !std.mem.startsWith(u8, code[capacity..], orders_capacity_setup) or !std.mem.startsWith(u8, code[inline_storage..], orders_inline_storage) or !std.mem.startsWith(u8, code[heap_capacity..], orders_heap_capacity) or !std.mem.startsWith(u8, code[copy_check..], orders_copy_check) or !std.mem.startsWith(u8, code[copy_branch..], orders_copy_branch) or !std.mem.startsWith(u8, code[finish..], orders_finish)) return false;
     if (!try elf.isImportThunk(bytes, directTarget(code, address, strlen, .call) orelse
         return false, strlen_slot)) return false;
 
     const grow = directTarget(code, address, grow_edge, .conditional) orelse return false;
     const grow_body = (try elf.codeAt(bytes, grow)) orelse return false;
     const grow_finish = orders_grow_setup.len + 5;
-    if (grow_body.len < grow_finish + orders_grow_finish.len or
-        !std.mem.startsWith(u8, grow_body, orders_grow_setup) or
-        !std.mem.startsWith(u8, grow_body[grow_finish..], orders_grow_finish) or
-        directTarget(grow_body, grow, grow_finish + orders_grow_finish.len, .jump) != address + finish) return false;
+    if (grow_body.len < grow_finish + orders_grow_finish.len or !std.mem.startsWith(u8, grow_body, orders_grow_setup) or !std.mem.startsWith(u8, grow_body[grow_finish..], orders_grow_finish) or directTarget(grow_body, grow, grow_finish + orders_grow_finish.len, .jump) != address + finish) return false;
     const mutate = directTarget(grow_body, grow, orders_grow_setup.len, .call) orelse return false;
     if (!elf.isMutatePrologue((try elf.codeAt(bytes, mutate)) orelse return false, mutate)) return false;
 
@@ -1527,9 +1418,7 @@ fn isOrdersAppend(bytes: []const u8, address: u64, code: []const u8, imports: CS
         return false;
     const copy_body = (try elf.codeAt(bytes, copy)) orelse return false;
     const arguments = orders_copy_setup.len + 1;
-    if (copy_body.len < arguments + orders_copy_arguments.len or
-        !std.mem.startsWith(u8, copy_body, orders_copy_setup) or
-        !std.mem.startsWith(u8, copy_body[arguments..], orders_copy_arguments)) return false;
+    if (copy_body.len < arguments + orders_copy_arguments.len or !std.mem.startsWith(u8, copy_body, orders_copy_setup) or !std.mem.startsWith(u8, copy_body[arguments..], orders_copy_arguments)) return false;
     return elf.isImportThunk(bytes, directTarget(copy_body, copy, arguments +
         orders_copy_arguments.len, .call) orelse return false, memcpy_slot);
 }
@@ -1595,25 +1484,15 @@ fn isWideCStringAssign(bytes: []const u8, address: u64, code: []const u8, import
     const copy_arguments = copy_check + wide_assign_copy_check.len + @sizeOf(i32);
     const copy = copy_arguments + wide_assign_copy_arguments.len;
     const finish = copy + 5;
-    if (code.len < finish + wide_assign_finish.len or
-        !std.mem.startsWith(u8, code[start..], wide_assign_setup) or
-        !std.mem.startsWith(u8, code[inline_check..], wide_assign_inline_check) or
-        !std.mem.startsWith(u8, code[capacity..], wide_assign_capacity) or
-        !std.mem.startsWith(u8, code[copy_check..], wide_assign_copy_check) or
-        !std.mem.startsWith(u8, code[copy_arguments..], wide_assign_copy_arguments) or
-        !std.mem.startsWith(u8, code[finish..], wide_assign_finish)) return false;
-    if (!try elf.isImportThunk(bytes, directTarget(code, address, strlen, .call) orelse return false, strlen_slot) or
-        !try elf.isImportThunk(bytes, directTarget(code, address, copy, .call) orelse
-            return false, memcpy_slot)) return false;
+    if (code.len < finish + wide_assign_finish.len or !std.mem.startsWith(u8, code[start..], wide_assign_setup) or !std.mem.startsWith(u8, code[inline_check..], wide_assign_inline_check) or !std.mem.startsWith(u8, code[capacity..], wide_assign_capacity) or !std.mem.startsWith(u8, code[copy_check..], wide_assign_copy_check) or !std.mem.startsWith(u8, code[copy_arguments..], wide_assign_copy_arguments) or !std.mem.startsWith(u8, code[finish..], wide_assign_finish)) return false;
+    if (!try elf.isImportThunk(bytes, directTarget(code, address, strlen, .call) orelse return false, strlen_slot) or !try elf.isImportThunk(bytes, directTarget(code, address, copy, .call) orelse
+        return false, memcpy_slot)) return false;
 
     const growth = directTarget(code, address, growth_edge, .conditional) orelse return false;
     const grow_code = (try elf.codeAt(bytes, growth)) orelse return false;
     const grow_finish = wide_assign_growth.len + 5;
-    if (grow_code.len < grow_finish + wide_assign_growth_finish.len or
-        !std.mem.startsWith(u8, grow_code, wide_assign_growth) or
-        !std.mem.startsWith(u8, grow_code[grow_finish..], wide_assign_growth_finish) or
-        directTarget(grow_code, growth, grow_finish + wide_assign_growth_finish.len, .jump) != address +
-            finish + wide_assign_growth_finish.len) return false;
+    if (grow_code.len < grow_finish + wide_assign_growth_finish.len or !std.mem.startsWith(u8, grow_code, wide_assign_growth) or !std.mem.startsWith(u8, grow_code[grow_finish..], wide_assign_growth_finish) or directTarget(grow_code, growth, grow_finish + wide_assign_growth_finish.len, .jump) != address +
+        finish + wide_assign_growth_finish.len) return false;
     const mutate = directTarget(grow_code, growth, wide_assign_growth.len, .call) orelse return false;
     return elf.isMutatePrologue((try elf.codeAt(bytes, mutate)) orelse return false, mutate);
 }
@@ -1901,15 +1780,11 @@ fn usesNullTerminatorWithImportsUncached(
             if (!resolved_from_cache) {
                 const body = (try elf.codeAt(executable, target)) orelse return false;
                 if (!from_rdx) {
-                    if (try isHealthDescriptionConsumer(executable, target, body, imports) or
-                        try isOrdersAppend(executable, target, body, imports) or
-                        try isCStringAssign(executable, target, body, imports) or
-                        (step.flow == .call and std.mem.startsWith(
-                            u8,
-                            body,
-                            elf_constants.C_STRING_CONSTRUCTOR_PREFIX,
-                        )))
-                    {
+                    if (try isHealthDescriptionConsumer(executable, target, body, imports) or try isOrdersAppend(executable, target, body, imports) or try isCStringAssign(executable, target, body, imports) or (step.flow == .call and std.mem.startsWith(
+                        u8,
+                        body,
+                        elf_constants.C_STRING_CONSTRUCTOR_PREFIX,
+                    ))) {
                         recognized = true;
                     } else if (imports.checked_append) |slot| {
                         if (try elf.isImportThunk(executable, target, slot)) recognized = true;
@@ -1936,12 +1811,11 @@ fn usesNullTerminatorWithImportsUncached(
             if (recognized) {
                 const surviving_callee_saved = (tracked_mask & ~arg_mask) & CALLEE_SAVED_GPRS;
                 if (surviving_callee_saved == 0) return true;
-                return step.flow == .call and
-                    calleeSavedAliasDiesAfterCall(
-                        current_code[step.length..],
-                        current_address + step.length,
-                        surviving_callee_saved,
-                    );
+                return step.flow == .call and calleeSavedAliasDiesAfterCall(
+                    current_code[step.length..],
+                    current_address + step.length,
+                    surviving_callee_saved,
+                );
             }
             if (step.flow != .jump or target == current_address) return false;
             current_code = (try elf.codeAt(executable, target)) orelse return false;
@@ -1949,13 +1823,7 @@ fn usesNullTerminatorWithImportsUncached(
             continue;
         }
         if (step.flow != .next) return false;
-        const is_reg_copy = step.effects.destination_register != 0 and
-            !step.effects.writes_memory and
-            !step.effects.reads_memory and
-            step.effects.move_width == 8 and
-            step.effects.source_register != 0 and
-            step.effects.memory_base == 0 and
-            (registers.registerBit(step.effects.source_register) & tracked_mask) != 0;
+        const is_reg_copy = step.effects.destination_register != 0 and !step.effects.writes_memory and !step.effects.reads_memory and step.effects.move_width == 8 and step.effects.source_register != 0 and step.effects.memory_base == 0 and (registers.registerBit(step.effects.source_register) & tracked_mask) != 0;
         if (is_reg_copy) {
             tracked_mask = updateTrackedRegisterMask(tracked_mask, step.effects);
         } else if (step.effects.registers_accessed & tracked_mask != 0) {

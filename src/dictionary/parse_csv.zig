@@ -82,9 +82,7 @@ pub const CsvParser = struct {
             return CsvError.UnterminatedQuotedValue;
         }
 
-        while (self.position < self.input.len and self.input[self.position] != ',' and
-            self.input[self.position] != '\n' and self.input[self.position] != '\r')
-        {
+        while (self.position < self.input.len and self.input[self.position] != ',' and self.input[self.position] != '\n' and self.input[self.position] != '\r') {
             if (self.input[self.position] == '"') return CsvError.QuoteInUnquotedValue;
             try value.append(self.allocator, self.input[self.position]);
             self.position += 1;
@@ -93,9 +91,7 @@ pub const CsvParser = struct {
     }
 
     fn consumeNewline(self: *CsvParser) void {
-        if (self.input[self.position] == '\r' and
-            self.position + 1 < self.input.len and self.input[self.position + 1] == '\n')
-        {
+        if (self.input[self.position] == '\r' and self.position + 1 < self.input.len and self.input[self.position + 1] == '\n') {
             self.position += 2;
         } else {
             self.position += 1;

@@ -431,15 +431,14 @@ fn isValidLuaRegSeed(
         is_elf,
     )) return false;
     const entry_size = 2 * @sizeOf(u64);
-    const has_prev = slot >= entry_size and
-        isLuaRegEntry(
-            executable,
-            ptr_src,
-            data,
-            section_address,
-            slot - entry_size,
-            is_elf,
-        );
+    const has_prev = slot >= entry_size and isLuaRegEntry(
+        executable,
+        ptr_src,
+        data,
+        section_address,
+        slot - entry_size,
+        is_elf,
+    );
     const has_next = isLuaRegEntry(
         executable,
         ptr_src,

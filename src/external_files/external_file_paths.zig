@@ -54,8 +54,7 @@ pub const Iterator = struct {
 fn isCandidate(basename: []const u8, path: []const u8, includes_objects: bool) bool {
     const extension = std.fs.path.extension(basename);
     if (std.ascii.eqlIgnoreCase(extension, ".lua")) {
-        return !std.ascii.eqlIgnoreCase(basename, "language.lua") and
-            !std.ascii.eqlIgnoreCase(basename, "generators.lua");
+        return !std.ascii.eqlIgnoreCase(basename, "language.lua") and !std.ascii.eqlIgnoreCase(basename, "generators.lua");
     }
     return includes_objects and std.ascii.eqlIgnoreCase(extension, ".txt") and isVanillaObjectPath(path);
 }

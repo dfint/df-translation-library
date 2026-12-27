@@ -172,10 +172,7 @@ const Scan = struct {
             );
         }
         const buffer = &self.buffers[index];
-        if (source.len != 0 and (self.active & bit == 0 or
-            offset + width > buffer.start + BUFFER_SIZE or
-            (offset < buffer.start and (self.backfill_register != base or !buffer.makeRoomBefore(offset)))))
-        {
+        if (source.len != 0 and (self.active & bit == 0 or offset + width > buffer.start + BUFFER_SIZE or (offset < buffer.start and (self.backfill_register != base or !buffer.makeRoomBefore(offset))))) {
             try self.flush(bit);
             buffer.* = .{ .start = offset - BACKWARD_ROOM };
             self.active |= bit;

@@ -9,8 +9,7 @@ const Xmm = registers.Xmm;
 
 /// Recognizes the encoding of a 64-bit LEA with a 32-bit RIP displacement.
 pub fn isRipLea(code: []const u8) bool {
-    return code.len >= x86.RIP_LEA_SIZE and code[0] & 0xf8 == 0x48 and
-        code[1] == x86.LEA_OPCODE and code[2] & 0xc7 == 0x05;
+    return code.len >= x86.RIP_LEA_SIZE and code[0] & 0xf8 == 0x48 and code[1] == x86.LEA_OPCODE and code[2] & 0xc7 == 0x05;
 }
 
 /// Immediate operand decoded from an instruction with its byte offset and width.
@@ -219,10 +218,7 @@ fn decodeEffects(decoded: *const c.ZbDecodedInstruction) Effects {
             effects.registers_read |= registers.registerBit(operand.register_slot);
             if (operand.kind == c.ZB_OPERAND_MEMORY and decoded.opcode != c.ZB_OPCODE_LEA) {
                 effects.reads_memory = true;
-                if (effects.memory_read == null and !operand.has_index and operand.flat_segment and
-                    decoded.address_width == 64 and operand.bit_size > 0 and operand.bit_size % 8 == 0 and
-                    operand.memory_base != 0)
-                {
+                if (effects.memory_read == null and !operand.has_index and operand.flat_segment and decoded.address_width == 64 and operand.bit_size > 0 and operand.bit_size % 8 == 0 and operand.memory_base != 0) {
                     effects.memory_read = .{
                         .base = operand.memory_base,
                         .displacement = operand.displacement,
@@ -239,18 +235,13 @@ fn decodeEffects(decoded: *const c.ZbDecodedInstruction) Effects {
                     effects.registers_fully_written |= registers.registerBit(operand.register_slot);
             },
             c.ZB_OPERAND_MEMORY => {
-                if (!effects.writes_memory and !operand.has_index and operand.flat_segment and
-                    decoded.address_width == 64 and operand.bit_size > 0 and operand.bit_size % 8 == 0)
-                {
+                if (!effects.writes_memory and !operand.has_index and operand.flat_segment and decoded.address_width == 64 and operand.bit_size > 0 and operand.bit_size % 8 == 0) {
                     effects.memory_base = operand.memory_base;
                     effects.displacement = operand.displacement;
                     effects.memory_width = operand.bit_size / 8;
                 } else {
                     effects.memory_base = 0;
-                    if (!effects.writes_memory and operand.has_index and operand.flat_segment and
-                        decoded.address_width == 64 and operand.bit_size > 0 and operand.bit_size % 8 == 0 and
-                        operand.memory_base != 0 and operand.memory_index != 0 and operand.memory_scale == 1)
-                    {
+                    if (!effects.writes_memory and operand.has_index and operand.flat_segment and decoded.address_width == 64 and operand.bit_size > 0 and operand.bit_size % 8 == 0 and operand.memory_base != 0 and operand.memory_index != 0 and operand.memory_scale == 1) {
                         effects.indexed_write = .{
                             .base = operand.memory_base,
                             .index = operand.memory_index,
@@ -271,18 +262,13 @@ fn decodeEffects(decoded: *const c.ZbDecodedInstruction) Effects {
         return effects;
     if (destination.kind == c.ZB_OPERAND_REGISTER and !destination.high_byte) {
         effects.destination_register = destination.register_slot;
-    } else if (destination.kind != c.ZB_OPERAND_MEMORY or
-        (effects.memory_base == 0 and effects.indexed_write == null))
-    {
+    } else if (destination.kind != c.ZB_OPERAND_MEMORY or (effects.memory_base == 0 and effects.indexed_write == null)) {
         return effects;
     }
     switch (decoded.opcode) {
         c.ZB_OPCODE_MOV => switch (source.kind) {
             c.ZB_OPERAND_IMMEDIATE => effects.immediate_source = true,
-            c.ZB_OPERAND_MEMORY => if (!source.has_index and source.flat_segment and
-                decoded.address_width == 64 and source.bit_size > 0 and source.bit_size % 8 == 0 and
-                source.memory_base != 0)
-            {
+            c.ZB_OPERAND_MEMORY => if (!source.has_index and source.flat_segment and decoded.address_width == 64 and source.bit_size > 0 and source.bit_size % 8 == 0 and source.memory_base != 0) {
                 effects.source_memory = .{
                     .base = source.memory_base,
                     .displacement = source.displacement,
@@ -296,19 +282,13 @@ fn decodeEffects(decoded: *const c.ZbDecodedInstruction) Effects {
             else => {},
         },
         c.ZB_OPCODE_LEA => {
-            if (effects.destination_register != 0 and destination.bit_size == 64 and decoded.address_width == 64 and
-                source.kind == c.ZB_OPERAND_MEMORY and source.memory_base != 0 and !source.has_index)
-            {
+            if (effects.destination_register != 0 and destination.bit_size == 64 and decoded.address_width == 64 and source.kind == c.ZB_OPERAND_MEMORY and source.memory_base != 0 and !source.has_index) {
                 effects.base_address = .{ .register = source.memory_base, .displacement = source.displacement };
             }
         },
-        c.ZB_OPCODE_XOR => effects.zero_source = effects.destination_register != 0 and
-            source.kind == c.ZB_OPERAND_REGISTER and source.register_id == destination.register_id,
+        c.ZB_OPCODE_XOR => effects.zero_source = effects.destination_register != 0 and source.kind == c.ZB_OPERAND_REGISTER and source.register_id == destination.register_id,
         c.ZB_OPCODE_ADD, c.ZB_OPCODE_SUB => {
-            if (effects.destination_register != 0 and destination.bit_size == 64 and
-                source.kind == c.ZB_OPERAND_REGISTER and !source.high_byte and source.bit_size == 64 and
-                source.register_slot != 0)
-            {
+            if (effects.destination_register != 0 and destination.bit_size == 64 and source.kind == c.ZB_OPERAND_REGISTER and !source.high_byte and source.bit_size == 64 and source.register_slot != 0) {
                 effects.alu = .{
                     .kind = if (decoded.opcode == c.ZB_OPCODE_ADD) .add else .sub,
                     .source_register = source.register_slot,

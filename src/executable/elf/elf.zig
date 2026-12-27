@@ -28,8 +28,7 @@ const Image = struct {
 fn readImage(bytes: []const u8) executable_layout.FormatError!Image {
     const header = try executable_layout.read(Header, bytes, 0);
     if (!std.mem.eql(u8, &header.ident.magic, std.elf.MAGIC)) return error.InvalidExecutable;
-    if (header.ident.class != .@"64" or header.ident.data != .@"2LSB" or header.ident.version != spec.IDENT_VERSION or
-        (header.type != .EXEC and header.type != .DYN) or header.machine != .X86_64)
+    if (header.ident.class != .@"64" or header.ident.data != .@"2LSB" or header.ident.version != spec.IDENT_VERSION or (header.type != .EXEC and header.type != .DYN) or header.machine != .X86_64)
         return error.UnsupportedExecutable;
 
     if (header.shnum == 0 or header.shstrndx >= header.shnum or header.shentsize != @sizeOf(SectionHeader))
@@ -68,8 +67,7 @@ pub fn stringSection(bytes: []const u8) executable_layout.FormatError!executable
             return error.InvalidExecutable;
         const data = try executable_layout.region(bytes, entry.offset, entry.size);
         if (entry.size > std.math.maxInt(u64) - entry.addr) return error.InvalidExecutable;
-        if (entry.offset < @sizeOf(Header) or
-            (entry.offset < image.table_offset + table.len and image.table_offset < entry.offset + entry.size))
+        if (entry.offset < @sizeOf(Header) or (entry.offset < image.table_offset + table.len and image.table_offset < entry.offset + entry.size))
             return error.InvalidExecutable;
         found = .{ .offset = @intCast(entry.offset), .size = data.len, .address = entry.addr };
     }
@@ -169,9 +167,7 @@ pub fn findCrossReferencesBranchesAndStarts(
             if (record_starts) local_starts.?.set(offset);
             defer {
                 previous_length = instruction.length;
-                if (instruction.length == 6 and
-                    std.mem.startsWith(u8, code[offset..], encoder.movImm32Prefix(.r8)))
-                {
+                if (instruction.length == 6 and std.mem.startsWith(u8, code[offset..], encoder.movImm32Prefix(.r8))) {
                     last_r8d_offset = offset;
                 } else if (last_r8d_offset) |r8d| {
                     if (offset + instruction.length - r8d > 32) last_r8d_offset = null;
@@ -699,8 +695,7 @@ pub fn isImportThunk(bytes: []const u8, address: u64, slot: u64) !bool {
     const endbr = x86_constants.ENDBR64;
     const skip = if (std.mem.startsWith(u8, code, endbr)) endbr.len else 0;
     code = code[skip..];
-    if (!std.mem.startsWith(u8, code, x86_constants.JMP_INDIRECT_RIP_PREFIX) and
-        !std.mem.startsWith(u8, code, x86_constants.BND_PREFIX ++ x86_constants.JMP_INDIRECT_RIP_PREFIX)) return false;
+    if (!std.mem.startsWith(u8, code, x86_constants.JMP_INDIRECT_RIP_PREFIX) and !std.mem.startsWith(u8, code, x86_constants.BND_PREFIX ++ x86_constants.JMP_INDIRECT_RIP_PREFIX)) return false;
     const jump = decoder.decode(code, address + skip) catch return false;
     return jump.flow == .jump and jump.rip_relative_address == slot;
 }
@@ -780,8 +775,7 @@ pub fn collectDataPointers(allocator: std.mem.Allocator, bytes: []const u8) ![]D
         const relocations = try executable_layout.region(bytes, entry.offset, entry.size);
         for (0..relocations.len / @sizeOf(Rela)) |i| {
             const relocation = try executable_layout.read(Rela, relocations, i * @sizeOf(Rela));
-            if (relocation.info.type != @backingInt(std.elf.R_X86_64.RELATIVE) or
-                relocation.addend <= 0) continue;
+            if (relocation.info.type != @backingInt(std.elf.R_X86_64.RELATIVE) or relocation.addend <= 0) continue;
             try pointers.append(allocator, .{
                 .slot_address = relocation.offset,
                 .target = @intCast(relocation.addend),

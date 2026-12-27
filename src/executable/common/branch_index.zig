@@ -164,8 +164,7 @@ pub const BranchIndex = struct {
             } else {
                 const entry = if (@hasField(Candidate, "block")) candidate.block else candidate.address;
                 const first = std.sort.upperBound(DirectBranch, branches, entry, DirectBranch.targetOrder);
-                candidate.blocked = candidate.blocked or
-                    (first < branches.len and branches[first].target < candidate.address + candidate.span);
+                candidate.blocked = candidate.blocked or (first < branches.len and branches[first].target < candidate.address + candidate.span);
             }
         }
     }

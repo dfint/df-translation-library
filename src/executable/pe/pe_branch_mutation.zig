@@ -33,48 +33,23 @@ pub const Candidate = struct {
 
 /// Returns true if `step` is a pure full-register immediate `mov` loading `dst_slot` with `old_length`.
 fn isImmediateLengthLoad(step: decoder.Instruction, dst_slot: u8, old_length: usize) bool {
-    return step.flow == .next and
-        !step.effects.writes_memory and
-        !step.effects.reads_memory and
-        step.effects.alu == null and
-        step.effects.registers_read == 0 and
-        step.effects.immediate_source and
-        step.effects.destination_register == dst_slot and
-        (step.effects.registers_fully_written & registers.registerBit(dst_slot)) != 0 and
-        step.immediates[0] != null and
-        step.immediates[0].?.value == old_length;
+    return step.flow == .next and !step.effects.writes_memory and !step.effects.reads_memory and step.effects.alu == null and step.effects.registers_read == 0 and step.effects.immediate_source and step.effects.destination_register == dst_slot and (step.effects.registers_fully_written & registers.registerBit(dst_slot)) != 0 and step.immediates[0] != null and step.immediates[0].?.value == old_length;
 }
 
 /// Returns true if `step` is a pure `mov` loading `r8` from `src_slot`.
 fn isR8MoveFromSlot(step: decoder.Instruction, src_slot: u8) bool {
-    return step.flow == .next and
-        !step.effects.writes_memory and
-        !step.effects.reads_memory and
-        step.effects.alu == null and
-        !step.effects.immediate_source and
-        (step.effects.move_width == 4 or step.effects.move_width == 8) and
-        step.effects.registers_written == Gpr.r8.mask() and
-        step.effects.source_register == src_slot and
-        (step.effects.registers_read & ~registers.registerBit(src_slot)) == 0;
+    return step.flow == .next and !step.effects.writes_memory and !step.effects.reads_memory and step.effects.alu == null and !step.effects.immediate_source and (step.effects.move_width == 4 or step.effects.move_width == 8) and step.effects.registers_written == Gpr.r8.mask() and step.effects.source_register == src_slot and (step.effects.registers_read & ~registers.registerBit(src_slot)) == 0;
 }
 
 /// Returns true if `step` is a non-faulting register move, zeroing idiom, or `lea`.
 fn isNonFaultingReplay(step: decoder.Instruction) bool {
     if (step.effects.reads_memory or step.effects.writes_memory) return false;
-    return step.effects.move_width != 0 or
-        step.effects.zero_source or
-        step.effects.base_address != null or
-        step.effects.immediate_source;
+    return step.effects.move_width != 0 or step.effects.zero_source or step.effects.base_address != null or step.effects.immediate_source;
 }
 
 /// Returns true if `step` is a plain register-to-register `mov rdx, <ptr_slot>`.
 fn isMovRdxFromSlot(step: decoder.Instruction, ptr_slot: u8) bool {
-    return step.flow == .next and
-        !step.effects.writes_memory and
-        !step.effects.reads_memory and
-        step.effects.move_width == 8 and
-        step.effects.destination_register == Gpr.rdx.slot() and
-        step.effects.source_register == ptr_slot;
+    return step.flow == .next and !step.effects.writes_memory and !step.effects.reads_memory and step.effects.move_width == 8 and step.effects.destination_register == Gpr.rdx.slot() and step.effects.source_register == ptr_slot;
 }
 
 /// Finds a verified `old_length` immediate loaded into `r8` or a temporary register before `ref.source`.
@@ -84,16 +59,12 @@ fn precedingLengthState(
     old_length: usize,
     branches: []const branch_index.DirectBranch,
 ) !struct { r8_verified: bool, len_slot: u8 } {
-    if (ref.preceding_r8d_distance != 0 and ref.source >= ref.preceding_r8d_distance and
-        ref.file_offset >= ref.preceding_r8d_distance)
-    {
+    if (ref.preceding_r8d_distance != 0 and ref.source >= ref.preceding_r8d_distance and ref.file_offset >= ref.preceding_r8d_distance) {
         const load_rva = ref.source - ref.preceding_r8d_distance;
         const load_off = ref.file_offset - ref.preceding_r8d_distance;
         const step = decoder.decode(bytes[load_off..], load_rva) catch null;
         if (step) |loaded| {
-            if (isImmediateLengthLoad(loaded, Gpr.r8.slot(), old_length) and
-                !branch_index.hasInteriorEntry(branches, load_rva, ref.source))
-            {
+            if (isImmediateLengthLoad(loaded, Gpr.r8.slot(), old_length) and !branch_index.hasInteriorEntry(branches, load_rva, ref.source)) {
                 return .{ .r8_verified = true, .len_slot = 0 };
             }
         }
@@ -136,9 +107,7 @@ fn precedingLengthState(
                 len_mask = 0;
             }
             const dst = step.effects.destination_register;
-            if (dst != 0 and dst != Gpr.rdx.slot() and dst != Gpr.rsp.slot() and
-                isImmediateLengthLoad(step, dst, old_length))
-            {
+            if (dst != 0 and dst != Gpr.rdx.slot() and dst != Gpr.rsp.slot() and isImmediateLengthLoad(step, dst, old_length)) {
                 if (dst == Gpr.r8.slot()) {
                     r8_verified = true;
                 } else {
@@ -164,9 +133,7 @@ pub fn recognize(
     branches: []const branch_index.DirectBranch,
     index: *const intersections.Index,
 ) !?Candidate {
-    if (ref.kind != .rip_relative or
-        ref.instruction_length != x86.RIP_LEA_SIZE or
-        ref.code_remaining < x86.RIP_LEA_SIZE) return null;
+    if (ref.kind != .rip_relative or ref.instruction_length != x86.RIP_LEA_SIZE or ref.code_remaining < x86.RIP_LEA_SIZE) return null;
     if (index.touchesDifferentInstruction(ref.source, x86.RIP_LEA_SIZE)) return null;
     if (branch_index.hasInteriorEntry(branches, ref.source, ref.source + x86.RIP_LEA_SIZE)) return null;
 
@@ -261,12 +228,7 @@ pub fn recognize(
         if (!orig_ptr_dead and (step.effects.registers_fully_written & orig_ptr_mask) != 0) {
             orig_ptr_dead = true;
         }
-        if (step.effects.destination_register != 0 and
-            step.effects.destination_register != Gpr.rdx.slot() and
-            step.effects.destination_register != Gpr.r8.slot() and
-            step.effects.destination_register != Gpr.rsp.slot() and
-            isImmediateLengthLoad(step, step.effects.destination_register, old_length))
-        {
+        if (step.effects.destination_register != 0 and step.effects.destination_register != Gpr.rdx.slot() and step.effects.destination_register != Gpr.r8.slot() and step.effects.destination_register != Gpr.rsp.slot() and isImmediateLengthLoad(step, step.effects.destination_register, old_length)) {
             len_reg_slot = step.effects.destination_register;
             len_reg_mask = registers.registerBit(len_reg_slot);
         }

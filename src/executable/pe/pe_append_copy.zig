@@ -343,8 +343,7 @@ fn fitsPath(
     new_arm: usize,
     new_separator: usize,
 ) bool {
-    return new_prefix <= old_prefix and new_separator <= old_separator and
-        new_prefix + new_arm + new_separator <= old_prefix + old_arm + old_separator;
+    return new_prefix <= old_prefix and new_separator <= old_separator and new_prefix + new_arm + new_separator <= old_prefix + old_arm + old_separator;
 }
 
 /// Verifies the prefix, selection edges and all paths through the common separator.
@@ -478,15 +477,12 @@ fn matchSecond(
     if (!std.mem.startsWith(u8, code[cursor..], SECOND_INDEX)) return false;
     cursor += SECOND_INDEX.len;
     const lea = decoder.decode(code[cursor..], address + cursor) catch return false;
-    if (!std.mem.startsWith(u8, code[cursor..], encoder.leaRipPrefix(.rdx)) or
-        lea.rip_relative_address != 0) return false;
+    if (!std.mem.startsWith(u8, code[cursor..], encoder.leaRipPrefix(.rdx)) or lea.rip_relative_address != 0) return false;
     cursor += lea.length;
     const tail = code[cursor..];
     const operand = SECOND_TABLE_LOAD.len;
     const jump = operand + @sizeOf(u32);
-    if (tail.len < jump + SECOND_TABLE_JUMP.len or
-        !std.mem.startsWith(u8, tail, SECOND_TABLE_LOAD) or
-        !std.mem.startsWith(u8, tail[jump..], SECOND_TABLE_JUMP)) return false;
+    if (tail.len < jump + SECOND_TABLE_JUMP.len or !std.mem.startsWith(u8, tail, SECOND_TABLE_LOAD) or !std.mem.startsWith(u8, tail[jump..], SECOND_TABLE_JUMP)) return false;
     const first_arm = cursor + jump + SECOND_TABLE_JUMP.len;
     if (join <= first_arm) return false;
 
@@ -689,8 +685,7 @@ fn recover(
         if (!std.mem.startsWith(u8, tail, load.prefix)) return null;
         const instruction = decoder.decode(tail, address + offset) catch return null;
         const target = instruction.rip_relative_address orelse return null;
-        if (target < data_address or target - data_address > data.len or width > data.len - (target - data_address) or
-            width > fragment.text.len - fragment.len) return null;
+        if (target < data_address or target - data_address > data.len or width > data.len - (target - data_address) or width > fragment.text.len - fragment.len) return null;
         const store = tail[instruction.length..];
         const next = storeSize(store, register, width, fragment.len) orelse return null;
         @memcpy(fragment.text[fragment.len..][0..width], data[@intCast(target - data_address)..][0..width]);
@@ -718,8 +713,7 @@ fn storeSize(code: []const u8, register: Gpr, width: usize, displacement: usize)
     const size = op.len + 1 + @as(usize, @intFromBool(displacement != 0));
     if (code.len < size or !std.mem.startsWith(u8, code, op)) return null;
     const mode: u8 = if (displacement == 0) 0 else 0x40;
-    if (code[op.len] != mode | register.encoding() or
-        (displacement != 0 and code[op.len + 1] != displacement)) return null;
+    if (code[op.len] != mode | register.encoding() or (displacement != 0 and code[op.len + 1] != displacement)) return null;
     return size;
 }
 
@@ -738,9 +732,7 @@ fn encodeArm(
     const store = x86_constants.MOVUPS_STORE_PREFIX;
     const copy_size = vector.len + @sizeOf(i32) + store.len + 1;
     const width = @max(16, value.len + 1);
-    if (arm.uses_xmm0 and width <= capacity and value.len <= 16 and
-        arm.span >= copy_size + @as(usize, if (value.len == 16) 4 else 0))
-    {
+    if (arm.uses_xmm0 and width <= capacity and value.len <= 16 and arm.span >= copy_size + @as(usize, if (value.len == 16) 4 else 0)) {
         edit.code = @splat(x86_constants.NOP_OPCODE);
         @memcpy(edit.code[0..vector.len], vector);
         @memcpy(edit.code[copy_size - store.len - 1 ..][0..store.len], store);
@@ -763,8 +755,7 @@ fn encodeArm(
 
 /// Encodes exact-width stores so even the final NUL stays within the path's write budget.
 fn encode(base_offset: usize, address: u64, fragment: Fragment, translation: []const u8) ?Edit {
-    if (translation.len == 0 or translation.len >= FRAGMENT_BUFFER_SIZE or fragment.span > MAX_FRAGMENT_CODE_SIZE or
-        std.mem.indexOfScalar(u8, translation, 0) != null) return null;
+    if (translation.len == 0 or translation.len >= FRAGMENT_BUFFER_SIZE or fragment.span > MAX_FRAGMENT_CODE_SIZE or std.mem.indexOfScalar(u8, translation, 0) != null) return null;
     var bytes: [FRAGMENT_BUFFER_SIZE]u8 = @splat(0);
     @memcpy(bytes[0..translation.len], translation);
     var edit: Edit = .{

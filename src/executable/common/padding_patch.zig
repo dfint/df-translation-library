@@ -250,8 +250,7 @@ fn markPointerTables(refs: []Reference, data: []const u8, section_address: u64) 
             while (end < refs.len) : (end += 1) {
                 const previous = refs[end - 1];
                 const next = refs[end];
-                if (next.kind != .dir64 or next.source - previous.source != PE_POINTER_SIZE or
-                    next.file_offset != previous.file_offset + PE_POINTER_SIZE) break;
+                if (next.kind != .dir64 or next.source - previous.source != PE_POINTER_SIZE or next.file_offset != previous.file_offset + PE_POINTER_SIZE) break;
             }
             if (end - start >= MIN_POINTER_TABLE_CELLS) {
                 for (refs[start..end]) |*ref| ref.pointer_table = true;
@@ -303,8 +302,7 @@ pub fn referencesFor(refs: []const Reference, cursor: *usize, address: u64, leng
 
 /// Verifies that the longer string and its terminator fit in zero-filled bytes.
 pub fn fits(bytes: []const u8, start: usize, old_length: usize, new_length: usize) bool {
-    return start < bytes.len and old_length < new_length and new_length < bytes.len - start and
-        new_length <= std.math.maxInt(u32) and std.mem.indexOfNone(u8, bytes[start +
+    return start < bytes.len and old_length < new_length and new_length < bytes.len - start and new_length <= std.math.maxInt(u32) and std.mem.indexOfNone(u8, bytes[start +
         old_length ..][0 .. new_length - old_length + 1], &.{0}) == null;
 }
 
@@ -390,21 +388,15 @@ pub fn elfReplaceLengthOperand(
 
     var start: u64 = ref.source;
     var length: ?Edit = null;
-    if (ref.preceding_r8d_distance >= 6 and ref.preceding_r8d_distance <= ref.file_offset and
-        ref.preceding_r8d_distance <= ref.source)
-    {
+    if (ref.preceding_r8d_distance >= 6 and ref.preceding_r8d_distance <= ref.file_offset and ref.preceding_r8d_distance <= ref.source) {
         const back: usize = ref.preceding_r8d_distance;
         const off = ref.file_offset - back;
         const addr = ref.source - back;
         if (try elf.codeAt(executable, addr)) |window| {
-            if (window.len >= back and window.ptr == executable[off..].ptr and
-                std.mem.startsWith(u8, window, encoder.movImm32Prefix(.r8)))
-            {
+            if (window.len >= back and window.ptr == executable[off..].ptr and std.mem.startsWith(u8, window, encoder.movImm32Prefix(.r8))) {
                 if (decoder.decode(window, addr) catch null) |mov| {
                     if (mov.immediates[0]) |immediate| {
-                        if (mov.length == 6 and immediate.bit_size == 32 and immediate.value == old_length and
-                            reachesLeaWithoutClobber(window[6..back], addr + 6))
-                        {
+                        if (mov.length == 6 and immediate.bit_size == 32 and immediate.value == old_length and reachesLeaWithoutClobber(window[6..back], addr + 6)) {
                             start = addr;
                             length = .{
                                 .file_offset = off + immediate.byte_offset,
@@ -443,9 +435,7 @@ pub fn elfReplaceLengthOperand(
             continue;
         }
         if (step.flow != .next) return null;
-        if (length == null and hops == 0 and step.length == 6 and
-            std.mem.startsWith(u8, code[cursor..], encoder.movImm32Prefix(.r8)))
-        {
+        if (length == null and hops == 0 and step.length == 6 and std.mem.startsWith(u8, code[cursor..], encoder.movImm32Prefix(.r8))) {
             const immediate = step.immediates[0] orelse return null;
             if (immediate.bit_size != 32 or immediate.value != old_length) return null;
             length = .{
@@ -497,10 +487,7 @@ fn peStackStringViewOperand(
     if (lea_size >= code.len) return null;
     const store_ptr = decoder.decode(code[lea_size..], ref.source + lea_size) catch return null;
     if (lea_size + store_ptr.length > ref.next_entry_distance) return null;
-    if (store_ptr.flow != .next or
-        !store_ptr.effects.writes_memory or
-        store_ptr.effects.memory_width != 8 or
-        store_ptr.effects.source_register != ptr_slot) return null;
+    if (store_ptr.flow != .next or !store_ptr.effects.writes_memory or store_ptr.effects.memory_width != 8 or store_ptr.effects.source_register != ptr_slot) return null;
     const base = store_ptr.effects.memory_base;
     if (base != Gpr.rsp.slot() and base != Gpr.rbp.slot()) return null;
     const disp = store_ptr.effects.displacement;
@@ -516,27 +503,13 @@ fn peStackStringViewOperand(
     var edit: ?Edit = null;
     var len_reg_mask: u16 = 0;
     var ptr_reg_mask: u16 = registers.registerBit(ptr_slot);
-    if (next_step.effects.writes_memory and
-        next_step.effects.memory_width == 8 and
-        next_step.effects.memory_base == base and
-        next_step.effects.displacement == disp + 8 and
-        next_step.effects.immediate_source and
-        next_step.immediates[0] != null and
-        next_step.immediates[0].?.value == old_length and
-        next_step.length >= 4)
-    {
+    if (next_step.effects.writes_memory and next_step.effects.memory_width == 8 and next_step.effects.memory_base == base and next_step.effects.displacement == disp + 8 and next_step.effects.immediate_source and next_step.immediates[0] != null and next_step.immediates[0].?.value == old_length and next_step.length >= 4) {
         if (next_step.effects.registers_read & ptr_reg_mask != 0) return null;
         if (next_step.effects.registers_fully_written & ptr_reg_mask != 0) ptr_reg_mask = 0;
         const imm_off = cursor + next_step.length - 4;
         edit = .{ .file_offset = ref.file_offset + imm_off, .address = ref.source + imm_off };
         cursor += next_step.length;
-    } else if (!next_step.effects.writes_memory and
-        next_step.length == 5 and
-        code[cursor] >= x86_constants.MOV_EAX_IMM32_OPCODE and
-        code[cursor] <= x86_constants.MOV_EDI_IMM32_OPCODE and
-        next_step.immediates[0] != null and
-        next_step.immediates[0].?.value == old_length)
-    {
+    } else if (!next_step.effects.writes_memory and next_step.length == 5 and code[cursor] >= x86_constants.MOV_EAX_IMM32_OPCODE and code[cursor] <= x86_constants.MOV_EDI_IMM32_OPCODE and next_step.immediates[0] != null and next_step.immediates[0].?.value == old_length) {
         const len_reg = next_step.effects.destination_register;
         len_reg_mask = registers.registerBit(len_reg);
         if (next_step.effects.registers_read & ptr_reg_mask != 0) return null;
@@ -546,12 +519,7 @@ fn peStackStringViewOperand(
         if (cursor >= code.len) return null;
         const store_len = decoder.decode(code[cursor..], ref.source + cursor) catch return null;
         if (cursor + store_len.length > ref.next_entry_distance) return null;
-        if (store_len.flow != .next or
-            !store_len.effects.writes_memory or
-            store_len.effects.memory_width != 8 or
-            store_len.effects.memory_base != base or
-            store_len.effects.displacement != disp + 8 or
-            store_len.effects.source_register != len_reg) return null;
+        if (store_len.flow != .next or !store_len.effects.writes_memory or store_len.effects.memory_width != 8 or store_len.effects.memory_base != base or store_len.effects.displacement != disp + 8 or store_len.effects.source_register != len_reg) return null;
         if (store_len.effects.registers_read & ptr_reg_mask != 0) return null;
         if (store_len.effects.registers_written & base_reg_mask != 0) return null;
         edit = .{ .file_offset = ref.file_offset + imm_off, .address = ref.source + imm_off };
@@ -567,11 +535,7 @@ fn peStackStringViewOperand(
         if (cursor + step.length > ref.next_entry_distance) return null;
         if (step.effects.registers_written & base_reg_mask != 0) return null;
         if (step.effects.memory_read) |read| {
-            if (read.base == base and
-                read.displacement == disp and
-                read.width == 16 and
-                step.vector.written != 0)
-            {
+            if (read.base == base and read.displacement == disp and read.width == 16 and step.vector.written != 0) {
                 found_vector_load = true;
                 cursor += step.length;
                 break;
@@ -629,14 +593,9 @@ fn peStackStringViewOperand(
         var loaded_rdx = false;
         var loaded_r8 = false;
         if (step.effects.memory_read) |read| {
-            if (read.base == base and read.displacement == disp and read.width == 8 and
-                step.effects.destination_register == Gpr.rdx.slot())
-            {
+            if (read.base == base and read.displacement == disp and read.width == 8 and step.effects.destination_register == Gpr.rdx.slot()) {
                 loaded_rdx = true;
-            } else if (read.base == base and read.displacement == disp + 8 and
-                (read.width == 8 or read.width == 4) and
-                step.effects.destination_register == Gpr.r8.slot())
-            {
+            } else if (read.base == base and read.displacement == disp + 8 and (read.width == 8 or read.width == 4) and step.effects.destination_register == Gpr.r8.slot()) {
                 loaded_r8 = true;
             }
         }
@@ -696,8 +655,7 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
                 if (forwarded_rax) {
                     // MSVC append overwrites RAX before its first use.
                     if (!std.mem.startsWith(u8, body, PE_APPEND_CONSUMER)) return null;
-                } else if (temporary != 0 and !(step.flow == .call and
-                    try peTemporaryDies(bytes, pc + cursor + step.length, temporary))) return null;
+                } else if (temporary != 0 and !(step.flow == .call and try peTemporaryDies(bytes, pc + cursor + step.length, temporary))) return null;
                 if (alt_register & pe.CALLEE_SAVED_MASK != 0) return null;
                 return operand;
             }
@@ -710,13 +668,7 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
             continue;
         }
         if (step.flow != .next) return null;
-        if (ptr_slot != Gpr.rdx.slot() and
-            !step.effects.writes_memory and
-            step.effects.source_register == ptr_slot and
-            step.effects.move_width == 8 and
-            step.effects.destination_register == Gpr.rdx.slot() and
-            step.effects.registers_accessed & temporary == 0)
-        {
+        if (ptr_slot != Gpr.rdx.slot() and !step.effects.writes_memory and step.effects.source_register == ptr_slot and step.effects.move_width == 8 and step.effects.destination_register == Gpr.rdx.slot() and step.effects.registers_accessed & temporary == 0) {
             alt_register = ptr_mask;
             ptr_slot = Gpr.rdx.slot();
             ptr_mask = Gpr.rdx.mask();
@@ -724,13 +676,10 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
             continue;
         }
         if (step.effects.registers_accessed & alt_register != 0) {
-            if (step.effects.registers_read & alt_register != 0 or
-                step.effects.registers_fully_written & alt_register == 0) return null;
+            if (step.effects.registers_read & alt_register != 0 or step.effects.registers_fully_written & alt_register == 0) return null;
             alt_register = 0;
         }
-        if (!follows_jump and cursor + step.length <= pe.LENGTH_SETUP_WINDOW and
-            cursor + step.length <= ref.next_entry_distance)
-        {
+        if (!follows_jump and cursor + step.length <= pe.LENGTH_SETUP_WINDOW and cursor + step.length <= ref.next_entry_distance) {
             if (operand == null) {
                 if (try peRaxLengthTransfer(
                     bytes,
@@ -751,10 +700,7 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
                 if (peForwardedLength(code[cursor..], ref.file_offset + cursor, ref.source +
                     cursor, old_length)) |forwarded|
                 {
-                    if (ptr_slot != RAX_MASK_SLOT and
-                        cursor + forwarded.size <= pe.LENGTH_SETUP_WINDOW and
-                        cursor + forwarded.size <= ref.next_entry_distance)
-                    {
+                    if (ptr_slot != RAX_MASK_SLOT and cursor + forwarded.size <= pe.LENGTH_SETUP_WINDOW and cursor + forwarded.size <= ref.next_entry_distance) {
                         operand = forwarded.operand;
                         temporary = forwarded.register;
                         cursor += forwarded.size;
@@ -788,8 +734,7 @@ fn peRaxLengthTransfer(
     load: decoder.Instruction,
     old_length: usize,
 ) !?usize {
-    if (load.length != MOV_EAX_IMM32_SIZE or code[cursor] != x86_constants.MOV_EAX_IMM32_OPCODE or
-        std.mem.readInt(u32, code[cursor + 1 ..][0..4], .little) != old_length) return null;
+    if (load.length != MOV_EAX_IMM32_SIZE or code[cursor] != x86_constants.MOV_EAX_IMM32_OPCODE or std.mem.readInt(u32, code[cursor + 1 ..][0..4], .little) != old_length) return null;
     var transfer = cursor + load.length;
     if (transfer >= code.len) return null;
     const next = decoder.decode(code[transfer..], ref.source + transfer) catch return null;
@@ -815,16 +760,14 @@ const WIN64_NONVOLATILE_MASK = Gpr.maskOf(&.{ .rbx, .rbp, .rsi, .rdi, .r12, .r13
 /// Matches adjacent moves from an immediate through a non-argument register to R8D.
 fn peForwardedLength(code: []const u8, offset: usize, address: u64, original: usize) ?ForwardedLength {
     const load = decoder.decode(code, address) catch return null;
-    if (!load.effects.immediate_source or load.effects.move_width != 4 or
-        load.effects.destination_register == 0) return null;
+    if (!load.effects.immediate_source or load.effects.move_width != 4 or load.effects.destination_register == 0) return null;
     const immediate = load.immediates[0] orelse return null;
     if (immediate.bit_size != 32 or immediate.value != original) return null;
     const register = registers.registerBit(load.effects.destination_register);
     if (register & WIN64_ARGUMENT_AND_STACK_MASK != 0) return null;
     const transfer = decoder.decode(code[load.length..], address + load.length) catch return null;
     const effects = transfer.effects;
-    if (effects.destination_register != Gpr.r8.slot() or effects.source_register != load.effects.destination_register or
-        effects.move_width != 4 or effects.source_size != 4) return null;
+    if (effects.destination_register != Gpr.r8.slot() or effects.source_register != load.effects.destination_register or effects.move_width != 4 or effects.source_size != 4) return null;
     return .{
         .operand = .{ .address = address + immediate.byte_offset, .file_offset = offset + immediate.byte_offset },
         .register = register,
@@ -841,8 +784,7 @@ fn peTemporaryDies(bytes: []const u8, address: u64, register: u16) !bool {
         const instruction = decoder.decode(code[offset..], address + offset) catch return false;
         if (instruction.effects.registers_read & register != 0) return false;
         // Direct Win64 calls preserve nonvolatile registers and do not take arguments in them.
-        if (instruction.flow != .next and !(instruction.flow == .call and
-            instruction.branch_target != null and register & WIN64_NONVOLATILE_MASK != 0)) return false;
+        if (instruction.flow != .next and !(instruction.flow == .call and instruction.branch_target != null and register & WIN64_NONVOLATILE_MASK != 0)) return false;
         if (instruction.effects.registers_fully_written & register != 0) return true;
         offset += instruction.length;
     }

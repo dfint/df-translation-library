@@ -428,44 +428,19 @@ const PltDeadMasks = struct {
 };
 
 fn pltDeadMasksForName(name: []const u8) ?PltDeadMasks {
-    if (std.mem.eql(u8, name, "__stack_chk_fail") or
-        std.mem.eql(u8, name, "_ZSt17__throw_bad_allocv") or
-        std.mem.eql(u8, name, "_ZSt28__throw_bad_array_new_lengthv") or
-        std.mem.eql(u8, name, "abort"))
-    {
+    if (std.mem.eql(u8, name, "__stack_chk_fail") or std.mem.eql(u8, name, "_ZSt17__throw_bad_allocv") or std.mem.eql(u8, name, "_ZSt28__throw_bad_array_new_lengthv") or std.mem.eql(u8, name, "abort")) {
         return .{ .gpr = CALLER_SAVED_GPRS, .xmm = 0xffff_ffff, .noreturn = true };
     }
-    if (std.mem.eql(u8, name, "_ZSt20__throw_length_errorPKc") or
-        std.mem.eql(u8, name, "_ZSt19__throw_logic_errorPKc") or
-        std.mem.eql(u8, name, "_ZSt20__throw_out_of_rangePKc"))
-    {
+    if (std.mem.eql(u8, name, "_ZSt20__throw_length_errorPKc") or std.mem.eql(u8, name, "_ZSt19__throw_logic_errorPKc") or std.mem.eql(u8, name, "_ZSt20__throw_out_of_rangePKc")) {
         return .{ .gpr = CALLER_SAVED_GPRS & ~Gpr.rdi.mask(), .xmm = 0xffff_ffff, .noreturn = true };
     }
-    if (std.mem.eql(u8, name, "strlen") or
-        std.mem.eql(u8, name, "_Znwm") or
-        std.mem.eql(u8, name, "_Znam") or
-        std.mem.eql(u8, name, "malloc") or
-        std.mem.eql(u8, name, "free") or
-        std.mem.eql(u8, name, "_ZdlPv") or
-        std.mem.eql(u8, name, "_ZdaPv"))
-    {
+    if (std.mem.eql(u8, name, "strlen") or std.mem.eql(u8, name, "_Znwm") or std.mem.eql(u8, name, "_Znam") or std.mem.eql(u8, name, "malloc") or std.mem.eql(u8, name, "free") or std.mem.eql(u8, name, "_ZdlPv") or std.mem.eql(u8, name, "_ZdaPv")) {
         return .{ .gpr = CALLER_SAVED_GPRS & ~Gpr.rdi.mask(), .xmm = 0xffff_ffff };
     }
-    if (std.mem.eql(u8, name, "_ZdlPvm") or
-        std.mem.eql(u8, name, "_ZdaPvm") or
-        std.mem.eql(u8, name, "strcmp") or
-        std.mem.eql(u8, name, "strcpy") or
-        std.mem.eql(u8, name, "calloc"))
-    {
+    if (std.mem.eql(u8, name, "_ZdlPvm") or std.mem.eql(u8, name, "_ZdaPvm") or std.mem.eql(u8, name, "strcmp") or std.mem.eql(u8, name, "strcpy") or std.mem.eql(u8, name, "calloc")) {
         return .{ .gpr = CALLER_SAVED_GPRS & ~(Gpr.rdi.mask() | Gpr.rsi.mask()), .xmm = 0xffff_ffff };
     }
-    if (std.mem.eql(u8, name, "memcpy") or
-        std.mem.eql(u8, name, "memmove") or
-        std.mem.eql(u8, name, "memset") or
-        std.mem.eql(u8, name, "memcmp") or
-        std.mem.eql(u8, name, "strncmp") or
-        std.mem.eql(u8, name, "strncpy"))
-    {
+    if (std.mem.eql(u8, name, "memcpy") or std.mem.eql(u8, name, "memmove") or std.mem.eql(u8, name, "memset") or std.mem.eql(u8, name, "memcmp") or std.mem.eql(u8, name, "strncmp") or std.mem.eql(u8, name, "strncpy")) {
         return .{ .gpr = Gpr.maskOf(&.{ .rcx, .r8, .r9, .r10, .r11 }), .xmm = 0xffff_ffff };
     }
     return null;
@@ -499,8 +474,7 @@ fn populatePltGotMasks(
     const Sym = std.elf.Elf64.Sym;
     if (executable.len < @sizeOf(Ehdr)) return;
     const ehdr = executable_layout.read(Ehdr, executable, 0) catch return;
-    if (!std.mem.eql(u8, &ehdr.ident.magic, std.elf.MAGIC) or
-        ehdr.shentsize != @sizeOf(Shdr) or ehdr.shnum == 0 or ehdr.shstrndx >= ehdr.shnum) return;
+    if (!std.mem.eql(u8, &ehdr.ident.magic, std.elf.MAGIC) or ehdr.shentsize != @sizeOf(Shdr) or ehdr.shnum == 0 or ehdr.shstrndx >= ehdr.shnum) return;
     const sh_total = @as(u64, ehdr.shnum) * @sizeOf(Shdr);
     if (ehdr.shoff + sh_total > executable.len) return;
     const shstr_sh = executable_layout.read(
@@ -567,8 +541,7 @@ fn pltSymbolName(executable: []const u8, target: u64) ?[]const u8 {
     const Sym = std.elf.Elf64.Sym;
     if (executable.len < @sizeOf(Ehdr)) return null;
     const ehdr = executable_layout.read(Ehdr, executable, 0) catch return null;
-    if (!std.mem.eql(u8, &ehdr.ident.magic, std.elf.MAGIC) or
-        ehdr.shentsize != @sizeOf(Shdr) or ehdr.shnum == 0 or ehdr.shstrndx >= ehdr.shnum) return null;
+    if (!std.mem.eql(u8, &ehdr.ident.magic, std.elf.MAGIC) or ehdr.shentsize != @sizeOf(Shdr) or ehdr.shnum == 0 or ehdr.shstrndx >= ehdr.shnum) return null;
     const sh_total = @as(u64, ehdr.shnum) * @sizeOf(Shdr);
     if (ehdr.shoff + sh_total > executable.len) return null;
     const shstr_sh = executable_layout.read(

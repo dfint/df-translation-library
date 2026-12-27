@@ -44,8 +44,7 @@ pub const Candidates = struct {
         else
             null;
         if (address) |addr| {
-            if (self.lua.hasProtectedAddressInSpan(addr, text.len) and
-                !self.lua.hasGameCodeReference(self.refs, addr)) return;
+            if (self.lua.hasProtectedAddressInSpan(addr, text.len) and !self.lua.hasGameCodeReference(self.refs, addr)) return;
             if (try isProtectedTarget(self.executable, self.refs, addr, text.len)) return;
         }
         try self.items.append(self.allocator, .{ .offset = offset, .text = try self.allocator.dupe(u8, text) });
@@ -74,8 +73,7 @@ fn isProtectedTarget(
 ) !bool {
     var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareRefTarget);
     const matching = padding_patch.referencesFor(refs, &cursor, address, length);
-    if (padding_patch.hasTechnicalTableReference(matching) and
-        !padding_patch.hasNonTechnicalReference(matching)) return true;
+    if (padding_patch.hasTechnicalTableReference(matching) and !padding_patch.hasNonTechnicalReference(matching)) return true;
     const lookup = try planning.classifyLookupReferences(
         executable,
         false,

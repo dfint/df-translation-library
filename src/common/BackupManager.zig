@@ -695,8 +695,7 @@ fn verifyCurrent(
 
 /// Checks all installed versions recorded for one backup.
 fn matches(saved: PatchIdentity, current: Digest) bool {
-    return std.mem.eql(u8, &current, &saved.original) or std.mem.eql(u8, &current, &saved.previous) or
-        std.mem.eql(u8, &current, &saved.next);
+    return std.mem.eql(u8, &current, &saved.original) or std.mem.eql(u8, &current, &saved.previous) or std.mem.eql(u8, &current, &saved.next);
 }
 
 /// Reads exactly one identity record from a regular metadata file.

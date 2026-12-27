@@ -117,9 +117,7 @@ pub fn translateFile(
 fn hasSelectedDictionary(path_type: FileTypeDetection, dictionaries: Dictionaries) bool {
     return switch (path_type) {
         .known => |file_type| dictionaries.isSelected(file_type),
-        .needs_contents => dictionaries.raw != null or
-            dictionaries.text_set != null or
-            dictionaries.strip_language_diacritics,
+        .needs_contents => dictionaries.raw != null or dictionaries.text_set != null or dictionaries.strip_language_diacritics,
         .unsupported => false,
     };
 }

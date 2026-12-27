@@ -17,10 +17,7 @@ pub fn translateExternalFiles(
     opts: Options,
     print_summary: bool,
 ) !void {
-    if (opts.raw_dictionary == null and
-        opts.text_set_dictionary == null and
-        opts.lua_dictionary == null and
-        !opts.strip_language_diacritics)
+    if (opts.raw_dictionary == null and opts.text_set_dictionary == null and opts.lua_dictionary == null and !opts.strip_language_diacritics)
         return error.MissingDictionaries;
 
     var stats: batch.TranslationStats = .{};

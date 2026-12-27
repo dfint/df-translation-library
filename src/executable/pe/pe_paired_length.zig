@@ -45,8 +45,7 @@ pub const Candidate = struct {
 pub fn alternate(executable: []const u8, first: padding.Reference) ?struct { source: u64, target: u64 } {
     if (first.kind != .rip_relative or first.instruction_length != RIP_LEA_SIZE) return null;
     const code = executable[first.file_offset..][0..first.code_remaining];
-    if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx)) or
-        code.len < DIRECT_SECOND_LEA_OFFSET) return null;
+    if (!std.mem.startsWith(u8, code, encoder.leaRipPrefix(.rdx)) or code.len < DIRECT_SECOND_LEA_OFFSET) return null;
     const direct = std.mem.eql(u8, code[RIP_LEA_SIZE..DIRECT_SECOND_LEA_OFFSET], JUMP_OVER_SECOND_LEA);
     const alternate_offset: usize = if (direct) DIRECT_SECOND_LEA_OFFSET else CONDITIONAL_SECOND_LEA_OFFSET;
     const length_offset = alternate_offset + RIP_LEA_SIZE;
@@ -54,16 +53,13 @@ pub fn alternate(executable: []const u8, first: padding.Reference) ?struct { sou
         u8,
         code[alternate_offset..],
         encoder.leaRipPrefix(.rdx),
-    ) or
-        !std.mem.startsWith(u8, code[length_offset..], pe.R8D_LOAD_PREFIX)) return null;
+    ) or !std.mem.startsWith(u8, code[length_offset..], pe.R8D_LOAD_PREFIX)) return null;
     if (!direct) {
         const test_bytes = code[RIP_LEA_SIZE..][0..TEST_SIZE];
-        if (!std.mem.eql(u8, test_bytes, x86_constants.TEST_AL_AL) and
-            !std.mem.eql(u8, test_bytes, x86_constants.TEST_EAX_EAX)) return null;
+        if (!std.mem.eql(u8, test_bytes, x86_constants.TEST_AL_AL) and !std.mem.eql(u8, test_bytes, x86_constants.TEST_EAX_EAX)) return null;
         const jump = decoder.decode(code[CONDITIONAL_BRANCH_OFFSET..], first.source +
             CONDITIONAL_BRANCH_OFFSET) catch return null;
-        if (jump.flow != .conditional or jump.length != SHORT_BRANCH_SIZE or
-            jump.branch_target != first.source + length_offset) return null;
+        if (jump.flow != .conditional or jump.length != SHORT_BRANCH_SIZE or jump.branch_target != first.source + length_offset) return null;
     }
     const source = first.source + alternate_offset;
     const pointer = decoder.decode(code[alternate_offset..], source) catch return null;
@@ -80,8 +76,7 @@ pub fn verify(
     original_length: usize,
 ) !?Candidate {
     const choice = alternate(executable, first) orelse return null;
-    if (choice.source != second.source or choice.target != second.target or
-        first.pointer_table or second.pointer_table or second.file_offset != first.file_offset +
+    if (choice.source != second.source or choice.target != second.target or first.pointer_table or second.pointer_table or second.file_offset != first.file_offset +
         (choice.source - first.source))
         return null;
     var probe = second;

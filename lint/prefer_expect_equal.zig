@@ -80,9 +80,7 @@ fn isTestingExpect(tree: Ast, fn_expr: Ast.Node.Index) bool {
         .identifier => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(base)), "testing"),
         .field_access => blk: {
             const root_node, const sub_tok = tree.nodeData(base).node_and_token;
-            break :blk tree.nodeTag(root_node) == .identifier and
-                std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(root_node)), "std") and
-                std.mem.eql(u8, tree.tokenSlice(sub_tok), "testing");
+            break :blk tree.nodeTag(root_node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(root_node)), "std") and std.mem.eql(u8, tree.tokenSlice(sub_tok), "testing");
         },
         else => false,
     };
@@ -100,8 +98,7 @@ fn unwrapParens(tree: Ast, node: Ast.Node.Index) Ast.Node.Index {
 /// Returns true when `node` is the `null` identifier.
 fn isNullLiteral(tree: Ast, node: Ast.Node.Index) bool {
     const unwrapped = unwrapParens(tree, node);
-    return tree.nodeTag(unwrapped) == .identifier and
-        std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(unwrapped)), "null");
+    return tree.nodeTag(unwrapped) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(unwrapped)), "null");
 }
 
 /// Returns true when `node` accesses a `.ptr` field.
