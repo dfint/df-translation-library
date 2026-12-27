@@ -1991,15 +1991,105 @@ fn splitSsoDeleteTarget(
     return false;
 }
 
+fn transferInlineAliasMask(
+    code: []const u8,
+    text_address: u64,
+    start_addr: u64,
+    end_addr: u64,
+    base_slot: u8,
+    buf_disp: i64,
+    initial_mask: u16,
+) u16 {
+    var mask = initial_mask;
+    var pc = start_addr;
+    while (pc < end_addr) {
+        if (pc < text_address) break;
+        const pos: usize = @intCast(pc - text_address);
+        if (pos >= code.len) break;
+        const step = decoder.decode(code[pos..], pc) catch break;
+        const e = step.effects;
+        const copied_inline = e.move_width == 8 and e.source_register != 0 and
+            (mask & registers.registerBit(e.source_register)) != 0;
+        mask &= ~e.registers_written;
+        if (copied_inline and e.destination_register != 0) {
+            mask |= registers.registerBit(e.destination_register);
+        }
+        if (e.destination_register != 0 and (e.registers_written & registers.registerBit(e.destination_register)) != 0) {
+            if (e.base_address) |ba| {
+                if (ba.register == base_slot and ba.displacement == buf_disp) {
+                    mask |= registers.registerBit(e.destination_register);
+                }
+            }
+        }
+        if (step.flow == .call) {
+            // Caller-saved registers do not survive across calls.
+            mask &= Gpr.maskOf(&.{ .rbx, .rbp, .rsp, .r12, .r13, .r14, .r15 });
+        }
+        pc += step.length;
+    }
+    return mask;
+}
+
+fn preWindowInlineAliasMask(
+    allocator: std.mem.Allocator,
+    cfg_cache: *function_cfg.CfgCache,
+    executable: []const u8,
+    code: []const u8,
+    text_address: u64,
+    match_block: u64,
+    frame: bool,
+    object: i32,
+) !u16 {
+    const cfg = (try cfg_cache.getOrBuild(allocator, executable, match_block)) orelse return 0;
+    if (cfg.blocks.len == 0 or cfg.blocks[0].start != cfg.begin or cfg.blocks.len > 512) return 0;
+    const target_idx = cfg.blockAt(match_block) orelse return 0;
+    const base_slot = if (frame) Gpr.rbp.slot() else Gpr.rsp.slot();
+    const buf_disp: i64 = @as(i64, object) + PAYLOAD_SIZE;
+
+    const in_masks = try allocator.alloc(u16, cfg.blocks.len);
+    defer allocator.free(in_masks);
+    @memset(in_masks, 0);
+    const out_masks = try allocator.alloc(u16, cfg.blocks.len);
+    defer allocator.free(out_masks);
+    @memset(out_masks, 0);
+    const visited = try allocator.alloc(bool, cfg.blocks.len);
+    defer allocator.free(visited);
+    @memset(visited, false);
+
+    var work: std.ArrayList(u32) = .empty;
+    defer work.deinit(allocator);
+    try work.append(allocator, 0);
+
+    while (work.items.len > 0) {
+        const idx = work.pop().?;
+        const blk = cfg.blocks[idx];
+        const out_m = transferInlineAliasMask(code, text_address, blk.start, blk.end, base_slot, buf_disp, in_masks[idx]);
+        if (visited[idx] and out_m == out_masks[idx]) continue;
+        visited[idx] = true;
+        out_masks[idx] = out_m;
+        for (blk.succs) |succ_opt| {
+            const succ = succ_opt orelse continue;
+            const merged = in_masks[succ] | out_m;
+            if (!visited[succ] or merged != in_masks[succ]) {
+                in_masks[succ] = merged;
+                try work.append(allocator, succ);
+            }
+        }
+    }
+    const target_blk = cfg.blocks[target_idx];
+    return transferInlineAliasMask(code, text_address, target_blk.start, match_block, base_slot, buf_disp, in_masks[target_idx]);
+}
+
 fn noLiveInlineBufferAliases(
     code: []const u8,
     address: u64,
     frame: bool,
     object: i32,
+    initial_mask: u16,
 ) bool {
     const base_slot = if (frame) Gpr.rbp.slot() else Gpr.rsp.slot();
     const buf_disp: i64 = @as(i64, object) + PAYLOAD_SIZE;
-    var inline_mask: u16 = 0;
+    var inline_mask: u16 = initial_mask;
     var cursor: usize = 0;
     while (cursor < code.len) {
         const step = decoder.decode(code[cursor..], address + cursor) catch return false;
@@ -2124,12 +2214,25 @@ fn collectSplitSso(
                 allocator,
             )) orelse continue;
             const block_off: usize = @intCast(match.block - text.address);
-            const can_promote = general_sso and allow_heap and noLiveInlineBufferAliases(
-                code[block_off .. field + fields.call_offset],
-                match.block,
-                frame,
-                fields.object,
-            );
+            const can_promote = if (general_sso and allow_heap) blk: {
+                const pre_mask = try preWindowInlineAliasMask(
+                    allocator,
+                    &cfg_cache,
+                    executable,
+                    code,
+                    text.address,
+                    match.block,
+                    frame,
+                    fields.object,
+                );
+                break :blk noLiveInlineBufferAliases(
+                    code[block_off .. field + fields.call_offset],
+                    match.block,
+                    frame,
+                    fields.object,
+                    pre_mask,
+                );
+            } else false;
             try candidates.append(allocator, .{
                 .block = match.block,
                 .address = address,
@@ -5067,21 +5170,23 @@ test "elf_allocated_copy: collectSplitSso accepts indirect call consumers as gen
     try std.testing.expectEqual(@as(usize, 0), candidates.items.len);
 
     // A live inline-buffer alias (rcx still holding &[rsp+0x20] at call) must disallow heap promotion.
-    try std.testing.expect(!noLiveInlineBufferAliases(&r11_code, text_sec.address, false, 0x10));
+    try std.testing.expect(!noLiveInlineBufferAliases(&r11_code, text_sec.address, false, 0x10, 0));
     const overwritten_rcx =
         "\x48\x8d\x4c\x24\x20" ++ // lea rcx, [rsp+0x20]
         "\x48\x89\x4c\x24\x10" ++ // mov [rsp+0x10], rcx
         "\x31\xc9"; // xor ecx, ecx
-    try std.testing.expect(noLiveInlineBufferAliases(overwritten_rcx, text_sec.address, false, 0x10));
+    try std.testing.expect(noLiveInlineBufferAliases(overwritten_rcx, text_sec.address, false, 0x10, 0));
 
     // A memory read through an inline-buffer alias before it is overwritten must disallow promotion.
     const read_before_overwrite =
         "\x48\x8d\x4c\x24\x20" ++ // lea rcx, [rsp+0x20]
         "\x8b\x11" ++ // mov edx, [rcx]
         "\x31\xc9"; // xor ecx, ecx
-    try std.testing.expect(!noLiveInlineBufferAliases(read_before_overwrite, text_sec.address, false, 0x10));
+    try std.testing.expect(!noLiveInlineBufferAliases(read_before_overwrite, text_sec.address, false, 0x10, 0));
 
     // A direct stack/frame read overlapping the inline buffer must disallow promotion.
     const direct_buffer_read = "\x8b\x54\x24\x20"; // mov edx, [rsp+0x20]
-    try std.testing.expect(!noLiveInlineBufferAliases(direct_buffer_read, text_sec.address, false, 0x10));
+    try std.testing.expect(!noLiveInlineBufferAliases(direct_buffer_read, text_sec.address, false, 0x10, 0));
+    // A pre-window alias passed in via CFG must disallow promotion if forwarded in the tail.
+    try std.testing.expect(!noLiveInlineBufferAliases("\x48\x89\xe2", text_sec.address, false, 0x10, Gpr.r12.mask()));
 }
