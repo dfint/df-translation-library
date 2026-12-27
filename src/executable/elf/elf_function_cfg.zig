@@ -642,15 +642,65 @@ fn buildWithBounds(
     const func_code = base_code[0..func_len];
     const base_file_offset = @intFromPtr(base_code.ptr) - @intFromPtr(executable.ptr);
 
-    const FLAG_LEADER: u8 = 1;
     const FLAG_VISITED: u8 = 2;
     const FLAG_DECODED: u8 = 4;
 
+    const DiscoveryFlags = struct {
+        const Self = @This();
+        const FLAG_LEADER: u8 = 1;
+
+        dense: ?[]u8 = null,
+        heap_dense: ?[]u8 = null,
+        sparse: std.AutoHashMapUnmanaged(u64, u8) = .empty,
+        begin: u64,
+
+        fn deinit(self: *Self, alloc: std.mem.Allocator) void {
+            if (self.heap_dense) |buf| alloc.free(buf);
+            self.sparse.deinit(alloc);
+        }
+
+        fn get(self: *const Self, pc: u64) u8 {
+            if (self.dense) |buf| return buf[@intCast(pc - self.begin)];
+            return self.sparse.get(pc) orelse 0;
+        }
+
+        fn addFlag(self: *Self, alloc: std.mem.Allocator, pc: u64, flag: u8) !void {
+            if (self.dense) |buf| {
+                buf[@intCast(pc - self.begin)] |= flag;
+                return;
+            }
+            const gop = try self.sparse.getOrPut(alloc, pc);
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            gop.value_ptr.* |= flag;
+        }
+
+        fn markLeader(
+            self: *Self,
+            alloc: std.mem.Allocator,
+            starts_out: *std.ArrayList(u64),
+            pc: u64,
+        ) !void {
+            if ((self.get(pc) & FLAG_LEADER) == 0) {
+                try self.addFlag(alloc, pc, FLAG_LEADER);
+                try starts_out.append(alloc, pc);
+            }
+        }
+    };
+
     var stack_flags: [4096]u8 = undefined;
-    const heap_flags = if (func_len > stack_flags.len) try allocator.alloc(u8, func_len) else null;
-    defer if (heap_flags) |buf| allocator.free(buf);
-    const flags = heap_flags orelse stack_flags[0..func_len];
-    @memset(flags, 0);
+    var flags: DiscoveryFlags = .{ .begin = bounds.begin };
+    defer flags.deinit(allocator);
+    if (func_len <= MAX_FUNCTION_SPAN) {
+        const dense = if (func_len <= stack_flags.len)
+            stack_flags[0..func_len]
+        else blk: {
+            const buf = try allocator.alloc(u8, func_len);
+            flags.heap_dense = buf;
+            break :blk buf;
+        };
+        @memset(dense, 0);
+        flags.dense = dense;
+    }
 
     const DecodedInsn = struct {
         rel: u32,
@@ -673,37 +723,28 @@ fn buildWithBounds(
 
     // For huge functions (>256 KiB), build only the subgraph reachable from `address`.
     if (bounds.end - bounds.begin <= MAX_FUNCTION_SPAN) {
-        flags[0] |= FLAG_LEADER;
-        try starts_list.append(allocator, bounds.begin);
+        try flags.markLeader(allocator, &starts_list, bounds.begin);
         try work.append(allocator, bounds.begin);
     }
     if (address != bounds.begin or bounds.end - bounds.begin > MAX_FUNCTION_SPAN) {
-        const addr_rel: usize = @intCast(address - bounds.begin);
-        if ((flags[addr_rel] & FLAG_LEADER) == 0) {
-            flags[addr_rel] |= FLAG_LEADER;
-            try starts_list.append(allocator, address);
-        }
+        try flags.markLeader(allocator, &starts_list, address);
         try work.append(allocator, address);
     }
 
     // Pass 1: discover all reachable basic-block leaders within `[bounds.begin, bounds.end)`.
     while (work.pop()) |blk_start| {
-        const blk_rel: usize = @intCast(blk_start - bounds.begin);
-        if ((flags[blk_rel] & FLAG_VISITED) != 0) continue;
-        flags[blk_rel] |= FLAG_VISITED;
+        if ((flags.get(blk_start) & FLAG_VISITED) != 0) continue;
+        try flags.addFlag(allocator, blk_start, FLAG_VISITED);
         if (starts_list.items.len > MAX_BLOCKS) return null;
 
         var pc = blk_start;
         while (pc < bounds.end) {
-            const rel: usize = @intCast(pc - bounds.begin);
-            if ((flags[rel] & FLAG_DECODED) != 0) {
-                if ((flags[rel] & FLAG_LEADER) == 0) {
-                    flags[rel] |= FLAG_LEADER;
-                    try starts_list.append(allocator, pc);
-                }
+            if ((flags.get(pc) & FLAG_DECODED) != 0) {
+                try flags.markLeader(allocator, &starts_list, pc);
                 break;
             }
-            flags[rel] |= FLAG_DECODED;
+            try flags.addFlag(allocator, pc, FLAG_DECODED);
+            const rel: usize = @intCast(pc - bounds.begin);
             const step = decoder.decode(func_code[rel..], pc) catch break;
             try decoded_insns.append(allocator, .{
                 .rel = @intCast(rel),
@@ -721,11 +762,7 @@ fn buildWithBounds(
                 .next => pc = next_pc,
                 .call => {
                     if (next_pc < bounds.end) {
-                        const next_rel: usize = @intCast(next_pc - bounds.begin);
-                        if ((flags[next_rel] & FLAG_LEADER) == 0) {
-                            flags[next_rel] |= FLAG_LEADER;
-                            try starts_list.append(allocator, next_pc);
-                        }
+                        try flags.markLeader(allocator, &starts_list, next_pc);
                         try work.append(allocator, next_pc);
                     }
                     break;
@@ -733,11 +770,7 @@ fn buildWithBounds(
                 .jump => {
                     if (step.branch_target) |target| {
                         if (target >= bounds.begin and target < bounds.end) {
-                            const target_rel: usize = @intCast(target - bounds.begin);
-                            if ((flags[target_rel] & FLAG_LEADER) == 0) {
-                                flags[target_rel] |= FLAG_LEADER;
-                                try starts_list.append(allocator, target);
-                            }
+                            try flags.markLeader(allocator, &starts_list, target);
                             try work.append(allocator, target);
                         }
                     }
@@ -746,20 +779,12 @@ fn buildWithBounds(
                 .conditional => {
                     if (step.branch_target) |target| {
                         if (target >= bounds.begin and target < bounds.end) {
-                            const target_rel: usize = @intCast(target - bounds.begin);
-                            if ((flags[target_rel] & FLAG_LEADER) == 0) {
-                                flags[target_rel] |= FLAG_LEADER;
-                                try starts_list.append(allocator, target);
-                            }
+                            try flags.markLeader(allocator, &starts_list, target);
                             try work.append(allocator, target);
                         }
                     }
                     if (next_pc < bounds.end) {
-                        const next_rel: usize = @intCast(next_pc - bounds.begin);
-                        if ((flags[next_rel] & FLAG_LEADER) == 0) {
-                            flags[next_rel] |= FLAG_LEADER;
-                            try starts_list.append(allocator, next_pc);
-                        }
+                        try flags.markLeader(allocator, &starts_list, next_pc);
                         try work.append(allocator, next_pc);
                     }
                     break;

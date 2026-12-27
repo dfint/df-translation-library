@@ -379,9 +379,6 @@ pub fn functionBoundsAt(
     is_entry: bool,
 ) executable_layout.FormatError!?FunctionBounds {
     const image = try readImage(bytes);
-    const eh_bounds = try ehFrameFunctionBounds(bytes, image, address);
-    if (eh_bounds) |bounds| return bounds;
-
     const stride = @sizeOf(SectionHeader);
     const Symbol = std.elf.Elf64.Sym;
     for (0..image.sections.len / stride) |index| {
@@ -398,6 +395,8 @@ pub fn functionBoundsAt(
         }
     }
 
+    const eh_bounds = try ehFrameFunctionBounds(bytes, image, address);
+    if (eh_bounds) |bounds| return bounds;
     if (!is_entry) return null;
 
     const section = (try codeSectionAt(bytes, address)) orelse return null;
