@@ -161,7 +161,7 @@ pub fn build(b: *std.Build) void {
             },
         }, .{
             .public_severity = .@"error",
-            .private_severity = .off,
+            .private_severity = .warning,
             .file_severity = .off,
         });
         builder.addRule(.{ .builtin = .no_unused }, .{ .container_declaration = .@"error" });
