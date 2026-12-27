@@ -122,22 +122,10 @@ To cover compiler codegen variations without hardcoded byte prefixes:
 See [ELF64 patching progress](executable-patching-elf-progress.md) for current DF 53.18 Linux coverage
 numbers, remaining blockers, and dead-end probes.
 
-## Analysis
+## ELF-specific analysis tools
 
-Use the original executable for analysis and either `--dry_run` or a separate `--output` path:
-
-```sh
-cli=cli/zig-out/bin/df_translation_cli
-original="path/to/dwarfort.bak"
-work=$(mktemp -d)
-
-"$cli" patch_executable --dry_run --source "$original" --dictionary dfint_dictionary.csv \
-  --coverage "$work/coverage.jsonl" --analysis "$work/analysis.jsonl"
-```
-
-In dev builds (`-Ddev=true`), `coverage.jsonl` also emits `{"kind":"rejection",...}` records for uncovered
-references rejected by `elf_branch_mutation`, making it possible to inspect rejection counts and source
-addresses without adding ad-hoc debug prints.
+See [CLI and analysis](executable-patching.md#cli-and-analysis) for `--dry_run`, `--coverage`, `--analysis`,
+and `rejection` JSONL output.
 
 The scripts in `scripts/` can compare analysis reports and inspect assembled-string patterns. Some analysis
 scripts require GNU `objdump` and `nm`.

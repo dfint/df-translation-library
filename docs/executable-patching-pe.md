@@ -37,24 +37,13 @@ The PE implementation includes structural recognizers for:
 These recognizers only patch paths that satisfy their structural checks. Unrecognized or ambiguous code is
 left unchanged.
 
-## Analysis
+## PE-specific analysis tools
 
-Use the original executable for analysis and write the patched copy to a separate destination:
+See [CLI and analysis](executable-patching.md#cli-and-analysis) for `--dry_run`, `--output`, `--coverage`,
+`--analysis`, and `analyze_executable`.
 
-```sh
-cli=cli/zig-out/bin/df_translation_cli
-original="path/to/Dwarf Fortress.exe.bak"
-work=$(mktemp -d)
-
-"$cli" patch_executable --source "$original" --dictionary dfint_dictionary.csv \
-  --output "$work/Dwarf Fortress.exe" --coverage "$work/coverage.jsonl"
-"$cli" analyze_executable --source "$original" --dictionary dfint_dictionary.csv \
-  > "$work/analysis.jsonl"
-```
-
-`analyze_executable` reports recognized references and structural blockers, including pointer-table protection,
-interior targets, and length-analysis results. The `analyze_pe_patch_candidates.py`, `analyze_pe_too_long.py`,
-and `analyze_assembled_strings.py` scripts can be used to inspect further candidates and group `too_long` skips.
+The `analyze_pe_patch_candidates.py`, `analyze_pe_too_long.py`, and `analyze_assembled_strings.py` scripts in
+`scripts/` can be used to inspect further PE candidates and group `too_long` skips.
 
 ## Tested versions
 
