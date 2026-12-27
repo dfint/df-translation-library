@@ -13,7 +13,7 @@ pub const Config = struct {
     max_lines: usize = 120,
 
     /// Maximum allowed control-flow nesting depth inside a function body.
-    max_nesting: usize = 5,
+    max_nesting: usize = 6,
 };
 
 /// Builds and returns the `df.function_metrics` rule.

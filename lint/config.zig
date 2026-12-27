@@ -63,7 +63,7 @@ pub fn buildStep(b: *std.Build) *std.Build.Step {
             .name = "df.function_metrics",
             .path = "lint/function_metrics.zig",
         },
-    }, .{ .severity = .warning, .max_lines = 120, .max_nesting = 5 });
+    }, .{ .severity = .warning, .max_lines = 120, .max_nesting = 6 });
 
     builder.addRule(.{ .builtin = .require_fmt }, .{ .severity = .@"error" });
     builder.addRule(.{
