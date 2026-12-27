@@ -12,8 +12,10 @@ This repository contains a Zig library for Dwarf Fortress translation data and i
 - `external_files/` parses and translates RAW, TEXT_SET, and Lua files, including single-file and batch operations.
 - `executable/` analyzes and patches game executables with shared code and format-specific implementations
   for ELF and PE. See the [executable patching documentation](executable-patching.md).
-- `cli/` contains the command-line entry point and CLI-only helpers (`df_translation_cli`), isolated to the
-  library's public API via module import. See the [CLI documentation](cli.md).
+- `cli/` contains a thin CLI wrapper (`df_translation_cli`) over the library's public API (argument parsing,
+  standard I/O wiring, and command dispatch), isolated via module import. It must not contain business logic;
+  core domain and file-processing logic belongs in the library modules under `src/`. See the
+  [CLI documentation](cli.md).
 - `testing/` contains helpers shared by library tests.
 - `root.zig` exposes the library's public API.
 

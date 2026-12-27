@@ -4,6 +4,7 @@
 
 This repository is a Zig library and CLI for processing Dwarf Fortress translation data, potentially for translation of the game itself.
 See [docs/project-structure.md](docs/project-structure.md) for a high-level repository map.
+Keep `src/cli/` as a thin CLI wrapper over the `df_translation_library` public API (argument parsing, I/O wiring, and command dispatch); do not place business logic in `src/cli/`—implement core functionality in the library modules under `src/`.
 
 ## Working instructions
 
