@@ -52,10 +52,7 @@ fn run(
         if (isNullLiteral(tree, lhs) or isNullLiteral(tree, rhs)) continue;
         if (isPtrField(tree, lhs) or isPtrField(tree, rhs)) continue;
 
-        const skip_fix = tree.nodeTag(lhs) == .enum_literal or
-            tree.nodeTag(rhs) == .enum_literal or
-            tree.tokenTag(tree.lastToken(lhs)) == .multiline_string_literal_line or
-            tree.tokenTag(tree.lastToken(rhs)) == .multiline_string_literal_line;
+        const skip_fix = shouldSkipFix(tree, lhs, rhs);
         try lint_problems.append(session_arena, .{
             .rule_id = rule.rule_id,
             .severity = config.severity,
@@ -83,6 +80,13 @@ fn run(
         try zlinter.results.LintResult.init(doc.file_id, lint_problems.items)
     else
         null;
+}
+
+/// Returns true when rewriting `expect(lhs == rhs)` to `expectEqual` could break compilation or syntax.
+fn shouldSkipFix(tree: Ast, lhs: Ast.Node.Index, rhs: Ast.Node.Index) bool {
+    if (tree.nodeTag(lhs) == .enum_literal or tree.nodeTag(rhs) == .enum_literal) return true;
+    if (tree.tokenTag(tree.lastToken(lhs)) == .multiline_string_literal_line) return true;
+    return tree.tokenTag(tree.lastToken(rhs)) == .multiline_string_literal_line;
 }
 
 /// Builds an autofix rewriting `expect(lhs == rhs)` to `expectEqual(lhs, rhs)`,
