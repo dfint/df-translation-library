@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const zlinter = @import("zlinter");
-const Ast = std.zig.Ast;
 
 /// Config for `df.test_name_prefix` rule.
 pub const Config = struct {
