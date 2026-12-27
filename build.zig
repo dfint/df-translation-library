@@ -105,6 +105,12 @@ pub fn build(b: *std.Build) void {
         builder.addPaths(.{
             .exclude_files = &.{b.path("test_runner.zig")},
         });
+        builder.addRule(.{
+            .custom = .{
+                .name = "df.module_level_imports",
+                .path = "lint/module_level_imports.zig",
+            },
+        }, .{ .severity = .@"error" });
         builder.addRule(.{ .builtin = .require_fmt }, .{ .severity = .@"error" });
         builder.addRule(.{
             .custom = .{

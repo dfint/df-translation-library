@@ -1,8 +1,9 @@
+const std = @import("std");
 const executable_layout = @import("../common/executable_layout.zig");
 
 pub const DOS_MAGIC = "MZ";
 pub const STRING_SECTION_NAME = ".rdata\x00\x00";
-const SECTION_NAME_SIZE = @sizeOf(@FieldType(@import("std").coff.SectionHeader, "name"));
+const SECTION_NAME_SIZE = @sizeOf(@FieldType(std.coff.SectionHeader, "name"));
 pub const TRANSLATION_SECTION_NAME = &(executable_layout.TRANSLATION_SECTION_NAME.* ++
     @as([SECTION_NAME_SIZE - executable_layout.TRANSLATION_SECTION_NAME.len]u8, @splat(0)));
 pub const COPY_CODE_SECTION_NAME = &(executable_layout.COPY_CODE_SECTION_NAME.* ++
