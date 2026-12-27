@@ -1,6 +1,7 @@
 //! Intraprocedural control-flow graph builder and liveness queries for ELF64 functions.
 
 const std = @import("std");
+const executable_layout = @import("../common/executable_layout.zig");
 const decoder = @import("../x86/x86_decoder.zig");
 const registers = @import("../x86/x86_registers.zig");
 const elf = @import("elf.zig");
@@ -8,7 +9,9 @@ const elf = @import("elf.zig");
 const Gpr = registers.Gpr;
 const MAX_FUNCTION_SPAN: u64 = 256 * 1024;
 const MAX_BLOCKS: usize = 4096;
+const MAX_CALLEE_DEPTH: u8 = 2;
 const DEAD_GPRS_AT_RETURN = Gpr.maskOf(&.{ .rcx, .rsi, .rdi, .r8, .r9, .r10, .r11 });
+const CALLER_SAVED_GPRS = Gpr.maskOf(&.{ .rax, .rcx, .rdx, .rsi, .rdi, .r8, .r9, .r10, .r11 });
 
 /// One contiguous basic block inside an ELF64 function.
 pub const BasicBlock = struct {
@@ -55,14 +58,39 @@ pub const FunctionCfg = struct {
     }
 
     /// Returns true if `gpr_mask` and `xmm_mask` are never read on any intra-function path from `start_addr`
-    /// before being overwritten, and do not escape live to a `.call` or `.ret` (where `rax`/`xmm0` may be read).
+    /// before being overwritten, checking direct callees up to `MAX_CALLEE_DEPTH` when caller-saved
+    /// registers reach a `call`.
     pub fn areDeadFrom(
         self: *const FunctionCfg,
+        allocator: std.mem.Allocator,
         executable: []const u8,
         start_addr: u64,
         gpr_mask: u16,
         xmm_mask: u32,
         dead_at_call_gprs: u16,
+    ) bool {
+        return self.areDeadFromImpl(
+            allocator,
+            executable,
+            start_addr,
+            gpr_mask,
+            xmm_mask,
+            dead_at_call_gprs,
+            MAX_CALLEE_DEPTH,
+            false,
+        );
+    }
+
+    fn areDeadFromImpl(
+        self: *const FunctionCfg,
+        allocator: std.mem.Allocator,
+        executable: []const u8,
+        start_addr: u64,
+        gpr_mask: u16,
+        xmm_mask: u32,
+        dead_at_call_gprs: u16,
+        callee_depth: u8,
+        is_callee: bool,
     ) bool {
         if (gpr_mask == 0 and xmm_mask == 0) return true;
         const start_idx = self.blockAt(start_addr) orelse return false;
@@ -85,9 +113,15 @@ pub const FunctionCfg = struct {
                 live_gpr &= ~step.effects.registers_fully_written;
                 live_xmm &= ~step.vector.written;
                 if (step.flow == .call) {
-                    live_gpr &= ~dead_at_call_gprs;
-                    if (live_gpr != 0 or live_xmm != 0) return false;
-                    return true;
+                    return callPreservesDead(
+                        allocator,
+                        executable,
+                        step.branch_target,
+                        live_gpr,
+                        live_xmm,
+                        dead_at_call_gprs,
+                        callee_depth,
+                    );
                 }
                 cursor += step.length;
             }
@@ -99,14 +133,20 @@ pub const FunctionCfg = struct {
             live_xmm &= ~first.xmm_written;
             if (live_gpr == 0 and live_xmm == 0) return true;
             if (first.term_flow == .call) {
-                live_gpr &= ~dead_at_call_gprs;
-                if (live_gpr != 0 or live_xmm != 0) return false;
-                return true;
+                return callPreservesDead(
+                    allocator,
+                    executable,
+                    first.branch_target,
+                    live_gpr,
+                    live_xmm,
+                    dead_at_call_gprs,
+                    callee_depth,
+                );
             }
         }
 
         const State = struct { block_idx: u32, gprs: u16, xmms: u32 };
-        var work: [MAX_BLOCKS]State = undefined;
+        var worklist: [MAX_BLOCKS]State = undefined;
         var work_len: usize = 0;
         var seen_gpr: [MAX_BLOCKS]u16 = @splat(0);
         var seen_xmm: [MAX_BLOCKS]u32 = @splat(0);
@@ -116,21 +156,24 @@ pub const FunctionCfg = struct {
                 blk: BasicBlock,
                 gprs: u16,
                 xmms: u32,
-                worklist: *[MAX_BLOCKS]State,
+                work_buf: *[MAX_BLOCKS]State,
                 len: *usize,
+                callee_mode: bool,
             ) bool {
                 if (gprs == 0 and xmms == 0) return true;
                 switch (blk.term_flow) {
                     .ret => {
+                        if (callee_mode) return (gprs & ~CALLER_SAVED_GPRS) == 0;
                         return (gprs & ~DEAD_GPRS_AT_RETURN) == 0 and xmms == 0;
                     },
                     .jump => {
                         if (blk.succs[0]) |succ| {
                             if (len.* >= MAX_BLOCKS) return false;
-                            worklist[len.*] = .{ .block_idx = succ, .gprs = gprs, .xmms = xmms };
+                            work_buf[len.*] = .{ .block_idx = succ, .gprs = gprs, .xmms = xmms };
                             len.* += 1;
                             return true;
                         }
+                        if (callee_mode) return false;
                         // External tail-call jump: return registers and callee-saved registers must be dead.
                         return (gprs & ~DEAD_GPRS_AT_RETURN) == 0 and xmms == 0;
                     },
@@ -138,7 +181,7 @@ pub const FunctionCfg = struct {
                         for (blk.succs) |succ_opt| {
                             const succ = succ_opt orelse return false;
                             if (len.* >= MAX_BLOCKS) return false;
-                            worklist[len.*] = .{ .block_idx = succ, .gprs = gprs, .xmms = xmms };
+                            work_buf[len.*] = .{ .block_idx = succ, .gprs = gprs, .xmms = xmms };
                             len.* += 1;
                         }
                         return true;
@@ -146,7 +189,7 @@ pub const FunctionCfg = struct {
                     .next => {
                         const succ = blk.succs[0] orelse return false;
                         if (len.* >= MAX_BLOCKS) return false;
-                        worklist[len.*] = .{ .block_idx = succ, .gprs = gprs, .xmms = xmms };
+                        work_buf[len.*] = .{ .block_idx = succ, .gprs = gprs, .xmms = xmms };
                         len.* += 1;
                         return true;
                     },
@@ -155,11 +198,11 @@ pub const FunctionCfg = struct {
             }
         }.push;
 
-        if (!pushExitOrSucc(first, live_gpr, live_xmm, &work, &work_len)) return false;
+        if (!pushExitOrSucc(first, live_gpr, live_xmm, &worklist, &work_len, is_callee)) return false;
 
         while (work_len > 0) {
             work_len -= 1;
-            const st = work[work_len];
+            const st = worklist[work_len];
             const rem_gpr = st.gprs & ~seen_gpr[st.block_idx];
             const rem_xmm = st.xmms & ~seen_xmm[st.block_idx];
             if (rem_gpr == 0 and rem_xmm == 0) continue;
@@ -169,19 +212,162 @@ pub const FunctionCfg = struct {
             const blk = self.blocks[st.block_idx];
             if ((blk.gpr_read_before_write & rem_gpr) != 0) return false;
             if ((blk.xmm_read_before_write & rem_xmm) != 0) return false;
-            var out_gpr = rem_gpr & ~blk.gpr_fully_written;
+            const out_gpr = rem_gpr & ~blk.gpr_fully_written;
             const out_xmm = rem_xmm & ~blk.xmm_written;
             if (out_gpr == 0 and out_xmm == 0) continue;
             if (blk.term_flow == .call) {
-                out_gpr &= ~dead_at_call_gprs;
-                if (out_gpr != 0 or out_xmm != 0) return false;
+                if (!callPreservesDead(
+                    allocator,
+                    executable,
+                    blk.branch_target,
+                    out_gpr,
+                    out_xmm,
+                    dead_at_call_gprs,
+                    callee_depth,
+                )) return false;
                 continue;
             }
-            if (!pushExitOrSucc(blk, out_gpr, out_xmm, &work, &work_len)) return false;
+            if (!pushExitOrSucc(blk, out_gpr, out_xmm, &worklist, &work_len, is_callee)) return false;
         }
         return true;
     }
 };
+
+fn callPreservesDead(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    target_opt: ?u64,
+    live_gpr: u16,
+    live_xmm: u32,
+    dead_at_call_gprs: u16,
+    callee_depth: u8,
+) bool {
+    const rem_gpr = live_gpr & ~dead_at_call_gprs;
+    if (rem_gpr == 0 and live_xmm == 0) return true;
+    if (callee_depth == 0 or (rem_gpr & ~CALLER_SAVED_GPRS) != 0) return false;
+    const target = target_opt orelse return false;
+    if (pltDeadMasks(executable, target)) |plt| {
+        return (rem_gpr & ~plt.gpr) == 0 and (live_xmm & ~plt.xmm) == 0;
+    }
+    var callee_cfg = (build(allocator, executable, target) catch return false) orelse return false;
+    defer callee_cfg.deinit(allocator);
+    return callee_cfg.areDeadFromImpl(
+        allocator,
+        executable,
+        target,
+        rem_gpr,
+        live_xmm,
+        dead_at_call_gprs,
+        callee_depth - 1,
+        true,
+    );
+}
+
+const PltDeadMasks = struct {
+    gpr: u16,
+    xmm: u32,
+};
+
+fn pltDeadMasks(executable: []const u8, target: u64) ?PltDeadMasks {
+    const name = pltSymbolName(executable, target) orelse return null;
+    if (std.mem.eql(u8, name, "__stack_chk_fail") or
+        std.mem.eql(u8, name, "_ZSt17__throw_bad_allocv") or
+        std.mem.eql(u8, name, "abort") or
+        std.mem.eql(u8, name, "_ZSt20__throw_length_errorPKc") or
+        std.mem.eql(u8, name, "_ZSt19__throw_logic_errorPKc") or
+        std.mem.eql(u8, name, "_ZSt20__throw_out_of_rangePKc"))
+    {
+        return .{ .gpr = CALLER_SAVED_GPRS, .xmm = 0xffff_ffff };
+    }
+    if (std.mem.eql(u8, name, "strlen")) {
+        return .{ .gpr = CALLER_SAVED_GPRS & ~Gpr.rdi.mask(), .xmm = 0xffff_ffff };
+    }
+    if (std.mem.eql(u8, name, "_ZdlPvm")) {
+        return .{ .gpr = CALLER_SAVED_GPRS & ~(Gpr.rdi.mask() | Gpr.rsi.mask()), .xmm = 0xffff_ffff };
+    }
+    if (std.mem.eql(u8, name, "memcpy") or
+        std.mem.eql(u8, name, "memmove") or
+        std.mem.eql(u8, name, "memset"))
+    {
+        return .{ .gpr = Gpr.maskOf(&.{ .rcx, .r8, .r9, .r10, .r11 }), .xmm = 0xffff_ffff };
+    }
+    return null;
+}
+
+fn pltSymbolName(executable: []const u8, target: u64) ?[]const u8 {
+    const stub = (elf.codeAt(executable, target) catch return null) orelse return null;
+    var pos: usize = 0;
+    if (stub.len >= 4 and std.mem.eql(u8, stub[0..4], "\xf3\x0f\x1e\xfa")) pos += 4; // endbr64
+    if (pos < stub.len and stub[pos] == 0xf2) pos += 1; // bnd prefix
+    if (pos + 6 > stub.len or stub[pos] != 0xff or stub[pos + 1] != 0x25) return null;
+    const disp = std.mem.readInt(i32, stub[pos + 2 ..][0..4], .little);
+    const got_addr_i = @as(i128, @intCast(target + pos + 6)) + disp;
+    if (got_addr_i < 0) return null;
+    const got_addr: u64 = @intCast(got_addr_i);
+
+    const Ehdr = std.elf.Elf64.Ehdr;
+    const Shdr = std.elf.Elf64.Shdr;
+    const Rela = std.elf.Elf64.Rela;
+    const Sym = std.elf.Elf64.Sym;
+    if (executable.len < @sizeOf(Ehdr)) return null;
+    const ehdr = executable_layout.read(Ehdr, executable, 0) catch return null;
+    if (!std.mem.eql(u8, &ehdr.ident.magic, std.elf.MAGIC) or
+        ehdr.shentsize != @sizeOf(Shdr) or ehdr.shnum == 0 or ehdr.shstrndx >= ehdr.shnum) return null;
+    const sh_total = @as(u64, ehdr.shnum) * @sizeOf(Shdr);
+    if (ehdr.shoff + sh_total > executable.len) return null;
+    const shstr_sh = executable_layout.read(
+        Shdr,
+        executable,
+        ehdr.shoff + @as(u64, ehdr.shstrndx) * @sizeOf(Shdr),
+    ) catch return null;
+    if (shstr_sh.offset + shstr_sh.size > executable.len) return null;
+    const shstr = executable[shstr_sh.offset..][0..shstr_sh.size];
+
+    for (0..ehdr.shnum) |sh_idx| {
+        const sh = executable_layout.read(
+            Shdr,
+            executable,
+            ehdr.shoff + @as(u64, sh_idx) * @sizeOf(Shdr),
+        ) catch return null;
+        if (sh.type != .RELA or sh.name >= shstr.len) continue;
+        if (!std.mem.eql(u8, std.mem.sliceTo(shstr[sh.name..], 0), ".rela.plt")) continue;
+        if (sh.link >= ehdr.shnum or sh.offset + sh.size > executable.len) return null;
+        const dynsym_sh = executable_layout.read(
+            Shdr,
+            executable,
+            ehdr.shoff + @as(u64, sh.link) * @sizeOf(Shdr),
+        ) catch return null;
+        if (dynsym_sh.link >= ehdr.shnum or dynsym_sh.offset + dynsym_sh.size > executable.len) return null;
+        const dynstr_sh = executable_layout.read(
+            Shdr,
+            executable,
+            ehdr.shoff + @as(u64, dynsym_sh.link) * @sizeOf(Shdr),
+        ) catch return null;
+        if (dynstr_sh.offset + dynstr_sh.size > executable.len) return null;
+        const dynstr = executable[dynstr_sh.offset..][0..dynstr_sh.size];
+        const rela_count = sh.size / @sizeOf(Rela);
+        const sym_count = dynsym_sh.size / @sizeOf(Sym);
+        for (0..rela_count) |ri| {
+            const rela = executable_layout.read(
+                Rela,
+                executable,
+                sh.offset + @as(u64, ri) * @sizeOf(Rela),
+            ) catch return null;
+            if (rela.offset != got_addr) continue;
+            const sym_idx = rela.info.sym;
+            if (sym_idx >= sym_count) return null;
+            const sym = executable_layout.read(
+                Sym,
+                executable,
+                dynsym_sh.offset + @as(u64, sym_idx) * @sizeOf(Sym),
+            ) catch return null;
+            if (sym.name >= dynstr.len) return null;
+            return std.mem.sliceTo(dynstr[sym.name..], 0);
+        }
+        return null;
+    }
+    return null;
+}
 
 /// Builds the intra-function basic-block CFG for the ELF64 function containing `address`.
 pub fn build(
@@ -352,7 +538,51 @@ test "elf_function_cfg: builds blocks, edges, and liveness across branches" {
     try std.testing.expect(cfg.blockAt(0x1023) != null);
 
     // At 0x101a (`xor ecx, ecx; jmp 0x1023; ret`), rcx is overwritten before ret, so rcx is dead.
-    try std.testing.expect(cfg.areDeadFrom(&bytes, 0x101a, Gpr.rcx.mask(), 0, 0));
+    try std.testing.expect(cfg.areDeadFrom(std.testing.allocator, &bytes, 0x101a, Gpr.rcx.mask(), 0, 0));
     // At 0x1020 (`jmp 0x1023; ret`), rbx is callee-saved so it is still live at ret.
-    try std.testing.expect(!cfg.areDeadFrom(&bytes, 0x1020, Gpr.rbx.mask(), 0, 0));
+    try std.testing.expect(!cfg.areDeadFrom(std.testing.allocator, &bytes, 0x1020, Gpr.rbx.mask(), 0, 0));
+}
+
+test "elf_function_cfg: checks direct callee reads on call" {
+    const elf_fixture = @import("elf_fixture.zig");
+    var bytes: [768]u8 = undefined;
+    // Caller at 0x1014:
+    //   0x1014: call 0x101e (5)
+    //   0x1019: ret (1)
+    //   0x101a: nop; nop; nop; nop (4)
+    // Callee 1 at 0x101e (reads rdi only):
+    //   0x101e: mov eax, edi (2)
+    //   0x1020: ret (1)
+    // Callee 2 at 0x1021 (reads rcx):
+    //   0x1021: mov eax, ecx (2)
+    //   0x1023: ret (1)
+    // Caller 2 at 0x1024:
+    //   0x1024: call 0x1021 (5)
+    //   0x1029: ret (1)
+    const fn_code =
+        "\xe8\x05\x00\x00\x00" ++ // call 0x101e
+        "\xc3" ++ // ret
+        "\x90\x90\x90\x90" ++ // pad
+        "\x89\xf8" ++ // mov eax, edi
+        "\xc3" ++ // ret
+        "\x89\xc8" ++ // mov eax, ecx
+        "\xc3" ++ // ret
+        "\xe8\xf8\xff\xff\xff" ++ // call 0x1021
+        "\xc3"; // ret
+    try elf_fixture.buildCStringCandidate(&bytes, fn_code, false, false);
+
+    var cfg1 = (try build(std.testing.allocator, &bytes, 0x1014)).?;
+    defer cfg1.deinit(std.testing.allocator);
+    try std.testing.expect(cfg1.areDeadFrom(
+        std.testing.allocator,
+        &bytes,
+        0x1014,
+        Gpr.rcx.mask(),
+        registers.Xmm.xmm0.mask(),
+        0,
+    ));
+
+    var cfg2 = (try build(std.testing.allocator, &bytes, 0x1024)).?;
+    defer cfg2.deinit(std.testing.allocator);
+    try std.testing.expect(!cfg2.areDeadFrom(std.testing.allocator, &bytes, 0x1024, Gpr.rcx.mask(), 0, 0));
 }

@@ -1982,7 +1982,7 @@ fn generalStubWritesAreDead(
             if (try function_cfg.build(allocator, executable, rejoin)) |*cfg_const| {
                 var cfg = cfg_const.*;
                 defer cfg.deinit(allocator);
-                return cfg.areDeadFrom(executable, rejoin, general, vector, DEAD_GPRS_AT_CALL);
+                return cfg.areDeadFrom(allocator, executable, rejoin, general, vector, DEAD_GPRS_AT_CALL);
             }
             return false;
         }
@@ -2045,7 +2045,7 @@ fn fastCopyWritesNotRead(
             if (try function_cfg.build(allocator, executable, rejoin)) |*cfg_const| {
                 var cfg = cfg_const.*;
                 defer cfg.deinit(allocator);
-                return cfg.areDeadFrom(executable, rejoin, general, vector, DEAD_GPRS_AT_CALL);
+                return cfg.areDeadFrom(allocator, executable, rejoin, general, vector, DEAD_GPRS_AT_CALL);
             }
             return false;
         }
@@ -2482,7 +2482,7 @@ fn fastCopyWritesAreDead(
             if (try function_cfg.build(allocator, executable, rejoin)) |*cfg_const| {
                 var cfg = cfg_const.*;
                 defer cfg.deinit(allocator);
-                return cfg.areDeadFrom(executable, rejoin, general, vector, DEAD_GPRS_AT_CALL);
+                return cfg.areDeadFrom(allocator, executable, rejoin, general, vector, DEAD_GPRS_AT_CALL);
             }
             return false;
         }

@@ -206,6 +206,17 @@ Several generalizations were implemented and measured:
   `sso_block != 0`. On DF 53.18 Linux (`dwarfort`), this reduced `ja_not_found` rejections from `266` to `159`
   and `interior_entry` from `38` to `1`, increasing patched executable strings from `23,198` to `23,261`
   (`+63`, out-of-line copies `829 -> 896`, `too_long` `1,043 -> 982`).
+- **Bounded interprocedural callee & PLT liveness** (`src/executable/elf/elf_function_cfg.zig`):
+  `FunctionCfg.areDeadFrom` now inspects direct intra-`.text` callees up to depth `2` (`MAX_CALLEE_DEPTH`)
+  when caller-saved registers reach a `call`, and `pltDeadMasks` resolves `.plt`/`.plt.sec` stubs via
+  `.rela.plt` / `.dynsym` / `.dynstr` for known 0–3-argument runtime helpers (`__stack_chk_fail`,
+  `_ZSt20__throw_length_errorPKc`, `_ZSt19__throw_logic_errorPKc`, `_ZSt20__throw_out_of_rangePKc`,
+  `_ZSt17__throw_bad_allocv`, `abort`, `strlen`, `_ZdlPvm`, `memcpy`, `memmove`, `memset`) that do not read
+  `rcx` or `xmm` registers. On DF 53.18 Linux (`dwarfort`), this reduced `live_scratch_register` from
+  `296` to `255` (`-41`), further increasing patched executable strings to `23,289` (`+91` over the `23,198`
+  baseline; out-of-line copies `929`, `too_long` `959`). Note: the remaining `cmpq $(len-1), [cap]; jbe slow`
+  guards (e.g., `0x104e057`, `0x164f045`) belong to `std::string::assign` (`xor esi, esi`, constant length
+  store in `rejoin`, and overlap checks) rather than `append`.
 
 ## Analysis
 
