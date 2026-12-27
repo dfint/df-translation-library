@@ -194,6 +194,18 @@ Several generalizations were implemented and measured:
   Direct `[base+disp]` reads overlapping the inline buffer inside the window are rejected, and
   `writeGeneralHeap` leaves the original `mov edi, imm32` untouched so setup reads of `edi` keep the
   original size.
+- **Function CFG and shared-`rejoin` branch discovery** (`src/executable/elf/elf_function_cfg.zig`,
+  `src/executable/elf/elf_branch_mutation.zig`): `elf_function_cfg.build` constructs an intraprocedural
+  basic-block CFG with block-level read-before-write and full-write summaries (falling back to the subgraph
+  reachable from `address` for functions larger than 256 KiB) and provides backward liveness via
+  `FunctionCfg.areDeadFrom` when the bounded path tracer hits its path/instruction limit or fails to prove
+  register death. In `findGeneralMutationDiagnosed`, `findGeneralBranchViaBranches` searches the sorted
+  `DirectBranch` index for `ja` edges targeting `slow_start` whose fallthrough reaches `rejoin` via a direct
+  `jmp rejoin` outside the `[rejoin - 128, rejoin)` window, `GeneralMutation.fast_copy_len` records the
+  fast-path span independently of `rejoin - guard`, and `private_rejoin_len` no longer rejects sites with
+  `sso_block != 0`. On DF 53.18 Linux (`dwarfort`), this reduced `ja_not_found` rejections from `266` to `159`
+  and `interior_entry` from `38` to `1`, increasing patched executable strings from `23,198` to `23,261`
+  (`+63`, out-of-line copies `829 -> 896`, `too_long` `1,043 -> 982`).
 
 ## Analysis
 
