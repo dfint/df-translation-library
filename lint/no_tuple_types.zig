@@ -62,7 +62,7 @@ fn run(
         null;
 }
 
-/// Returns true when a `struct` declaration defines two or more tuple-like fields.
+/// Returns true when a `struct` declaration defines one or more tuple-like fields.
 fn isTupleStruct(tree: Ast, members: []const Ast.Node.Index) bool {
     var tuple_field_count: usize = 0;
     for (members) |member| {
@@ -71,5 +71,5 @@ fn isTupleStruct(tree: Ast, members: []const Ast.Node.Index) bool {
             tuple_field_count += 1;
         }
     }
-    return tuple_field_count >= 2;
+    return tuple_field_count > 0;
 }

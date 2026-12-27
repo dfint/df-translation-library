@@ -72,36 +72,45 @@ fn isImportCall(tree: Ast, node: Ast.Node.Index) bool {
     };
 }
 
+/// Returns true when `node` is a function or container boundary that cannot be crossed.
+fn isBoundaryNode(tree: Ast, node: Ast.Node.Index) bool {
+    return switch (tree.nodeTag(node)) {
+        .fn_decl,
+        .container_decl,
+        .container_decl_trailing,
+        .container_decl_two,
+        .container_decl_two_trailing,
+        .container_decl_arg,
+        .container_decl_arg_trailing,
+        .tagged_union,
+        .tagged_union_trailing,
+        .tagged_union_two,
+        .tagged_union_two_trailing,
+        .tagged_union_enum_tag,
+        .tagged_union_enum_tag_trailing,
+        .root,
+        => true,
+        else => false,
+    };
+}
+
 /// Checks whether `@import` is a module-level `const` or a local `const` inside a `test` block.
 fn isAllowedImport(tree: Ast, doc: *const zlinter.session.LintDocument, import_node: Ast.Node.Index) bool {
     var ancestors = doc.nodeAncestorIterator(import_node);
 
     var current = ancestors.next() orelse return false;
-    while (tree.nodeTag(current) == .field_access or tree.nodeTag(current) == .grouped_expression) {
+    while (tree.fullVarDecl(current) == null) {
+        if (tree.nodeTag(current) == .test_decl or isBoundaryNode(tree, current)) return false;
         current = ancestors.next() orelse return false;
     }
 
-    const var_decl = tree.fullVarDecl(current) orelse return false;
+    const var_decl = tree.fullVarDecl(current).?;
     if (tree.tokenTag(var_decl.ast.mut_token) != .keyword_const) return false;
 
     var decl_parent = ancestors.next() orelse return false;
-    if (decl_parent == .root) return true;
-
     while (true) {
-        switch (tree.nodeTag(decl_parent)) {
-            .test_decl => return true,
-            .fn_decl,
-            .container_decl,
-            .container_decl_trailing,
-            .container_decl_two,
-            .container_decl_two_trailing,
-            .container_decl_arg,
-            .container_decl_arg_trailing,
-            .root,
-            => return false,
-            else => {
-                decl_parent = ancestors.next() orelse return false;
-            },
-        }
+        if (decl_parent == .root or tree.nodeTag(decl_parent) == .test_decl) return true;
+        if (isBoundaryNode(tree, decl_parent)) return false;
+        decl_parent = ancestors.next() orelse return false;
     }
 }

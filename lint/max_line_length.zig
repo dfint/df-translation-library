@@ -73,6 +73,7 @@ fn run(
 
 /// Returns the byte offset immediately after `max_codepoints` UTF-8 code points in `line`.
 fn utf8ByteOffsetAfterCodepoints(line: []const u8, max_codepoints: usize) usize {
+    if (max_codepoints == 0) return 0;
     const view = std.unicode.Utf8View.init(line) catch return @min(max_codepoints, line.len);
     var it = view.iterator();
     var count: usize = 0;
