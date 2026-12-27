@@ -140,7 +140,7 @@ pub fn build(b: *std.Build) void {
                 .name = "df.no_tuple_types",
                 .path = "lint/no_tuple_types.zig",
             },
-        }, .{ .severity = .warning });
+        }, .{ .severity = .@"error" });
         builder.addRule(.{
             .custom = .{
                 .name = "df.no_large_inline_for_list",

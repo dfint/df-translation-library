@@ -17,7 +17,7 @@ const CsvDictionaryIterator = struct {
     }
 
     /// Reads the next dictionary entry, borrowing strings from the current row.
-    pub fn next(self: *@This()) !?struct { Dictionary.DictionaryKey, []const u8 } {
+    pub fn next(self: *@This()) !?Dictionary.Entry {
         if (self.current_row) |*row| row.deinit();
         self.current_row = null;
 
@@ -29,20 +29,20 @@ const CsvDictionaryIterator = struct {
             const original = values[0];
             const translation = values[1];
             if (original.len == 0 or translation.len == 0)
-                return .{ .{ .original_string = "" }, "" };
+                return .{ .key = .{ .original_string = "" }, .value = "" };
             if (std.mem.indexOfScalar(u8, original, 0) != null or
                 std.mem.indexOfScalar(u8, translation, 0) != null)
                 return error.InvalidCsvDictionaryRow;
-            return .{ .{ .original_string = original }, translation };
+            return .{ .key = .{ .original_string = original }, .value = translation };
         }
         if (values.len < 3) return error.InvalidCsvDictionaryRow;
 
         return .{
-            .{
+            .key = .{
                 .original_string = values[0],
                 .context = if (values[1].len == 0) null else values[1],
             },
-            values[2],
+            .value = values[2],
         };
     }
 };

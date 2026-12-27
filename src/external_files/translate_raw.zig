@@ -287,18 +287,20 @@ fn getTagTranslation(
 test "translate_raw: translate complete RAW tags and preserve non-translatable suffixes" {
     const allocator = std.testing.allocator;
 
-    const Entry = struct { Dictionary.DictionaryKey, []const u8 };
-    const entries = [_]Entry{
-        .{ .{ .original_string = "Outside text" }, "Wrong outside" },
-        .{ .{ .original_string = "Text 1" }, "Wrong individual translation" },
-        .{ .{ .original_string = "[TEXT_SET:Text 1:Text 2]" }, "[TEXT_SET:Translated text:Translated two]" },
-        .{ .{ .original_string = "[DESCRIPTION:Text 1]" }, "[DESCRIPTION:Translated description]" },
+    const entries = [_]Dictionary.Entry{
+        .{ .key = .{ .original_string = "Outside text" }, .value = "Wrong outside" },
+        .{ .key = .{ .original_string = "Text 1" }, .value = "Wrong individual translation" },
         .{
-            .{ .original_string = "[TAG:translatable 1:translatable 2:]" },
-            "[TAG:translated 1:translated 2:]",
+            .key = .{ .original_string = "[TEXT_SET:Text 1:Text 2]" },
+            .value = "[TEXT_SET:Translated text:Translated two]",
+        },
+        .{ .key = .{ .original_string = "[DESCRIPTION:Text 1]" }, .value = "[DESCRIPTION:Translated description]" },
+        .{
+            .key = .{ .original_string = "[TAG:translatable 1:translatable 2:]" },
+            .value = "[TAG:translated 1:translated 2:]",
         },
     };
-    var iterator = utils.ArrayIterator(Entry){ .entries = &entries };
+    var iterator = utils.ArrayIterator(Dictionary.Entry){ .entries = &entries };
     var dictionary = try Dictionary.loadFromIterator(allocator, &iterator);
     defer dictionary.deinit();
 
@@ -313,13 +315,18 @@ test "translate_raw: translate complete RAW tags and preserve non-translatable s
 test "translate_raw: translate tags with object context and context-free fallback" {
     const allocator = std.testing.allocator;
 
-    const Entry = struct { Dictionary.DictionaryKey, []const u8 };
-    const entries = [_]Entry{
-        .{ .{ .original_string = "[NAME:singular]", .context = "CREATURE:DWARF" }, "[NAME:contextual]" },
-        .{ .{ .original_string = "[WORD:plural]" }, "[WORD:global]" },
-        .{ .{ .original_string = "[DESCRIPTION:text:]", .context = "CREATURE:DWARF" }, "[DESCRIPTION:contextual:]" },
+    const entries = [_]Dictionary.Entry{
+        .{
+            .key = .{ .original_string = "[NAME:singular]", .context = "CREATURE:DWARF" },
+            .value = "[NAME:contextual]",
+        },
+        .{ .key = .{ .original_string = "[WORD:plural]" }, .value = "[WORD:global]" },
+        .{
+            .key = .{ .original_string = "[DESCRIPTION:text:]", .context = "CREATURE:DWARF" },
+            .value = "[DESCRIPTION:contextual:]",
+        },
     };
-    var iterator = utils.ArrayIterator(Entry){ .entries = &entries };
+    var iterator = utils.ArrayIterator(Dictionary.Entry){ .entries = &entries };
     var dictionary = try Dictionary.loadFromIterator(allocator, &iterator);
     defer dictionary.deinit();
 
@@ -333,16 +340,15 @@ test "translate_raw: translate tags with object context and context-free fallbac
 
 test "translate_raw: skips empty translations and uses context-free fallbacks" {
     const allocator = std.testing.allocator;
-    const Entry = struct { Dictionary.DictionaryKey, []const u8 };
-    const entries = [_]Entry{
-        .{ .{ .original_string = "[NAME:dwarf]" }, "" },
-        .{ .{ .original_string = "[WORD:axe]", .context = "CREATURE:DWARF" }, "" },
-        .{ .{ .original_string = "[WORD:axe]" }, "[WORD:translated]" },
-        .{ .{ .original_string = "[DESCRIPTION:text:123]" }, "" },
-        .{ .{ .original_string = "[DESCRIPTION:text:]", .context = "CREATURE:DWARF" }, "" },
-        .{ .{ .original_string = "[DESCRIPTION:text:]" }, "[DESCRIPTION:translated:]" },
+    const entries = [_]Dictionary.Entry{
+        .{ .key = .{ .original_string = "[NAME:dwarf]" }, .value = "" },
+        .{ .key = .{ .original_string = "[WORD:axe]", .context = "CREATURE:DWARF" }, .value = "" },
+        .{ .key = .{ .original_string = "[WORD:axe]" }, .value = "[WORD:translated]" },
+        .{ .key = .{ .original_string = "[DESCRIPTION:text:123]" }, .value = "" },
+        .{ .key = .{ .original_string = "[DESCRIPTION:text:]", .context = "CREATURE:DWARF" }, .value = "" },
+        .{ .key = .{ .original_string = "[DESCRIPTION:text:]" }, .value = "[DESCRIPTION:translated:]" },
     };
-    var iterator = utils.ArrayIterator(Entry){ .entries = &entries };
+    var iterator = utils.ArrayIterator(Dictionary.Entry){ .entries = &entries };
     var dictionary = try Dictionary.loadFromIterator(allocator, &iterator);
     defer dictionary.deinit();
 
