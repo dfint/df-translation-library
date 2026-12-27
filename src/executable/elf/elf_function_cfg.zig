@@ -185,7 +185,7 @@ pub const FunctionCfg = struct {
                 live_gpr &= ~step.effects.registers_fully_written;
                 live_xmm &= ~step.vector.written;
                 if (step.flow == .call) {
-                    return callPreservesDead(
+                    const res = callPreservesDead(
                         allocator,
                         cache,
                         executable,
@@ -194,7 +194,13 @@ pub const FunctionCfg = struct {
                         live_xmm,
                         dead_at_call_gprs,
                         callee_depth,
+                        false,
                     );
+                    switch (res) {
+                        .blocked => return false,
+                        .noreturn => return true,
+                        .continues => {},
+                    }
                 }
                 cursor += step.length;
             }
@@ -206,7 +212,7 @@ pub const FunctionCfg = struct {
             live_xmm &= ~first.xmm_written;
             if (live_gpr == 0 and live_xmm == 0) return true;
             if (first.term_flow == .call) {
-                return callPreservesDead(
+                const res = callPreservesDead(
                     allocator,
                     cache,
                     executable,
@@ -215,7 +221,13 @@ pub const FunctionCfg = struct {
                     live_xmm,
                     dead_at_call_gprs,
                     callee_depth,
+                    false,
                 );
+                switch (res) {
+                    .blocked => return false,
+                    .noreturn => return true,
+                    .continues => {},
+                }
             }
         }
 
@@ -232,10 +244,13 @@ pub const FunctionCfg = struct {
         const pushExitOrSucc = struct {
             fn push(
                 alloc: std.mem.Allocator,
+                cfg_cache: ?*CfgCache,
+                exe: []const u8,
                 blk: BasicBlock,
                 gprs: u16,
                 xmms: u32,
                 work_buf: *std.ArrayList(State),
+                depth: u8,
                 callee_mode: bool,
             ) bool {
                 if (gprs == 0 and xmms == 0) return true;
@@ -250,8 +265,18 @@ pub const FunctionCfg = struct {
                             return true;
                         }
                         if (callee_mode) return false;
-                        // External tail-call jump: return registers and callee-saved registers must be dead.
-                        return (gprs & ~DEAD_GPRS_AT_RETURN) == 0 and xmms == 0;
+                        // External tail-call jump: verify the target directly; never assume return semantics.
+                        return callPreservesDead(
+                            alloc,
+                            cfg_cache,
+                            exe,
+                            blk.branch_target,
+                            gprs,
+                            xmms,
+                            0,
+                            depth,
+                            true,
+                        ) != .blocked;
                     },
                     .conditional => {
                         for (blk.succs) |succ_opt| {
@@ -260,17 +285,19 @@ pub const FunctionCfg = struct {
                         }
                         return true;
                     },
-                    .next => {
+                    .next, .call => {
                         const succ = blk.succs[0] orelse return false;
                         work_buf.append(alloc, .{ .block_idx = succ, .gprs = gprs, .xmms = xmms }) catch return false;
                         return true;
                     },
-                    .call, .stop => return false,
+                    .stop => return false,
                 }
             }
         }.push;
 
-        if (!pushExitOrSucc(allocator, first, live_gpr, live_xmm, &worklist, is_callee)) return false;
+        if (!pushExitOrSucc(allocator, cache, executable, first, live_gpr, live_xmm, &worklist, callee_depth, is_callee)) {
+            return false;
+        }
 
         while (worklist.items.len > 0) {
             const st = worklist.pop().?;
@@ -287,7 +314,7 @@ pub const FunctionCfg = struct {
             const out_xmm = rem_xmm & ~blk.xmm_written;
             if (out_gpr == 0 and out_xmm == 0) continue;
             if (blk.term_flow == .call) {
-                if (!callPreservesDead(
+                const res = callPreservesDead(
                     allocator,
                     cache,
                     executable,
@@ -296,14 +323,23 @@ pub const FunctionCfg = struct {
                     out_xmm,
                     dead_at_call_gprs,
                     callee_depth,
-                )) return false;
-                continue;
+                    false,
+                );
+                switch (res) {
+                    .blocked => return false,
+                    .noreturn => continue,
+                    .continues => {},
+                }
             }
-            if (!pushExitOrSucc(allocator, blk, out_gpr, out_xmm, &worklist, is_callee)) return false;
+            if (!pushExitOrSucc(allocator, cache, executable, blk, out_gpr, out_xmm, &worklist, callee_depth, is_callee)) {
+                return false;
+            }
         }
         return true;
     }
 };
+
+const CallLiveness = enum { blocked, continues, noreturn };
 
 fn callPreservesDead(
     allocator: std.mem.Allocator,
@@ -314,17 +350,21 @@ fn callPreservesDead(
     live_xmm: u32,
     dead_at_call_gprs: u16,
     callee_depth: u8,
-) bool {
+    is_tail_call: bool,
+) CallLiveness {
     const rem_gpr = live_gpr & ~dead_at_call_gprs;
-    if (rem_gpr == 0 and live_xmm == 0) return true;
-    if (callee_depth == 0 or (rem_gpr & ~CALLER_SAVED_GPRS) != 0) return false;
-    const target = target_opt orelse return false;
+    if (rem_gpr == 0 and live_xmm == 0) return if (is_tail_call) .noreturn else .continues;
+    if (callee_depth == 0 or (rem_gpr & ~CALLER_SAVED_GPRS) != 0) return .blocked;
+    const target = target_opt orelse return .blocked;
     if (cache) |c| {
-        if (c.pltDeadMasksCached(allocator, executable, target) catch return false) |plt| {
-            return (rem_gpr & ~plt.gpr) == 0 and (live_xmm & ~plt.xmm) == 0;
+        if (c.pltDeadMasksCached(allocator, executable, target) catch return .blocked) |plt| {
+            if ((rem_gpr & ~plt.gpr) == 0 and (live_xmm & ~plt.xmm) == 0) {
+                return if (plt.noreturn or is_tail_call) .noreturn else .continues;
+            }
+            return .blocked;
         }
-        const callee_cfg = (c.getOrBuild(allocator, executable, target) catch return false) orelse return false;
-        return callee_cfg.areDeadFromImpl(
+        const callee_cfg = (c.getOrBuild(allocator, executable, target) catch return .blocked) orelse return .blocked;
+        const ok = callee_cfg.areDeadFromImpl(
             allocator,
             cache,
             executable,
@@ -333,15 +373,20 @@ fn callPreservesDead(
             live_xmm,
             dead_at_call_gprs,
             callee_depth - 1,
-            true,
+            !is_tail_call,
         );
+        if (!ok) return .blocked;
+        return if (is_tail_call) .noreturn else .continues;
     }
     if (pltDeadMasks(executable, target)) |plt| {
-        return (rem_gpr & ~plt.gpr) == 0 and (live_xmm & ~plt.xmm) == 0;
+        if ((rem_gpr & ~plt.gpr) == 0 and (live_xmm & ~plt.xmm) == 0) {
+            return if (plt.noreturn or is_tail_call) .noreturn else .continues;
+        }
+        return .blocked;
     }
-    var callee_cfg = (build(allocator, executable, target) catch return false) orelse return false;
+    var callee_cfg = (build(allocator, executable, target) catch return .blocked) orelse return .blocked;
     defer callee_cfg.deinit(allocator);
-    return callee_cfg.areDeadFromImpl(
+    const ok = callee_cfg.areDeadFromImpl(
         allocator,
         null,
         executable,
@@ -350,13 +395,16 @@ fn callPreservesDead(
         live_xmm,
         dead_at_call_gprs,
         callee_depth - 1,
-        true,
+        !is_tail_call,
     );
+    if (!ok) return .blocked;
+    return if (is_tail_call) .noreturn else .continues;
 }
 
 const PltDeadMasks = struct {
     gpr: u16,
     xmm: u32,
+    noreturn: bool = false,
 };
 
 fn pltDeadMasksForName(name: []const u8) ?PltDeadMasks {
@@ -368,7 +416,7 @@ fn pltDeadMasksForName(name: []const u8) ?PltDeadMasks {
         std.mem.eql(u8, name, "_ZSt19__throw_logic_errorPKc") or
         std.mem.eql(u8, name, "_ZSt20__throw_out_of_rangePKc"))
     {
-        return .{ .gpr = CALLER_SAVED_GPRS, .xmm = 0xffff_ffff };
+        return .{ .gpr = CALLER_SAVED_GPRS, .xmm = 0xffff_ffff, .noreturn = true };
     }
     if (std.mem.eql(u8, name, "strlen") or
         std.mem.eql(u8, name, "_Znwm") or
@@ -609,7 +657,10 @@ fn buildWithBounds(
             switch (step.flow) {
                 .next => pc = next_pc,
                 .call => {
-                    pc = next_pc;
+                    if (next_pc < bounds.end) {
+                        try leaders.put(allocator, next_pc, {});
+                        try work.append(allocator, next_pc);
+                    }
                     break;
                 },
                 .jump => {
@@ -777,10 +828,44 @@ test "elf_function_cfg: checks direct callee reads on call" {
         &bytes,
         0x1014,
         Gpr.rcx.mask(),
+        0,
+        0,
+    ));
+    try std.testing.expect(!cfg1.areDeadFrom(
+        std.testing.allocator,
+        &cache,
+        &bytes,
+        0x1014,
+        0,
         registers.Xmm.xmm0.mask(),
         0,
     ));
 
     const cfg2 = (try cache.getOrBuild(std.testing.allocator, &bytes, 0x1024)).?;
     try std.testing.expect(!cfg2.areDeadFrom(std.testing.allocator, &cache, &bytes, 0x1024, Gpr.rcx.mask(), 0, 0));
+}
+
+test "elf_function_cfg: continues liveness after returning call and rejects unverified tail jump" {
+    const elf_fixture = @import("elf_fixture.zig");
+    var bytes: [768]u8 = undefined;
+    // Caller at 0x1014:
+    //   0x1014: call 0x101c (5)
+    //   0x1019: mov rax, rcx (3) -- reads rcx after helper returns!
+    //   0x101c: ret (1) -> helper at 0x101c is just `ret`
+    // Tail jump at 0x101d:
+    //   0x101d: jmp 0x1200 (5) -- outside function bounds
+    const fn_code =
+        "\xe8\x03\x00\x00\x00" ++ // call 0x101c
+        "\x48\x89\xc8" ++ // mov rax, rcx
+        "\xc3" ++ // ret (also helper at 0x101c)
+        "\xe9\xde\x01\x00\x00"; // jmp 0x1200
+    try elf_fixture.buildCStringCandidate(&bytes, fn_code, false, false);
+
+    var cfg = (try build(std.testing.allocator, &bytes, 0x1014)).?;
+    defer cfg.deinit(std.testing.allocator);
+    try std.testing.expect(!cfg.areDeadFrom(std.testing.allocator, null, &bytes, 0x1014, Gpr.rcx.mask(), 0, 0));
+
+    var tail_cfg = (try build(std.testing.allocator, &bytes, 0x101d)).?;
+    defer tail_cfg.deinit(std.testing.allocator);
+    try std.testing.expect(!tail_cfg.areDeadFrom(std.testing.allocator, null, &bytes, 0x101d, Gpr.rcx.mask(), 0, 0));
 }

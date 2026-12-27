@@ -955,6 +955,8 @@ const RejoinInfo = struct {
     new_len_spill_base: u8 = 0,
     new_len_spill_disp: i64 = 0,
     is_position_independent: bool = true,
+    followed_jump_src: u64 = 0,
+    followed_jump_dst: u64 = 0,
 };
 
 const StackLoad = struct { base: u8 = 0, disp: i64 = 0 };
@@ -976,6 +978,8 @@ fn parseGeneralRejoin(
     var saw_heap_len = false;
     var saw_stack_len = false;
     var followed_jump = false;
+    var followed_jump_src: u64 = 0;
+    var followed_jump_dst: u64 = 0;
     var position_independent = true;
     var stack_loads: [17]StackLoad = @splat(.{});
     for (0..8) |_| {
@@ -984,6 +988,8 @@ fn parseGeneralRejoin(
         if (step.flow == .jump and !followed_jump) {
             const target = step.branch_target orelse return null;
             if (target <= rejoin or target - rejoin > 64) return null;
+            followed_jump_src = cur_addr + offset;
+            followed_jump_dst = target;
             code = (try elf.codeAt(executable, target)) orelse return null;
             base_file_offset = @intFromPtr(code.ptr) - @intFromPtr(executable.ptr);
             cur_addr = target;
@@ -1052,6 +1058,8 @@ fn parseGeneralRejoin(
                     .new_len_spill_base = spill.base,
                     .new_len_spill_disp = spill.disp,
                     .is_position_independent = position_independent,
+                    .followed_jump_src = followed_jump_src,
+                    .followed_jump_dst = followed_jump_dst,
                 };
             }
         }
@@ -1626,14 +1634,16 @@ fn findGeneralMutationDiagnosed(
         setRejection(reason_out, .interior_entry);
         return null;
     }
+    const allowed_rejoin_src = if (rejoin_info.followed_jump_src != 0) rejoin_info.followed_jump_src else sso_jmp_addr;
+    const allowed_rejoin_dst = if (rejoin_info.followed_jump_src != 0) rejoin_info.followed_jump_dst else sso_return;
     if (hasUnexpectedInteriorEntry(
         branches,
         rejoin,
         rejoin_info.rejoin_end,
         slow_info.slow_exit,
         rejoin,
-        sso_jmp_addr,
-        sso_return,
+        allowed_rejoin_src,
+        allowed_rejoin_dst,
     )) {
         const rejoin_span = rejoin_info.rejoin_end - rejoin;
         if (!rejoin_info.is_position_independent or

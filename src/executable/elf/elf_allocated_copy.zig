@@ -2581,62 +2581,72 @@ fn findHeapStdStringDeleteViaCfg(
     @memset(visited, false);
     visited[start_idx] = true;
 
+    var saw_verified = false;
     while (work_len > 0) {
         work_len -= 1;
         const blk_idx = work[work_len];
         const blk = cfg.blocks[blk_idx];
         var pc = if (blk_idx == start_idx and start_addr > blk.start) start_addr else blk.start;
-        var killed = false;
+        var verified = false;
         while (pc < blk.end) {
-            if (pc < text_address) {
-                killed = true;
-                break;
-            }
+            if (pc < text_address) return false;
             const pos: usize = @intCast(pc - text_address);
-            if (pos >= code.len) {
-                killed = true;
-                break;
-            }
-            const step = decoder.decode(code[pos..], pc) catch {
-                killed = true;
-                break;
-            };
+            if (pos >= code.len) return false;
+            const step = decoder.decode(code[pos..], pc) catch return false;
             const e = step.effects;
-            if (step.flow == .ret or (e.registers_written & base_mask) != 0) {
-                killed = true;
-                break;
-            }
+            if (step.flow == .ret or (e.registers_written & base_mask) != 0) return false;
             if (e.writes_memory and e.memory_base == base_slot and
                 e.displacement < @as(i64, object) + 24 and
-                e.displacement + e.memory_width > object)
-            {
-                killed = true;
-                break;
-            }
+                e.displacement + e.memory_width > object) return false;
             if (e.destination_register == Gpr.rdi.slot()) {
                 if (e.source_memory) |sm| {
                     if (sm.base == base_slot and sm.width == 8 and sm.displacement == object) {
                         const tail = code[pos..@min(code.len, pos + DIALOGUE_DELETE_WINDOW)];
                         if (try splitSsoDeleteTarget(executable, tail, pc, frame, object, delete_slot)) {
-                            return true;
+                            verified = true;
+                            saw_verified = true;
+                            break;
                         }
                     }
                 }
             }
             pc += step.length;
         }
-        if (killed) continue;
-        for (blk.succs) |succ_opt| {
-            const succ = succ_opt orelse continue;
-            if (visited[succ]) continue;
-            visited[succ] = true;
-            if (work_len < work.len) {
-                work[work_len] = succ;
-                work_len += 1;
-            }
+        if (verified) continue;
+        switch (blk.term_flow) {
+            .next, .call => {
+                const succ = blk.succs[0] orelse return false;
+                if (!visited[succ]) {
+                    visited[succ] = true;
+                    if (work_len >= work.len) return false;
+                    work[work_len] = succ;
+                    work_len += 1;
+                }
+            },
+            .jump => {
+                const succ = blk.succs[0] orelse return false;
+                if (!visited[succ]) {
+                    visited[succ] = true;
+                    if (work_len >= work.len) return false;
+                    work[work_len] = succ;
+                    work_len += 1;
+                }
+            },
+            .conditional => {
+                for (blk.succs) |succ_opt| {
+                    const succ = succ_opt orelse return false;
+                    if (!visited[succ]) {
+                        visited[succ] = true;
+                        if (work_len >= work.len) return false;
+                        work[work_len] = succ;
+                        work_len += 1;
+                    }
+                }
+            },
+            .ret, .stop => return false,
         }
     }
-    return false;
+    return saw_verified;
 }
 
 /// Locates `_Znwm`-backed `std::string` constructions passed to arbitrary consumers with verified `_ZdlPvm` cleanup.
