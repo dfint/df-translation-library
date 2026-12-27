@@ -1,0 +1,157 @@
+//! Enforces trailing commas when a function declaration has >4 parameters,
+//! a function call passes >4 arguments, or a struct defines >4 fields.
+
+const std = @import("std");
+const zlinter = @import("zlinter");
+const Ast = std.zig.Ast;
+
+const MAX_INLINE_ITEMS = 4;
+
+/// Config for `df.trailing_comma_over_four` rule.
+pub const Config = struct {
+    /// Severity (`off`, `warning`, `error`).
+    severity: zlinter.rules.LintProblemSeverity = .warning,
+};
+
+/// Builds and returns the `df.trailing_comma_over_four` rule.
+pub fn buildRule(options: zlinter.rules.RuleOptions) zlinter.rules.LintRule {
+    _ = options;
+
+    return zlinter.rules.LintRule{
+        .rule_id = "df.trailing_comma_over_four",
+        .run = &run,
+    };
+}
+
+/// Runs the `df.trailing_comma_over_four` rule on a single document.
+fn run(
+    rule: zlinter.rules.LintRule,
+    session: *zlinter.session.LintSession,
+    doc: *const zlinter.session.LintDocument,
+    options: zlinter.rules.RunOptions,
+) zlinter.rules.RunError!?zlinter.results.LintResult {
+    const config = options.getConfig(Config);
+    if (config.severity == .off) return null;
+
+    const session_arena = session.runtime.sessionArena();
+    const rule_arena = session.runtime.ruleArena();
+    var lint_problems = std.ArrayList(zlinter.results.LintProblem).empty;
+    errdefer lint_problems.deinit(session_arena);
+
+    const tree = doc.tree(session);
+    var fn_buf: [1]Ast.Node.Index = undefined;
+    var call_buf: [1]Ast.Node.Index = undefined;
+    var container_buf: [2]Ast.Node.Index = undefined;
+
+    var it = try doc.nodeLineageIterator(.root, rule_arena);
+    while (try it.next()) |tuple| {
+        const node, _ = tuple;
+
+        if (tree.fullFnProto(&fn_buf, node)) |fn_proto| {
+            if (fn_proto.ast.params.len > MAX_INLINE_ITEMS) {
+                const last_param = fn_proto.ast.params[fn_proto.ast.params.len - 1];
+                if (!hasTrailingComma(tree, last_param)) {
+                    try appendProblem(
+                        session_arena,
+                        &lint_problems,
+                        rule.rule_id,
+                        config.severity,
+                        tree,
+                        last_param,
+                        "Function declaration with >4 parameters must have a trailing comma",
+                    );
+                }
+            }
+            continue;
+        }
+
+        if (tree.fullCall(&call_buf, node)) |call| {
+            if (call.ast.params.len > MAX_INLINE_ITEMS) {
+                const last_arg = call.ast.params[call.ast.params.len - 1];
+                if (!hasTrailingComma(tree, last_arg)) {
+                    try appendProblem(
+                        session_arena,
+                        &lint_problems,
+                        rule.rule_id,
+                        config.severity,
+                        tree,
+                        last_arg,
+                        "Function call with >4 arguments must have a trailing comma",
+                    );
+                }
+            }
+            continue;
+        }
+
+        if (tree.fullContainerDecl(&container_buf, node)) |container| {
+            if (tree.tokenTag(container.ast.main_token) != .keyword_struct) continue;
+            const fields = countStructFields(tree, container.ast.members);
+            if (fields.count > MAX_INLINE_ITEMS) {
+                const last_field = fields.last_field.?;
+                if (!hasTrailingComma(tree, last_field)) {
+                    try appendProblem(
+                        session_arena,
+                        &lint_problems,
+                        rule.rule_id,
+                        config.severity,
+                        tree,
+                        last_field,
+                        "Struct with >4 fields must have a trailing comma",
+                    );
+                }
+            }
+        }
+    }
+
+    return if (lint_problems.items.len > 0)
+        try zlinter.results.LintResult.init(doc.file_id, lint_problems.items)
+    else
+        null;
+}
+
+/// Returns true when the token immediately following `node` is a comma.
+fn hasTrailingComma(tree: Ast, node: Ast.Node.Index) bool {
+    const next_tok = tree.lastToken(node) + 1;
+    return next_tok < tree.tokens.len and tree.tokenTag(next_tok) == .comma;
+}
+
+/// Counts container field members in a `struct` and returns the last field node if any.
+fn countStructFields(
+    tree: Ast,
+    members: []const Ast.Node.Index,
+) struct { count: usize, last_field: ?Ast.Node.Index } {
+    var count: usize = 0;
+    var last_field: ?Ast.Node.Index = null;
+    for (members) |member| {
+        switch (tree.nodeTag(member)) {
+            .container_field_init,
+            .container_field_align,
+            .container_field,
+            => {
+                count += 1;
+                last_field = member;
+            },
+            else => {},
+        }
+    }
+    return .{ .count = count, .last_field = last_field };
+}
+
+/// Appends a lint problem anchored at `node`.
+fn appendProblem(
+    session_arena: std.mem.Allocator,
+    lint_problems: *std.ArrayList(zlinter.results.LintProblem),
+    rule_id: []const u8,
+    severity: zlinter.rules.LintProblemSeverity,
+    tree: Ast,
+    node: Ast.Node.Index,
+    message: []const u8,
+) !void {
+    try lint_problems.append(session_arena, .{
+        .rule_id = rule_id,
+        .severity = severity,
+        .start = .startOfNode(tree, node),
+        .end = .endOfNode(tree, node),
+        .message = try session_arena.dupe(u8, message),
+    });
+}

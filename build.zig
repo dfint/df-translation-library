@@ -123,6 +123,12 @@ pub fn build(b: *std.Build) void {
                 .path = "lint/test_name_prefix.zig",
             },
         }, .{ .severity = .@"error" });
+        builder.addRule(.{
+            .custom = .{
+                .name = "df.trailing_comma_over_four",
+                .path = "lint/trailing_comma_over_four.zig",
+            },
+        }, .{ .severity = .warning });
         builder.addRule(.{ .builtin = .require_fmt }, .{ .severity = .@"error" });
         builder.addRule(.{
             .custom = .{
