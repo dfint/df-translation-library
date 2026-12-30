@@ -134,22 +134,23 @@ fn matchHoistedHeader(code: []const u8, address: u64, file_offset: usize) ?Candi
 /// Encodes `mov qword [base + disp], imm32` into `buf` and returns the slice length.
 fn encodeQwordImm32Store(base_register: u8, disp_i64: i64, imm: u32, buf: *[12]u8) ?usize {
     const disp = std.math.cast(i32, disp_i64) orelse return null;
+    const imm_i32 = std.math.cast(i32, imm) orelse return null;
     if (std.math.cast(i8, disp)) |d8| {
         if (base_register == Gpr.rsp.slot()) {
-            const inst = encoder.movImmediate(.rsp, d8, imm);
+            const inst = encoder.movQwordImmediate(.rsp, d8, imm_i32);
             @memcpy(buf[0..inst.len], &inst);
             return inst.len;
         }
-        const inst = encoder.movImmediate(.rbp, d8, imm);
+        const inst = encoder.movQwordImmediate(.rbp, d8, imm_i32);
         @memcpy(buf[0..inst.len], &inst);
         return inst.len;
     }
     if (base_register == Gpr.rsp.slot()) {
-        const inst = encoder.movImmediate(.rsp, disp, imm);
+        const inst = encoder.movQwordImmediate(.rsp, disp, imm_i32);
         @memcpy(buf[0..inst.len], &inst);
         return inst.len;
     }
-    const inst = encoder.movImmediate(.rbp, disp, imm);
+    const inst = encoder.movQwordImmediate(.rbp, disp, imm_i32);
     @memcpy(buf[0..inst.len], &inst);
     return inst.len;
 }
@@ -1128,6 +1129,13 @@ test "pe_inline_copy: accepts rex xorps and packed XMM header" {
     try write(&code, matched.candidate, 0x2100, 3);
     const load = try decoder.decode(&code, base_addr);
     try std.testing.expectEqual(@as(?u64, 0x2100), load.rip_relative_address);
+    const store = try decoder.decode(code[load.length..], base_addr + load.length);
+    const size_store_off = load.length + store.length;
+    const size_store = try decoder.decode(code[size_store_off..], base_addr + size_store_off);
+    try std.testing.expectEqual(@as(u8, 8), size_store.effects.memory_width);
+    const cap_store_off = size_store_off + size_store.length;
+    const cap_store = try decoder.decode(code[cap_store_off..], base_addr + cap_store_off);
+    try std.testing.expectEqual(@as(u8, 8), cap_store.effects.memory_width);
 }
 
 test "pe_inline_copy: 8-byte immediate match records RAX clobber and widget tail preserves R8 read before write" {

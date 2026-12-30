@@ -146,15 +146,26 @@ pub fn leaBase(
     return instruction;
 }
 
-/// Builds a MOV immediate store prefix, including the operand-size override when needed.
-fn movImmediatePrefix(comptime base: Gpr, comptime Displacement: type, comptime Immediate: type) []const u8 {
+/// Builds a MOV immediate store prefix, including the operand-size override or REX.W when needed.
+fn movImmediatePrefix(
+    comptime base: Gpr,
+    comptime Displacement: type,
+    comptime Immediate: type,
+    comptime qword: bool,
+) []const u8 {
     return comptime blk: {
         const size_override: []const u8 = switch (Immediate) {
             u8, u32 => &.{},
+            i32 => if (qword) &.{} else @compileError("i32 immediate is only valid for qword stores"),
             u16 => x86.OPERAND_SIZE_OVERRIDE_PREFIX,
-            else => @compileError("expected u8, u16 or u32 x86 immediate"),
+            else => @compileError("expected u8, u16, u32, or i32 x86 immediate"),
         };
-        const rex: []const u8 = if (base.encoding() >= 8) &.{0x41} else &.{};
+        const rex: []const u8 = if (qword)
+            (if (base.encoding() >= 8) &.{0x49} else &.{0x48})
+        else if (base.encoding() >= 8)
+            &.{0x41}
+        else
+            &.{};
         const opcode = if (Immediate == u8) x86.MOV_IMM8_TO_RM8_OPCODE else x86.MOV_IMM_TO_RM_OPCODE;
         const operand = baseOperand(base, 0, Displacement);
         break :blk &(size_override[0..size_override.len].* ++ rex[0..rex.len].* ++
@@ -163,20 +174,25 @@ fn movImmediatePrefix(comptime base: Gpr, comptime Displacement: type, comptime 
 }
 
 /// Returns the length of a MOV immediate store for the exact operand form.
-fn movImmediateSize(comptime base: Gpr, comptime Displacement: type, comptime Immediate: type) usize {
-    return movImmediatePrefix(base, Displacement, Immediate).len + @sizeOf(Displacement) + @sizeOf(Immediate);
+fn movImmediateSize(
+    comptime base: Gpr,
+    comptime Displacement: type,
+    comptime Immediate: type,
+    comptime qword: bool,
+) usize {
+    return movImmediatePrefix(base, Displacement, Immediate, qword).len + @sizeOf(Displacement) + @sizeOf(Immediate);
 }
 
-/// Encodes MOV [base + displacement], imm. Pass void to omit the displacement.
-pub fn movImmediate(
+fn movImmediateImpl(
     comptime base: Gpr,
     displacement: anytype,
     immediate: anytype,
-) [movImmediateSize(base, @TypeOf(displacement), @TypeOf(immediate))]u8 {
+    comptime qword: bool,
+) [movImmediateSize(base, @TypeOf(displacement), @TypeOf(immediate), qword)]u8 {
     const Displacement = @TypeOf(displacement);
     const Immediate = @TypeOf(immediate);
-    const prefix = comptime movImmediatePrefix(base, Displacement, Immediate);
-    var instruction: [movImmediateSize(base, Displacement, Immediate)]u8 = undefined;
+    const prefix = comptime movImmediatePrefix(base, Displacement, Immediate, qword);
+    var instruction: [movImmediateSize(base, Displacement, Immediate, qword)]u8 = undefined;
     @memcpy(instruction[0..prefix.len], prefix);
     if (Displacement != void)
         std.mem.writeInt(Displacement, instruction[prefix.len..][0..@sizeOf(Displacement)], displacement, .little);
@@ -184,9 +200,27 @@ pub fn movImmediate(
     return instruction;
 }
 
+/// Encodes MOV [base + displacement], imm. Pass void to omit the displacement.
+pub fn movImmediate(
+    comptime base: Gpr,
+    displacement: anytype,
+    immediate: anytype,
+) [movImmediateSize(base, @TypeOf(displacement), @TypeOf(immediate), false)]u8 {
+    return movImmediateImpl(base, displacement, immediate, false);
+}
+
+/// Encodes MOV qword ptr [base + displacement], sign_ext(imm32). Pass void to omit the displacement.
+pub fn movQwordImmediate(
+    comptime base: Gpr,
+    displacement: anytype,
+    immediate: i32,
+) [movImmediateSize(base, @TypeOf(displacement), i32, true)]u8 {
+    return movImmediateImpl(base, displacement, immediate, true);
+}
+
 /// Returns the byte length of a MOV immediate byte store with the given operand form.
 pub fn movByteImmediateSize(comptime base: Gpr, comptime Displacement: type) usize {
-    return movImmediateSize(base, Displacement, u8);
+    return movImmediateSize(base, Displacement, u8, false);
 }
 
 /// Encodes MOV byte ptr [base + displacement], immediate.
@@ -431,6 +465,8 @@ test "x86_encoder: preserves word and dword store addressing forms" {
     const dword = movImmediate(.rbx, {}, @as(u32, 0x12345678));
     try std.testing.expectEqualSlices(u8, "\x66\x41\xc7\x44\x24\x00\x34\x12", &word);
     try std.testing.expectEqualSlices(u8, "\xc7\x03\x78\x56\x34\x12", &dword);
+    const qword = movQwordImmediate(.rbp, @as(i8, -0x48), 0x0f);
+    try std.testing.expectEqualSlices(u8, "\x48\xc7\x45\xb8\x0f\x00\x00\x00", &qword);
 }
 
 test "x86_encoder: writes conditional near jumps and rejects unreachable targets" {
