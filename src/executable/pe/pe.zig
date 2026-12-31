@@ -3279,3 +3279,77 @@ test "pe: collectImportStringAddresses extracts DLL and symbol name RVAs" {
     try std.testing.expectEqual(true, found_dll);
     try std.testing.expectEqual(true, found_sym);
 }
+
+test "pe: collectDebugRanges and hasDebugRangeOverlap handle merging, RVAs, and boundary queries" {
+    const allocator = std.testing.allocator;
+    const pe_offset: usize = 64;
+    const coff_offset: usize = pe_offset + coff.pe_signature.len;
+    const optional_offset: usize = coff_offset + @sizeOf(coff.Header);
+    const directory_offset: usize = optional_offset + @sizeOf(OptionalHeader);
+    const section_table_offset: usize = directory_offset + 7 * @sizeOf(coff.ImageDataDirectory);
+    const rdata_offset: u32 = 0x200;
+    const rdata_rva: u32 = 0x2000;
+    const rdata_size: u32 = 0x300;
+    const debug_dir_rva: u32 = rdata_rva + 0x40;
+    const debug_dir_offset: usize = rdata_offset + 0x40;
+
+    var bytes: [0x600]u8 = @splat(0);
+    @memcpy(bytes[0..spec.DOS_MAGIC.len], spec.DOS_MAGIC);
+    executable_layout.writeFixture(u32, &bytes, coff.pe_pointer_offset, pe_offset);
+    @memcpy(bytes[pe_offset..][0..coff.pe_signature.len], coff.pe_signature);
+
+    var header = std.mem.zeroes(coff.Header);
+    header.machine = .AMD64;
+    header.number_of_sections = 1;
+    header.size_of_optional_header = @sizeOf(OptionalHeader) + 7 * @sizeOf(coff.ImageDataDirectory);
+    header.flags.EXECUTABLE_IMAGE = true;
+    executable_layout.writeFixture(coff.Header, &bytes, coff_offset, header);
+
+    var optional = std.mem.zeroes(OptionalHeader);
+    optional.standard.magic = .@"PE32+";
+    optional.size_of_headers = rdata_offset;
+    optional.number_of_rva_and_sizes = 7;
+    executable_layout.writeFixture(OptionalHeader, &bytes, optional_offset, optional);
+
+    executable_layout.writeFixture(
+        coff.ImageDataDirectory,
+        &bytes,
+        directory_offset + spec.DEBUG_DIRECTORY_INDEX * @sizeOf(coff.ImageDataDirectory),
+        .{ .virtual_address = debug_dir_rva, .size = 6 * @sizeOf(DebugDirectoryEntry) },
+    );
+
+    var rdata_header = std.mem.zeroes(coff.SectionHeader);
+    rdata_header.name = spec.STRING_SECTION_NAME.*;
+    rdata_header.virtual_size = rdata_size;
+    rdata_header.virtual_address = rdata_rva;
+    rdata_header.size_of_raw_data = rdata_size;
+    rdata_header.pointer_to_raw_data = rdata_offset;
+    rdata_header.flags.CNT_INITIALIZED_DATA = true;
+    rdata_header.flags.MEM_READ = true;
+    executable_layout.writeFixture(coff.SectionHeader, &bytes, section_table_offset, rdata_header);
+
+    const entries = [_]DebugDirectoryEntry{
+        .{ .characteristics = 0, .time_date_stamp = 0, .major_version = 0, .minor_version = 0, .type = 2, .size_of_data = 0x20, .address_of_raw_data = rdata_rva + 0x100, .pointer_to_raw_data = rdata_offset + 0x100 },
+        .{ .characteristics = 0, .time_date_stamp = 0, .major_version = 0, .minor_version = 0, .type = 2, .size_of_data = 0x10, .address_of_raw_data = rdata_rva + 0x108, .pointer_to_raw_data = rdata_offset + 0x108 },
+        .{ .characteristics = 0, .time_date_stamp = 0, .major_version = 0, .minor_version = 0, .type = 13, .size_of_data = 0x10, .address_of_raw_data = rdata_rva + 0x118, .pointer_to_raw_data = rdata_offset + 0x118 },
+        .{ .characteristics = 0, .time_date_stamp = 0, .major_version = 0, .minor_version = 0, .type = 13, .size_of_data = 0x10, .address_of_raw_data = rdata_rva + 0x128, .pointer_to_raw_data = rdata_offset + 0x128 },
+        .{ .characteristics = 0, .time_date_stamp = 0, .major_version = 0, .minor_version = 0, .type = 13, .size_of_data = 0x18, .address_of_raw_data = rdata_rva + 0x200, .pointer_to_raw_data = rdata_offset + 0x200 },
+        .{ .characteristics = 0, .time_date_stamp = 0, .major_version = 0, .minor_version = 0, .type = 12, .size_of_data = 0x10, .address_of_raw_data = 0, .pointer_to_raw_data = rdata_offset + 0x220 },
+    };
+    for (entries, 0..) |entry, idx| {
+        executable_layout.writeFixture(DebugDirectoryEntry, &bytes, debug_dir_offset + idx * @sizeOf(DebugDirectoryEntry), entry);
+    }
+
+    const ranges = try collectDebugRanges(allocator, &bytes);
+    defer allocator.free(ranges);
+    try std.testing.expectEqual(@as(usize, 2), ranges.len);
+    try std.testing.expectEqual(DebugRange{ .start = rdata_rva + 0x100, .end = rdata_rva + 0x138 }, ranges[0]);
+    try std.testing.expectEqual(DebugRange{ .start = rdata_rva + 0x200, .end = rdata_rva + 0x218 }, ranges[1]);
+
+    try std.testing.expectEqual(false, hasDebugRangeOverlap(ranges, rdata_rva + 0x110, 0));
+    try std.testing.expectEqual(false, hasDebugRangeOverlap(ranges, rdata_rva + 0xF8, 8));
+    try std.testing.expectEqual(false, hasDebugRangeOverlap(ranges, rdata_rva + 0x138, 4));
+    try std.testing.expectEqual(false, hasDebugRangeOverlap(ranges, rdata_offset + 0x100, 4));
+    try std.testing.expectEqual(true, hasDebugRangeOverlap(ranges, rdata_rva + 0x110, 4));
+    try std.testing.expectEqual(true, hasDebugRangeOverlap(ranges, rdata_rva + 0x1FE, 4));
+}
