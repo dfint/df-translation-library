@@ -26,6 +26,7 @@ const Status = enum {
     protected_interior,
     protected_lua,
     protected_path,
+    protected_import,
     protected_comparison,
     protected_consumer,
     relocated,
@@ -540,6 +541,7 @@ fn reportLiteral(
             .protected_interior => .protected_interior,
             .protected_lua => .protected_lua,
             .protected_path => .protected_path,
+            .protected_import => .protected_import,
             .protected_comparison => .protected_comparison,
             .protected_consumer => .protected_consumer,
         }
@@ -708,6 +710,7 @@ fn reportSummary(
         .protected_interior = totals.statuses.get(.protected_interior),
         .protected_lua = totals.statuses.get(.protected_lua),
         .protected_path = totals.statuses.get(.protected_path),
+        .protected_import = totals.statuses.get(.protected_import),
         .protected_comparison = totals.statuses.get(.protected_comparison),
         .protected_consumer = totals.statuses.get(.protected_consumer),
         .trace_intersections = overlap_count,

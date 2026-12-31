@@ -96,6 +96,10 @@ tools:
   case non-path references may relocate out-of-line while original bytes stay intact; if relocation fails and
   the shared segment appears in `--untranslated`, downstream tools must restrict translation to non-path contexts
   since the CSV does not distinguish reference identities).
+- **Excluded (PE import-protected strings)**: Entries marked `protected_import` (DLL names and imported symbol
+  names from the PE Import Directory) are omitted unless `protected_import_shared` is also set (indicating an
+  independent non-Lua, non-path game-code reference, in which case those references may relocate out-of-line
+  while `.rdata` stays intact).
 - **Excluded (comparison-protected strings)**: Entries marked `protected_comparison` (`strcmp`/`memcmp`,
   `std::string::find`, `std::string::operator==`, `std::string::compare`) are omitted unless another non-protected
   reference exists.
@@ -118,7 +122,7 @@ tools:
   table).
 - **Included**: Remaining skipped translatable entries with decisions `.too_long`, `.ambiguous`, `.pointer_table`
   (non-technical or externally referenced), `.protected_interior`, or externally referenced `.protected_lua`,
-  `.protected_path`, `.protected_comparison`, and `.protected_consumer`.
+  `.protected_path`, `.protected_import`, `.protected_comparison`, and `.protected_consumer`.
 
 ### Path checks and atomicity
 
