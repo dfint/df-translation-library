@@ -21,6 +21,7 @@ const DevVerbs = union(enum) {
     extract_executable_strings: struct {
         source: ?[]const u8 = null,
         output: ?[]const u8 = null,
+        unfiltered: bool = false,
     },
     extract_context_strings: struct {
         source: ?[]const u8 = null,
@@ -150,6 +151,7 @@ fn runVerb(io: std.Io, allocator: std.mem.Allocator, verb: DevVerbs) !void {
             allocator,
             opts.source orelse return error.MissingExecutablePath,
             opts.output orelse return error.MissingOutputPath,
+            opts.unfiltered,
         ) else unreachable,
         .extract_context_strings => |opts| if (dev) try extractContextStrings(
             io,
