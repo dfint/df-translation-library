@@ -59,21 +59,11 @@ jobs:
       - name: Check formatting
         run: zig fmt --check .
 
-      - name: Cache zlint
-        id: zlint-cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.local/bin/zlint
-          key: ${{ runner.os }}-zlint-v0.11.0
-
       - name: Install and run zlint
         run: |
-          if [ "${{ steps.zlint-cache.outputs.cache-hit }}" != "true" ]; then
-            mkdir -p ~/.local/bin
-            curl -fsSL https://github.com/DonIsaac/zlint/releases/download/v0.11.0/zlint-linux-x86_64 > ~/.local/bin/zlint
-            chmod +x ~/.local/bin/zlint
-          fi
-          ~/.local/bin/zlint --deny-warnings
+          curl -fsSL https://github.com/DonIsaac/zlint/releases/download/v0.11.0/zlint-linux-x86_64 > zlint
+          chmod +x zlint
+          ./zlint --deny-warnings
 
       - name: Run zlinter
         run: zig build lint
