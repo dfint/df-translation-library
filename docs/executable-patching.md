@@ -96,6 +96,11 @@ tools:
   case non-path references may relocate out-of-line while original bytes stay intact; if relocation fails and
   the shared segment appears in `--untranslated`, downstream tools must restrict translation to non-path contexts
   since the CSV does not distinguish reference identities).
+- **Excluded (XML-protected strings)**: Entries marked `protected_xml` (XML tags, XML declarations, and
+  literals referenced only by XML-export functions detected by
+  [`xml_protection.zig`](../src/executable/common/xml_protection.zig)) are omitted unless `protected_xml_shared` is
+  also set (indicating an independent non-Lua, non-path, non-XML game-code reference, in which case non-XML
+  references may relocate out-of-line while original bytes stay intact).
 - **Excluded (PE import-protected strings)**: Entries marked `protected_import` (DLL names and imported symbol
   names from the PE Import Directory) are omitted unless `protected_import_shared` is also set (indicating an
   independent non-Lua, non-path game-code reference, in which case those references may relocate out-of-line
@@ -122,7 +127,7 @@ tools:
   table).
 - **Included**: Remaining skipped translatable entries with decisions `.too_long`, `.ambiguous`, `.pointer_table`
   (non-technical or externally referenced), `.protected_interior`, or externally referenced `.protected_lua`,
-  `.protected_path`, `.protected_import`, `.protected_comparison`, and `.protected_consumer`.
+  `.protected_path`, `.protected_xml`, `.protected_import`, `.protected_comparison`, and `.protected_consumer`.
 
 ### Path checks and atomicity
 

@@ -118,28 +118,13 @@ pub const Protected = struct {
     pub fn hasProtectedAddressInSpan(self: *const Protected, start: u64, length: usize) bool {
         if (length == 0) return false;
         if (self.sorted_addresses.len == 0) return self.isProtectedAddress(start);
-        const end = std.math.add(u64, start, length) catch std.math.maxInt(u64);
-        const index = std.sort.lowerBound(u64, self.sorted_addresses, start, compareAddress);
-        return index < self.sorted_addresses.len and self.sorted_addresses[index] < end;
+        return hasAddressInSortedSpan(self.sorted_addresses, start, length);
     }
 
     /// Returns whether `source` falls within a verified embedded Lua function range or anchor instruction.
     pub fn isLuaCode(self: *const Protected, source: u64) bool {
         if (!self.has_lua) return false;
-        if (self.unresolved_sources.contains(source)) return true;
-        if (self.code_ranges.len == 0) return false;
-        var low: usize = 0;
-        var high: usize = self.code_ranges.len;
-        while (low < high) {
-            const mid = low + (high - low) / 2;
-            if (self.code_ranges[mid].begin <= source) {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
-        if (low == 0) return false;
-        return source < self.code_ranges[low - 1].end;
+        return isAddressInCodeRanges(self.code_ranges, &self.unresolved_sources, source);
     }
 
     /// Returns whether sorted `refs` contain at least one RIP-relative reference to `address` outside Lua code.
@@ -152,8 +137,38 @@ pub const Protected = struct {
     }
 };
 
+/// Returns whether any address in sorted `sorted_addresses` falls within `[start, start + length)`.
+pub fn hasAddressInSortedSpan(sorted_addresses: []const u64, start: u64, length: usize) bool {
+    if (length == 0 or sorted_addresses.len == 0) return false;
+    const end = std.math.add(u64, start, length) catch std.math.maxInt(u64);
+    const index = std.sort.lowerBound(u64, sorted_addresses, start, compareAddress);
+    return index < sorted_addresses.len and sorted_addresses[index] < end;
+}
+
+/// Returns whether `source` falls within `code_ranges` or `unresolved_sources`.
+pub fn isAddressInCodeRanges(
+    code_ranges: []const CodeRange,
+    unresolved_sources: *const std.AutoHashMapUnmanaged(u64, void),
+    source: u64,
+) bool {
+    if (unresolved_sources.contains(source)) return true;
+    if (code_ranges.len == 0) return false;
+    var low: usize = 0;
+    var high: usize = code_ranges.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        if (code_ranges[mid].begin <= source) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    if (low == 0) return false;
+    return source < code_ranges[low - 1].end;
+}
+
 /// Appends the enclosing function bounds for `address` to `ranges`, or records an unresolved source.
-fn appendCodeRangeForAddress(
+pub fn appendCodeRangeForAddress(
     allocator: std.mem.Allocator,
     executable: []const u8,
     address: u64,
@@ -182,8 +197,8 @@ fn appendCodeRangeForAddress(
     try unresolved.put(allocator, address, {});
 }
 
-/// Sorts and merges overlapping or adjacent verified Lua function ranges.
-fn mergeCodeRanges(allocator: std.mem.Allocator, raw: []CodeRange) ![]CodeRange {
+/// Sorts and merges overlapping or adjacent verified function ranges.
+pub fn mergeCodeRanges(allocator: std.mem.Allocator, raw: []CodeRange) ![]CodeRange {
     if (raw.len == 0) return &.{};
     std.mem.sort(CodeRange, raw, {}, CodeRange.lessThan);
     var merged: std.ArrayList(CodeRange) = .empty;
