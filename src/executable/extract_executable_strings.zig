@@ -105,6 +105,16 @@ fn looksLikeText(text: []const u8) bool {
     return has_letter;
 }
 
+/// Returns whether `text` consists solely of printable ASCII or text whitespace (`\n`, `\r`, `\t`),
+/// excluding binary runs while still suppressing interior suffixes of multiline/tabbed text literals.
+fn isTextRun(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |byte| {
+        if (!std.ascii.isPrint(byte) and byte != '\n' and byte != '\r' and byte != '\t') return false;
+    }
+    return true;
+}
+
 /// File offset and length of a complete aligned literal in the string section.
 const LiteralSpan = struct {
     offset: usize,
@@ -148,7 +158,7 @@ fn collectData(
     var literals: LiteralIterator = .{ .data = data, .alignment = section.literal_alignment };
     while (literals.next()) |literal| {
         const offset = section.offset + literal.offset;
-        if (looksLikeText(literal.text)) {
+        if (isTextRun(literal.text)) {
             try literal_spans.append(candidates.allocator, .{ .offset = offset, .len = literal.text.len });
         }
         try candidates.add(offset, literal.text);
@@ -538,6 +548,44 @@ test "extract_executable_strings: keeps referenced text following binary bytes i
             .source = 0x2000,
             .file_offset = 0,
             .target = 0x1008,
+            .instruction_length = 7,
+            .code_remaining = 7,
+        },
+    };
+    var empty_lua: lua_protection.Protected = .{};
+    var empty_path: path_protection.Protected = .{};
+    var candidates: Candidates = .{
+        .allocator = allocator,
+        .executable = data,
+        .section = section,
+        .lua = &empty_lua,
+        .path = &empty_path,
+        .refs = &refs,
+    };
+    try collectData(&candidates, data, section, &refs);
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try candidates.write(&writer);
+    try std.testing.expectEqualStrings("Hello\n", writer.buffered());
+}
+
+test "extract_executable_strings: skips interior suffix references inside multiline text literals" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const data = "\nadjusting diagetic sound (\x00Hello\x00";
+    const section: executable_layout.Section = .{
+        .offset = 0,
+        .size = data.len,
+        .address = 0x1000,
+        .literal_alignment = 1,
+    };
+    const refs = [_]padding_patch.Reference{
+        .{
+            .kind = .rip_relative,
+            .source = 0x2000,
+            .file_offset = 0,
+            .target = 0x1000 + "\nadjusting diage".len, // interior suffix "tic sound ("
             .instruction_length = 7,
             .code_remaining = 7,
         },
