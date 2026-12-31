@@ -118,6 +118,9 @@ It keeps printable ASCII strings with at least one letter, and excludes:
 - Explicit file paths and assembled path segments without an independent non-path code reference
 - XML tags, XML declarations, and XML-export-only strings without an independent non-XML code reference
 
+Pass `--unfiltered` to disable those protection and reference-based filters and dump all text candidates matching the
+printable-ASCII check.
+
 ## extract_context_strings
 
 Use the developer build to extract potential translation keys with function-derived context identifiers from a

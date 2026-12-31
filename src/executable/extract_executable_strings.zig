@@ -40,11 +40,13 @@ pub const Candidates = struct {
     xml: ?*const xml_protection.Protected = null,
     import_addresses: []const u64 = &.{},
     debug_ranges: []const pe.DebugRange = &.{},
+    unfiltered: bool = false,
     refs: []const padding_patch.Reference,
     items: std.ArrayList(Candidate) = .empty,
 
     /// Returns whether `code_address` falls inside protected Lua or XML-export code.
     pub fn isProtectedCode(self: *const Candidates, code_address: u64) bool {
+        if (self.unfiltered) return false;
         if (self.lua.isLuaCode(code_address)) return true;
         if (self.xml) |xp| {
             if (xp.isXmlCode(code_address)) return true;
@@ -55,23 +57,25 @@ pub const Candidates = struct {
     /// Retains a text candidate and its file offset for ordered output.
     pub fn add(self: *Candidates, offset: usize, text: []const u8) !void {
         if (!looksLikeText(text)) return;
-        const address: ?u64 = if (offset >= self.section.offset and offset - self.section.offset < self.section.size)
-            self.section.address + (offset - self.section.offset)
-        else
-            null;
-        if (address) |addr| {
-            if (pe.hasDebugRangeOverlap(self.debug_ranges, addr, text.len)) return;
-            if (text.len <= 2 and !hasStringReference(self.executable, self.refs, addr, text.len)) return;
-            if (text.len <= 3 and !hasReference(self.refs, addr, text.len)) return;
-            if (text.len <= 8 and hasDigit(text) and std.mem.indexOfScalar(u8, text, ' ') == null and !hasReference(self.refs, addr, text.len)) return;
-            const lua_protected = self.lua.hasProtectedAddressInSpan(addr, text.len);
-            const path_protected = self.path.hasProtectedAddressInSpan(addr, text.len) or path_protection.isExplicitPath(text);
-            const import_protected = pe.hasImportAddressInSpan(self.import_addresses, addr, text.len);
-            const xml_protected = (if (self.xml) |xp| xp.hasProtectedAddressInSpan(addr, text.len) else false) or xml_protection.isExplicitXml(text);
-            if ((lua_protected or path_protected or import_protected or xml_protected) and !self.path.hasIndependentCodeReference(self.refs, addr, self.lua, self.xml)) return;
-            if (try isProtectedTarget(self.executable, self.refs, addr, text.len)) return;
-        } else if (path_protection.isExplicitPath(text) or xml_protection.isExplicitXml(text)) {
-            return;
+        if (!self.unfiltered) {
+            const address: ?u64 = if (offset >= self.section.offset and offset - self.section.offset < self.section.size)
+                self.section.address + (offset - self.section.offset)
+            else
+                null;
+            if (address) |addr| {
+                if (pe.hasDebugRangeOverlap(self.debug_ranges, addr, text.len)) return;
+                if (text.len <= 2 and !hasStringReference(self.executable, self.refs, addr, text.len)) return;
+                if (text.len <= 3 and !hasReference(self.refs, addr, text.len)) return;
+                if (text.len <= 8 and hasDigit(text) and std.mem.indexOfScalar(u8, text, ' ') == null and !hasReference(self.refs, addr, text.len)) return;
+                const lua_protected = self.lua.hasProtectedAddressInSpan(addr, text.len);
+                const path_protected = self.path.hasProtectedAddressInSpan(addr, text.len) or path_protection.isExplicitPath(text);
+                const import_protected = pe.hasImportAddressInSpan(self.import_addresses, addr, text.len);
+                const xml_protected = (if (self.xml) |xp| xp.hasProtectedAddressInSpan(addr, text.len) else false) or xml_protection.isExplicitXml(text);
+                if ((lua_protected or path_protected or import_protected or xml_protected) and !self.path.hasIndependentCodeReference(self.refs, addr, self.lua, self.xml)) return;
+                if (try isProtectedTarget(self.executable, self.refs, addr, text.len)) return;
+            } else if (path_protection.isExplicitPath(text) or xml_protection.isExplicitXml(text)) {
+                return;
+            }
         }
         try self.items.append(self.allocator, .{ .offset = offset, .text = try self.allocator.dupe(u8, text) });
     }
@@ -293,8 +297,22 @@ pub const ScanResult = struct {
     candidates: Candidates,
 };
 
+/// Options controlling executable string extraction.
+pub const ScanOptions = struct {
+    unfiltered: bool = false,
+};
+
 /// Scans an AMD64 PE32+ executable and collects valid string candidates, references, and branches.
 pub fn scanExecutableStrings(allocator: std.mem.Allocator, executable: []const u8) !ScanResult {
+    return scanExecutableStringsWithOptions(allocator, executable, .{});
+}
+
+/// Scans an AMD64 PE32+ executable with configurable protection/heuristic filtering.
+pub fn scanExecutableStringsWithOptions(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    options: ScanOptions,
+) !ScanResult {
     const section = try pe.stringSection(executable);
     var direct_branches: std.ArrayList(branch_index.DirectBranch) = .empty;
     errdefer direct_branches.deinit(allocator);
@@ -309,25 +327,33 @@ pub fn scanExecutableStrings(allocator: std.mem.Allocator, executable: []const u
     if (section.size != 0) try branches.adopt(allocator, &direct_branches);
 
     const lua = try allocator.create(lua_protection.Protected);
-    lua.* = try lua_protection.findProtected(allocator, executable, section, refs);
     const path = try allocator.create(path_protection.Protected);
-    path.* = try path_protection.findProtected(
-        allocator,
-        executable,
-        section,
-        false,
-        refs,
-    );
     const xml = try allocator.create(xml_protection.Protected);
-    xml.* = try xml_protection.findProtected(
-        allocator,
-        executable,
-        section,
-        false,
-        refs,
-    );
-    const import_addresses = try pe.collectImportStringAddresses(allocator, executable);
-    const debug_ranges = try pe.collectDebugRanges(allocator, executable);
+    var import_addresses: []const u64 = &.{};
+    var debug_ranges: []const pe.DebugRange = &.{};
+    if (options.unfiltered) {
+        lua.* = .{};
+        path.* = .{};
+        xml.* = .{};
+    } else {
+        lua.* = try lua_protection.findProtected(allocator, executable, section, refs);
+        path.* = try path_protection.findProtected(
+            allocator,
+            executable,
+            section,
+            false,
+            refs,
+        );
+        xml.* = try xml_protection.findProtected(
+            allocator,
+            executable,
+            section,
+            false,
+            refs,
+        );
+        import_addresses = try pe.collectImportStringAddresses(allocator, executable);
+        debug_ranges = try pe.collectDebugRanges(allocator, executable);
+    }
     var candidates: Candidates = .{
         .allocator = allocator,
         .executable = executable,
@@ -337,6 +363,7 @@ pub fn scanExecutableStrings(allocator: std.mem.Allocator, executable: []const u
         .xml = xml,
         .import_addresses = import_addresses,
         .debug_ranges = debug_ranges,
+        .unfiltered = options.unfiltered,
         .refs = refs,
     };
     try collectData(&candidates, executable, section, refs);
@@ -351,9 +378,19 @@ pub fn scanExecutableStrings(allocator: std.mem.Allocator, executable: []const u
 
 /// Extracts potential translation keys from an AMD64 PE32+ executable without a dictionary.
 pub fn extractExecutableStrings(allocator: std.mem.Allocator, executable: []const u8, writer: *std.Io.Writer) !void {
+    return extractExecutableStringsWithOptions(allocator, executable, writer, .{});
+}
+
+/// Extracts text candidates from an AMD64 PE32+ executable using the supplied scan options.
+pub fn extractExecutableStringsWithOptions(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    writer: *std.Io.Writer,
+    options: ScanOptions,
+) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var result = try scanExecutableStrings(arena.allocator(), executable);
+    var result = try scanExecutableStringsWithOptions(arena.allocator(), executable, options);
     try result.candidates.write(writer);
 }
 
@@ -814,4 +851,47 @@ test "extract_executable_strings: skips XML tags and XML-only strings while keep
     var writer = std.Io.Writer.fixed(&buffer);
     try extractExecutableStrings(allocator, &bytes, &writer);
     try std.testing.expectEqualStrings("Autumn\nui_only\n", writer.buffered());
+}
+
+test "extract_executable_strings: unfiltered mode retains protected paths, XML, and unreferenced short tokens" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const data = "P2pl7\x00\x00\x00data/init.txt\x00\x00\x00<tag>\x00\x00\x00Yes\x00";
+    const section: executable_layout.Section = .{
+        .offset = 0,
+        .size = data.len,
+        .address = 0x1000,
+        .literal_alignment = 4,
+    };
+    var empty_lua: lua_protection.Protected = .{};
+    var empty_path: path_protection.Protected = .{};
+    var filtered_candidates: Candidates = .{
+        .allocator = allocator,
+        .executable = data,
+        .section = section,
+        .lua = &empty_lua,
+        .path = &empty_path,
+        .refs = &.{},
+    };
+    try collectData(&filtered_candidates, data, section, &.{});
+    var filtered_buf: [64]u8 = undefined;
+    var filtered_writer = std.Io.Writer.fixed(&filtered_buf);
+    try filtered_candidates.write(&filtered_writer);
+    try std.testing.expectEqualStrings("", filtered_writer.buffered());
+
+    var unfiltered_candidates: Candidates = .{
+        .allocator = allocator,
+        .executable = data,
+        .section = section,
+        .lua = &empty_lua,
+        .path = &empty_path,
+        .unfiltered = true,
+        .refs = &.{},
+    };
+    try collectData(&unfiltered_candidates, data, section, &.{});
+    var unfiltered_buf: [64]u8 = undefined;
+    var unfiltered_writer = std.Io.Writer.fixed(&unfiltered_buf);
+    try unfiltered_candidates.write(&unfiltered_writer);
+    try std.testing.expectEqualStrings("P2pl7\ndata/init.txt\n<tag>\nYes\n", unfiltered_writer.buffered());
 }
