@@ -288,7 +288,7 @@ fn traceLoggerCallSite(
     const end_off = code_section.offset + @as(usize, @intCast(call_addr - code_section.address));
     if (end_off > executable.len or start_off >= end_off) return;
 
-    var steps_buf: [96]DecodedStep = undefined;
+    var steps_buf: [192]DecodedStep = undefined;
     var step_count: usize = 0;
     var cursor: usize = start_off;
     var addr: u64 = window_start;
@@ -310,6 +310,7 @@ fn traceLoggerCallSite(
         cursor += inst.length;
         addr += inst.length;
     }
+    if (cursor < end_off) return;
     const steps = steps_buf[0..step_count];
     if (steps.len == 0) return;
 
@@ -428,9 +429,6 @@ fn traceLoggerCallSite(
                         for (rdx_origins.items[0..rdx_origins.len]) |origin| {
                             appendUniqueFragment(&pending_fragments, &pending_count, origin);
                         }
-                    } else if (reg_refs[Gpr.rdx.slot()].len == 0) {
-                        // Destructor or non-literal copy/re-init resets the stack slot's lifetime.
-                        pending_count = 0;
                     }
                 }
             }
@@ -640,10 +638,15 @@ test "log_protection: detects std::string arguments to errorlog_string and prese
     text_bytes[0x73] = 0xE8;
     std.mem.writeInt(i32, text_bytes[0x74..0x78], @as(i32, @intCast(text_rva + 0x20)) - @as(i32, @intCast(text_rva + 0x73 + 5)), .little);
 
+    // Read-only use of the built string after construction must preserve its pending fragments.
     text_bytes[0x78..0x7C].* = .{ 0x48, 0x8D, 0x4D, 0xE0 };
     text_bytes[0x7C] = 0xE8;
-    std.mem.writeInt(i32, text_bytes[0x7D..0x81], @as(i32, @intCast(text_rva + 0x00)) - @as(i32, @intCast(text_rva + 0x7C + 5)), .little);
-    text_bytes[0x81] = 0xC3;
+    std.mem.writeInt(i32, text_bytes[0x7D..0x81], @as(i32, @intCast(text_rva + 0x100)) - @as(i32, @intCast(text_rva + 0x7C + 5)), .little);
+
+    text_bytes[0x81..0x85].* = .{ 0x48, 0x8D, 0x4D, 0xE0 };
+    text_bytes[0x85] = 0xE8;
+    std.mem.writeInt(i32, text_bytes[0x86..0x8A], @as(i32, @intCast(text_rva + 0x00)) - @as(i32, @intCast(text_rva + 0x85 + 5)), .little);
+    text_bytes[0x8A] = 0xC3;
 
     // Function 4 [0x10B0, 0x1100): std::string::append stub
     @memcpy(text_bytes[0xB0..][0..pe.STRING_APPEND_PREFIX.len], pe.STRING_APPEND_PREFIX);
@@ -723,4 +726,144 @@ test "log_protection: detects std::string arguments to errorlog_string and prese
     try std.testing.expectEqual(true, protected.isLogCode(text_rva + 0x58));
     try std.testing.expectEqual(true, protected.isLogCode(text_rva + 0x68));
     try std.testing.expectEqual(false, protected.isLogCode(text_rva + 0x48));
+}
+
+test "log_protection: handles more than 96 instructions in window without truncating final RCX load" {
+    const allocator = std.testing.allocator;
+    const coff = std.coff;
+    const OptionalHeader = coff.OptionalHeader.@"PE32+";
+    const pe_offset: usize = 64;
+    const coff_offset: usize = pe_offset + coff.pe_signature.len;
+    const optional_offset: usize = coff_offset + @sizeOf(coff.Header);
+    const directory_offset: usize = optional_offset + @sizeOf(OptionalHeader);
+    const section_table_offset: usize = directory_offset + 6 * @sizeOf(coff.ImageDataDirectory);
+    const rdata_offset: u32 = 512;
+    const text_offset: u32 = 768;
+    const pdata_offset: u32 = 1152;
+    const text_rva: u32 = 0x1000;
+    const rdata_rva: u32 = 0x2000;
+    const pdata_rva: u32 = 0x3000;
+
+    var rdata_bytes = std.mem.zeroes([0x40]u8);
+    @memcpy(rdata_bytes[0x00 .. 0x00 + "errorlog.txt".len], "errorlog.txt");
+    @memcpy(rdata_bytes[0x10 .. 0x10 + "Earlier UI".len], "Earlier UI");
+    @memcpy(rdata_bytes[0x20 .. 0x20 + "Logged Msg".len], "Logged Msg");
+
+    var bytes: [1536]u8 = @splat(0);
+    pe_fixture.build(&bytes, rdata_offset, &rdata_bytes);
+
+    var header = try executable_layout.read(coff.Header, &bytes, coff_offset);
+    header.number_of_sections = 3;
+    header.size_of_optional_header = @sizeOf(OptionalHeader) + 6 * @sizeOf(coff.ImageDataDirectory);
+    executable_layout.writeFixture(coff.Header, &bytes, coff_offset, header);
+
+    var optional = try executable_layout.read(OptionalHeader, &bytes, optional_offset);
+    optional.size_of_headers = rdata_offset;
+    optional.number_of_rva_and_sizes = 6;
+    executable_layout.writeFixture(OptionalHeader, &bytes, optional_offset, optional);
+
+    executable_layout.writeFixture(
+        coff.ImageDataDirectory,
+        &bytes,
+        directory_offset + 3 * @sizeOf(coff.ImageDataDirectory),
+        .{ .virtual_address = pdata_rva, .size = 24 },
+    );
+
+    var rdata_header = try executable_layout.read(
+        coff.SectionHeader,
+        &bytes,
+        optional_offset + @sizeOf(OptionalHeader),
+    );
+    rdata_header.virtual_address = rdata_rva;
+    executable_layout.writeFixture(coff.SectionHeader, &bytes, section_table_offset, rdata_header);
+
+    var text_bytes: [0x100]u8 = undefined;
+    @memset(&text_bytes, 0xCC);
+
+    // Function 1 [0x1000, 0x1020): errorlog_string(const char*)
+    //   0x1000: test rcx, rcx (48 85 c9); je +10 (0f 84 0a 00 00 00)
+    //   0x1009: mov rdi, rcx (48 8b f9)
+    //   0x100c: lea rcx, [rip + disp] -> "errorlog.txt" (0x2000)
+    //   0x1013: ret (c3)
+    text_bytes[0x00..0x09].* = .{ 0x48, 0x85, 0xC9, 0x0F, 0x84, 0x0A, 0x00, 0x00, 0x00 };
+    text_bytes[0x09..0x0C].* = .{ 0x48, 0x8B, 0xF9 };
+    text_bytes[0x0C..0x0F].* = .{ 0x48, 0x8D, 0x0D };
+    std.mem.writeInt(i32, text_bytes[0x0F..0x13], @as(i32, @intCast(rdata_rva + 0x00)) - @as(i32, @intCast(text_rva + 0x0C + 7)), .little);
+    text_bytes[0x13] = 0xC3;
+
+    // Function 2 [0x1020, 0x10A0): lea rcx, "Earlier UI"; 100 x 1-byte NOP; lea rcx, "Logged Msg"; call 0x1000; ret
+    text_bytes[0x20..0x23].* = .{ 0x48, 0x8D, 0x0D };
+    std.mem.writeInt(i32, text_bytes[0x23..0x27], @as(i32, @intCast(rdata_rva + 0x10)) - @as(i32, @intCast(text_rva + 0x20 + 7)), .little);
+    @memset(text_bytes[0x27 .. 0x27 + 100], 0x90);
+    const load_b = 0x27 + 100;
+    text_bytes[load_b .. load_b + 3].* = .{ 0x48, 0x8D, 0x0D };
+    std.mem.writeInt(i32, text_bytes[load_b + 3 .. load_b + 7], @as(i32, @intCast(rdata_rva + 0x20)) - @as(i32, @intCast(text_rva + load_b + 7)), .little);
+    const call_off = load_b + 7;
+    text_bytes[call_off] = 0xE8;
+    std.mem.writeInt(i32, text_bytes[call_off + 1 .. call_off + 5], @as(i32, @intCast(text_rva + 0x00)) - @as(i32, @intCast(text_rva + call_off + 5)), .little);
+    text_bytes[call_off + 5] = 0xC3;
+
+    var text_header = std.mem.zeroes(coff.SectionHeader);
+    text_header.name = ".text\x00\x00\x00".*;
+    text_header.virtual_size = text_bytes.len;
+    text_header.virtual_address = text_rva;
+    text_header.size_of_raw_data = text_bytes.len;
+    text_header.pointer_to_raw_data = text_offset;
+    text_header.flags.CNT_CODE = true;
+    text_header.flags.MEM_EXECUTE = true;
+    text_header.flags.MEM_READ = true;
+    executable_layout.writeFixture(
+        coff.SectionHeader,
+        &bytes,
+        section_table_offset + @sizeOf(coff.SectionHeader),
+        text_header,
+    );
+    @memcpy(bytes[text_offset..][0..text_bytes.len], &text_bytes);
+
+    var pdata_bytes = std.mem.zeroes([24]u8);
+    std.mem.writeInt(u32, pdata_bytes[0..4], text_rva + 0x00, .little);
+    std.mem.writeInt(u32, pdata_bytes[4..8], text_rva + 0x20, .little);
+    std.mem.writeInt(u32, pdata_bytes[12..16], text_rva + 0x20, .little);
+    std.mem.writeInt(u32, pdata_bytes[16..20], text_rva + 0xA0, .little);
+
+    var pdata_header = std.mem.zeroes(coff.SectionHeader);
+    pdata_header.name = ".pdata\x00\x00".*;
+    pdata_header.virtual_size = pdata_bytes.len;
+    pdata_header.virtual_address = pdata_rva;
+    pdata_header.size_of_raw_data = pdata_bytes.len;
+    pdata_header.pointer_to_raw_data = pdata_offset;
+    pdata_header.flags.CNT_INITIALIZED_DATA = true;
+    pdata_header.flags.MEM_READ = true;
+    executable_layout.writeFixture(
+        coff.SectionHeader,
+        &bytes,
+        section_table_offset + 2 * @sizeOf(coff.SectionHeader),
+        pdata_header,
+    );
+    @memcpy(bytes[pdata_offset..][0..pdata_bytes.len], &pdata_bytes);
+
+    const section = try pe.stringSection(&bytes);
+    var direct_branches: std.ArrayList(branch_index.DirectBranch) = .empty;
+    defer direct_branches.deinit(allocator);
+    const refs = try padding_patch.collectReferencesAndBranches(
+        allocator,
+        &bytes,
+        section,
+        false,
+        &direct_branches,
+    );
+    defer allocator.free(refs);
+
+    var protected = try findProtected(
+        allocator,
+        &bytes,
+        section,
+        false,
+        refs,
+        direct_branches.items,
+    );
+    defer protected.deinit(allocator);
+
+    try std.testing.expectEqual(false, protected.isProtectedAddress(rdata_rva + 0x10)); // Earlier UI
+    try std.testing.expectEqual(true, protected.isProtectedAddress(rdata_rva + 0x20)); // Logged Msg
 }
