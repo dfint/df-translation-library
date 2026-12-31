@@ -24,6 +24,7 @@ const branch_index = @import("branch_index.zig");
 const executable_layout = @import("executable_layout.zig");
 const lua_protection = @import("lua_protection.zig");
 const padding = @import("padding_patch.zig");
+const path_protection = @import("path_protection.zig");
 const intersections = @import("trace_intersections.zig");
 
 const ReferenceSelection = union(enum) {
@@ -31,6 +32,7 @@ const ReferenceSelection = union(enum) {
     independent: struct {
         imports: elf_consumer.CStringImports,
         lua_protected: ?*const lua_protection.Protected = null,
+        path_protected: ?*const path_protection.Protected = null,
     },
     elf_replace_suffix,
     elf_assign,
@@ -290,6 +292,7 @@ pub const Plan = struct {
             old_length,
             translation,
             null,
+            null,
         );
     }
 
@@ -303,6 +306,7 @@ pub const Plan = struct {
         old_length: usize,
         translation: []const u8,
         lua_protected: ?*const lua_protection.Protected,
+        path_protected: ?*const path_protection.Protected,
     ) !bool {
         if (refs.len == 0 or refs[0].target < owner or std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         return self.recordReferences(
@@ -317,6 +321,7 @@ pub const Plan = struct {
                 .independent = .{
                     .imports = self.elf_relocation_imports,
                     .lua_protected = lua_protected,
+                    .path_protected = path_protected,
                 },
             },
             null,
@@ -406,6 +411,9 @@ pub const Plan = struct {
             if (selection == .independent) {
                 if (selection.independent.lua_protected) |lp| {
                     if (lp.isLuaCode(ref.source)) continue;
+                }
+                if (selection.independent.path_protected) |pp| {
+                    if (pp.isPathCode(ref.source)) continue;
                 }
             }
             const lengths = try self.referenceLengths(

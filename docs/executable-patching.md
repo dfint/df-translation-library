@@ -89,6 +89,11 @@ tools:
 - **Excluded (already patched)**: Entries whose final decision is `.in_place`, `.resized`, or `.relocated`.
 - **Excluded (Lua-protected strings)**: Entries marked `protected_lua` (such as Lua runtime, keyword, or internal API
   strings) are omitted unless `protected_lua_keyword` is also set (indicating a direct game-code reference).
+- **Excluded (path-protected strings)**: Entries marked `protected_path` (explicit file paths, path prefixes,
+  path templates, resource filenames, and assembled path segments detected by
+  [`path_protection.zig`](../src/executable/common/path_protection.zig)) are omitted unless `protected_path_shared`
+  is also set (indicating an independent non-path game-code reference, in which case non-path references may
+  relocate out-of-line while original bytes stay intact).
 - **Excluded (comparison-protected strings)**: Entries marked `protected_comparison` (`strcmp`/`memcmp`,
   `std::string::find`, `std::string::operator==`, `std::string::compare`) are omitted unless another non-protected
   reference exists.
@@ -111,7 +116,7 @@ tools:
   table).
 - **Included**: Remaining skipped translatable entries with decisions `.too_long`, `.ambiguous`, `.pointer_table`
   (non-technical or externally referenced), `.protected_interior`, or externally referenced `.protected_lua`,
-  `.protected_comparison`, and `.protected_consumer`.
+  `.protected_path`, `.protected_comparison`, and `.protected_consumer`.
 
 ### Path checks and atomicity
 

@@ -105,8 +105,9 @@ zig build run -Ddev=true -Doptimize=ReleaseFast -- extract_executable_strings \
 
 The UTF-8 file contains one candidate per line, in order of first occurrence in the executable.
 The scan includes aligned literals, referenced text, targets of pointer tables and text recovered from
-recognized instructions. It keeps printable ASCII strings with at least one letter and excludes strings
-containing `$`, `^` or `@`. Leading and trailing spaces are preserved.
+recognized instructions. It keeps printable ASCII strings with at least one letter, excludes strings
+containing `$`, `^` or `@`, and excludes file paths and assembled path segments unless they also have an
+independent non-path code reference. Leading and trailing spaces are preserved.
 
 ## extract_context_strings
 

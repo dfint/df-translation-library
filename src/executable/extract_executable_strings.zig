@@ -4,6 +4,7 @@ const branch_index = @import("common/branch_index.zig");
 const executable_layout = @import("common/executable_layout.zig");
 const lua_protection = @import("common/lua_protection.zig");
 const padding_patch = @import("common/padding_patch.zig");
+const path_protection = @import("common/path_protection.zig");
 const planning = @import("patch_planning.zig");
 const pe = @import("pe/pe.zig");
 const pe_append = @import("pe/pe_append_copy.zig");
@@ -33,6 +34,7 @@ pub const Candidates = struct {
     executable: []const u8,
     section: executable_layout.Section,
     lua: *const lua_protection.Protected,
+    path: *const path_protection.Protected,
     refs: []const padding_patch.Reference,
     items: std.ArrayList(Candidate) = .empty,
 
@@ -45,7 +47,10 @@ pub const Candidates = struct {
             null;
         if (address) |addr| {
             if (self.lua.hasProtectedAddressInSpan(addr, text.len) and !self.lua.hasGameCodeReference(self.refs, addr)) return;
+            if ((self.path.hasProtectedAddressInSpan(addr, text.len) or path_protection.isExplicitPath(text)) and !self.path.hasNonPathCodeReference(self.refs, addr)) return;
             if (try isProtectedTarget(self.executable, self.refs, addr, text.len)) return;
+        } else if (path_protection.isExplicitPath(text)) {
+            return;
         }
         try self.items.append(self.allocator, .{ .offset = offset, .text = try self.allocator.dupe(u8, text) });
     }
@@ -228,11 +233,20 @@ pub fn scanExecutableStrings(allocator: std.mem.Allocator, executable: []const u
 
     const lua = try allocator.create(lua_protection.Protected);
     lua.* = try lua_protection.findProtected(allocator, executable, section, refs);
+    const path = try allocator.create(path_protection.Protected);
+    path.* = try path_protection.findProtected(
+        allocator,
+        executable,
+        section,
+        false,
+        refs,
+    );
     var candidates: Candidates = .{
         .allocator = allocator,
         .executable = executable,
         .section = section,
         .lua = lua,
+        .path = path,
         .refs = refs,
     };
     try collectData(&candidates, executable, section, refs);
@@ -325,11 +339,13 @@ test "extract_executable_strings: keeps first file occurrences, original spaces 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var empty_lua: lua_protection.Protected = .{};
+    var empty_path: path_protection.Protected = .{};
     var candidates: Candidates = .{
         .allocator = arena.allocator(),
         .executable = &.{},
         .section = .{ .address = 0, .offset = 0, .size = 0, .literal_alignment = 1 },
         .lua = &empty_lua,
+        .path = &empty_path,
         .refs = &.{},
     };
     try candidates.add(300, "Zebra");
