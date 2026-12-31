@@ -2472,3 +2472,65 @@ test "patch_planning: marks ELF pointer tables and technical runs" {
     try std.testing.expect(entry.technical_table);
     try std.testing.expect(!entry.technical_table_external_ref);
 }
+
+test "patch_planning: pooled path segment preserves path reference and relocates only UI reference" {
+    const pe_fixture = @import("pe/pe_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [1024]u8 = undefined;
+    try pe_fixture.buildDirectStringCall(&bytes, pe.STRING_APPEND_PREFIX, true, false);
+    try pe_fixture.setImageAlignments(&bytes);
+    const section = try pe.stringSection(&bytes);
+    const refs = try padding_patch.collectReferences(allocator, &bytes, section, false);
+    defer allocator.free(refs);
+    try std.testing.expectEqual(@as(usize, 1), refs.len);
+
+    const owner = refs[0].target;
+    var index: trace_intersections.Index = .{};
+    defer index.deinit(allocator);
+    try collectPaddingTraces(
+        allocator,
+        &bytes,
+        section,
+        false,
+        refs,
+        &index,
+        null,
+    );
+    const empty_lua: lua_protection.Protected = .{};
+    var path_protected: path_protection.Protected = .{};
+    defer path_protected.deinit(allocator);
+    try path_protected.addresses.put(allocator, owner, {});
+    try path_protected.path_sources.put(allocator, refs[0].source, {});
+
+    var plan: relocation.Plan = .{
+        .allocator = allocator,
+        .pe_layout = try pe.translationLayout(&bytes),
+    };
+    defer plan.deinit();
+
+    // Path reference must be preserved (skipped).
+    try std.testing.expectEqual(false, try plan.recordIndependentCodeReferences(
+        &bytes,
+        refs,
+        &index,
+        owner,
+        5,
+        "Objects Translated",
+        &empty_lua,
+        &path_protected,
+    ));
+
+    // Non-path UI reference to the same literal relocates cleanly.
+    _ = path_protected.path_sources.remove(refs[0].source);
+    try std.testing.expectEqual(true, try plan.recordIndependentCodeReferences(
+        &bytes,
+        refs,
+        &index,
+        owner,
+        5,
+        "Objects Translated",
+        &empty_lua,
+        &path_protected,
+    ));
+    try std.testing.expectEqual(@as(usize, 1), plan.replacements.items.len);
+}

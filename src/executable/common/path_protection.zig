@@ -219,7 +219,7 @@ fn traceAnchorSegments(
         code,
         code_section.address,
         anchor_source,
-        .{ .max_instructions_per_path = 24, .max_paths = 8 },
+        .{ .max_instructions_per_path = 16, .max_paths = 8 },
     ) catch |err| switch (err) {
         error.PathLimitExceeded, error.InvalidStartAddress, error.InvalidCodeRange => return,
         else => return err,
@@ -227,6 +227,7 @@ fn traceAnchorSegments(
     defer primary.deinit(allocator);
 
     for (primary.paths) |path| {
+        if (path.end != .call) continue;
         try collectTracePathSegments(
             allocator,
             data,
@@ -234,27 +235,6 @@ fn traceAnchorSegments(
             path.steps,
             result,
         );
-        if (path.end == .call and path.steps.len > 0) {
-            const last = path.steps[path.steps.len - 1];
-            const after_call = last.address + last.instruction.length;
-            const follow = x86_trace.trace(
-                allocator,
-                code,
-                code_section.address,
-                after_call,
-                .{ .max_instructions_per_path = 12, .max_paths = 4 },
-            ) catch continue;
-            defer follow.deinit(allocator);
-            for (follow.paths) |follow_path| {
-                try collectTracePathSegments(
-                    allocator,
-                    data,
-                    section,
-                    follow_path.steps,
-                    result,
-                );
-            }
-        }
     }
 }
 
@@ -364,18 +344,20 @@ test "path_protection: detects assembled path segments via forward trace and pre
     const rdata_address = 0x1000;
 
     // Code:
-    // 1. Path assembly: lea rcx, "data/init/"; call +5; lea rdx, "objects"; ret
-    // 2. Pooled UI usage: lea rcx, "objects"; ret
+    // 1. Path assembly: lea rcx, "data/init/"; lea rcx, "objects"; call +5
+    // 2. Unrelated UI call after call: lea rcx, "Save"; ret
+    // 3. Pooled UI usage: lea rcx, "objects"; ret
     const lea_prefix = x86.LEA_QWORD_PREFIX ++ "\x0d\x00\x00\x00\x00";
     const code =
         lea_prefix ++ // 0: lea rcx, [rip + disp32] -> "data/init/"
-        "\xe8\x00\x00\x00\x00" ++ // 7: call next
-        lea_prefix ++ // 12: lea rdx, [rip + disp32] -> "objects"
-        "\xc3" ++ // 19: ret
-        lea_prefix ++ // 20: lea rcx, [rip + disp32] -> "objects" (non-path UI usage)
-        "\xc3"; // 27: ret
+        lea_prefix ++ // 7: lea rcx, [rip + disp32] -> "objects"
+        "\xe8\x00\x00\x00\x00" ++ // 14: call next
+        lea_prefix ++ // 19: lea rcx, [rip + disp32] -> "Save" (unrelated UI call after call)
+        "\xc3" ++ // 26: ret
+        lea_prefix ++ // 27: lea rcx, [rip + disp32] -> "objects" (non-path UI usage)
+        "\xc3"; // 34: ret
 
-    const rdata = "data/init/\x00objects\x00/bucker\x00";
+    const rdata = "data/init/\x00objects\x00/bucker\x00Save\x00";
     var bytes: [1536]u8 = @splat(0);
     pe_fixture.build(&bytes, rdata_offset, rdata);
     var header = try executable_layout_mod.read(coff.Header, &bytes, coff_offset);
@@ -405,10 +387,12 @@ test "path_protection: detects assembled path segments via forward trace and pre
     const prefix_rva = rdata_address;
     const objects_rva = rdata_address + "data/init/\x00".len;
     const bucker_rva = objects_rva + "objects\x00".len;
+    const save_rva = bucker_rva + "/bucker\x00".len;
 
     executable_layout_mod.writeFixture(i32, &bytes, text_offset + 3, @intCast(@as(i64, @intCast(prefix_rva)) - @as(i64, @intCast(text_address + 7))));
-    executable_layout_mod.writeFixture(i32, &bytes, text_offset + 12 + 3, @intCast(@as(i64, @intCast(objects_rva)) - @as(i64, @intCast(text_address + 12 + 7))));
-    executable_layout_mod.writeFixture(i32, &bytes, text_offset + 20 + 3, @intCast(@as(i64, @intCast(objects_rva)) - @as(i64, @intCast(text_address + 20 + 7))));
+    executable_layout_mod.writeFixture(i32, &bytes, text_offset + 7 + 3, @intCast(@as(i64, @intCast(objects_rva)) - @as(i64, @intCast(text_address + 7 + 7))));
+    executable_layout_mod.writeFixture(i32, &bytes, text_offset + 19 + 3, @intCast(@as(i64, @intCast(save_rva)) - @as(i64, @intCast(text_address + 19 + 7))));
+    executable_layout_mod.writeFixture(i32, &bytes, text_offset + 27 + 3, @intCast(@as(i64, @intCast(objects_rva)) - @as(i64, @intCast(text_address + 27 + 7))));
 
     const section = try pe.stringSection(&bytes);
     const refs = try padding_patch.collectReferences(std.testing.allocator, &bytes, section, false);
@@ -426,10 +410,12 @@ test "path_protection: detects assembled path segments via forward trace and pre
     try std.testing.expectEqual(true, protected.isProtectedAddress(prefix_rva));
     try std.testing.expectEqual(true, protected.isProtectedAddress(objects_rva));
     try std.testing.expectEqual(false, protected.isProtectedAddress(bucker_rva));
+    try std.testing.expectEqual(false, protected.isProtectedAddress(save_rva));
 
     try std.testing.expectEqual(true, protected.isPathCode(text_address));
-    try std.testing.expectEqual(true, protected.isPathCode(text_address + 12));
-    try std.testing.expectEqual(false, protected.isPathCode(text_address + 20));
+    try std.testing.expectEqual(true, protected.isPathCode(text_address + 7));
+    try std.testing.expectEqual(false, protected.isPathCode(text_address + 19));
+    try std.testing.expectEqual(false, protected.isPathCode(text_address + 27));
 
     try std.testing.expectEqual(false, protected.hasNonPathCodeReference(refs, prefix_rva));
     try std.testing.expectEqual(true, protected.hasNonPathCodeReference(refs, objects_rva));

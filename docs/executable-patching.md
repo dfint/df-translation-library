@@ -92,8 +92,8 @@ tools:
 - **Excluded (path-protected strings)**: Entries marked `protected_path` (explicit file paths, path prefixes,
   path templates, resource filenames, and assembled path segments detected by
   [`path_protection.zig`](../src/executable/common/path_protection.zig)) are omitted unless `protected_path_shared`
-  is also set (indicating an independent non-path game-code reference, in which case non-path references may
-  relocate out-of-line while original bytes stay intact).
+  is also set (for assembled path segments that also have an independent non-path game-code reference, in which
+  case non-path references may relocate out-of-line while original bytes stay intact).
 - **Excluded (comparison-protected strings)**: Entries marked `protected_comparison` (`strcmp`/`memcmp`,
   `std::string::find`, `std::string::operator==`, `std::string::compare`) are omitted unless another non-protected
   reference exists.
