@@ -148,7 +148,9 @@ fn collectData(
     var literals: LiteralIterator = .{ .data = data, .alignment = section.literal_alignment };
     while (literals.next()) |literal| {
         const offset = section.offset + literal.offset;
-        try literal_spans.append(candidates.allocator, .{ .offset = offset, .len = literal.text.len });
+        if (looksLikeText(literal.text)) {
+            try literal_spans.append(candidates.allocator, .{ .offset = offset, .len = literal.text.len });
+        }
         try candidates.add(offset, literal.text);
     }
 
@@ -498,6 +500,44 @@ test "extract_executable_strings: skips interior suffix references inside filter
             .source = 0x2000,
             .file_offset = 0,
             .target = 0x1000 + "save/world.s".len, // interior suffix "av"
+            .instruction_length = 7,
+            .code_remaining = 7,
+        },
+    };
+    var empty_lua: lua_protection.Protected = .{};
+    var empty_path: path_protection.Protected = .{};
+    var candidates: Candidates = .{
+        .allocator = allocator,
+        .executable = data,
+        .section = section,
+        .lua = &empty_lua,
+        .path = &empty_path,
+        .refs = &refs,
+    };
+    try collectData(&candidates, data, section, &refs);
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try candidates.write(&writer);
+    try std.testing.expectEqualStrings("Hello\n", writer.buffered());
+}
+
+test "extract_executable_strings: keeps referenced text following binary bytes in an aligned run" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const data = "\x9a\x99\x99\x99\x99\x99\xb9\x3fHello\x00";
+    const section: executable_layout.Section = .{
+        .offset = 0,
+        .size = data.len,
+        .address = 0x1000,
+        .literal_alignment = 1,
+    };
+    const refs = [_]padding_patch.Reference{
+        .{
+            .kind = .rip_relative,
+            .source = 0x2000,
+            .file_offset = 0,
+            .target = 0x1008,
             .instruction_length = 7,
             .code_remaining = 7,
         },
