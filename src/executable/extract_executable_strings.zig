@@ -12,6 +12,7 @@ const pe_append = @import("pe/pe_append_copy.zig");
 const pe_heap = @import("pe/pe_heap_copy.zig");
 const pe_inline = @import("pe/pe_inline_copy.zig");
 const pe_menu = @import("pe/pe_menu_copy.zig");
+const decoder = @import("x86/x86_decoder.zig");
 
 /// Accepted string candidate with its file offset and raw bytes.
 pub const Candidate = struct {
@@ -38,6 +39,7 @@ pub const Candidates = struct {
     path: *const path_protection.Protected,
     xml: ?*const xml_protection.Protected = null,
     import_addresses: []const u64 = &.{},
+    debug_ranges: []const pe.DebugRange = &.{},
     refs: []const padding_patch.Reference,
     items: std.ArrayList(Candidate) = .empty,
 
@@ -58,7 +60,10 @@ pub const Candidates = struct {
         else
             null;
         if (address) |addr| {
+            if (pe.hasDebugRangeOverlap(self.debug_ranges, addr, text.len)) return;
+            if (text.len <= 2 and !hasStringReference(self.executable, self.refs, addr, text.len)) return;
             if (text.len <= 3 and !hasReference(self.refs, addr, text.len)) return;
+            if (text.len <= 8 and hasDigit(text) and std.mem.indexOfScalar(u8, text, ' ') == null and !hasReference(self.refs, addr, text.len)) return;
             const lua_protected = self.lua.hasProtectedAddressInSpan(addr, text.len);
             const path_protected = self.path.hasProtectedAddressInSpan(addr, text.len) or path_protection.isExplicitPath(text);
             const import_protected = pe.hasImportAddressInSpan(self.import_addresses, addr, text.len);
@@ -112,9 +117,31 @@ fn hasReference(refs: []const padding_patch.Reference, address: u64, length: usi
     return index < refs.len and refs[index].target < end;
 }
 
+/// Returns whether sorted `refs` contain at least one `dir64` pointer or `RIP`-relative `LEA` targeting `[address, address + length)`.
+fn hasStringReference(executable: []const u8, refs: []const padding_patch.Reference, address: u64, length: usize) bool {
+    const end = std.math.add(u64, address, length) catch std.math.maxInt(u64);
+    var index = std.sort.lowerBound(padding_patch.Reference, refs, address, compareRefTarget);
+    while (index < refs.len and refs[index].target < end) : (index += 1) {
+        const ref = refs[index];
+        if (ref.kind == .dir64) return true;
+        if (ref.kind == .rip_relative and ref.file_offset < executable.len and decoder.isRipLea(executable[ref.file_offset..])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Orders references by target address for binary search.
 fn compareRefTarget(address: u64, ref: padding_patch.Reference) std.math.Order {
     return std.math.order(address, ref.target);
+}
+
+/// Returns whether `text` contains at least one ASCII digit.
+fn hasDigit(text: []const u8) bool {
+    for (text) |byte| {
+        if (std.ascii.isDigit(byte)) return true;
+    }
+    return false;
 }
 
 /// Applies the printable ASCII and letter checks used by the reference extractor.
@@ -300,6 +327,7 @@ pub fn scanExecutableStrings(allocator: std.mem.Allocator, executable: []const u
         refs,
     );
     const import_addresses = try pe.collectImportStringAddresses(allocator, executable);
+    const debug_ranges = try pe.collectDebugRanges(allocator, executable);
     var candidates: Candidates = .{
         .allocator = allocator,
         .executable = executable,
@@ -308,6 +336,7 @@ pub fn scanExecutableStrings(allocator: std.mem.Allocator, executable: []const u
         .path = path,
         .xml = xml,
         .import_addresses = import_addresses,
+        .debug_ranges = debug_ranges,
         .refs = refs,
     };
     try collectData(&candidates, executable, section, refs);
