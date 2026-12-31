@@ -41,6 +41,15 @@ pub const Candidates = struct {
     refs: []const padding_patch.Reference,
     items: std.ArrayList(Candidate) = .empty,
 
+    /// Returns whether `code_address` falls inside protected Lua or XML-export code.
+    pub fn isProtectedCode(self: *const Candidates, code_address: u64) bool {
+        if (self.lua.isLuaCode(code_address)) return true;
+        if (self.xml) |xp| {
+            if (xp.isXmlCode(code_address)) return true;
+        }
+        return false;
+    }
+
     /// Retains a text candidate and its file offset for ordered output.
     pub fn add(self: *Candidates, offset: usize, text: []const u8) !void {
         if (!looksLikeText(text)) return;
@@ -217,10 +226,7 @@ fn collectCode(
         null,
     );
     for (heap) |candidate| {
-        if (candidates.lua.isLuaCode(candidate.address)) continue;
-        if (candidates.xml) |xp| {
-            if (xp.isXmlCode(candidate.address)) continue;
-        }
+        if (candidates.isProtectedCode(candidate.address)) continue;
         const start = candidate.file_offset - @as(usize, @intCast(candidate.address - candidate.block));
         try candidates.add(start, candidate.original);
     }
@@ -233,19 +239,13 @@ fn collectCode(
         null,
     );
     for (inline_copies) |*candidate| {
-        if (candidates.lua.isLuaCode(candidate.address)) continue;
-        if (candidates.xml) |xp| {
-            if (xp.isXmlCode(candidate.address)) continue;
-        }
+        if (candidates.isProtectedCode(candidate.address)) continue;
         try candidates.add(candidate.file_offset, candidate.original[0..candidate.original_len]);
     }
 
     const menu = try pe_menu.find(allocator, branches, executable, section);
     for (menu) |*candidate| {
-        if (candidates.lua.isLuaCode(candidate.address)) continue;
-        if (candidates.xml) |xp| {
-            if (xp.isXmlCode(candidate.address)) continue;
-        }
+        if (candidates.isProtectedCode(candidate.address)) continue;
         try candidates.add(candidate.file_offset, candidate.original[0..candidate.original_len]);
     }
 

@@ -235,6 +235,7 @@ pub fn collectOriginals(
     defer allocator.free(families);
     for (families) |*family| {
         if (family.blocked) continue;
+        if (@hasDecl(@TypeOf(sink.*), "isProtectedCode") and sink.isProtectedCode(family.address)) continue;
         try collectFragment(sink, family.file_offset, &family.prefix);
         for (&family.arms) |*arm| try collectFragment(sink, family.file_offset, arm);
         if (family.separator) |*separator| try collectFragment(sink, family.file_offset, separator);

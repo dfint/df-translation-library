@@ -681,6 +681,7 @@ fn planFormatSpecificRelocations(
         }
         try planElfRemainingLongLiterals(context, analysis, entries, plan);
         return planSuffixes(
+            allocator,
             context,
             refs,
             index,
@@ -735,6 +736,7 @@ fn planFormatSpecificRelocations(
         plan,
     );
     return selected + try planSuffixes(
+        allocator,
         context,
         refs,
         index,
@@ -1454,8 +1456,8 @@ fn planPeSetccPairs(
         if (lua_protected.isLuaCode(candidate.first.source) or path_protected.isPathCode(candidate.first.source) or xml_protected.isXmlCode(candidate.first.source)) continue;
         const first = literalAt(data, section.address, candidate.first.target).?;
         const second = literalAt(data, section.address, candidate.alternate_target).?;
-        const first_protected = lua_protected.hasProtectedAddressInSpan(candidate.first.target, first.len) or path_protected.hasProtectedAddressInSpan(candidate.first.target, first.len) or xml_protected.hasProtectedAddressInSpan(candidate.first.target, first.len) or pe.hasImportAddressInSpan(import_addresses, candidate.first.target, first.len) or path_protection.isExplicitPath(first) or xml_protection.isExplicitXml(first);
-        const second_protected = lua_protected.hasProtectedAddressInSpan(candidate.alternate_target, second.len) or path_protected.hasProtectedAddressInSpan(candidate.alternate_target, second.len) or xml_protected.hasProtectedAddressInSpan(candidate.alternate_target, second.len) or pe.hasImportAddressInSpan(import_addresses, candidate.alternate_target, second.len) or path_protection.isExplicitPath(second) or xml_protection.isExplicitXml(second);
+        const first_protected = lua_protected.hasProtectedAddressInSpan(candidate.first.target, first.len) or path_protected.hasProtectedAddressInSpan(candidate.first.target, first.len) or pe.hasImportAddressInSpan(import_addresses, candidate.first.target, first.len) or path_protection.isExplicitPath(first) or xml_protection.isExplicitXml(first);
+        const second_protected = lua_protected.hasProtectedAddressInSpan(candidate.alternate_target, second.len) or path_protected.hasProtectedAddressInSpan(candidate.alternate_target, second.len) or pe.hasImportAddressInSpan(import_addresses, candidate.alternate_target, second.len) or path_protection.isExplicitPath(second) or xml_protection.isExplicitXml(second);
         const first_translation = if (first_protected)
             null
         else
@@ -2033,8 +2035,37 @@ fn compareTarget(address: u64, ref: padding_patch.Reference) std.math.Order {
     return std.math.order(address, ref.target);
 }
 
+const NonXmlReferences = struct {
+    items: []const padding_patch.Reference,
+    owned: ?[]padding_patch.Reference = null,
+};
+
+/// Returns a slice of `refs` excluding references from XML-export code, or `refs` itself when none are XML.
+fn filterNonXmlReferences(
+    allocator: std.mem.Allocator,
+    refs: []const padding_patch.Reference,
+    xml_protected: *const xml_protection.Protected,
+) !NonXmlReferences {
+    var has_xml = false;
+    for (refs) |ref| {
+        if (xml_protected.isXmlCode(ref.source)) {
+            has_xml = true;
+            break;
+        }
+    }
+    if (!has_xml) return .{ .items = refs, .owned = null };
+    var filtered: std.ArrayList(padding_patch.Reference) = .empty;
+    errdefer filtered.deinit(allocator);
+    for (refs) |ref| {
+        if (!xml_protected.isXmlCode(ref.source)) try filtered.append(allocator, ref);
+    }
+    const owned = try filtered.toOwnedSlice(allocator);
+    return .{ .items = owned, .owned = owned };
+}
+
 /// Plans verified references to shared literals and their suffixes.
 fn planSuffixes(
+    allocator: std.mem.Allocator,
     context: *const PatchPlanningContext,
     refs: []const padding_patch.Reference,
     index: *const trace_intersections.Index,
@@ -2072,6 +2103,7 @@ fn planSuffixes(
             else
                 false;
             count += try planSharedElfReferences(
+                allocator,
                 executable,
                 text,
                 references,
@@ -2098,12 +2130,18 @@ fn planSuffixes(
         if (references.len == 0 or references[first].target == owner) continue;
         const address = references[first].target;
         const suffix = text[@intCast(address - owner)..];
-        if (lua_protected.hasProtectedAddressInSpan(address, suffix.len) or path_protected.hasProtectedAddressInSpan(address, suffix.len) or xml_protected.hasProtectedAddressInSpan(address, suffix.len) or pe.hasImportAddressInSpan(import_addresses, address, suffix.len) or path_protection.isExplicitPath(suffix) or xml_protection.isExplicitXml(suffix)) continue;
+        if (lua_protected.hasProtectedAddressInSpan(address, suffix.len) or path_protected.hasProtectedAddressInSpan(address, suffix.len) or pe.hasImportAddressInSpan(import_addresses, address, suffix.len) or path_protection.isExplicitPath(suffix) or xml_protection.isExplicitXml(suffix)) continue;
+        const non_xml: NonXmlReferences = if (xml_protected.hasProtectedAddressInSpan(address, suffix.len))
+            try filterNonXmlReferences(allocator, references[first..], xml_protected)
+        else
+            .{ .items = references[first..], .owned = null };
+        defer if (non_xml.owned) |owned| allocator.free(owned);
+        if (non_xml.items.len == 0) continue;
         const translation = (try dictionary.get(.{ .original_string = suffix })) orelse continue;
         if (translation.len <= suffix.len) continue;
         if (try plan.record(
             executable,
-            references[first..],
+            non_xml.items,
             index,
             owner,
             address,
@@ -2119,6 +2157,7 @@ fn planSuffixes(
 
 /// Redirects confirmed uses of the parent and independently consumed ELF suffixes.
 fn planSharedElfReferences(
+    allocator: std.mem.Allocator,
     executable: []const u8,
     text: []const u8,
     refs: []const padding_patch.Reference,
@@ -2142,12 +2181,19 @@ fn planSharedElfReferences(
         const matching = padding_patch.referencesFor(refs, &cursor, address, 1);
         if (address == owner and !translate_parent) continue;
         const suffix = text[@intCast(address - owner)..];
-        if (lua_protected.hasProtectedAddressInSpan(address, suffix.len) or path_protected.hasProtectedAddressInSpan(address, suffix.len) or xml_protected.hasProtectedAddressInSpan(address, suffix.len) or path_protection.isExplicitPath(suffix) or xml_protection.isExplicitXml(suffix)) continue;
+        if (lua_protected.hasProtectedAddressInSpan(address, suffix.len) or path_protected.hasProtectedAddressInSpan(address, suffix.len) or path_protection.isExplicitPath(suffix) or xml_protection.isExplicitXml(suffix)) continue;
+        const non_xml: NonXmlReferences = if (xml_protected.hasProtectedAddressInSpan(address, suffix.len))
+            try filterNonXmlReferences(allocator, matching, xml_protected)
+        else
+            .{ .items = matching, .owned = null };
+        defer if (non_xml.owned) |owned| allocator.free(owned);
+        if (non_xml.items.len == 0) continue;
+        const has_xml_refs = non_xml.items.len < matching.len;
         const translation = (try dictionary.get(.{ .original_string = suffix })) orelse continue;
         if (translation.len <= suffix.len) {
             if (try plan.recordNonGrowingElfReferences(
                 executable,
-                matching,
+                non_xml.items,
                 index,
                 owner,
                 suffix.len,
@@ -2163,25 +2209,25 @@ fn planSharedElfReferences(
             }
         } else if (address != owner) {
             const longer = translation.len > suffix.len;
-            const relocated = longer and !shared_code and cursor == refs.len and try plan.record(
+            const relocated = !has_xml_refs and longer and !shared_code and cursor == refs.len and try plan.record(
                 executable,
-                matching,
+                non_xml.items,
                 index,
                 owner,
                 address,
                 suffix.len,
                 translation,
             );
-            if (relocated or try plan.recordElfReplaceSuffix(
+            if (relocated or (!has_xml_refs and try plan.recordElfReplaceSuffix(
                 executable,
-                matching,
+                non_xml.items,
                 index,
                 owner,
                 suffix.len,
                 translation,
-            ) or (longer and !parent_written and try plan.recordLongIndependentReferences(
+            )) or (longer and !parent_written and try plan.recordLongIndependentReferences(
                 executable,
-                matching,
+                non_xml.items,
                 index,
                 owner,
                 suffix.len,
@@ -2292,6 +2338,7 @@ test "patch_planning: splits a checked append from other references to a short s
     try std.testing.expectEqual(
         @as(usize, 0),
         try planSharedElfReferences(
+            allocator,
             executable,
             "% and ",
             &refs,
@@ -2313,6 +2360,7 @@ test "patch_planning: splits a checked append from other references to a short s
     try std.testing.expectEqual(
         @as(usize, 1),
         try planSharedElfReferences(
+            allocator,
             executable,
             "% and ",
             &refs,
