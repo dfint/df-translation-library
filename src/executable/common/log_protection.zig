@@ -411,28 +411,37 @@ fn mergeConditionalMoveSlots(reg_slots: *[17]SlotSet, effects: decoder.Effects) 
     }
 }
 
-/// Merges any conditional or local-join branch snapshots targeting `address` into `reg_refs`, `slot_table`, and `reg_slots`.
+/// Merges any conditional or local-join branch snapshots targeting `address` into `reg_refs`, `slot_table`, and `reg_slots`, retiring consumed snapshots.
 fn mergeSnapshotsAt(
     address: u64,
-    snapshots: []const BranchSnapshot,
-    snapshot_count: usize,
+    snapshots: []BranchSnapshot,
+    snapshot_count: *usize,
     reg_refs: *[17]OriginSet,
     slot_table: ?*SlotTable,
     reg_slots: ?*[17]SlotSet,
 ) void {
-    for (snapshots[0..snapshot_count]) |snap| {
-        if (snap.target != address) continue;
-        for (1..17) |slot| {
-            reg_refs[slot].merge(snap.reg_refs[slot]);
-        }
-        if (slot_table) |table| {
-            table.mergeFrom(snap.slot_table);
-        }
-        if (reg_slots) |slots| {
-            for (1..17) |idx| {
-                slots[idx].merge(snap.reg_slots[idx]);
+    var i: usize = 0;
+    while (i < snapshot_count.*) {
+        const snap = snapshots[i];
+        if (snap.target <= address) {
+            if (snap.target == address) {
+                for (1..17) |slot| {
+                    reg_refs[slot].merge(snap.reg_refs[slot]);
+                }
+                if (slot_table) |table| {
+                    table.mergeFrom(snap.slot_table);
+                }
+                if (reg_slots) |slots| {
+                    for (1..17) |idx| {
+                        slots[idx].merge(snap.reg_slots[idx]);
+                    }
+                }
             }
+            snapshots[i] = snapshots[snapshot_count.* - 1];
+            snapshot_count.* -= 1;
+            continue;
         }
+        i += 1;
     }
 }
 
@@ -512,7 +521,7 @@ fn traceLoggerCallSite(
             mergeSnapshotsAt(
                 s.address,
                 &snapshots,
-                snapshot_count,
+                &snapshot_count,
                 &reg_refs,
                 null,
                 null,
@@ -564,7 +573,7 @@ fn traceLoggerCallSite(
         mergeSnapshotsAt(
             call_addr,
             &snapshots,
-            snapshot_count,
+            &snapshot_count,
             &reg_refs,
             null,
             null,
@@ -587,7 +596,7 @@ fn traceLoggerCallSite(
         mergeSnapshotsAt(
             s.address,
             &snapshots,
-            snapshot_count,
+            &snapshot_count,
             &reg_refs,
             &slot_table,
             &reg_slots,
@@ -679,9 +688,20 @@ fn traceLoggerCallSite(
         }
 
         if (inst.effects.writes_memory and (inst.effects.immediate_source or inst.effects.zero_source) and inst.effects.memory_base != 0) {
-            for (slot_table.entries[0..slot_table.count]) |*entry| {
-                if (entry.slot.register == inst.effects.memory_base and (inst.effects.displacement == entry.slot.displacement or inst.effects.displacement == entry.slot.displacement + 0x10)) {
-                    entry.len = 0;
+            const base_slots = reg_slots[inst.effects.memory_base];
+            if (base_slots.len == 1) {
+                const resolved = base_slots.items[0];
+                const write_disp = resolved.displacement + inst.effects.displacement;
+                for (slot_table.entries[0..slot_table.count]) |*entry| {
+                    if (entry.slot.register == resolved.register and (write_disp == entry.slot.displacement or write_disp == entry.slot.displacement + 0x10)) {
+                        entry.len = 0;
+                    }
+                }
+            } else if (base_slots.len == 0) {
+                for (slot_table.entries[0..slot_table.count]) |*entry| {
+                    if (entry.slot.register == inst.effects.memory_base and (inst.effects.displacement == entry.slot.displacement or inst.effects.displacement == entry.slot.displacement + 0x10)) {
+                        entry.len = 0;
+                    }
                 }
             }
         }
@@ -728,7 +748,7 @@ fn traceLoggerCallSite(
     mergeSnapshotsAt(
         call_addr,
         &snapshots,
-        snapshot_count,
+        &snapshot_count,
         &reg_refs,
         &slot_table,
         &reg_slots,
