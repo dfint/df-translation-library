@@ -113,8 +113,11 @@ tools:
   stays intact; entries that are successfully relocated are omitted from the untranslated CSV, while externally
   referenced `protected_consumer` entries that could not relocate remain in it). Current `protected_consumer`
   recognizers:
-  - **`errorlog_string` (PE & ELF)**: Writes diagnostic messages to `errorlog.txt`; kept untranslated (including
-    shorter translations) so error logs remain readable in English for bug reports.
+  - **`errorlog_string` (PE & ELF)**: Writes diagnostic messages (both `const char*` and `const std::string&`
+    arguments, detected via [`log_protection.zig`](../src/executable/common/log_protection.zig) and consumer
+    classification) to `errorlog.txt`; kept untranslated (including shorter translations) so error logs remain
+    readable in English for bug reports. If a literal is shared with UI code (`protected_consumer_shared`), only
+    the independent UI references may relocate out-of-line.
   - **MSVC `std::string::insert` (PE)**: In DF 53.18 win64 it is only used for internal/file-error prefixes
     (`"Could not copy file "`, `"Failed to create directory "`, `"Save failed: "`, `"variant is: "`, etc.).
     Marked `protected_consumer` rather than adding explicit `r9` length support; if a future DF build uses

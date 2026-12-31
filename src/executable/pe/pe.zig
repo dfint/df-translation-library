@@ -389,7 +389,7 @@ pub fn codeOffsetToRva(bytes: []const u8, file_offset: usize) executable_layout.
 }
 
 // MSVC wrappers that compute the byte count from RDX before passing it in R8.
-const C_STRING_LENGTH_LOOP =
+pub const C_STRING_LENGTH_LOOP =
     "\x49\xc7\xc0\xff\xff\xff\xff" ++ // mov r8, 0xffffffffffffffff
     "\x66" ++ x86_constants.NOP_8_BYTES ++ // nop WORD PTR [rax+rax*1+0x0]
     "\x49\xff\xc0" ++ // inc r8
@@ -1340,7 +1340,7 @@ fn classifyR8Callee(
 }
 
 /// Checks whether an RDX-receiving callee is a recognized C-string consumer with optional memoization.
-fn isRdxCStringCallee(
+pub fn isRdxCStringCallee(
     bytes: []const u8,
     target: u64,
     body: []const u8,
@@ -1797,6 +1797,34 @@ fn callsWithPrefix(
     return std.mem.startsWith(u8, target, prefix);
 }
 
+/// Classification of an RDX-receiving `std::string` builder callee.
+pub const RdxBuilderKind = enum { none, assign, append };
+
+/// Classifies an RDX-receiving callee as a string assignment/constructor, append/stream, or unrelated.
+pub fn classifyRdxBuilderCallee(bytes: []const u8, address: u64, body: []const u8) !RdxBuilderKind {
+    if (try isCStringConstructor(bytes, address, body) or try isHeapCStringWrapper(bytes, address, body)) {
+        return .assign;
+    }
+    if (std.mem.startsWith(u8, body, C_STRING_LENGTH_LOOP)) {
+        const jump_offset = C_STRING_LENGTH_LOOP.len - x86_constants.JMP_REL32_PREFIX.len;
+        const jump = decoder.decode(body[jump_offset..], address + jump_offset) catch return .none;
+        if (jump.flow == .jump and jump.length == 5) {
+            if (jump.branch_target) |target| {
+                if (try codeAt(bytes, target)) |consumer| {
+                    if (std.mem.startsWith(u8, consumer, STRING_ASSIGN_PREFIX) or try isLengthConstructor(bytes, target)) {
+                        return .assign;
+                    }
+                    if (std.mem.startsWith(u8, consumer, STRING_APPEND_PREFIX)) {
+                        return .append;
+                    }
+                }
+            }
+        }
+    }
+    if (isCStringStream(body, address) or try isCStringConcat(bytes, address, body)) return .append;
+    return .none;
+}
+
 /// Verifies that the measured C-string length reaches an explicit-length routine via the tail jump.
 fn isCStringLengthWrapper(bytes: []const u8, address: u64, body: []const u8) !bool {
     if (!std.mem.startsWith(u8, body, C_STRING_LENGTH_LOOP)) return false;
@@ -1977,7 +2005,7 @@ fn isR8StringInsert(body: []const u8) bool {
 }
 
 /// Recognizes Win64 `errorlog_string(const char*)` taking a NUL-terminated pointer in RCX.
-fn isRcxCStringLogger(bytes: []const u8, address: u64, body: []const u8) !bool {
+pub fn isRcxCStringLogger(bytes: []const u8, address: u64, body: []const u8) !bool {
     const test_rcx_je = "\x48\x85\xc9\x0f\x84"; // test rcx, rcx; je rel32
     if (!std.mem.startsWith(u8, body, test_rcx_je)) return false;
     const strings = stringSection(bytes) catch return false;

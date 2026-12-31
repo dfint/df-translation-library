@@ -1,0 +1,621 @@
+//! Detects log-writing calls (such as `errorlog_string`) and their string arguments so log-only strings are excluded from extraction and patching.
+
+const std = @import("std");
+const pe = @import("../pe/pe.zig");
+const pe_fixture = @import("../pe/pe_fixture.zig");
+const decoder = @import("../x86/x86_decoder.zig");
+const registers = @import("../x86/x86_registers.zig");
+const branch_index = @import("branch_index.zig");
+const code_ranges = @import("code_ranges.zig");
+const executable_layout = @import("executable_layout.zig");
+const padding_patch = @import("padding_patch.zig");
+const Gpr = registers.Gpr;
+
+const LoggerKind = enum {
+    cstr,
+    std_string,
+};
+
+/// Holds detected log-only literal addresses and their originating code references.
+pub const Protected = struct {
+    addresses: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    log_sources: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    sorted_addresses: []u64 = &.{},
+
+    /// Releases allocated address sets and sorted address slice.
+    pub fn deinit(self: *Protected, allocator: std.mem.Allocator) void {
+        if (self.sorted_addresses.len != 0) allocator.free(self.sorted_addresses);
+        self.log_sources.deinit(allocator);
+        self.addresses.deinit(allocator);
+    }
+
+    /// Returns whether `address` is a detected log-only string literal.
+    pub fn isProtectedAddress(self: *const Protected, address: ?u64) bool {
+        const addr = address orelse return false;
+        return self.addresses.contains(addr);
+    }
+
+    /// Returns whether any protected log target falls within `[start, start + length)`.
+    pub fn hasProtectedAddressInSpan(self: *const Protected, start: u64, length: usize) bool {
+        if (length == 0) return false;
+        if (self.sorted_addresses.len == 0) return self.isProtectedAddress(start);
+        return code_ranges.hasAddressInSortedSpan(self.sorted_addresses, start, length);
+    }
+
+    /// Returns whether `source` is an instruction that loads a literal for a log call.
+    pub fn isLogCode(self: *const Protected, source: u64) bool {
+        return self.log_sources.contains(source);
+    }
+};
+
+const RefOrigin = struct {
+    source: u64,
+    target: u64,
+};
+
+const OriginSet = struct {
+    items: [4]RefOrigin = @splat(.{ .source = 0, .target = 0 }),
+    len: u8 = 0,
+
+    fn setSingle(origin: RefOrigin) OriginSet {
+        var result: OriginSet = .{};
+        result.items[0] = origin;
+        result.len = 1;
+        return result;
+    }
+
+    fn merge(self: *OriginSet, other: OriginSet) void {
+        for (other.items[0..other.len]) |origin| {
+            var exists = false;
+            for (self.items[0..self.len]) |existing| {
+                if (existing.source == origin.source and existing.target == origin.target) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists and self.len < self.items.len) {
+                self.items[self.len] = origin;
+                self.len += 1;
+            }
+        }
+    }
+};
+
+const BranchSnapshot = struct {
+    target: u64,
+    reg_refs: [17]OriginSet,
+};
+
+const DecodedStep = struct {
+    address: u64,
+    instruction: decoder.Instruction,
+};
+
+const CALLER_SAVED_SLOTS = [_]u8{
+    Gpr.rax.slot(),
+    Gpr.rcx.slot(),
+    Gpr.rdx.slot(),
+    Gpr.r8.slot(),
+    Gpr.r9.slot(),
+    Gpr.r10.slot(),
+    Gpr.r11.slot(),
+};
+
+/// Reads a NUL-terminated C string at `address` inside `section`, or `null` if out of bounds.
+fn readCStringAtAddress(
+    executable: []const u8,
+    section: executable_layout.Section,
+    address: u64,
+) ?[]const u8 {
+    if (address < section.address) return null;
+    const rel = address - section.address;
+    if (rel >= section.size) return null;
+    const file_start = section.offset + @as(usize, @intCast(rel));
+    const section_end = section.offset + section.size;
+    if (file_start >= executable.len or section_end > executable.len) return null;
+    const slice = executable[file_start..section_end];
+    const nul = std.mem.findScalar(u8, slice, 0) orelse return null;
+    return slice[0..nul];
+}
+
+/// Recognizes Win64 `errorlog_string(const std::string&)` by checking `[reg + 0x10] == 0` guard and `"errorlog.txt"` reference.
+fn isRcxStdStringLogger(
+    executable: []const u8,
+    section: executable_layout.Section,
+    address: u64,
+    body: []const u8,
+) bool {
+    var cursor: usize = 0;
+    var rcx_aliases: u16 = Gpr.rcx.mask();
+    var saw_size_check = false;
+    var saw_errorlog = false;
+
+    for (0..32) |_| {
+        if (cursor >= body.len) break;
+        const step = decoder.decode(body[cursor..], address + cursor) catch break;
+
+        // Track `mov reg, rcx` (or alias) so `cmp qword ptr [rbx + 0x10], 0` is recognized.
+        if (step.effects.source_register != 0 and step.effects.destination_register != 0) {
+            const src_bit = registers.registerBit(step.effects.source_register);
+            const dst_bit = registers.registerBit(step.effects.destination_register);
+            if ((rcx_aliases & src_bit) != 0) {
+                rcx_aliases |= dst_bit;
+            } else {
+                rcx_aliases &= ~dst_bit;
+            }
+        } else if (step.effects.registers_written != 0) {
+            rcx_aliases &= ~step.effects.registers_written;
+        }
+
+        if (step.effects.memory_read) |mem| {
+            if (mem.displacement == 0x10 and mem.width == 8) {
+                const base_bit = registers.registerBit(mem.base);
+                if ((rcx_aliases & base_bit) != 0) saw_size_check = true;
+            }
+        }
+
+        if (step.rip_relative_address) |target| {
+            if (readCStringAtAddress(executable, section, target)) |text| {
+                if (std.mem.eql(u8, text, "errorlog.txt")) saw_errorlog = true;
+            }
+        }
+
+        if (step.flow == .ret or step.flow == .jump) break;
+        cursor += step.length;
+    }
+
+    return saw_size_check and saw_errorlog;
+}
+
+/// Discovers logger functions in `executable` by inspecting functions that reference `"errorlog.txt"`.
+fn findPeLoggerTargets(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    section: executable_layout.Section,
+    refs: []const padding_patch.Reference,
+) !std.AutoHashMapUnmanaged(u64, LoggerKind) {
+    var targets: std.AutoHashMapUnmanaged(u64, LoggerKind) = .empty;
+    errdefer targets.deinit(allocator);
+
+    for (refs) |ref| {
+        if (ref.kind != .rip_relative) continue;
+        const text = readCStringAtAddress(executable, section, ref.target) orelse continue;
+        if (!std.mem.eql(u8, text, "errorlog.txt")) continue;
+
+        const bounds: code_ranges.CodeRange = if (pe.runtimeFunctionBounds(executable, ref.source) catch null) |rf|
+            .{ .begin = rf.begin, .end = rf.end }
+        else if (pe.leafFunctionBoundsAt(executable, ref.source) catch null) |lf|
+            .{ .begin = lf.begin, .end = lf.end }
+        else
+            continue;
+        const code_section = (try pe.codeSectionAt(executable, bounds.begin)) orelse continue;
+        if (bounds.begin < code_section.address or bounds.end > code_section.address + code_section.size) continue;
+        const start_off = code_section.offset + @as(usize, @intCast(bounds.begin - code_section.address));
+        const len: usize = @intCast(bounds.end - bounds.begin);
+        if (start_off + len > executable.len) continue;
+        const body = executable[start_off..][0..len];
+
+        if (try pe.isRcxCStringLogger(executable, bounds.begin, body)) {
+            try targets.put(allocator, bounds.begin, .cstr);
+        } else if (isRcxStdStringLogger(executable, section, bounds.begin, body)) {
+            try targets.put(allocator, bounds.begin, .std_string);
+        }
+    }
+
+    return targets;
+}
+
+/// Clears caller-saved register tracking entries after a `call` instruction.
+fn clearCallerSaved(reg_refs: *[17]OriginSet) void {
+    for (CALLER_SAVED_SLOTS) |slot| {
+        reg_refs[slot] = .{};
+    }
+}
+
+/// Clears register origins for every register bit set in `written_mask`.
+fn clearWrittenRegisters(reg_refs: *[17]OriginSet, written_mask: u16) void {
+    for (1..17) |slot| {
+        if ((written_mask & registers.registerBit(@intCast(slot))) != 0) {
+            reg_refs[slot] = .{};
+        }
+    }
+}
+
+/// Merges any conditional branch snapshots targeting `address` into `reg_refs`.
+fn mergeSnapshotsAt(address: u64, snapshots: []BranchSnapshot, snapshot_count: usize, reg_refs: *[17]OriginSet) void {
+    for (snapshots[0..snapshot_count]) |snap| {
+        if (snap.target != address) continue;
+        for (1..17) |slot| {
+            reg_refs[slot].merge(snap.reg_refs[slot]);
+        }
+    }
+}
+
+/// Records literal loads that flow into a single `errorlog_string` call at `call_addr`.
+fn traceLoggerCallSite(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    section: executable_layout.Section,
+    code_section: executable_layout.Section,
+    call_addr: u64,
+    kind: LoggerKind,
+    result: *Protected,
+) !void {
+    const fn_begin = if (pe.runtimeFunctionBounds(executable, call_addr) catch null) |bounds|
+        bounds.begin
+    else
+        code_section.address;
+    const window_start = @max(fn_begin, call_addr -| 192);
+    if (window_start < code_section.address or call_addr > code_section.address + code_section.size) return;
+
+    const start_off = code_section.offset + @as(usize, @intCast(window_start - code_section.address));
+    const end_off = code_section.offset + @as(usize, @intCast(call_addr - code_section.address));
+    if (end_off > executable.len or start_off >= end_off) return;
+
+    var steps_buf: [96]DecodedStep = undefined;
+    var step_count: usize = 0;
+    var cursor: usize = start_off;
+    var addr: u64 = window_start;
+    while (cursor < end_off and step_count < steps_buf.len) {
+        const inst = decoder.decode(executable[cursor..end_off], addr) catch {
+            cursor += 1;
+            addr += 1;
+            continue;
+        };
+        if (inst.flow == .ret or inst.flow == .stop or inst.flow == .jump) {
+            // Only track within the linear sequence leading to the call after any hard control-flow boundary.
+            step_count = 0;
+        } else {
+            steps_buf[step_count] = .{ .address = addr, .instruction = inst };
+            step_count += 1;
+        }
+        cursor += inst.length;
+        addr += inst.length;
+    }
+    const steps = steps_buf[0..step_count];
+    if (steps.len == 0) return;
+
+    if (kind == .cstr) {
+        var reg_refs: [17]OriginSet = @splat(.{});
+        var snapshots: [8]BranchSnapshot = undefined;
+        var snapshot_count: usize = 0;
+        for (steps) |s| {
+            mergeSnapshotsAt(s.address, &snapshots, snapshot_count, &reg_refs);
+            const inst = s.instruction;
+            if (inst.flow == .call) {
+                clearCallerSaved(&reg_refs);
+                continue;
+            }
+            if (inst.flow == .conditional) {
+                if (inst.branch_target) |target| {
+                    if (target > s.address and target <= call_addr and snapshot_count < snapshots.len) {
+                        snapshots[snapshot_count] = .{ .target = target, .reg_refs = reg_refs };
+                        snapshot_count += 1;
+                    }
+                }
+                continue;
+            }
+            if (inst.rip_relative_address) |target| {
+                if (target >= section.address and target - section.address < section.size) {
+                    if (inst.effects.destination_register != 0 and inst.effects.destination_register < 17) {
+                        reg_refs[inst.effects.destination_register] = OriginSet.setSingle(.{ .source = s.address, .target = target });
+                    }
+                    continue;
+                }
+            }
+            if (inst.effects.source_register != 0 and inst.effects.destination_register != 0 and inst.effects.source_register < 17 and inst.effects.destination_register < 17) {
+                reg_refs[inst.effects.destination_register] = reg_refs[inst.effects.source_register];
+            } else if (inst.effects.registers_written != 0) {
+                clearWrittenRegisters(&reg_refs, inst.effects.registers_written);
+            }
+        }
+        mergeSnapshotsAt(call_addr, &snapshots, snapshot_count, &reg_refs);
+        const rcx_origins = reg_refs[Gpr.rcx.slot()];
+        for (rcx_origins.items[0..rcx_origins.len]) |origin| {
+            try result.addresses.put(allocator, origin.target, {});
+            try result.log_sources.put(allocator, origin.source, {});
+        }
+        return;
+    }
+
+    // For `errorlog_string(const std::string&)`, identify the stack slot passed in RCX at `call_addr`.
+    var target_slot: ?decoder.BaseAddress = null;
+    var back = steps.len;
+    while (back > 0) {
+        back -= 1;
+        const inst = steps[back].instruction;
+        if (inst.flow == .call) break;
+        if (inst.effects.destination_register == Gpr.rcx.slot()) {
+            target_slot = inst.effects.base_address;
+            break;
+        }
+    }
+    const slot = target_slot orelse return;
+
+    var reg_refs: [17]OriginSet = @splat(.{});
+    var snapshots: [8]BranchSnapshot = undefined;
+    var snapshot_count: usize = 0;
+    var last_rcx_slot: ?decoder.BaseAddress = null;
+    var pending_fragments: [16]RefOrigin = undefined;
+    var pending_count: usize = 0;
+
+    for (steps) |s| {
+        mergeSnapshotsAt(s.address, &snapshots, snapshot_count, &reg_refs);
+        const inst = s.instruction;
+        if (inst.flow == .call) {
+            if (last_rcx_slot) |rcx_slot| {
+                if (rcx_slot.register == slot.register and rcx_slot.displacement == slot.displacement) {
+                    const builder_kind: pe.RdxBuilderKind = if (inst.branch_target) |target| blk: {
+                        const body = (try pe.codeAt(executable, target)) orelse break :blk .none;
+                        break :blk try pe.classifyRdxBuilderCallee(executable, target, body);
+                    } else .none;
+                    if (builder_kind != .none) {
+                        if (builder_kind == .assign) pending_count = 0;
+                        const rdx_origins = reg_refs[Gpr.rdx.slot()];
+                        for (rdx_origins.items[0..rdx_origins.len]) |origin| {
+                            if (pending_count < pending_fragments.len) {
+                                pending_fragments[pending_count] = origin;
+                                pending_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            clearCallerSaved(&reg_refs);
+            last_rcx_slot = null;
+            continue;
+        }
+        if (inst.flow == .conditional) {
+            if (inst.branch_target) |target| {
+                if (target > s.address and target <= call_addr and snapshot_count < snapshots.len) {
+                    snapshots[snapshot_count] = .{ .target = target, .reg_refs = reg_refs };
+                    snapshot_count += 1;
+                }
+            }
+            continue;
+        }
+
+        if (inst.effects.destination_register == Gpr.rcx.slot()) {
+            last_rcx_slot = inst.effects.base_address;
+        } else if (inst.effects.registers_written & Gpr.rcx.mask() != 0) {
+            last_rcx_slot = null;
+        }
+
+        if (inst.rip_relative_address) |target| {
+            if (target >= section.address and target - section.address < section.size) {
+                if (inst.effects.destination_register != 0 and inst.effects.destination_register < 17) {
+                    reg_refs[inst.effects.destination_register] = OriginSet.setSingle(.{ .source = s.address, .target = target });
+                }
+                continue;
+            }
+        }
+        if (inst.effects.source_register != 0 and inst.effects.destination_register != 0 and inst.effects.source_register < 17 and inst.effects.destination_register < 17) {
+            reg_refs[inst.effects.destination_register] = reg_refs[inst.effects.source_register];
+        } else if (inst.effects.registers_written != 0) {
+            clearWrittenRegisters(&reg_refs, inst.effects.registers_written);
+        }
+    }
+
+    for (pending_fragments[0..pending_count]) |origin| {
+        try result.addresses.put(allocator, origin.target, {});
+        try result.log_sources.put(allocator, origin.source, {});
+    }
+}
+
+/// Scans `direct_branches` for calls to `errorlog_string` and marks literals flowing into them as log-protected.
+pub fn findProtected(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    section: executable_layout.Section,
+    is_elf: bool,
+    refs: []const padding_patch.Reference,
+    direct_branches: []const branch_index.DirectBranch,
+) !Protected {
+    var result = Protected{};
+    errdefer result.deinit(allocator);
+    if (is_elf or direct_branches.len == 0) return result;
+
+    var logger_targets = try findPeLoggerTargets(allocator, executable, section, refs);
+    defer logger_targets.deinit(allocator);
+    if (logger_targets.count() == 0) return result;
+
+    for (direct_branches) |branch| {
+        const kind = logger_targets.get(branch.target) orelse continue;
+        const code_section = (try pe.codeSectionAt(executable, branch.source)) orelse continue;
+        try traceLoggerCallSite(
+            allocator,
+            executable,
+            section,
+            code_section,
+            branch.source,
+            kind,
+            &result,
+        );
+    }
+
+    const count = result.addresses.count();
+    if (count != 0) {
+        const sorted = try allocator.alloc(u64, count);
+        var index: usize = 0;
+        var it = result.addresses.keyIterator();
+        while (it.next()) |addr| {
+            sorted[index] = addr.*;
+            index += 1;
+        }
+        std.mem.sort(u64, sorted, {}, std.sort.asc(u64));
+        result.sorted_addresses = sorted;
+    }
+
+    return result;
+}
+
+test "log_protection: detects std::string arguments to errorlog_string and preserves UI strings" {
+    const allocator = std.testing.allocator;
+    const coff = std.coff;
+    const OptionalHeader = coff.OptionalHeader.@"PE32+";
+    const pe_offset: usize = 64;
+    const coff_offset: usize = pe_offset + coff.pe_signature.len;
+    const optional_offset: usize = coff_offset + @sizeOf(coff.Header);
+    const directory_offset: usize = optional_offset + @sizeOf(OptionalHeader);
+    const section_table_offset: usize = directory_offset + 6 * @sizeOf(coff.ImageDataDirectory);
+    const rdata_offset: u32 = 512;
+    const text_offset: u32 = 768;
+    const pdata_offset: u32 = 1152;
+    const text_rva: u32 = 0x1000;
+    const rdata_rva: u32 = 0x2000;
+    const pdata_rva: u32 = 0x3000;
+
+    var rdata_bytes = std.mem.zeroes([0x60]u8);
+    @memcpy(rdata_bytes[0x00 .. 0x00 + "errorlog.txt".len], "errorlog.txt");
+    @memcpy(rdata_bytes[0x10 .. 0x10 + "Unrecognized Token: ".len], "Unrecognized Token: ");
+    @memcpy(rdata_bytes[0x30 .. 0x30 + "Shared Alert".len], "Shared Alert");
+    @memcpy(rdata_bytes[0x40 .. 0x40 + "Normal UI".len], "Normal UI");
+
+    var bytes: [1536]u8 = @splat(0);
+    pe_fixture.build(&bytes, rdata_offset, &rdata_bytes);
+
+    var header = try executable_layout.read(coff.Header, &bytes, coff_offset);
+    header.number_of_sections = 3;
+    header.size_of_optional_header = @sizeOf(OptionalHeader) + 6 * @sizeOf(coff.ImageDataDirectory);
+    executable_layout.writeFixture(coff.Header, &bytes, coff_offset, header);
+
+    var optional = try executable_layout.read(OptionalHeader, &bytes, optional_offset);
+    optional.size_of_headers = rdata_offset;
+    optional.number_of_rva_and_sizes = 6;
+    executable_layout.writeFixture(OptionalHeader, &bytes, optional_offset, optional);
+
+    executable_layout.writeFixture(
+        coff.ImageDataDirectory,
+        &bytes,
+        directory_offset + 3 * @sizeOf(coff.ImageDataDirectory),
+        .{ .virtual_address = pdata_rva, .size = 48 },
+    );
+
+    var rdata_header = try executable_layout.read(
+        coff.SectionHeader,
+        &bytes,
+        optional_offset + @sizeOf(OptionalHeader),
+    );
+    rdata_header.virtual_address = rdata_rva;
+    executable_layout.writeFixture(coff.SectionHeader, &bytes, section_table_offset, rdata_header);
+
+    var text_bytes: [0x120]u8 = undefined;
+    @memset(&text_bytes, 0xCC);
+
+    // Function 1 [0x1000, 0x1020): errorlog_string(const std::string&) using R15 (slot 16)
+    text_bytes[0x00..0x03].* = .{ 0x49, 0x89, 0xCF };
+    text_bytes[0x03..0x08].* = .{ 0x49, 0x83, 0x7F, 0x10, 0x00 };
+    text_bytes[0x08..0x0A].* = .{ 0x74, 0x0A };
+    text_bytes[0x0A..0x0D].* = .{ 0x48, 0x8D, 0x3D };
+    const err_disp = @as(i32, @intCast(rdata_rva + 0x00)) - @as(i32, @intCast(text_rva + 0x0A + 7));
+    std.mem.writeInt(i32, text_bytes[0x0D..0x11], err_disp, .little);
+    text_bytes[0x11] = 0xC3;
+
+    // Function 2 [0x1020, 0x1040): verified C-string length wrapper jumping to std::string::append stub [0x10B0, 0x10E0)
+    @memcpy(text_bytes[0x20..][0..pe.C_STRING_LENGTH_LOOP.len], pe.C_STRING_LENGTH_LOOP);
+    const jmp_disp = @as(i32, @intCast(text_rva + 0xB0)) - @as(i32, @intCast(text_rva + 0x20 + pe.C_STRING_LENGTH_LOOP.len + 4));
+    std.mem.writeInt(i32, text_bytes[0x20 + pe.C_STRING_LENGTH_LOOP.len ..][0..4], jmp_disp, .little);
+
+    // Function 3 [0x1048, 0x10B0): unrelated drawCaption(message, "Normal UI") then std::string builder + errorlog_string
+    text_bytes[0x48..0x4B].* = .{ 0x48, 0x8D, 0x15 };
+    std.mem.writeInt(i32, text_bytes[0x4B..0x4F], @as(i32, @intCast(rdata_rva + 0x40)) - @as(i32, @intCast(text_rva + 0x48 + 7)), .little);
+    text_bytes[0x4F..0x53].* = .{ 0x48, 0x8D, 0x4D, 0xE0 };
+    text_bytes[0x53] = 0xE8;
+    std.mem.writeInt(i32, text_bytes[0x54..0x58], @as(i32, @intCast(text_rva + 0x100)) - @as(i32, @intCast(text_rva + 0x53 + 5)), .little);
+
+    text_bytes[0x58..0x5B].* = .{ 0x48, 0x8D, 0x15 };
+    std.mem.writeInt(i32, text_bytes[0x5B..0x5F], @as(i32, @intCast(rdata_rva + 0x10)) - @as(i32, @intCast(text_rva + 0x58 + 7)), .little);
+    text_bytes[0x5F..0x63].* = .{ 0x48, 0x8D, 0x4D, 0xE0 };
+    text_bytes[0x63] = 0xE8;
+    std.mem.writeInt(i32, text_bytes[0x64..0x68], @as(i32, @intCast(text_rva + 0x20)) - @as(i32, @intCast(text_rva + 0x63 + 5)), .little);
+
+    text_bytes[0x68..0x6B].* = .{ 0x48, 0x8D, 0x15 };
+    std.mem.writeInt(i32, text_bytes[0x6B..0x6F], @as(i32, @intCast(rdata_rva + 0x30)) - @as(i32, @intCast(text_rva + 0x68 + 7)), .little);
+    text_bytes[0x6F..0x73].* = .{ 0x48, 0x8D, 0x4D, 0xE0 };
+    text_bytes[0x73] = 0xE8;
+    std.mem.writeInt(i32, text_bytes[0x74..0x78], @as(i32, @intCast(text_rva + 0x20)) - @as(i32, @intCast(text_rva + 0x73 + 5)), .little);
+
+    text_bytes[0x78..0x7C].* = .{ 0x48, 0x8D, 0x4D, 0xE0 };
+    text_bytes[0x7C] = 0xE8;
+    std.mem.writeInt(i32, text_bytes[0x7D..0x81], @as(i32, @intCast(text_rva + 0x00)) - @as(i32, @intCast(text_rva + 0x7C + 5)), .little);
+    text_bytes[0x81] = 0xC3;
+
+    // Function 4 [0x10B0, 0x1100): std::string::append stub
+    @memcpy(text_bytes[0xB0..][0..pe.STRING_APPEND_PREFIX.len], pe.STRING_APPEND_PREFIX);
+    text_bytes[0xB0 + pe.STRING_APPEND_PREFIX.len] = 0xC3;
+
+    // Function 5 [0x1100, 0x1110): unrelated drawCaption stub
+    text_bytes[0x100] = 0xC3;
+
+    var text_header = std.mem.zeroes(coff.SectionHeader);
+    text_header.name = ".text\x00\x00\x00".*;
+    text_header.virtual_size = text_bytes.len;
+    text_header.virtual_address = text_rva;
+    text_header.size_of_raw_data = text_bytes.len;
+    text_header.pointer_to_raw_data = text_offset;
+    text_header.flags.CNT_CODE = true;
+    text_header.flags.MEM_EXECUTE = true;
+    text_header.flags.MEM_READ = true;
+    executable_layout.writeFixture(
+        coff.SectionHeader,
+        &bytes,
+        section_table_offset + @sizeOf(coff.SectionHeader),
+        text_header,
+    );
+    @memcpy(bytes[text_offset..][0..text_bytes.len], &text_bytes);
+
+    var pdata_bytes = std.mem.zeroes([48]u8);
+    std.mem.writeInt(u32, pdata_bytes[0..4], text_rva + 0x00, .little);
+    std.mem.writeInt(u32, pdata_bytes[4..8], text_rva + 0x20, .little);
+    std.mem.writeInt(u32, pdata_bytes[12..16], text_rva + 0x20, .little);
+    std.mem.writeInt(u32, pdata_bytes[16..20], text_rva + 0x48, .little);
+    std.mem.writeInt(u32, pdata_bytes[24..28], text_rva + 0x48, .little);
+    std.mem.writeInt(u32, pdata_bytes[28..32], text_rva + 0xB0, .little);
+    std.mem.writeInt(u32, pdata_bytes[36..40], text_rva + 0xB0, .little);
+    std.mem.writeInt(u32, pdata_bytes[40..44], text_rva + 0x100, .little);
+
+    var pdata_header = std.mem.zeroes(coff.SectionHeader);
+    pdata_header.name = ".pdata\x00\x00".*;
+    pdata_header.virtual_size = pdata_bytes.len;
+    pdata_header.virtual_address = pdata_rva;
+    pdata_header.size_of_raw_data = pdata_bytes.len;
+    pdata_header.pointer_to_raw_data = pdata_offset;
+    pdata_header.flags.CNT_INITIALIZED_DATA = true;
+    pdata_header.flags.MEM_READ = true;
+    executable_layout.writeFixture(
+        coff.SectionHeader,
+        &bytes,
+        section_table_offset + 2 * @sizeOf(coff.SectionHeader),
+        pdata_header,
+    );
+    @memcpy(bytes[pdata_offset..][0..pdata_bytes.len], &pdata_bytes);
+
+    const section = try pe.stringSection(&bytes);
+    var direct_branches: std.ArrayList(branch_index.DirectBranch) = .empty;
+    defer direct_branches.deinit(allocator);
+    const refs = try padding_patch.collectReferencesAndBranches(
+        allocator,
+        &bytes,
+        section,
+        false,
+        &direct_branches,
+    );
+    defer allocator.free(refs);
+
+    var protected = try findProtected(
+        allocator,
+        &bytes,
+        section,
+        false,
+        refs,
+        direct_branches.items,
+    );
+    defer protected.deinit(allocator);
+
+    try std.testing.expectEqual(true, protected.isProtectedAddress(rdata_rva + 0x10)); // Unrecognized Token:
+    try std.testing.expectEqual(true, protected.isProtectedAddress(rdata_rva + 0x30)); // Shared Alert
+    try std.testing.expectEqual(false, protected.isProtectedAddress(rdata_rva + 0x40)); // Normal UI
+    try std.testing.expectEqual(true, protected.isLogCode(text_rva + 0x58));
+    try std.testing.expectEqual(true, protected.isLogCode(text_rva + 0x68));
+    try std.testing.expectEqual(false, protected.isLogCode(text_rva + 0x48));
+}

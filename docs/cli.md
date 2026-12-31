@@ -117,6 +117,7 @@ It keeps printable ASCII strings with at least one letter, and excludes:
 - PE import-table strings
 - Explicit file paths and assembled path segments without an independent non-path code reference
 - XML tags, XML declarations, and XML-export-only strings without an independent non-XML code reference
+- Log-writing strings passed to `errorlog_string` without an independent non-log code reference
 
 ## extract_context_strings
 

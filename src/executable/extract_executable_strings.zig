@@ -2,6 +2,7 @@ const std = @import("std");
 const LiteralIterator = @import("common/LiteralIterator.zig");
 const branch_index = @import("common/branch_index.zig");
 const executable_layout = @import("common/executable_layout.zig");
+const log_protection = @import("common/log_protection.zig");
 const lua_protection = @import("common/lua_protection.zig");
 const padding_patch = @import("common/padding_patch.zig");
 const path_protection = @import("common/path_protection.zig");
@@ -37,15 +38,19 @@ pub const Candidates = struct {
     lua: *const lua_protection.Protected,
     path: *const path_protection.Protected,
     xml: ?*const xml_protection.Protected = null,
+    log: ?*const log_protection.Protected = null,
     import_addresses: []const u64 = &.{},
     refs: []const padding_patch.Reference,
     items: std.ArrayList(Candidate) = .empty,
 
-    /// Returns whether `code_address` falls inside protected Lua or XML-export code.
+    /// Returns whether `code_address` falls inside protected Lua, XML-export, or log-writing code.
     pub fn isProtectedCode(self: *const Candidates, code_address: u64) bool {
         if (self.lua.isLuaCode(code_address)) return true;
         if (self.xml) |xp| {
             if (xp.isXmlCode(code_address)) return true;
+        }
+        if (self.log) |lg| {
+            if (lg.isLogCode(code_address)) return true;
         }
         return false;
     }
@@ -63,7 +68,14 @@ pub const Candidates = struct {
             const path_protected = self.path.hasProtectedAddressInSpan(addr, text.len) or path_protection.isExplicitPath(text);
             const import_protected = pe.hasImportAddressInSpan(self.import_addresses, addr, text.len);
             const xml_protected = (if (self.xml) |xp| xp.hasProtectedAddressInSpan(addr, text.len) else false) or xml_protection.isExplicitXml(text);
-            if ((lua_protected or path_protected or import_protected or xml_protected) and !self.path.hasIndependentCodeReference(self.refs, addr, self.lua, self.xml)) return;
+            const log_protected = if (self.log) |lg| lg.hasProtectedAddressInSpan(addr, text.len) else false;
+            if ((lua_protected or path_protected or import_protected or xml_protected or log_protected) and !self.path.hasIndependentCodeReference(
+                self.refs,
+                addr,
+                self.lua,
+                self.xml,
+                self.log,
+            )) return;
             if (try isProtectedTarget(self.executable, self.refs, addr, text.len)) return;
         } else if (path_protection.isExplicitPath(text) or xml_protection.isExplicitXml(text)) {
             return;
@@ -299,6 +311,15 @@ pub fn scanExecutableStrings(allocator: std.mem.Allocator, executable: []const u
         false,
         refs,
     );
+    const log = try allocator.create(log_protection.Protected);
+    log.* = try log_protection.findProtected(
+        allocator,
+        executable,
+        section,
+        false,
+        refs,
+        branches.branches orelse &.{},
+    );
     const import_addresses = try pe.collectImportStringAddresses(allocator, executable);
     var candidates: Candidates = .{
         .allocator = allocator,
@@ -307,6 +328,7 @@ pub fn scanExecutableStrings(allocator: std.mem.Allocator, executable: []const u
         .lua = lua,
         .path = path,
         .xml = xml,
+        .log = log,
         .import_addresses = import_addresses,
         .refs = refs,
     };

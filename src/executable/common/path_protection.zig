@@ -5,6 +5,7 @@ const elf = @import("../elf/elf.zig");
 const pe = @import("../pe/pe.zig");
 const x86_trace = @import("../x86/x86_trace.zig");
 const executable_layout = @import("executable_layout.zig");
+const log_protection = @import("log_protection.zig");
 const lua_protection = @import("lua_protection.zig");
 const padding_patch = @import("padding_patch.zig");
 const xml_protection = @import("xml_protection.zig");
@@ -97,13 +98,14 @@ pub const Protected = struct {
     }
 
     /// Returns whether sorted `refs` contain at least one RIP-relative reference to `address`
-    /// that is outside path code, embedded Lua code, and XML-export code.
+    /// that is outside path code, embedded Lua code, XML-export code, and log-writing code.
     pub fn hasIndependentCodeReference(
         self: *const Protected,
         refs: []const padding_patch.Reference,
         address: u64,
         lua: *const lua_protection.Protected,
         xml: ?*const xml_protection.Protected,
+        log: ?*const log_protection.Protected,
     ) bool {
         var index = std.sort.lowerBound(padding_patch.Reference, refs, address, compareRefTarget);
         while (index < refs.len and refs[index].target == address) : (index += 1) {
@@ -111,6 +113,9 @@ pub const Protected = struct {
             if (self.isPathCode(refs[index].source) or lua.isLuaCode(refs[index].source)) continue;
             if (xml) |xp| {
                 if (xp.isXmlCode(refs[index].source)) continue;
+            }
+            if (log) |lp| {
+                if (lp.isLogCode(refs[index].source)) continue;
             }
             return true;
         }
@@ -607,8 +612,20 @@ test "path_protection: detects assembled path segments via forward trace and pre
     try std.testing.expectEqual(false, protected.isPathCode(text_address + 39));
 
     const empty_lua: lua_protection.Protected = .{};
-    try std.testing.expectEqual(false, protected.hasIndependentCodeReference(refs, prefix_rva, &empty_lua, null));
-    try std.testing.expectEqual(true, protected.hasIndependentCodeReference(refs, objects_rva, &empty_lua, null));
+    try std.testing.expectEqual(false, protected.hasIndependentCodeReference(
+        refs,
+        prefix_rva,
+        &empty_lua,
+        null,
+        null,
+    ));
+    try std.testing.expectEqual(true, protected.hasIndependentCodeReference(
+        refs,
+        objects_rva,
+        &empty_lua,
+        null,
+        null,
+    ));
 }
 
 test "path_protection: handles preceding segment loads and register copies while ignoring cleared candidates" {
