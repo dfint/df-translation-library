@@ -46,6 +46,16 @@ jobs:
         with:
           version: ${{ steps.manifest.outputs.minimum_zig_version }}
 
+      - name: Cache Zig build and package cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/zig
+            .zig-cache
+          key: ${{ runner.os }}-zig-cache-${{ steps.manifest.outputs.minimum_zig_version }}-${{ hashFiles('build.zig.zon', 'build.zig', 'lint/**') }}
+          restore-keys: |
+            ${{ runner.os }}-zig-cache-${{ steps.manifest.outputs.minimum_zig_version }}-
+
       - name: Check formatting
         run: zig fmt --check .
 
