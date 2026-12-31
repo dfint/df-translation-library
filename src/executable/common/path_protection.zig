@@ -109,11 +109,18 @@ pub fn isExplicitPath(text: []const u8) bool {
     }
     if (!has_alnum) return false;
 
-    const last = text[text.len - 1];
-    if (last == '/' or last == '\\') return true;
+    if (isDirectoryPrefix(text, sep_count)) return true;
     if (sep_count >= 2 and !isUiSlashList(text)) return true;
     if (sep_count >= 1 and containsPathFormatSpecifier(text)) return true;
     return hasResourceExtension(text);
+}
+
+/// Returns whether `text` is a directory prefix ending with `/` or `\`, excluding capitalized UI labels like `"Abduction/"`.
+fn isDirectoryPrefix(text: []const u8, sep_count: usize) bool {
+    const last = text[text.len - 1];
+    if (last == '\\') return true;
+    if (last != '/') return false;
+    return sep_count >= 2 or !std.ascii.isUpper(text[0]);
 }
 
 /// Returns whether `text` is a `/`-separated list of Title-Case or ALL-CAPS words (e.g. `"Cups/Mugs/Goblets"`, `"YES/NO/CANCEL"`).
@@ -138,16 +145,15 @@ fn isUiSlashList(text: []const u8) bool {
 pub fn isPathAnchor(text: []const u8) bool {
     if (isPathSeparator(text)) return true;
     if (text.len < 2 or isAllowlisted(text)) return false;
-    var has_sep = false;
+    var sep_count: usize = 0;
     var has_alnum = false;
     for (text) |byte| {
         if (byte <= ' ' or byte > '~') return false;
-        if (byte == '/' or byte == '\\') has_sep = true;
+        if (byte == '/' or byte == '\\') sep_count += 1;
         if (std.ascii.isAlphanumeric(byte)) has_alnum = true;
     }
-    if (!has_sep or !has_alnum) return false;
-    const last = text[text.len - 1];
-    return last == '/' or last == '\\' or containsPathFormatSpecifier(text);
+    if (sep_count == 0 or !has_alnum) return false;
+    return isDirectoryPrefix(text, sep_count) or containsPathFormatSpecifier(text);
 }
 
 /// Returns whether `text` looks like a short identifier-like folder or file name segment.
@@ -447,6 +453,7 @@ fn compareRefSourceKey(source: u64, ref: padding_patch.Reference) std.math.Order
 
 test "path_protection: classifies explicit paths without false positives on UI strings or /bucker" {
     try std.testing.expectEqual(true, isExplicitPath("data/init/"));
+    try std.testing.expectEqual(true, isExplicitPath("save/"));
     try std.testing.expectEqual(true, isExplicitPath("raw\\"));
     try std.testing.expectEqual(true, isExplicitPath("data/init/objects"));
     try std.testing.expectEqual(true, isExplicitPath("data/init/%s"));
@@ -463,6 +470,8 @@ test "path_protection: classifies explicit paths without false positives on UI s
     try std.testing.expectEqual(false, isExplicitPath("Fog/Rain/Snow"));
     try std.testing.expectEqual(false, isExplicitPath("YES/NO/CANCEL"));
     try std.testing.expectEqual(false, isExplicitPath("Save game?"));
+    try std.testing.expectEqual(false, isExplicitPath("Abduction/"));
+    try std.testing.expectEqual(false, isExplicitPath("Artifact/"));
     try std.testing.expectEqual(false, isExplicitPath("%d/%d"));
     try std.testing.expectEqual(false, isExplicitPath("%u/%u"));
     try std.testing.expectEqual(false, isExplicitPath("/"));
