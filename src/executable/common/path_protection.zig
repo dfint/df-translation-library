@@ -254,12 +254,15 @@ fn collectTracePathSegments(
     var anchor_regs: u16 = steps[0].instruction.effects.registers_written;
     if (anchor_regs == 0) return;
 
-    const SegmentLoad = struct { address: u64, target: u64 };
+    const SegmentLoad = struct { address: u64, target: u64, regs: u16 };
     var candidates: [16]SegmentLoad = undefined;
     var count: usize = 0;
 
     for (steps[1 .. steps.len - 1]) |step| {
         const written = step.instruction.effects.registers_written;
+        for (candidates[0..count]) |*candidate| {
+            candidate.regs &= ~written;
+        }
         if (step.instruction.rip_relative_address) |target| {
             const text = literalAt(data, section.address, target) orelse {
                 anchor_regs &= ~written;
@@ -272,8 +275,8 @@ fn collectTracePathSegments(
                 break;
             }
             anchor_regs = remaining_anchor;
-            if ((isPathSegmentCandidate(text) or isExplicitPath(text)) and count < candidates.len) {
-                candidates[count] = .{ .address = step.address, .target = target };
+            if ((isPathSegmentCandidate(text) or isExplicitPath(text)) and written != 0 and count < candidates.len) {
+                candidates[count] = .{ .address = step.address, .target = target, .regs = written };
                 count += 1;
             }
         } else {
@@ -284,6 +287,7 @@ fn collectTracePathSegments(
 
     if (anchor_regs == 0) return;
     for (candidates[0..count]) |candidate| {
+        if (candidate.regs == 0) continue;
         try result.addresses.put(allocator, candidate.target, {});
         try result.path_sources.put(allocator, candidate.address, {});
     }
