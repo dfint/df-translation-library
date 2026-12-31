@@ -176,7 +176,7 @@ fn printPatchSummary(io: std.Io, summary: library.PatchSummary, show_timings: bo
     try stdout.interface.print(
         "Processed executable strings: total {d}, patched {d} (using padding {d}, " ++
             "relocated {d}), skipped {d} (too long {d}, ambiguous {d}, pointer table {d}, " ++
-            "interior reference {d}, lua {d}, path {d}, comparison {d}, consumer {d})\n",
+            "interior reference {d}, lua {d}, path {d}, import {d}, comparison {d}, consumer {d})\n",
         .{
             stats.total(),
             stats.patched,
@@ -189,6 +189,7 @@ fn printPatchSummary(io: std.Io, summary: library.PatchSummary, show_timings: bo
             stats.protected_interior,
             stats.protected_lua,
             stats.protected_path,
+            stats.protected_import,
             stats.protected_comparison,
             stats.protected_consumer,
         },

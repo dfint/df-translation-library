@@ -1688,6 +1688,80 @@ fn importName(bytes: []const u8, image: Image, rva: u32, size: usize) ?[]const u
     return executable_layout.region(bytes, offset, size) catch null;
 }
 
+/// Collects sorted, deduplicated RVAs of DLL names and imported symbol names from the PE Import Directory.
+pub fn collectImportStringAddresses(allocator: std.mem.Allocator, bytes: []const u8) ![]u64 {
+    const image = readImage(bytes) catch return &.{};
+    if (image.optional.number_of_rva_and_sizes <= spec.IMPORT_DIRECTORY_INDEX) return &.{};
+    const directory = executable_layout.read(
+        coff.ImageDataDirectory,
+        image.directories,
+        spec.IMPORT_DIRECTORY_INDEX * @sizeOf(coff.ImageDataDirectory),
+    ) catch return &.{};
+    if (directory.size < @sizeOf(coff.ImportDirectoryEntry)) return &.{};
+    const start = rvaToOffset(image, directory.virtual_address, directory.size) catch return &.{};
+    const descriptors = executable_layout.region(bytes, start, directory.size) catch return &.{};
+
+    var addresses: std.ArrayList(u64) = .empty;
+    errdefer addresses.deinit(allocator);
+
+    const entry_size = @sizeOf(coff.ImportDirectoryEntry);
+    const Lookup = coff.ImportLookupTableEntry(.@"PE32+");
+    const stride = @sizeOf(Lookup);
+    const hint_size = @offsetOf(coff.ImportHintNameEntry, "name");
+
+    for (0..descriptors.len / entry_size) |index| {
+        const descriptor = executable_layout.read(
+            coff.ImportDirectoryEntry,
+            descriptors,
+            index * entry_size,
+        ) catch break;
+        if (descriptor.name_rva == 0) break;
+        try addresses.append(allocator, descriptor.name_rva);
+
+        const table_rva = if (descriptor.import_lookup_table_rva != 0)
+            descriptor.import_lookup_table_rva
+        else
+            descriptor.import_address_table_rva;
+        if (table_rva == 0) continue;
+
+        const table_start = rvaToOffset(image, table_rva, stride) catch continue;
+        var cursor: usize = table_start;
+        while (cursor + stride <= bytes.len) : (cursor += stride) {
+            const raw = executable_layout.read(u64, bytes, cursor) catch break;
+            if (raw == 0) break;
+            const entry = executable_layout.read(Lookup, bytes, cursor) catch break;
+            if (!entry.is_ordinal and entry._ == 0 and entry.payload.hint_name_rva != 0) {
+                try addresses.append(allocator, @as(u64, entry.payload.hint_name_rva) + hint_size);
+            }
+        }
+    }
+
+    if (addresses.items.len == 0) return &.{};
+    std.mem.sort(u64, addresses.items, {}, std.sort.asc(u64));
+    var unique_len: usize = 1;
+    for (addresses.items[1..]) |addr| {
+        if (addr != addresses.items[unique_len - 1]) {
+            addresses.items[unique_len] = addr;
+            unique_len += 1;
+        }
+    }
+    addresses.shrinkAndFree(allocator, unique_len);
+    return addresses.toOwnedSlice(allocator);
+}
+
+/// Returns whether any sorted import string address falls within `[start, start + length)`.
+pub fn hasImportAddressInSpan(sorted_addresses: []const u64, start: u64, length: usize) bool {
+    if (length == 0 or sorted_addresses.len == 0) return false;
+    const end = std.math.add(u64, start, length) catch std.math.maxInt(u64);
+    const index = std.sort.lowerBound(u64, sorted_addresses, start, compareAddress);
+    return index < sorted_addresses.len and sorted_addresses[index] < end;
+}
+
+/// Orders addresses for binary search in `hasImportAddressInSpan`.
+fn compareAddress(address: u64, candidate: u64) std.math.Order {
+    return std.math.order(address, candidate);
+}
+
 /// Verifies the null guard, byte scan, and direct handoff to MSVC string assignment.
 fn isHeapCStringWrapper(image: []const u8, address: u64, body: []const u8) !bool {
     if (body.len < HEAP_ASSIGN_OFFSET + DIRECT_CALL_SIZE or !std.mem.startsWith(u8, body, x86_constants.TEST_RDX_RDX ++ x86_constants.JE_REL32_PREFIX) or !std.mem.startsWith(u8, body[HEAP_SETUP_OFFSET..], HEAP_C_STRING_SETUP) or !std.mem.startsWith(u8, body[HEAP_SCAN_OFFSET..], HEAP_C_STRING_SCAN)) return false;
@@ -3103,4 +3177,28 @@ test "pe: isR8CStringConcatWrapper setups align with directCallTarget offsets" {
     try std.testing.expect(std.mem.startsWith(u8, wrapper[R8_CONCAT_ALLOC_OFFSET - (R8_CONCAT_ALLOC_SETUP.len - 1) ..], R8_CONCAT_ALLOC_SETUP));
     try std.testing.expect(std.mem.startsWith(u8, wrapper[R8_CONCAT_FIRST_MEMCPY_OFFSET - (R8_CONCAT_FIRST_MEMCPY_SETUP.len - 1) ..], R8_CONCAT_FIRST_MEMCPY_SETUP));
     try std.testing.expect(std.mem.startsWith(u8, wrapper[R8_CONCAT_SECOND_MEMCPY_OFFSET - (R8_CONCAT_SECOND_MEMCPY_SETUP.len - 1) ..], R8_CONCAT_SECOND_MEMCPY_SETUP));
+}
+
+test "pe: collectImportStringAddresses extracts DLL and symbol name RVAs" {
+    const allocator = std.testing.allocator;
+    const pe_fixture = @import("pe_fixture.zig");
+    var bytes: [2048]u8 = @splat(0);
+    try pe_fixture.buildDirectStringCall(&bytes, STRING_ASSIGN_PREFIX, true, false);
+    const iat_rva = try pe_fixture.addRuntimeImport(&bytes, "SDL_Delay");
+    _ = iat_rva;
+
+    const addrs = try collectImportStringAddresses(allocator, &bytes);
+    defer allocator.free(addrs);
+    try std.testing.expectEqual(@as(usize, 2), addrs.len);
+    const image = try readImage(&bytes);
+    var found_dll = false;
+    var found_sym = false;
+    for (addrs) |addr| {
+        const offset = try rvaToOffset(image, @intCast(addr), 1);
+        const text = std.mem.sliceTo(bytes[offset..], 0);
+        if (std.mem.eql(u8, text, "VCRUNTIME140.dll")) found_dll = true;
+        if (std.mem.eql(u8, text, "SDL_Delay")) found_sym = true;
+    }
+    try std.testing.expectEqual(true, found_dll);
+    try std.testing.expectEqual(true, found_sym);
 }

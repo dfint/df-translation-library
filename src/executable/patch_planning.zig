@@ -39,6 +39,7 @@ pub const LiteralDecision = enum {
     protected_interior,
     protected_lua,
     protected_path,
+    protected_import,
     protected_comparison,
     protected_consumer,
     resized,
@@ -57,19 +58,21 @@ const Entry = struct {
     protected_interior: bool = false,
     protected_lua: bool = false,
     protected_path: bool = false,
+    protected_import: bool = false,
     protected_comparison: bool = false,
     protected_consumer: bool = false,
     protected_lua_keyword: bool = false,
     protected_path_shared: bool = false,
+    protected_import_shared: bool = false,
     length_operand: ?usize = null,
     relocated: bool = false,
     copied_in_text: bool = false,
     shorten_at_nul: bool = false,
     padding_operand_shared: bool = false,
 
-    /// Returns whether in-place rewriting is forbidden due to Lua, path, comparison, or consumer protection.
+    /// Returns whether in-place rewriting is forbidden due to Lua, path, import, comparison, or consumer protection.
     pub fn isProtected(self: Entry) bool {
-        return self.protected_lua or self.protected_path or self.protected_comparison or self.protected_consumer;
+        return self.protected_lua or self.protected_path or self.protected_import or self.protected_comparison or self.protected_consumer;
     }
 
     /// Resolves the final action after all planning passes have updated this literal.
@@ -78,6 +81,7 @@ const Entry = struct {
         if (self.relocated) return .relocated;
         if (self.protected_lua) return if (self.copied_in_text) .relocated else .protected_lua;
         if (self.protected_path) return if (self.copied_in_text) .relocated else .protected_path;
+        if (self.protected_import) return if (self.copied_in_text) .relocated else .protected_import;
         if (self.protected_comparison) return if (self.copied_in_text) .relocated else .protected_comparison;
         if (self.protected_consumer) return if (self.copied_in_text) .relocated else .protected_consumer;
         if (self.technical_table) return if (self.copied_in_text) .relocated else .pointer_table;
@@ -98,12 +102,13 @@ const Entry = struct {
             .protected_interior,
             .protected_lua,
             .protected_path,
+            .protected_import,
             .protected_comparison,
             .protected_consumer,
             .too_long,
             => {},
         }
-        if (self.isProtected() and !self.protected_lua_keyword and !self.protected_path_shared) return false;
+        if (self.isProtected() and !self.protected_lua_keyword and !self.protected_path_shared and !self.protected_import_shared) return false;
         if (self.technical_table and !self.technical_table_external_ref) return false;
         return true;
     }
@@ -316,6 +321,7 @@ pub const Stats = struct {
     protected_interior: usize = 0,
     protected_lua: usize = 0,
     protected_path: usize = 0,
+    protected_import: usize = 0,
     protected_comparison: usize = 0,
     protected_consumer: usize = 0,
 
@@ -332,6 +338,7 @@ pub const Stats = struct {
                 .protected_interior => result.protected_interior += 1,
                 .protected_lua => result.protected_lua += 1,
                 .protected_path => result.protected_path += 1,
+                .protected_import => result.protected_import += 1,
                 .protected_comparison => result.protected_comparison += 1,
                 .protected_consumer => result.protected_consumer += 1,
                 .too_long => result.too_long += 1,
@@ -359,7 +366,7 @@ pub const Stats = struct {
     pub fn skipped(self: Stats) usize {
         return self.too_long + self.ambiguous + self.pointer_table +
             self.protected_interior + self.protected_lua + self.protected_path +
-            self.protected_comparison + self.protected_consumer;
+            self.protected_import + self.protected_comparison + self.protected_consumer;
     }
 
     /// Returns the total number of patched and skipped positions.
@@ -638,6 +645,7 @@ fn planFormatSpecificRelocations(
     elf_cfg_cache: *elf_function_cfg.CfgCache,
     lua_protected: *const lua_protection.Protected,
     path_protected: *const path_protection.Protected,
+    import_addresses: []const u64,
 ) !usize {
     if (is_elf) {
         if (plan.allowsElfCode()) {
@@ -662,6 +670,7 @@ fn planFormatSpecificRelocations(
             entries,
             lua_protected,
             path_protected,
+            import_addresses,
         );
     }
 
@@ -694,6 +703,7 @@ fn planFormatSpecificRelocations(
         plan,
         lua_protected,
         path_protected,
+        import_addresses,
     );
     try planPeBranchMutations(
         context,
@@ -712,6 +722,7 @@ fn planFormatSpecificRelocations(
         entries,
         lua_protected,
         path_protected,
+        import_addresses,
     );
 }
 
@@ -781,6 +792,8 @@ fn planLiteralEdits(
     }
 
     const imports = try findCStringImports(executable);
+    const import_addresses = if (!is_elf) try pe.collectImportStringAddresses(allocator, executable) else &.{};
+    defer if (import_addresses.len != 0) allocator.free(import_addresses);
     markLuaProtectedEntries(
         section,
         lua_protected,
@@ -790,6 +803,14 @@ fn planLiteralEdits(
     );
     markPathProtectedEntries(
         section,
+        lua_protected,
+        path_protected,
+        refs,
+        entries,
+    );
+    markImportProtectedEntries(
+        section,
+        import_addresses,
         lua_protected,
         path_protected,
         refs,
@@ -811,6 +832,7 @@ fn planLiteralEdits(
         section,
         lua_protected,
         path_protected,
+        import_addresses,
         refs,
         entries,
     );
@@ -925,6 +947,7 @@ fn planLiteralEdits(
             elf_cfg_cache,
             lua_protected,
             path_protected,
+            import_addresses,
         )
     else
         0;
@@ -967,7 +990,7 @@ fn planLiteralEdit(
     const refs = analysis.refs;
     const index = analysis.index;
     if (entry.isProtected()) {
-        if ((entry.protected_lua_keyword or entry.protected_path_shared) and !entry.ambiguous) {
+        if ((entry.protected_lua_keyword or entry.protected_path_shared or entry.protected_import_shared) and !entry.ambiguous) {
             if (relocation_plan) |plan| {
                 var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
                 const full = padding_patch.referencesFor(refs, &cursor, address, 1);
@@ -1369,6 +1392,7 @@ fn planPeSetccPairs(
     plan: *relocation.Plan,
     lua_protected: *const lua_protection.Protected,
     path_protected: *const path_protection.Protected,
+    import_addresses: []const u64,
 ) !usize {
     const section = context.section;
     const data = context.executable[section.offset..][0..section.size];
@@ -1380,8 +1404,8 @@ fn planPeSetccPairs(
         if (lua_protected.isLuaCode(candidate.first.source) or path_protected.isPathCode(candidate.first.source)) continue;
         const first = literalAt(data, section.address, candidate.first.target).?;
         const second = literalAt(data, section.address, candidate.alternate_target).?;
-        const first_protected = lua_protected.hasProtectedAddressInSpan(candidate.first.target, first.len) or path_protected.hasProtectedAddressInSpan(candidate.first.target, first.len) or path_protection.isExplicitPath(first);
-        const second_protected = lua_protected.hasProtectedAddressInSpan(candidate.alternate_target, second.len) or path_protected.hasProtectedAddressInSpan(candidate.alternate_target, second.len) or path_protection.isExplicitPath(second);
+        const first_protected = lua_protected.hasProtectedAddressInSpan(candidate.first.target, first.len) or path_protected.hasProtectedAddressInSpan(candidate.first.target, first.len) or pe.hasImportAddressInSpan(import_addresses, candidate.first.target, first.len) or path_protection.isExplicitPath(first);
+        const second_protected = lua_protected.hasProtectedAddressInSpan(candidate.alternate_target, second.len) or path_protected.hasProtectedAddressInSpan(candidate.alternate_target, second.len) or pe.hasImportAddressInSpan(import_addresses, candidate.alternate_target, second.len) or path_protection.isExplicitPath(second);
         const first_translation = if (first_protected)
             null
         else
@@ -1558,6 +1582,27 @@ fn markPathProtectedEntries(
     }
 }
 
+/// Marks dictionary literals that are PE Import Directory DLL or symbol names.
+fn markImportProtectedEntries(
+    section: executable_layout.Section,
+    import_addresses: []const u64,
+    lua_protected: *const lua_protection.Protected,
+    path_protected: *const path_protection.Protected,
+    refs: []const padding_patch.Reference,
+    entries: *Entries,
+) void {
+    if (import_addresses.len == 0) return;
+    var iterator = entries.iterator();
+    while (iterator.next()) |item| {
+        const entry = item.value_ptr;
+        const address = section.address + entry.offset;
+        if (pe.hasImportAddressInSpan(import_addresses, address, item.key_ptr.len)) {
+            entry.protected_import = true;
+            entry.protected_import_shared = path_protected.hasIndependentCodeReference(refs, address, lua_protected);
+        }
+    }
+}
+
 /// Marks pointer-table entries and protects ELF or table-backed interior bytes.
 fn markTableEntries(
     section: executable_layout.Section,
@@ -1584,14 +1629,16 @@ fn markAmbiguousExternalRefs(
     section: executable_layout.Section,
     lua_protected: *const lua_protection.Protected,
     path_protected: *const path_protection.Protected,
+    import_addresses: []const u64,
     refs: []const padding_patch.Reference,
     entries: *Entries,
 ) void {
+    _ = import_addresses;
     var has_candidate = false;
     var check_iter = entries.valueIterator();
     while (check_iter.next()) |entry| {
         if (!entry.ambiguous) continue;
-        if ((entry.technical_table and !entry.technical_table_external_ref) or (entry.isProtected() and !entry.protected_lua_keyword and !entry.protected_path_shared)) {
+        if ((entry.technical_table and !entry.technical_table_external_ref) or (entry.isProtected() and !entry.protected_lua_keyword and !entry.protected_path_shared and !entry.protected_import_shared)) {
             has_candidate = true;
             break;
         }
@@ -1609,13 +1656,16 @@ fn markAmbiguousExternalRefs(
                 entry.technical_table_external_ref = true;
             }
         }
-        if (entry.isProtected() and !entry.protected_lua_keyword and !entry.protected_path_shared) {
+        if (entry.isProtected() and !entry.protected_lua_keyword and !entry.protected_path_shared and !entry.protected_import_shared) {
             const has_independent = path_protected.hasIndependentCodeReference(refs, address, lua_protected);
             if (entry.protected_lua and has_independent) {
                 entry.protected_lua_keyword = true;
             }
             if (entry.protected_path and has_independent) {
                 entry.protected_path_shared = true;
+            }
+            if (entry.protected_import and has_independent) {
+                entry.protected_import_shared = true;
             }
         }
     }
@@ -1917,6 +1967,7 @@ fn planSuffixes(
     entries: *Entries,
     lua_protected: *const lua_protection.Protected,
     path_protected: *const path_protection.Protected,
+    import_addresses: []const u64,
 ) !usize {
     const executable = context.executable;
     const section = context.section;
@@ -1968,7 +2019,7 @@ fn planSuffixes(
         if (references.len == 0 or references[first].target == owner) continue;
         const address = references[first].target;
         const suffix = text[@intCast(address - owner)..];
-        if (lua_protected.hasProtectedAddressInSpan(address, suffix.len) or path_protected.hasProtectedAddressInSpan(address, suffix.len) or path_protection.isExplicitPath(suffix)) continue;
+        if (lua_protected.hasProtectedAddressInSpan(address, suffix.len) or path_protected.hasProtectedAddressInSpan(address, suffix.len) or pe.hasImportAddressInSpan(import_addresses, address, suffix.len) or path_protection.isExplicitPath(suffix)) continue;
         const translation = (try dictionary.get(.{ .original_string = suffix })) orelse continue;
         if (translation.len <= suffix.len) continue;
         if (try plan.record(
@@ -2400,6 +2451,7 @@ test "patch_planning: markAmbiguousExternalRefs checks duplicate occurrences" {
         section,
         &lua_protected,
         &path_protected,
+        &.{},
         &refs,
         &entries,
     );

@@ -35,6 +35,7 @@ pub const Candidates = struct {
     section: executable_layout.Section,
     lua: *const lua_protection.Protected,
     path: *const path_protection.Protected,
+    import_addresses: []const u64 = &.{},
     refs: []const padding_patch.Reference,
     items: std.ArrayList(Candidate) = .empty,
 
@@ -48,7 +49,8 @@ pub const Candidates = struct {
         if (address) |addr| {
             const lua_protected = self.lua.hasProtectedAddressInSpan(addr, text.len);
             const path_protected = self.path.hasProtectedAddressInSpan(addr, text.len) or path_protection.isExplicitPath(text);
-            if ((lua_protected or path_protected) and !self.path.hasIndependentCodeReference(self.refs, addr, self.lua)) return;
+            const import_protected = pe.hasImportAddressInSpan(self.import_addresses, addr, text.len);
+            if ((lua_protected or path_protected or import_protected) and !self.path.hasIndependentCodeReference(self.refs, addr, self.lua)) return;
             if (try isProtectedTarget(self.executable, self.refs, addr, text.len)) return;
         } else if (path_protection.isExplicitPath(text)) {
             return;
@@ -269,12 +271,14 @@ pub fn scanExecutableStrings(allocator: std.mem.Allocator, executable: []const u
         false,
         refs,
     );
+    const import_addresses = try pe.collectImportStringAddresses(allocator, executable);
     var candidates: Candidates = .{
         .allocator = allocator,
         .executable = executable,
         .section = section,
         .lua = lua,
         .path = path,
+        .import_addresses = import_addresses,
         .refs = refs,
     };
     try collectData(&candidates, executable, section, refs);
