@@ -105,21 +105,31 @@ fn looksLikeText(text: []const u8) bool {
     return has_letter;
 }
 
-/// Adds a referenced string unless its address is inside a complete literal already collected.
+/// File offset and length of a complete aligned literal in the string section.
+const LiteralSpan = struct {
+    offset: usize,
+    len: usize,
+
+    /// Compares a target offset with the start of a literal span for binary search.
+    fn compareOffset(offset: usize, span: LiteralSpan) std.math.Order {
+        return std.math.order(offset, span.offset);
+    }
+};
+
+/// Adds a referenced string unless its address is inside a complete literal already scanned.
 fn addTarget(
     candidates: *Candidates,
     data: []const u8,
     section: executable_layout.Section,
     address: u64,
-    literal_count: usize,
+    literal_spans: []const LiteralSpan,
 ) !void {
     if (address < section.address or address - section.address >= data.len) return;
     const offset = section.offset + @as(usize, @intCast(address - section.address));
-    const literals = candidates.items.items[0..literal_count];
-    const index = std.sort.lowerBound(Candidate, literals, offset, Candidate.compareOffset);
+    const index = std.sort.lowerBound(LiteralSpan, literal_spans, offset, LiteralSpan.compareOffset);
     if (index > 0) {
-        const previous = literals[index - 1];
-        if (offset - previous.offset < previous.text.len) return;
+        const previous = literal_spans[index - 1];
+        if (offset - previous.offset < previous.len) return;
     }
     const text = planning.literalAt(data, section.address, address) orelse return;
     try candidates.add(offset, text);
@@ -133,9 +143,16 @@ fn collectData(
     refs: []const padding_patch.Reference,
 ) !void {
     const data = executable[section.offset..][0..section.size];
+    var literal_spans: std.ArrayList(LiteralSpan) = .empty;
+    defer literal_spans.deinit(candidates.allocator);
     var literals: LiteralIterator = .{ .data = data, .alignment = section.literal_alignment };
-    while (literals.next()) |literal| try candidates.add(section.offset + literal.offset, literal.text);
-    const literal_count = candidates.items.items.len;
+    while (literals.next()) |literal| {
+        const offset = section.offset + literal.offset;
+        if (looksLikeText(literal.text)) {
+            try literal_spans.append(candidates.allocator, .{ .offset = offset, .len = literal.text.len });
+        }
+        try candidates.add(offset, literal.text);
+    }
 
     var previous: ?u64 = null;
     for (refs) |ref| {
@@ -146,7 +163,7 @@ fn collectData(
             data,
             section,
             ref.target,
-            literal_count,
+            literal_spans.items,
         );
     }
 
@@ -157,7 +174,7 @@ fn collectData(
         data,
         section,
         pair.alternate_target,
-        literal_count,
+        literal_spans.items,
     );
 }
 
@@ -464,4 +481,80 @@ test "extract_executable_strings: keeps mixed-branch lookup and technical table 
         },
     };
     try std.testing.expectEqual(false, try isProtectedTarget(&bytes, &tech_and_ui, 0x2000, 5));
+}
+
+test "extract_executable_strings: skips interior suffix references inside filtered path literals" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const data = "save/world.sav\x00\x00Hello\x00";
+    const section: executable_layout.Section = .{
+        .offset = 0,
+        .size = data.len,
+        .address = 0x1000,
+        .literal_alignment = 1,
+    };
+    const refs = [_]padding_patch.Reference{
+        .{
+            .kind = .rip_relative,
+            .source = 0x2000,
+            .file_offset = 0,
+            .target = 0x1000 + "save/world.s".len, // interior suffix "av"
+            .instruction_length = 7,
+            .code_remaining = 7,
+        },
+    };
+    var empty_lua: lua_protection.Protected = .{};
+    var empty_path: path_protection.Protected = .{};
+    var candidates: Candidates = .{
+        .allocator = allocator,
+        .executable = data,
+        .section = section,
+        .lua = &empty_lua,
+        .path = &empty_path,
+        .refs = &refs,
+    };
+    try collectData(&candidates, data, section, &refs);
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try candidates.write(&writer);
+    try std.testing.expectEqualStrings("Hello\n", writer.buffered());
+}
+
+test "extract_executable_strings: keeps referenced text following binary bytes in an aligned run" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const data = "\x9a\x99\x99\x99\x99\x99\xb9\x3fHello\x00";
+    const section: executable_layout.Section = .{
+        .offset = 0,
+        .size = data.len,
+        .address = 0x1000,
+        .literal_alignment = 1,
+    };
+    const refs = [_]padding_patch.Reference{
+        .{
+            .kind = .rip_relative,
+            .source = 0x2000,
+            .file_offset = 0,
+            .target = 0x1008,
+            .instruction_length = 7,
+            .code_remaining = 7,
+        },
+    };
+    var empty_lua: lua_protection.Protected = .{};
+    var empty_path: path_protection.Protected = .{};
+    var candidates: Candidates = .{
+        .allocator = allocator,
+        .executable = data,
+        .section = section,
+        .lua = &empty_lua,
+        .path = &empty_path,
+        .refs = &refs,
+    };
+    try collectData(&candidates, data, section, &refs);
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try candidates.write(&writer);
+    try std.testing.expectEqualStrings("Hello\n", writer.buffered());
 }
