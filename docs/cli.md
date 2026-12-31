@@ -103,12 +103,20 @@ zig build run -Ddev=true -Doptimize=ReleaseFast -- extract_executable_strings \
   --source "path/to/Dwarf Fortress.exe" --output executable-strings.txt
 ```
 
-The UTF-8 file contains one candidate per line, in order of first occurrence in the executable.
-The scan includes aligned literals, referenced text, targets of pointer tables and text recovered from
-recognized instructions. It keeps printable ASCII strings with at least one letter, excludes strings
-containing `$`, `^` or `@`, and excludes PE import-table strings, explicit file paths, assembled path
-segments that have no independent non-path code reference, and XML tags or XML-export-only strings that have no
-independent non-XML code reference. Leading and trailing spaces are preserved.
+The UTF-8 file contains one candidate per line, in order of first occurrence in the executable. Leading and trailing
+spaces are preserved.
+
+The scan includes:
+- Aligned literals
+- Referenced text
+- Targets of pointer tables
+- Text recovered from recognized instructions
+
+It keeps printable ASCII strings with at least one letter, and excludes:
+- Strings containing `$`, `^`, or `@`
+- PE import-table strings
+- Explicit file paths and assembled path segments without an independent non-path code reference
+- XML tags, XML declarations, and XML-export-only strings without an independent non-XML code reference
 
 ## extract_context_strings
 

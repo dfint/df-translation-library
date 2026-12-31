@@ -125,9 +125,13 @@ tools:
 - **Excluded (technical pointer tables)**: Entries marked `technical_table` (targets of technical pointer tables) are
   omitted unless `technical_table_external_ref` is also set (indicating an external reference outside the technical
   table).
-- **Included**: Remaining skipped translatable entries with decisions `.too_long`, `.ambiguous`, `.pointer_table`
-  (non-technical or externally referenced), `.protected_interior`, or externally referenced `.protected_lua`,
-  `.protected_path`, `.protected_xml`, `.protected_import`, `.protected_comparison`, and `.protected_consumer`.
+- **Included**: Remaining skipped translatable entries with decisions:
+  - `.too_long`
+  - `.ambiguous`
+  - `.pointer_table` (non-technical or externally referenced)
+  - `.protected_interior`
+  - Externally referenced `.protected_lua`, `.protected_path`, `.protected_xml`, `.protected_import`,
+    `.protected_comparison`, and `.protected_consumer`
 
 ### Path checks and atomicity
 
