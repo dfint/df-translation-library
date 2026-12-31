@@ -46,8 +46,9 @@ pub const Candidates = struct {
         else
             null;
         if (address) |addr| {
-            if (self.lua.hasProtectedAddressInSpan(addr, text.len) and !self.lua.hasGameCodeReference(self.refs, addr)) return;
-            if ((self.path.hasProtectedAddressInSpan(addr, text.len) or path_protection.isExplicitPath(text)) and !self.path.hasNonPathCodeReference(self.refs, addr)) return;
+            const lua_protected = self.lua.hasProtectedAddressInSpan(addr, text.len);
+            const path_protected = self.path.hasProtectedAddressInSpan(addr, text.len) or path_protection.isExplicitPath(text);
+            if ((lua_protected or path_protected) and !self.path.hasIndependentCodeReference(self.refs, addr, self.lua)) return;
             if (try isProtectedTarget(self.executable, self.refs, addr, text.len)) return;
         } else if (path_protection.isExplicitPath(text)) {
             return;

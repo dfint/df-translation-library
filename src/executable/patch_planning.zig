@@ -781,8 +781,20 @@ fn planLiteralEdits(
     }
 
     const imports = try findCStringImports(executable);
-    markLuaProtectedEntries(section, lua_protected, refs, entries);
-    markPathProtectedEntries(section, path_protected, refs, entries);
+    markLuaProtectedEntries(
+        section,
+        lua_protected,
+        path_protected,
+        refs,
+        entries,
+    );
+    markPathProtectedEntries(
+        section,
+        lua_protected,
+        path_protected,
+        refs,
+        entries,
+    );
     try markLuaFieldLookups(
         allocator,
         executable,
@@ -1512,6 +1524,7 @@ fn planBranchMutations(
 fn markLuaProtectedEntries(
     section: executable_layout.Section,
     lua_protected: *const lua_protection.Protected,
+    path_protected: *const path_protection.Protected,
     refs: []const padding_patch.Reference,
     entries: *Entries,
 ) void {
@@ -1521,7 +1534,7 @@ fn markLuaProtectedEntries(
         const address = section.address + entry.offset;
         if (lua_protected.hasProtectedAddressInSpan(address, item.key_ptr.len)) {
             entry.protected_lua = true;
-            entry.protected_lua_keyword = lua_protected.hasGameCodeReference(refs, address);
+            entry.protected_lua_keyword = path_protected.hasIndependentCodeReference(refs, address, lua_protected);
         }
     }
 }
@@ -1529,6 +1542,7 @@ fn markLuaProtectedEntries(
 /// Marks dictionary literals that are explicit paths or assembled path segments.
 fn markPathProtectedEntries(
     section: executable_layout.Section,
+    lua_protected: *const lua_protection.Protected,
     path_protected: *const path_protection.Protected,
     refs: []const padding_patch.Reference,
     entries: *Entries,
@@ -1539,7 +1553,7 @@ fn markPathProtectedEntries(
         const address = section.address + entry.offset;
         if (path_protected.hasProtectedAddressInSpan(address, item.key_ptr.len) or path_protection.isExplicitPath(item.key_ptr.*)) {
             entry.protected_path = true;
-            entry.protected_path_shared = path_protected.hasNonPathCodeReference(refs, address);
+            entry.protected_path_shared = path_protected.hasIndependentCodeReference(refs, address, lua_protected);
         }
     }
 }
@@ -1596,10 +1610,11 @@ fn markAmbiguousExternalRefs(
             }
         }
         if (entry.isProtected() and !entry.protected_lua_keyword and !entry.protected_path_shared) {
-            if (entry.protected_lua and lua_protected.hasGameCodeReference(refs, address)) {
+            const has_independent = path_protected.hasIndependentCodeReference(refs, address, lua_protected);
+            if (entry.protected_lua and has_independent) {
                 entry.protected_lua_keyword = true;
             }
-            if (entry.protected_path and path_protected.hasNonPathCodeReference(refs, address)) {
+            if (entry.protected_path and has_independent) {
                 entry.protected_path_shared = true;
             }
         }
