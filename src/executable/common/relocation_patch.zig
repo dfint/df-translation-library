@@ -26,6 +26,7 @@ const lua_protection = @import("lua_protection.zig");
 const padding = @import("padding_patch.zig");
 const path_protection = @import("path_protection.zig");
 const intersections = @import("trace_intersections.zig");
+const xml_protection = @import("xml_protection.zig");
 
 const ReferenceSelection = union(enum) {
     all,
@@ -33,6 +34,7 @@ const ReferenceSelection = union(enum) {
         imports: elf_consumer.CStringImports,
         lua_protected: ?*const lua_protection.Protected = null,
         path_protected: ?*const path_protection.Protected = null,
+        xml_protected: ?*const xml_protection.Protected = null,
     },
     elf_replace_suffix,
     elf_assign,
@@ -293,6 +295,7 @@ pub const Plan = struct {
             translation,
             null,
             null,
+            null,
         );
     }
 
@@ -307,6 +310,7 @@ pub const Plan = struct {
         translation: []const u8,
         lua_protected: ?*const lua_protection.Protected,
         path_protected: ?*const path_protection.Protected,
+        xml_protected: ?*const xml_protection.Protected,
     ) !bool {
         if (refs.len == 0 or refs[0].target < owner or std.mem.indexOfScalar(u8, translation, 0) != null) return false;
         return self.recordReferences(
@@ -322,6 +326,7 @@ pub const Plan = struct {
                     .imports = self.elf_relocation_imports,
                     .lua_protected = lua_protected,
                     .path_protected = path_protected,
+                    .xml_protected = xml_protected,
                 },
             },
             null,
@@ -414,6 +419,9 @@ pub const Plan = struct {
                 }
                 if (selection.independent.path_protected) |pp| {
                     if (pp.isPathCode(ref.source)) continue;
+                }
+                if (selection.independent.xml_protected) |xp| {
+                    if (xp.isXmlCode(ref.source)) continue;
                 }
             }
             const lengths = try self.referenceLengths(

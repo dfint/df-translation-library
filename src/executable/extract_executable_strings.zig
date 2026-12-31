@@ -5,6 +5,7 @@ const executable_layout = @import("common/executable_layout.zig");
 const lua_protection = @import("common/lua_protection.zig");
 const padding_patch = @import("common/padding_patch.zig");
 const path_protection = @import("common/path_protection.zig");
+const xml_protection = @import("common/xml_protection.zig");
 const planning = @import("patch_planning.zig");
 const pe = @import("pe/pe.zig");
 const pe_append = @import("pe/pe_append_copy.zig");
@@ -35,9 +36,19 @@ pub const Candidates = struct {
     section: executable_layout.Section,
     lua: *const lua_protection.Protected,
     path: *const path_protection.Protected,
+    xml: ?*const xml_protection.Protected = null,
     import_addresses: []const u64 = &.{},
     refs: []const padding_patch.Reference,
     items: std.ArrayList(Candidate) = .empty,
+
+    /// Returns whether `code_address` falls inside protected Lua or XML-export code.
+    pub fn isProtectedCode(self: *const Candidates, code_address: u64) bool {
+        if (self.lua.isLuaCode(code_address)) return true;
+        if (self.xml) |xp| {
+            if (xp.isXmlCode(code_address)) return true;
+        }
+        return false;
+    }
 
     /// Retains a text candidate and its file offset for ordered output.
     pub fn add(self: *Candidates, offset: usize, text: []const u8) !void {
@@ -51,9 +62,10 @@ pub const Candidates = struct {
             const lua_protected = self.lua.hasProtectedAddressInSpan(addr, text.len);
             const path_protected = self.path.hasProtectedAddressInSpan(addr, text.len) or path_protection.isExplicitPath(text);
             const import_protected = pe.hasImportAddressInSpan(self.import_addresses, addr, text.len);
-            if ((lua_protected or path_protected or import_protected) and !self.path.hasIndependentCodeReference(self.refs, addr, self.lua)) return;
+            const xml_protected = (if (self.xml) |xp| xp.hasProtectedAddressInSpan(addr, text.len) else false) or xml_protection.isExplicitXml(text);
+            if ((lua_protected or path_protected or import_protected or xml_protected) and !self.path.hasIndependentCodeReference(self.refs, addr, self.lua, self.xml)) return;
             if (try isProtectedTarget(self.executable, self.refs, addr, text.len)) return;
-        } else if (path_protection.isExplicitPath(text)) {
+        } else if (path_protection.isExplicitPath(text) or xml_protection.isExplicitXml(text)) {
             return;
         }
         try self.items.append(self.allocator, .{ .offset = offset, .text = try self.allocator.dupe(u8, text) });
@@ -214,7 +226,7 @@ fn collectCode(
         null,
     );
     for (heap) |candidate| {
-        if (candidates.lua.isLuaCode(candidate.address)) continue;
+        if (candidates.isProtectedCode(candidate.address)) continue;
         const start = candidate.file_offset - @as(usize, @intCast(candidate.address - candidate.block));
         try candidates.add(start, candidate.original);
     }
@@ -227,13 +239,13 @@ fn collectCode(
         null,
     );
     for (inline_copies) |*candidate| {
-        if (candidates.lua.isLuaCode(candidate.address)) continue;
+        if (candidates.isProtectedCode(candidate.address)) continue;
         try candidates.add(candidate.file_offset, candidate.original[0..candidate.original_len]);
     }
 
     const menu = try pe_menu.find(allocator, branches, executable, section);
     for (menu) |*candidate| {
-        if (candidates.lua.isLuaCode(candidate.address)) continue;
+        if (candidates.isProtectedCode(candidate.address)) continue;
         try candidates.add(candidate.file_offset, candidate.original[0..candidate.original_len]);
     }
 
@@ -279,6 +291,14 @@ pub fn scanExecutableStrings(allocator: std.mem.Allocator, executable: []const u
         false,
         refs,
     );
+    const xml = try allocator.create(xml_protection.Protected);
+    xml.* = try xml_protection.findProtected(
+        allocator,
+        executable,
+        section,
+        false,
+        refs,
+    );
     const import_addresses = try pe.collectImportStringAddresses(allocator, executable);
     var candidates: Candidates = .{
         .allocator = allocator,
@@ -286,6 +306,7 @@ pub fn scanExecutableStrings(allocator: std.mem.Allocator, executable: []const u
         .section = section,
         .lua = lua,
         .path = path,
+        .xml = xml,
         .import_addresses = import_addresses,
         .refs = refs,
     };
@@ -655,4 +676,113 @@ test "extract_executable_strings: skips unreferenced short literals while keepin
     var writer = std.Io.Writer.fixed(&buffer);
     try candidates.write(&writer);
     try std.testing.expectEqualStrings("Yes\n", writer.buffered());
+}
+
+test "extract_executable_strings: skips XML tags and XML-only strings while keeping pooled UI strings" {
+    const pe_fixture = @import("pe/pe_fixture.zig");
+    const coff = std.coff;
+    const OptionalHeader = coff.OptionalHeader.@"PE32+";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const pe_offset: usize = 64;
+    const coff_offset: usize = pe_offset + coff.pe_signature.len;
+    const optional_offset: usize = coff_offset + @sizeOf(coff.Header);
+    const directory_offset: usize = optional_offset + @sizeOf(OptionalHeader);
+    const section_table_offset: usize = directory_offset + 6 * @sizeOf(coff.ImageDataDirectory);
+    const rdata_offset: u32 = 512;
+    const text_offset: u32 = 768;
+    const pdata_offset: u32 = 1024;
+    const text_rva: u32 = 0x1000;
+    const rdata_rva: u32 = 0x2000;
+    const pdata_rva: u32 = 0x3000;
+
+    var rdata_bytes = std.mem.zeroes([0x40]u8);
+    @memcpy(rdata_bytes[0x00 .. 0x00 + "<structure>".len], "<structure>");
+    @memcpy(rdata_bytes[0x10 .. 0x10 + "xml_only_text".len], "xml_only_text");
+    @memcpy(rdata_bytes[0x20 .. 0x20 + "Autumn".len], "Autumn");
+    @memcpy(rdata_bytes[0x30 .. 0x30 + "ui_only".len], "ui_only");
+
+    var bytes: [1536]u8 = @splat(0);
+    pe_fixture.build(&bytes, rdata_offset, &rdata_bytes);
+
+    var header = try executable_layout.read(coff.Header, &bytes, coff_offset);
+    header.number_of_sections = 3;
+    header.size_of_optional_header = @sizeOf(OptionalHeader) + 6 * @sizeOf(coff.ImageDataDirectory);
+    executable_layout.writeFixture(coff.Header, &bytes, coff_offset, header);
+
+    var optional = try executable_layout.read(OptionalHeader, &bytes, optional_offset);
+    optional.size_of_headers = rdata_offset;
+    optional.number_of_rva_and_sizes = 6;
+    executable_layout.writeFixture(OptionalHeader, &bytes, optional_offset, optional);
+
+    executable_layout.writeFixture(
+        coff.ImageDataDirectory,
+        &bytes,
+        directory_offset + 3 * @sizeOf(coff.ImageDataDirectory),
+        .{ .virtual_address = pdata_rva, .size = 24 },
+    );
+
+    var rdata_header = try executable_layout.read(
+        coff.SectionHeader,
+        &bytes,
+        optional_offset + @sizeOf(OptionalHeader),
+    );
+    rdata_header.virtual_address = rdata_rva;
+    executable_layout.writeFixture(coff.SectionHeader, &bytes, section_table_offset, rdata_header);
+
+    var text_bytes: [0x40]u8 = undefined;
+    @memset(&text_bytes, 0xCC);
+    const lea_0 = @as(i32, @intCast(rdata_rva + 0x00)) - @as(i32, @intCast(text_rva + 0x00 + 7));
+    const lea_1 = @as(i32, @intCast(rdata_rva + 0x10)) - @as(i32, @intCast(text_rva + 0x07 + 7));
+    const lea_2 = @as(i32, @intCast(rdata_rva + 0x20)) - @as(i32, @intCast(text_rva + 0x0E + 7));
+    const lea_3 = @as(i32, @intCast(rdata_rva + 0x20)) - @as(i32, @intCast(text_rva + 0x20 + 7));
+    const lea_4 = @as(i32, @intCast(rdata_rva + 0x30)) - @as(i32, @intCast(text_rva + 0x27 + 7));
+
+    text_bytes[0x00..0x03].* = .{ 0x48, 0x8D, 0x0D };
+    std.mem.writeInt(i32, text_bytes[0x03..0x07], lea_0, .little);
+    text_bytes[0x07..0x0A].* = .{ 0x48, 0x8D, 0x15 };
+    std.mem.writeInt(i32, text_bytes[0x0A..0x0E], lea_1, .little);
+    text_bytes[0x0E..0x11].* = .{ 0x4C, 0x8D, 0x05 };
+    std.mem.writeInt(i32, text_bytes[0x11..0x15], lea_2, .little);
+
+    text_bytes[0x20..0x23].* = .{ 0x48, 0x8D, 0x0D };
+    std.mem.writeInt(i32, text_bytes[0x23..0x27], lea_3, .little);
+    text_bytes[0x27..0x2A].* = .{ 0x48, 0x8D, 0x15 };
+    std.mem.writeInt(i32, text_bytes[0x2A..0x2E], lea_4, .little);
+
+    var text_header = std.mem.zeroes(coff.SectionHeader);
+    text_header.name = ".text\x00\x00\x00".*;
+    text_header.virtual_size = text_bytes.len;
+    text_header.virtual_address = text_rva;
+    text_header.size_of_raw_data = text_bytes.len;
+    text_header.pointer_to_raw_data = text_offset;
+    text_header.flags.CNT_CODE = true;
+    text_header.flags.MEM_EXECUTE = true;
+    text_header.flags.MEM_READ = true;
+    executable_layout.writeFixture(coff.SectionHeader, &bytes, section_table_offset + @sizeOf(coff.SectionHeader), text_header);
+    @memcpy(bytes[text_offset..][0..text_bytes.len], &text_bytes);
+
+    var pdata_bytes = std.mem.zeroes([24]u8);
+    std.mem.writeInt(u32, pdata_bytes[0..4], text_rva + 0x00, .little);
+    std.mem.writeInt(u32, pdata_bytes[4..8], text_rva + 0x20, .little);
+    std.mem.writeInt(u32, pdata_bytes[12..16], text_rva + 0x20, .little);
+    std.mem.writeInt(u32, pdata_bytes[16..20], text_rva + 0x40, .little);
+
+    var pdata_header = std.mem.zeroes(coff.SectionHeader);
+    pdata_header.name = ".pdata\x00\x00".*;
+    pdata_header.virtual_size = pdata_bytes.len;
+    pdata_header.virtual_address = pdata_rva;
+    pdata_header.size_of_raw_data = pdata_bytes.len;
+    pdata_header.pointer_to_raw_data = pdata_offset;
+    pdata_header.flags.CNT_INITIALIZED_DATA = true;
+    pdata_header.flags.MEM_READ = true;
+    executable_layout.writeFixture(coff.SectionHeader, &bytes, section_table_offset + 2 * @sizeOf(coff.SectionHeader), pdata_header);
+    @memcpy(bytes[pdata_offset..][0..pdata_bytes.len], &pdata_bytes);
+
+    var buffer: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try extractExecutableStrings(allocator, &bytes, &writer);
+    try std.testing.expectEqualStrings("Autumn\nui_only\n", writer.buffered());
 }
