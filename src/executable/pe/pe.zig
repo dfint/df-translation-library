@@ -1802,8 +1802,11 @@ pub const RdxBuilderKind = enum { none, assign, append };
 
 /// Classifies an RDX-receiving callee as a string assignment/constructor, append/stream, or unrelated.
 pub fn classifyRdxBuilderCallee(bytes: []const u8, address: u64, body: []const u8) !RdxBuilderKind {
-    if (try isCStringConstructor(bytes, address, body) or try isHeapCStringWrapper(bytes, address, body)) {
+    if (try isCStringConstructor(bytes, address, body) or try isHeapCStringWrapper(bytes, address, body) or std.mem.startsWith(u8, body, STRING_ASSIGN_PREFIX) or try isLengthConstructor(bytes, address)) {
         return .assign;
+    }
+    if (std.mem.startsWith(u8, body, STRING_APPEND_PREFIX)) {
+        return .append;
     }
     if (std.mem.startsWith(u8, body, C_STRING_LENGTH_LOOP)) {
         const jump_offset = C_STRING_LENGTH_LOOP.len - x86_constants.JMP_REL32_PREFIX.len;
