@@ -86,6 +86,7 @@ const BranchSnapshot = struct {
     reg_refs: [17]OriginSet,
     pending: [16]RefOrigin = @splat(.{ .source = 0, .target = 0 }),
     pending_count: usize = 0,
+    last_rcx_slot: ?decoder.BaseAddress = null,
 };
 
 const DecodedStep = struct {
@@ -223,6 +224,12 @@ fn clearWrittenRegisters(reg_refs: *[17]OriginSet, written_mask: u16) void {
     }
 }
 
+fn sameBaseAddress(a: ?decoder.BaseAddress, b: ?decoder.BaseAddress) bool {
+    const lhs = a orelse return b == null;
+    const rhs = b orelse return false;
+    return lhs.register == rhs.register and lhs.displacement == rhs.displacement;
+}
+
 /// Merges any conditional or local-join branch snapshots targeting `address` into `reg_refs` and `pending`.
 fn mergeSnapshotsAt(
     address: u64,
@@ -231,6 +238,8 @@ fn mergeSnapshotsAt(
     reg_refs: *[17]OriginSet,
     pending: *[16]RefOrigin,
     pending_count: *usize,
+    last_rcx_slot: ?*?decoder.BaseAddress,
+    fallthrough_reachable: *bool,
 ) void {
     for (snapshots[0..snapshot_count]) |snap| {
         if (snap.target != address) continue;
@@ -240,6 +249,14 @@ fn mergeSnapshotsAt(
         for (snap.pending[0..snap.pending_count]) |origin| {
             appendUniqueFragment(pending, pending_count, origin);
         }
+        if (last_rcx_slot) |rcx_slot| {
+            if (!fallthrough_reachable.*) {
+                rcx_slot.* = snap.last_rcx_slot;
+            } else if (!sameBaseAddress(rcx_slot.*, snap.last_rcx_slot)) {
+                rcx_slot.* = null;
+            }
+        }
+        fallthrough_reachable.* = true;
     }
 }
 
@@ -320,6 +337,7 @@ fn traceLoggerCallSite(
         var snapshot_count: usize = 0;
         var dummy_pending: [16]RefOrigin = @splat(.{ .source = 0, .target = 0 });
         var dummy_count: usize = 0;
+        var dummy_fallthrough: bool = true;
         for (steps) |s| {
             mergeSnapshotsAt(
                 s.address,
@@ -328,6 +346,8 @@ fn traceLoggerCallSite(
                 &reg_refs,
                 &dummy_pending,
                 &dummy_count,
+                null,
+                &dummy_fallthrough,
             );
             const inst = s.instruction;
             if (inst.flow == .call) {
@@ -376,6 +396,8 @@ fn traceLoggerCallSite(
             &reg_refs,
             &dummy_pending,
             &dummy_count,
+            null,
+            &dummy_fallthrough,
         );
         const rcx_origins = reg_refs[Gpr.rcx.slot()];
         for (rcx_origins.items[0..rcx_origins.len]) |origin| {
@@ -405,6 +427,7 @@ fn traceLoggerCallSite(
     var last_rcx_slot: ?decoder.BaseAddress = null;
     var pending_fragments: [16]RefOrigin = @splat(.{ .source = 0, .target = 0 });
     var pending_count: usize = 0;
+    var fallthrough_reachable: bool = true;
 
     for (steps) |s| {
         mergeSnapshotsAt(
@@ -414,6 +437,8 @@ fn traceLoggerCallSite(
             &reg_refs,
             &pending_fragments,
             &pending_count,
+            &last_rcx_slot,
+            &fallthrough_reachable,
         );
         const inst = s.instruction;
         if (inst.flow == .call) {
@@ -444,6 +469,7 @@ fn traceLoggerCallSite(
                         .reg_refs = reg_refs,
                         .pending = pending_fragments,
                         .pending_count = pending_count,
+                        .last_rcx_slot = last_rcx_slot,
                     };
                     snapshot_count += 1;
                 }
@@ -451,6 +477,7 @@ fn traceLoggerCallSite(
             reg_refs = @splat(.{});
             pending_count = 0;
             last_rcx_slot = null;
+            fallthrough_reachable = false;
             continue;
         }
         if (inst.flow == .conditional) {
@@ -461,11 +488,16 @@ fn traceLoggerCallSite(
                         .reg_refs = reg_refs,
                         .pending = pending_fragments,
                         .pending_count = pending_count,
+                        .last_rcx_slot = last_rcx_slot,
                     };
                     snapshot_count += 1;
                 }
             }
             continue;
+        }
+
+        if (inst.effects.writes_memory and (inst.effects.immediate_source or inst.effects.zero_source) and inst.effects.memory_base == slot.register and (inst.effects.displacement == slot.displacement or inst.effects.displacement == slot.displacement + 0x10)) {
+            pending_count = 0;
         }
 
         if (inst.effects.destination_register == Gpr.rcx.slot()) {
@@ -498,6 +530,8 @@ fn traceLoggerCallSite(
         &reg_refs,
         &pending_fragments,
         &pending_count,
+        &last_rcx_slot,
+        &fallthrough_reachable,
     );
     for (pending_fragments[0..pending_count]) |origin| {
         try result.addresses.put(allocator, origin.target, {});

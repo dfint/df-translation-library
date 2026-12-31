@@ -872,7 +872,10 @@ fn planLiteralEdits(
         refs,
         entries,
     );
-    markLogProtectedEntries(
+    try markLogProtectedEntries(
+        executable,
+        is_elf,
+        imports,
         section,
         lua_protected,
         path_protected,
@@ -1716,6 +1719,9 @@ fn markXmlProtectedEntries(
 
 /// Marks dictionary literals referenced by log-writing calls (such as `errorlog_string`).
 fn markLogProtectedEntries(
+    executable: []const u8,
+    is_elf: bool,
+    imports: CStringImports,
     section: executable_layout.Section,
     lua_protected: *const lua_protection.Protected,
     path_protected: *const path_protection.Protected,
@@ -1723,20 +1729,38 @@ fn markLogProtectedEntries(
     log_protected: *const log_protection.Protected,
     refs: []const padding_patch.Reference,
     entries: *Entries,
-) void {
+) !void {
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const address = section.address + entry.offset;
         if (log_protected.hasProtectedAddressInSpan(address, item.key_ptr.len)) {
             entry.protected_consumer = true;
-            entry.protected_consumer_shared = path_protected.hasIndependentCodeReference(
+            if (path_protected.hasIndependentCodeReference(
                 refs,
                 address,
                 lua_protected,
                 xml_protected,
                 log_protected,
-            );
+            )) {
+                var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+                const matching = padding_patch.referencesFor(refs, &cursor, address, 1);
+                for (matching) |ref| {
+                    if (ref.kind != .rip_relative) continue;
+                    if (path_protected.isPathCode(ref.source) or lua_protected.isLuaCode(ref.source) or xml_protected.isXmlCode(ref.source) or log_protected.isLogCode(ref.source)) continue;
+                    const lookup = try classifyLookupReferences(
+                        executable,
+                        is_elf,
+                        imports,
+                        (&ref)[0..1],
+                        address,
+                    );
+                    if (!lookup.isProtectedOnly()) {
+                        entry.protected_consumer_shared = true;
+                        break;
+                    }
+                }
+            }
         }
     }
 }
