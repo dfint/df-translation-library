@@ -47,6 +47,7 @@ pub const Candidates = struct {
         else
             null;
         if (address) |addr| {
+            if (text.len <= 3 and !hasReference(self.refs, addr)) return;
             const lua_protected = self.lua.hasProtectedAddressInSpan(addr, text.len);
             const path_protected = self.path.hasProtectedAddressInSpan(addr, text.len) or path_protection.isExplicitPath(text);
             const import_protected = pe.hasImportAddressInSpan(self.import_addresses, addr, text.len);
@@ -90,6 +91,12 @@ fn isProtectedTarget(
         address,
     );
     return lookup.isProtectedOnly();
+}
+
+/// Returns whether sorted `refs` contain at least one reference targeting `address`.
+fn hasReference(refs: []const padding_patch.Reference, address: u64) bool {
+    const index = std.sort.lowerBound(padding_patch.Reference, refs, address, compareRefTarget);
+    return index < refs.len and refs[index].target == address;
 }
 
 /// Orders references by target address for binary search.
@@ -336,7 +343,7 @@ test "extract_executable_strings: keeps complete data and split inline text whil
     const call_offset = setup.len + load.len + tail.len;
     var image: [768]u8 = undefined;
     try fixture.buildPointerTable(&image);
-    @memcpy(image[528..536], "Zed\x00Raw\x00");
+    @memcpy(image[528..536], "Zedd\x00\x00\x00\x00");
     @memcpy(image[text_offset..][0..setup.len], setup);
     @memcpy(image[text_offset + setup.len ..][0..load.len], load);
     const displacement = 0x2008 - (text_address + setup.len + load.len);
@@ -364,7 +371,7 @@ test "extract_executable_strings: keeps complete data and split inline text whil
     var buffer: [128]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     try extractExecutableStrings(std.testing.allocator, &image, &writer);
-    try std.testing.expectEqualStrings("One\nTwo\nThree\nZed\nRaw\nThre!\n", writer.buffered());
+    try std.testing.expectEqualStrings("One\nTwo\nThree\nZedd\nThre!\n", writer.buffered());
 }
 
 test "extract_executable_strings: keeps first file occurrences, original spaces and equal-offset discovery order" {
@@ -609,4 +616,42 @@ test "extract_executable_strings: skips interior suffix references inside multil
     var writer = std.Io.Writer.fixed(&buffer);
     try candidates.write(&writer);
     try std.testing.expectEqualStrings("Hello\n", writer.buffered());
+}
+
+test "extract_executable_strings: skips unreferenced short literals while keeping referenced ones" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const data = "4F:\x00P!\x00\x00Yes\x00";
+    const section: executable_layout.Section = .{
+        .offset = 0,
+        .size = data.len,
+        .address = 0x1000,
+        .literal_alignment = 4,
+    };
+    const refs = [_]padding_patch.Reference{
+        .{
+            .kind = .rip_relative,
+            .source = 0x2000,
+            .file_offset = 0,
+            .target = 0x1008, // "Yes"
+            .instruction_length = 7,
+            .code_remaining = 7,
+        },
+    };
+    var empty_lua: lua_protection.Protected = .{};
+    var empty_path: path_protection.Protected = .{};
+    var candidates: Candidates = .{
+        .allocator = allocator,
+        .executable = data,
+        .section = section,
+        .lua = &empty_lua,
+        .path = &empty_path,
+        .refs = &refs,
+    };
+    try collectData(&candidates, data, section, &refs);
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try candidates.write(&writer);
+    try std.testing.expectEqualStrings("Yes\n", writer.buffered());
 }
