@@ -61,6 +61,7 @@ pub const Candidates = struct {
         if (address) |addr| {
             if (pe.hasDebugRangeOverlap(self.debug_ranges, addr, text.len)) return;
             if (text.len <= 3 and !hasReference(self.refs, addr, text.len)) return;
+            if (text.len <= 8 and hasDigit(text) and std.mem.indexOfScalar(u8, text, ' ') == null and !hasReference(self.refs, addr, text.len)) return;
             const lua_protected = self.lua.hasProtectedAddressInSpan(addr, text.len);
             const path_protected = self.path.hasProtectedAddressInSpan(addr, text.len) or path_protection.isExplicitPath(text);
             const import_protected = pe.hasImportAddressInSpan(self.import_addresses, addr, text.len);
@@ -117,6 +118,14 @@ fn hasReference(refs: []const padding_patch.Reference, address: u64, length: usi
 /// Orders references by target address for binary search.
 fn compareRefTarget(address: u64, ref: padding_patch.Reference) std.math.Order {
     return std.math.order(address, ref.target);
+}
+
+/// Returns whether `text` contains at least one ASCII digit.
+fn hasDigit(text: []const u8) bool {
+    for (text) |byte| {
+        if (std.ascii.isDigit(byte)) return true;
+    }
+    return false;
 }
 
 /// Applies the printable ASCII and letter checks used by the reference extractor.
