@@ -827,6 +827,8 @@ fn planLiteralEdits(
     const imports = try findCStringImports(executable);
     const import_addresses = if (!is_elf) try pe.collectImportStringAddresses(allocator, executable) else &.{};
     defer if (import_addresses.len != 0) allocator.free(import_addresses);
+    const debug_ranges = if (!is_elf) try pe.collectDebugRanges(allocator, executable) else &.{};
+    defer if (debug_ranges.len != 0) allocator.free(debug_ranges);
     markLuaProtectedEntries(
         section,
         lua_protected,
@@ -854,6 +856,7 @@ fn planLiteralEdits(
     markImportProtectedEntries(
         section,
         import_addresses,
+        debug_ranges,
         lua_protected,
         path_protected,
         xml_protected,
@@ -1660,18 +1663,19 @@ fn markXmlProtectedEntries(
 fn markImportProtectedEntries(
     section: executable_layout.Section,
     import_addresses: []const u64,
+    debug_ranges: []const pe.DebugRange,
     lua_protected: *const lua_protection.Protected,
     path_protected: *const path_protection.Protected,
     xml_protected: *const xml_protection.Protected,
     refs: []const padding_patch.Reference,
     entries: *Entries,
 ) void {
-    if (import_addresses.len == 0) return;
+    if (import_addresses.len == 0 and debug_ranges.len == 0) return;
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
         const address = section.address + entry.offset;
-        if (pe.hasImportAddressInSpan(import_addresses, address, item.key_ptr.len)) {
+        if (pe.hasImportAddressInSpan(import_addresses, address, item.key_ptr.len) or pe.hasDebugRangeOverlap(debug_ranges, address, item.key_ptr.len)) {
             entry.protected_import = true;
             entry.protected_import_shared = path_protected.hasIndependentCodeReference(refs, address, lua_protected, xml_protected);
         }

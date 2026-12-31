@@ -131,17 +131,39 @@ pub fn isPathSeparator(text: []const u8) bool {
     return std.mem.eql(u8, text, "/") or std.mem.eql(u8, text, "\\");
 }
 
+/// Returns whether `text` starts with a Windows drive prefix such as `"C:\\"` or `"C:/"`.
+fn isWindowsDrivePath(text: []const u8) bool {
+    return text.len >= 3 and std.ascii.isAlphabetic(text[0]) and text[1] == ':' and (text[2] == '\\' or text[2] == '/');
+}
+
+/// Returns whether any space is immediately adjacent to a path separator (`" /"`, `"/ "`, `" \\"`, `"\\ "`).
+fn hasSpaceAroundSeparator(text: []const u8) bool {
+    for (text, 0..) |byte, index| {
+        if (byte != '/' and byte != '\\') continue;
+        if (index > 0 and text[index - 1] == ' ') return true;
+        if (index + 1 < text.len and text[index + 1] == ' ') return true;
+    }
+    return false;
+}
+
 /// Returns whether `text` is unambiguously a file path, path prefix, path template, or resource filename.
 pub fn isExplicitPath(text: []const u8) bool {
     if (text.len < 2 or isAllowlisted(text)) return false;
     var sep_count: usize = 0;
     var has_alnum = false;
+    var has_space = false;
     for (text) |byte| {
-        if (byte <= ' ' or byte > '~') return false;
+        if (byte < ' ' or byte > '~') return false;
+        if (byte == ' ') has_space = true;
         if (byte == '/' or byte == '\\') sep_count += 1;
         if (std.ascii.isAlphanumeric(byte)) has_alnum = true;
     }
     if (!has_alnum) return false;
+
+    if (has_space) {
+        if (hasSpaceAroundSeparator(text)) return false;
+        return isWindowsDrivePath(text) or (sep_count >= 1 and hasResourceExtension(text));
+    }
 
     const last = text[text.len - 1];
     if (last == '/' or last == '\\') return true;
@@ -450,7 +472,7 @@ fn hasResourceExtension(text: []const u8) bool {
         const stem = text[0 .. text.len - ext.len];
         var has_alnum = false;
         for (stem) |byte| {
-            const allowed = std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or byte == '.' or byte == '/' or byte == '\\' or byte == '?';
+            const allowed = std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or byte == '.' or byte == '/' or byte == '\\' or byte == '?' or byte == ' ';
             if (!allowed) return false;
             if (std.ascii.isAlphanumeric(byte)) has_alnum = true;
         }
@@ -484,6 +506,10 @@ test "path_protection: classifies explicit paths without false positives on UI s
     try std.testing.expectEqual(true, isExplicitPath("save/"));
     try std.testing.expectEqual(true, isExplicitPath("Data/"));
     try std.testing.expectEqual(true, isExplicitPath("C:/"));
+    try std.testing.expectEqual(true, isExplicitPath("C:\\Users\\tarna\\Desktop\\dwarves\\x64\\Release\\Dwarf Fortress.pdb"));
+    try std.testing.expectEqual(true, isExplicitPath("data/my mod/init.txt"));
+    try std.testing.expectEqual(false, isExplicitPath("Yes / No"));
+    try std.testing.expectEqual(false, isExplicitPath("Save / Load game"));
     try std.testing.expectEqual(true, isPathAnchor("Data/"));
     try std.testing.expectEqual(true, isPathAnchor("C:/"));
     try std.testing.expectEqual(false, isPathAnchor("Abduction/"));

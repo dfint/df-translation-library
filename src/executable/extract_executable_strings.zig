@@ -38,6 +38,7 @@ pub const Candidates = struct {
     path: *const path_protection.Protected,
     xml: ?*const xml_protection.Protected = null,
     import_addresses: []const u64 = &.{},
+    debug_ranges: []const pe.DebugRange = &.{},
     refs: []const padding_patch.Reference,
     items: std.ArrayList(Candidate) = .empty,
 
@@ -58,6 +59,7 @@ pub const Candidates = struct {
         else
             null;
         if (address) |addr| {
+            if (pe.hasDebugRangeOverlap(self.debug_ranges, addr, text.len)) return;
             if (text.len <= 3 and !hasReference(self.refs, addr, text.len)) return;
             const lua_protected = self.lua.hasProtectedAddressInSpan(addr, text.len);
             const path_protected = self.path.hasProtectedAddressInSpan(addr, text.len) or path_protection.isExplicitPath(text);
@@ -300,6 +302,7 @@ pub fn scanExecutableStrings(allocator: std.mem.Allocator, executable: []const u
         refs,
     );
     const import_addresses = try pe.collectImportStringAddresses(allocator, executable);
+    const debug_ranges = try pe.collectDebugRanges(allocator, executable);
     var candidates: Candidates = .{
         .allocator = allocator,
         .executable = executable,
@@ -308,6 +311,7 @@ pub fn scanExecutableStrings(allocator: std.mem.Allocator, executable: []const u
         .path = path,
         .xml = xml,
         .import_addresses = import_addresses,
+        .debug_ranges = debug_ranges,
         .refs = refs,
     };
     try collectData(&candidates, executable, section, refs);

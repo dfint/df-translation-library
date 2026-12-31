@@ -1762,6 +1762,83 @@ fn compareAddress(address: u64, candidate: u64) std.math.Order {
     return std.math.order(address, candidate);
 }
 
+/// RVA span `[start, end)` of a PE Debug Directory payload.
+pub const DebugRange = struct {
+    start: u64,
+    end: u64,
+
+    fn lessThan(_: void, left: DebugRange, right: DebugRange) bool {
+        return left.start < right.start;
+    }
+};
+
+const DebugDirectoryEntry = extern struct {
+    characteristics: u32,
+    time_date_stamp: u32,
+    major_version: u16,
+    minor_version: u16,
+    type: u32,
+    size_of_data: u32,
+    address_of_raw_data: u32,
+    pointer_to_raw_data: u32,
+};
+
+/// Collects sorted, merged RVA spans of mapped PE Debug Directory payloads (such as CodeView PDB paths and POGO section tables).
+pub fn collectDebugRanges(allocator: std.mem.Allocator, bytes: []const u8) ![]DebugRange {
+    const image = readImage(bytes) catch return &.{};
+    if (image.optional.number_of_rva_and_sizes <= spec.DEBUG_DIRECTORY_INDEX) return &.{};
+    const directory = executable_layout.read(
+        coff.ImageDataDirectory,
+        image.directories,
+        spec.DEBUG_DIRECTORY_INDEX * @sizeOf(coff.ImageDataDirectory),
+    ) catch return &.{};
+    const entry_size = @sizeOf(DebugDirectoryEntry);
+    if (directory.size < entry_size) return &.{};
+    const start = rvaToOffset(image, directory.virtual_address, directory.size) catch return &.{};
+    const descriptors = executable_layout.region(bytes, start, directory.size) catch return &.{};
+
+    var ranges: std.ArrayList(DebugRange) = .empty;
+    errdefer ranges.deinit(allocator);
+
+    for (0..descriptors.len / entry_size) |index| {
+        const entry = executable_layout.read(
+            DebugDirectoryEntry,
+            descriptors,
+            index * entry_size,
+        ) catch break;
+        if (entry.size_of_data == 0 or entry.address_of_raw_data == 0) continue;
+        const range_start: u64 = entry.address_of_raw_data;
+        const range_end = std.math.add(u64, range_start, entry.size_of_data) catch std.math.maxInt(u64);
+        try ranges.append(allocator, .{ .start = range_start, .end = range_end });
+    }
+
+    if (ranges.items.len == 0) return &.{};
+    std.mem.sort(DebugRange, ranges.items, {}, DebugRange.lessThan);
+    var merged_len: usize = 1;
+    for (ranges.items[1..]) |range| {
+        const prev = &ranges.items[merged_len - 1];
+        if (range.start <= prev.end) {
+            prev.end = @max(prev.end, range.end);
+        } else {
+            ranges.items[merged_len] = range;
+            merged_len += 1;
+        }
+    }
+    ranges.shrinkAndFree(allocator, merged_len);
+    return ranges.toOwnedSlice(allocator);
+}
+
+/// Returns whether `[start, start + length)` overlaps any PE Debug Directory payload span.
+pub fn hasDebugRangeOverlap(sorted_ranges: []const DebugRange, start: u64, length: usize) bool {
+    if (length == 0 or sorted_ranges.len == 0) return false;
+    const end = std.math.add(u64, start, length) catch std.math.maxInt(u64);
+    for (sorted_ranges) |range| {
+        if (range.start >= end) break;
+        if (range.end > start) return true;
+    }
+    return false;
+}
+
 /// Verifies the null guard, byte scan, and direct handoff to MSVC string assignment.
 fn isHeapCStringWrapper(image: []const u8, address: u64, body: []const u8) !bool {
     if (body.len < HEAP_ASSIGN_OFFSET + DIRECT_CALL_SIZE or !std.mem.startsWith(u8, body, x86_constants.TEST_RDX_RDX ++ x86_constants.JE_REL32_PREFIX) or !std.mem.startsWith(u8, body[HEAP_SETUP_OFFSET..], HEAP_C_STRING_SETUP) or !std.mem.startsWith(u8, body[HEAP_SCAN_OFFSET..], HEAP_C_STRING_SCAN)) return false;
