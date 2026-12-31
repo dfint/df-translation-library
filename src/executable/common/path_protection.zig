@@ -146,6 +146,15 @@ fn hasSpaceAroundSeparator(text: []const u8) bool {
     return false;
 }
 
+/// Returns whether the first path segment (before the first `/` or `\\`) contains a space.
+fn firstSegmentHasSpace(text: []const u8) bool {
+    for (text) |byte| {
+        if (byte == '/' or byte == '\\') return false;
+        if (byte == ' ') return true;
+    }
+    return false;
+}
+
 /// Returns whether `text` is unambiguously a file path, path prefix, path template, or resource filename.
 pub fn isExplicitPath(text: []const u8) bool {
     if (text.len < 2 or isAllowlisted(text)) return false;
@@ -162,7 +171,7 @@ pub fn isExplicitPath(text: []const u8) bool {
 
     if (has_space) {
         if (hasSpaceAroundSeparator(text)) return false;
-        return isWindowsDrivePath(text) or (sep_count >= 1 and hasResourceExtension(text));
+        return isWindowsDrivePath(text) or (sep_count >= 2 and !firstSegmentHasSpace(text) and hasResourceExtension(text));
     }
 
     const last = text[text.len - 1];
@@ -508,6 +517,8 @@ test "path_protection: classifies explicit paths without false positives on UI s
     try std.testing.expectEqual(true, isExplicitPath("C:/"));
     try std.testing.expectEqual(true, isExplicitPath("C:\\Users\\tarna\\Desktop\\dwarves\\x64\\Release\\Dwarf Fortress.pdb"));
     try std.testing.expectEqual(true, isExplicitPath("data/my mod/init.txt"));
+    try std.testing.expectEqual(false, isExplicitPath("Could not open data/init.txt"));
+    try std.testing.expectEqual(false, isExplicitPath("Could not open data/sub/init.txt"));
     try std.testing.expectEqual(false, isExplicitPath("Yes / No"));
     try std.testing.expectEqual(false, isExplicitPath("Save / Load game"));
     try std.testing.expectEqual(true, isPathAnchor("Data/"));
