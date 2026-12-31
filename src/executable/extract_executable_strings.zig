@@ -69,13 +69,17 @@ pub const Candidates = struct {
             const import_protected = pe.hasImportAddressInSpan(self.import_addresses, addr, text.len);
             const xml_protected = (if (self.xml) |xp| xp.hasProtectedAddressInSpan(addr, text.len) else false) or xml_protection.isExplicitXml(text);
             const log_protected = if (self.log) |lg| lg.hasProtectedAddressInSpan(addr, text.len) else false;
-            if ((lua_protected or path_protected or import_protected or xml_protected or log_protected) and !self.path.hasIndependentCodeReference(
+            if ((lua_protected or path_protected or import_protected or xml_protected or log_protected) and !(try planning.hasNonLookupIndependentCodeReference(
+                self.executable,
+                false,
+                .{},
                 self.refs,
                 addr,
                 self.lua,
+                self.path,
                 self.xml,
                 self.log,
-            )) return;
+            ))) return;
             if (try isProtectedTarget(self.executable, self.refs, addr, text.len)) return;
         } else if (path_protection.isExplicitPath(text) or xml_protection.isExplicitXml(text)) {
             return;

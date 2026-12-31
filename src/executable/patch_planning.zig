@@ -674,6 +674,7 @@ fn planFormatSpecificRelocations(
     lua_protected: *const lua_protection.Protected,
     path_protected: *const path_protection.Protected,
     xml_protected: *const xml_protection.Protected,
+    log_protected: *const log_protection.Protected,
     import_addresses: []const u64,
 ) !usize {
     if (is_elf) {
@@ -735,6 +736,7 @@ fn planFormatSpecificRelocations(
         lua_protected,
         path_protected,
         xml_protected,
+        log_protected,
         import_addresses,
     );
     try planPeBranchMutations(
@@ -1033,6 +1035,7 @@ fn planLiteralEdits(
             lua_protected,
             path_protected,
             xml_protected,
+            log_protected,
             import_addresses,
         )
     else
@@ -1487,6 +1490,7 @@ fn planPeSetccPairs(
     lua_protected: *const lua_protection.Protected,
     path_protected: *const path_protection.Protected,
     xml_protected: *const xml_protection.Protected,
+    log_protected: *const log_protection.Protected,
     import_addresses: []const u64,
 ) !usize {
     const section = context.section;
@@ -1496,11 +1500,11 @@ fn planPeSetccPairs(
     try context.branches.markInlineBranchEntries(allocator, context.executable, pe_cmov.Candidate, candidates);
     var count: usize = 0;
     for (candidates) |candidate| {
-        if (lua_protected.isLuaCode(candidate.first.source) or path_protected.isPathCode(candidate.first.source) or xml_protected.isXmlCode(candidate.first.source)) continue;
+        if (lua_protected.isLuaCode(candidate.first.source) or path_protected.isPathCode(candidate.first.source) or xml_protected.isXmlCode(candidate.first.source) or log_protected.isLogCode(candidate.first.source)) continue;
         const first = literalAt(data, section.address, candidate.first.target).?;
         const second = literalAt(data, section.address, candidate.alternate_target).?;
-        const first_protected = lua_protected.hasProtectedAddressInSpan(candidate.first.target, first.len) or path_protected.hasProtectedAddressInSpan(candidate.first.target, first.len) or pe.hasImportAddressInSpan(import_addresses, candidate.first.target, first.len) or path_protection.isExplicitPath(first) or xml_protection.isExplicitXml(first);
-        const second_protected = lua_protected.hasProtectedAddressInSpan(candidate.alternate_target, second.len) or path_protected.hasProtectedAddressInSpan(candidate.alternate_target, second.len) or pe.hasImportAddressInSpan(import_addresses, candidate.alternate_target, second.len) or path_protection.isExplicitPath(second) or xml_protection.isExplicitXml(second);
+        const first_protected = lua_protected.hasProtectedAddressInSpan(candidate.first.target, first.len) or path_protected.hasProtectedAddressInSpan(candidate.first.target, first.len) or xml_protected.hasProtectedAddressInSpan(candidate.first.target, first.len) or log_protected.hasProtectedAddressInSpan(candidate.first.target, first.len) or pe.hasImportAddressInSpan(import_addresses, candidate.first.target, first.len) or path_protection.isExplicitPath(first) or xml_protection.isExplicitXml(first);
+        const second_protected = lua_protected.hasProtectedAddressInSpan(candidate.alternate_target, second.len) or path_protected.hasProtectedAddressInSpan(candidate.alternate_target, second.len) or xml_protected.hasProtectedAddressInSpan(candidate.alternate_target, second.len) or log_protected.hasProtectedAddressInSpan(candidate.alternate_target, second.len) or pe.hasImportAddressInSpan(import_addresses, candidate.alternate_target, second.len) or path_protection.isExplicitPath(second) or xml_protection.isExplicitXml(second);
         const first_translation = if (first_protected)
             null
         else
@@ -1720,7 +1724,8 @@ fn markXmlProtectedEntries(
     }
 }
 
-fn hasNonLookupIndependentCodeReference(
+/// Returns whether `address` has an independent non-lookup code reference outside protected consumers.
+pub fn hasNonLookupIndependentCodeReference(
     executable: []const u8,
     is_elf: bool,
     imports: CStringImports,
@@ -1728,8 +1733,8 @@ fn hasNonLookupIndependentCodeReference(
     address: u64,
     lua_protected: *const lua_protection.Protected,
     path_protected: *const path_protection.Protected,
-    xml_protected: *const xml_protection.Protected,
-    log_protected: *const log_protection.Protected,
+    xml_protected: ?*const xml_protection.Protected,
+    log_protected: ?*const log_protection.Protected,
 ) !bool {
     if (!path_protected.hasIndependentCodeReference(
         refs,
@@ -1742,7 +1747,13 @@ fn hasNonLookupIndependentCodeReference(
     const matching = padding_patch.referencesFor(refs, &cursor, address, 1);
     for (matching) |ref| {
         if (ref.kind != .rip_relative) continue;
-        if (path_protected.isPathCode(ref.source) or lua_protected.isLuaCode(ref.source) or xml_protected.isXmlCode(ref.source) or log_protected.isLogCode(ref.source)) continue;
+        if (path_protected.isPathCode(ref.source) or lua_protected.isLuaCode(ref.source)) continue;
+        if (xml_protected) |xp| {
+            if (xp.isXmlCode(ref.source)) continue;
+        }
+        if (log_protected) |lg| {
+            if (lg.isLogCode(ref.source)) continue;
+        }
         const lookup = try classifyLookupReferences(
             executable,
             is_elf,

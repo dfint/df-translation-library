@@ -81,6 +81,34 @@ const OriginSet = struct {
     }
 };
 
+const SlotSet = struct {
+    items: [4]decoder.BaseAddress = @splat(.{ .register = 0, .displacement = 0 }),
+    len: usize = 0,
+
+    fn setSingle(slot: decoder.BaseAddress) SlotSet {
+        var result: SlotSet = .{};
+        result.items[0] = slot;
+        result.len = 1;
+        return result;
+    }
+
+    fn merge(self: *SlotSet, other: SlotSet) void {
+        for (other.items[0..other.len]) |slot| {
+            var exists = false;
+            for (self.items[0..self.len]) |existing| {
+                if (existing.register == slot.register and existing.displacement == slot.displacement) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists and self.len < self.items.len) {
+                self.items[self.len] = slot;
+                self.len += 1;
+            }
+        }
+    }
+};
+
 const SlotFragments = struct {
     slot: decoder.BaseAddress = .{ .register = 0, .displacement = 0 },
     items: [16]RefOrigin = @splat(.{ .source = 0, .target = 0 }),
@@ -88,7 +116,7 @@ const SlotFragments = struct {
 };
 
 const SlotTable = struct {
-    entries: [6]SlotFragments = @splat(.{}),
+    entries: [16]SlotFragments = @splat(.{}),
     count: usize = 0,
 
     fn find(self: *const SlotTable, slot: decoder.BaseAddress) ?usize {
@@ -102,6 +130,12 @@ const SlotTable = struct {
 
     fn findOrCreate(self: *SlotTable, slot: decoder.BaseAddress) ?usize {
         if (self.find(slot)) |idx| return idx;
+        for (self.entries[0..self.count], 0..) |entry, idx| {
+            if (entry.len == 0) {
+                self.entries[idx] = .{ .slot = slot };
+                return idx;
+            }
+        }
         if (self.count >= self.entries.len) return null;
         const idx = self.count;
         self.entries[idx] = .{ .slot = slot };
@@ -133,7 +167,7 @@ const BranchSnapshot = struct {
     target: u64,
     reg_refs: [17]OriginSet,
     slot_table: SlotTable = .{},
-    reg_slots: [17]?decoder.BaseAddress = @splat(null),
+    reg_slots: [17]SlotSet = @splat(.{}),
 };
 
 const DecodedStep = struct {
@@ -272,25 +306,32 @@ fn clearWrittenRegisters(reg_refs: *[17]OriginSet, written_mask: u16) void {
 }
 
 /// Clears caller-saved slot aliases after a `call` instruction.
-fn clearCallerSavedSlots(reg_slots: *[17]?decoder.BaseAddress) void {
+fn clearCallerSavedSlots(reg_slots: *[17]SlotSet) void {
     for (CALLER_SAVED_SLOTS) |slot| {
-        reg_slots[slot] = null;
+        reg_slots[slot] = .{};
     }
 }
 
 /// Clears register slot aliases for every register bit set in `written_mask`.
-fn clearWrittenSlots(reg_slots: *[17]?decoder.BaseAddress, written_mask: u16) void {
+fn clearWrittenSlots(reg_slots: *[17]SlotSet, written_mask: u16) void {
     for (1..17) |slot| {
         if ((written_mask & registers.registerBit(@intCast(slot))) != 0) {
-            reg_slots[slot] = null;
+            reg_slots[slot] = .{};
         }
     }
 }
 
-fn sameBaseAddress(a: ?decoder.BaseAddress, b: ?decoder.BaseAddress) bool {
-    const lhs = a orelse return b == null;
-    const rhs = b orelse return false;
-    return lhs.register == rhs.register and lhs.displacement == rhs.displacement;
+/// Merges source register slot aliases into destination register(s) for conditional moves (`cmov*`).
+fn mergeConditionalMoveSlots(reg_slots: *[17]SlotSet, effects: decoder.Effects) void {
+    for (1..17) |dst| {
+        if ((effects.registers_written & registers.registerBit(@intCast(dst))) == 0) continue;
+        for (1..17) |src| {
+            if (src == dst) continue;
+            if ((effects.registers_read & registers.registerBit(@intCast(src))) != 0) {
+                reg_slots[dst].merge(reg_slots[src]);
+            }
+        }
+    }
 }
 
 /// Merges any conditional or local-join branch snapshots targeting `address` into `reg_refs`, `slot_table`, and `reg_slots`.
@@ -300,8 +341,7 @@ fn mergeSnapshotsAt(
     snapshot_count: usize,
     reg_refs: *[17]OriginSet,
     slot_table: ?*SlotTable,
-    reg_slots: ?*[17]?decoder.BaseAddress,
-    fallthrough_reachable: *bool,
+    reg_slots: ?*[17]SlotSet,
 ) void {
     for (snapshots[0..snapshot_count]) |snap| {
         if (snap.target != address) continue;
@@ -313,14 +353,9 @@ fn mergeSnapshotsAt(
         }
         if (reg_slots) |slots| {
             for (1..17) |idx| {
-                if (!fallthrough_reachable.*) {
-                    slots[idx] = snap.reg_slots[idx];
-                } else if (!sameBaseAddress(slots[idx], snap.reg_slots[idx])) {
-                    slots[idx] = null;
-                }
+                slots[idx].merge(snap.reg_slots[idx]);
             }
         }
-        fallthrough_reachable.* = true;
     }
 }
 
@@ -399,7 +434,6 @@ fn traceLoggerCallSite(
         var reg_refs: [17]OriginSet = @splat(.{});
         var snapshots: [8]BranchSnapshot = undefined;
         var snapshot_count: usize = 0;
-        var dummy_fallthrough: bool = true;
         for (steps) |s| {
             mergeSnapshotsAt(
                 s.address,
@@ -408,7 +442,6 @@ fn traceLoggerCallSite(
                 &reg_refs,
                 null,
                 null,
-                &dummy_fallthrough,
             );
             const inst = s.instruction;
             if (inst.flow == .call) {
@@ -457,7 +490,6 @@ fn traceLoggerCallSite(
             &reg_refs,
             null,
             null,
-            &dummy_fallthrough,
         );
         const rcx_origins = reg_refs[Gpr.rcx.slot()];
         for (rcx_origins.items[0..rcx_origins.len]) |origin| {
@@ -467,49 +499,11 @@ fn traceLoggerCallSite(
         return;
     }
 
-    // For `errorlog_string(const std::string&)`, identify the stack slot passed in RCX at `call_addr`.
-    var target_slot: ?decoder.BaseAddress = null;
-    var tracked_reg: u8 = Gpr.rcx.slot();
-    var back = steps.len;
-    while (back > 0) {
-        back -= 1;
-        const inst = steps[back].instruction;
-        if (inst.flow == .call) {
-            if (tracked_reg == Gpr.rax.slot()) {
-                if (inst.branch_target) |target| {
-                    if (try pe.codeAt(executable, target)) |body| {
-                        if (try pe.classifyRdxBuilderCallee(executable, target, body) != .none) {
-                            tracked_reg = Gpr.rcx.slot();
-                            continue;
-                        }
-                    }
-                }
-            }
-            break;
-        }
-        if (inst.effects.destination_register == tracked_reg) {
-            if (inst.effects.base_address) |base| {
-                target_slot = base;
-                break;
-            }
-            if (inst.effects.source_register != 0 and inst.effects.source_register < 17) {
-                tracked_reg = inst.effects.source_register;
-                continue;
-            }
-            break;
-        }
-        if ((inst.effects.registers_written & registers.registerBit(tracked_reg)) != 0) {
-            break;
-        }
-    }
-    const slot = target_slot orelse return;
-
     var reg_refs: [17]OriginSet = @splat(.{});
-    var reg_slots: [17]?decoder.BaseAddress = @splat(null);
+    var reg_slots: [17]SlotSet = @splat(.{});
     var snapshots: [8]BranchSnapshot = undefined;
     var snapshot_count: usize = 0;
     var slot_table: SlotTable = .{};
-    var fallthrough_reachable: bool = true;
 
     for (steps) |s| {
         mergeSnapshotsAt(
@@ -519,27 +513,26 @@ fn traceLoggerCallSite(
             &reg_refs,
             &slot_table,
             &reg_slots,
-            &fallthrough_reachable,
         );
         const inst = s.instruction;
         if (inst.flow == .call) {
-            const rcx_slot = reg_slots[Gpr.rcx.slot()];
-            const r8_slot = reg_slots[Gpr.r8.slot()];
+            const rcx_slots = reg_slots[Gpr.rcx.slot()];
+            const r8_slots = reg_slots[Gpr.r8.slot()];
             const builder_kind: pe.RdxBuilderKind = if (inst.branch_target) |target| blk: {
                 const body = (try pe.codeAt(executable, target)) orelse break :blk .none;
                 break :blk try pe.classifyRdxBuilderCallee(executable, target, body);
             } else .none;
-            if (rcx_slot) |dst_slot| {
-                if (builder_kind != .none) {
+            if (builder_kind != .none) {
+                const rdx_origins = reg_refs[Gpr.rdx.slot()];
+                for (rcx_slots.items[0..rcx_slots.len]) |dst_slot| {
                     if (builder_kind == .assign or builder_kind == .concat) {
                         slot_table.clearSlot(dst_slot);
                     }
-                    const rdx_origins = reg_refs[Gpr.rdx.slot()];
                     for (rdx_origins.items[0..rdx_origins.len]) |origin| {
                         slot_table.appendFragment(dst_slot, origin);
                     }
                     if (builder_kind == .concat) {
-                        if (r8_slot) |src_slot| {
+                        for (r8_slots.items[0..r8_slots.len]) |src_slot| {
                             if (slot_table.find(src_slot)) |src_idx| {
                                 const src_entry = slot_table.entries[src_idx];
                                 for (src_entry.items[0..src_entry.len]) |origin| {
@@ -553,7 +546,7 @@ fn traceLoggerCallSite(
             clearCallerSaved(&reg_refs);
             clearCallerSavedSlots(&reg_slots);
             if (builder_kind != .none) {
-                reg_slots[Gpr.rax.slot()] = rcx_slot;
+                reg_slots[Gpr.rax.slot()] = rcx_slots;
             }
             continue;
         }
@@ -570,9 +563,8 @@ fn traceLoggerCallSite(
                 }
             }
             reg_refs = @splat(.{});
-            reg_slots = @splat(null);
+            reg_slots = @splat(.{});
             slot_table = .{};
-            fallthrough_reachable = false;
             continue;
         }
         if (inst.flow == .conditional) {
@@ -600,12 +592,14 @@ fn traceLoggerCallSite(
 
         if (inst.effects.destination_register != 0 and inst.effects.destination_register < 17) {
             if (inst.effects.base_address) |base| {
-                reg_slots[inst.effects.destination_register] = base;
+                reg_slots[inst.effects.destination_register] = SlotSet.setSingle(base);
             } else if (inst.effects.source_register != 0 and inst.effects.source_register < 17) {
                 reg_slots[inst.effects.destination_register] = reg_slots[inst.effects.source_register];
             } else {
-                reg_slots[inst.effects.destination_register] = null;
+                reg_slots[inst.effects.destination_register] = .{};
             }
+        } else if (inst.effects.registers_written != 0 and inst.effects.registers_fully_written == 0) {
+            mergeConditionalMoveSlots(&reg_slots, inst.effects);
         } else if (inst.effects.registers_written != 0) {
             clearWrittenSlots(&reg_slots, inst.effects.registers_written);
         }
@@ -634,13 +628,15 @@ fn traceLoggerCallSite(
         &reg_refs,
         &slot_table,
         &reg_slots,
-        &fallthrough_reachable,
     );
-    if (slot_table.find(slot)) |idx| {
-        const entry = slot_table.entries[idx];
-        for (entry.items[0..entry.len]) |origin| {
-            try result.addresses.put(allocator, origin.target, {});
-            try result.log_sources.put(allocator, origin.source, {});
+    const target_slots = reg_slots[Gpr.rcx.slot()];
+    for (target_slots.items[0..target_slots.len]) |slot| {
+        if (slot_table.find(slot)) |idx| {
+            const entry = slot_table.entries[idx];
+            for (entry.items[0..entry.len]) |origin| {
+                try result.addresses.put(allocator, origin.target, {});
+                try result.log_sources.put(allocator, origin.source, {});
+            }
         }
     }
 }
