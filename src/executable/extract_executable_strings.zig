@@ -12,6 +12,7 @@ const pe_append = @import("pe/pe_append_copy.zig");
 const pe_heap = @import("pe/pe_heap_copy.zig");
 const pe_inline = @import("pe/pe_inline_copy.zig");
 const pe_menu = @import("pe/pe_menu_copy.zig");
+const decoder = @import("x86/x86_decoder.zig");
 
 /// Accepted string candidate with its file offset and raw bytes.
 pub const Candidate = struct {
@@ -60,6 +61,7 @@ pub const Candidates = struct {
             null;
         if (address) |addr| {
             if (pe.hasDebugRangeOverlap(self.debug_ranges, addr, text.len)) return;
+            if (text.len <= 2 and !hasStringReference(self.executable, self.refs, addr, text.len)) return;
             if (text.len <= 3 and !hasReference(self.refs, addr, text.len)) return;
             if (text.len <= 8 and hasDigit(text) and std.mem.indexOfScalar(u8, text, ' ') == null and !hasReference(self.refs, addr, text.len)) return;
             const lua_protected = self.lua.hasProtectedAddressInSpan(addr, text.len);
@@ -113,6 +115,20 @@ fn hasReference(refs: []const padding_patch.Reference, address: u64, length: usi
     const end = std.math.add(u64, address, length) catch std.math.maxInt(u64);
     const index = std.sort.lowerBound(padding_patch.Reference, refs, address, compareRefTarget);
     return index < refs.len and refs[index].target < end;
+}
+
+/// Returns whether sorted `refs` contain at least one `dir64` pointer or `RIP`-relative `LEA` targeting `[address, address + length)`.
+fn hasStringReference(executable: []const u8, refs: []const padding_patch.Reference, address: u64, length: usize) bool {
+    const end = std.math.add(u64, address, length) catch std.math.maxInt(u64);
+    var index = std.sort.lowerBound(padding_patch.Reference, refs, address, compareRefTarget);
+    while (index < refs.len and refs[index].target < end) : (index += 1) {
+        const ref = refs[index];
+        if (ref.kind == .dir64) return true;
+        if (ref.kind == .rip_relative and ref.file_offset < executable.len and decoder.isRipLea(executable[ref.file_offset..])) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Orders references by target address for binary search.
