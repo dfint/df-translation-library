@@ -120,6 +120,7 @@ fn isDirectoryPrefix(text: []const u8, sep_count: usize) bool {
     const last = text[text.len - 1];
     if (last == '\\') return true;
     if (last != '/') return false;
+    if (text.len >= 3 and std.ascii.isAlphabetic(text[0]) and text[1] == ':') return true;
     return sep_count >= 2 or !std.ascii.isUpper(text[0]);
 }
 
@@ -454,6 +455,10 @@ fn compareRefSourceKey(source: u64, ref: padding_patch.Reference) std.math.Order
 test "path_protection: classifies explicit paths without false positives on UI strings or /bucker" {
     try std.testing.expectEqual(true, isExplicitPath("data/init/"));
     try std.testing.expectEqual(true, isExplicitPath("save/"));
+    try std.testing.expectEqual(true, isExplicitPath("C:/"));
+    try std.testing.expectEqual(true, isPathAnchor("C:/"));
+    try std.testing.expectEqual(false, isPathAnchor("Abduction/"));
+    try std.testing.expectEqual(false, isPathAnchor("Artifact/"));
     try std.testing.expectEqual(true, isExplicitPath("raw\\"));
     try std.testing.expectEqual(true, isExplicitPath("data/init/objects"));
     try std.testing.expectEqual(true, isExplicitPath("data/init/%s"));
