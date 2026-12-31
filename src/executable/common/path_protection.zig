@@ -104,20 +104,24 @@ pub fn isExplicitPath(text: []const u8) bool {
 
     const last = text[text.len - 1];
     if (last == '/' or last == '\\') return true;
-    if (sep_count >= 2 and !isTitleCaseSlashList(text)) return true;
+    if (sep_count >= 2 and !isUiSlashList(text)) return true;
     if (sep_count >= 1 and containsFormatSpecifier(text)) return true;
     return hasResourceExtension(text);
 }
 
-/// Returns whether `text` is a `/`-separated list of Title-Case words (e.g. `"Cups/Mugs/Goblets"`).
-fn isTitleCaseSlashList(text: []const u8) bool {
+/// Returns whether `text` is a `/`-separated list of Title-Case or ALL-CAPS words (e.g. `"Cups/Mugs/Goblets"`, `"YES/NO/CANCEL"`).
+fn isUiSlashList(text: []const u8) bool {
     var parts = std.mem.splitScalar(u8, text, '/');
     var count: usize = 0;
     while (parts.next()) |part| {
         if (part.len < 2 or !std.ascii.isUpper(part[0])) return false;
-        for (part[1..]) |byte| {
-            if (!std.ascii.isLower(byte)) return false;
-        }
+        const all_lower = for (part[1..]) |byte| {
+            if (!std.ascii.isLower(byte)) break false;
+        } else true;
+        const all_upper = for (part[1..]) |byte| {
+            if (!std.ascii.isUpper(byte)) break false;
+        } else true;
+        if (!all_lower and !all_upper) return false;
         count += 1;
     }
     return count >= 2;
@@ -238,7 +242,7 @@ fn traceAnchorSegments(
     }
 }
 
-/// Inspects traced instructions for RIP-relative loads of path-segment literals.
+/// Inspects traced instructions for RIP-relative loads of path-segment literals that share a live call with the anchor.
 fn collectTracePathSegments(
     allocator: std.mem.Allocator,
     data: []const u8,
@@ -246,13 +250,42 @@ fn collectTracePathSegments(
     steps: []const x86_trace.Step,
     result: *Protected,
 ) !void {
-    for (steps) |step| {
-        const target = step.instruction.rip_relative_address orelse continue;
-        const text = literalAt(data, section.address, target) orelse continue;
-        if (isPathSegmentCandidate(text) or isExplicitPath(text)) {
-            try result.addresses.put(allocator, target, {});
-            try result.path_sources.put(allocator, step.address, {});
+    if (steps.len < 2) return;
+    var anchor_regs: u16 = steps[0].instruction.effects.registers_written;
+    if (anchor_regs == 0) return;
+
+    const SegmentLoad = struct { address: u64, target: u64 };
+    var candidates: [16]SegmentLoad = undefined;
+    var count: usize = 0;
+
+    for (steps[1 .. steps.len - 1]) |step| {
+        const written = step.instruction.effects.registers_written;
+        if (step.instruction.rip_relative_address) |target| {
+            const text = literalAt(data, section.address, target) orelse {
+                anchor_regs &= ~written;
+                continue;
+            };
+            // If this load clobbers the only live anchor register, the anchor does not reach the call.
+            const remaining_anchor = anchor_regs & ~written;
+            if (remaining_anchor == 0) {
+                anchor_regs = 0;
+                break;
+            }
+            anchor_regs = remaining_anchor;
+            if ((isPathSegmentCandidate(text) or isExplicitPath(text)) and count < candidates.len) {
+                candidates[count] = .{ .address = step.address, .target = target };
+                count += 1;
+            }
+        } else {
+            anchor_regs &= ~written;
         }
+        if (anchor_regs == 0) break;
+    }
+
+    if (anchor_regs == 0) return;
+    for (candidates[0..count]) |candidate| {
+        try result.addresses.put(allocator, candidate.target, {});
+        try result.path_sources.put(allocator, candidate.address, {});
     }
 }
 
@@ -322,6 +355,7 @@ test "path_protection: classifies explicit paths without false positives on UI s
     try std.testing.expectEqual(false, isExplicitPath("and/or"));
     try std.testing.expectEqual(false, isExplicitPath("Cups/Mugs/Goblets"));
     try std.testing.expectEqual(false, isExplicitPath("Fog/Rain/Snow"));
+    try std.testing.expectEqual(false, isExplicitPath("YES/NO/CANCEL"));
     try std.testing.expectEqual(false, isExplicitPath("Save game?"));
     try std.testing.expectEqual(false, isExplicitPath("/"));
     try std.testing.expectEqual(false, isExplicitPath("objects"));
@@ -344,18 +378,21 @@ test "path_protection: detects assembled path segments via forward trace and pre
     const rdata_address = 0x1000;
 
     // Code:
-    // 1. Path assembly: lea rcx, "data/init/"; lea rcx, "objects"; call +5
-    // 2. Unrelated UI call after call: lea rcx, "Save"; ret
+    // 1. Path assembly: lea rcx, "data/init/"; lea rdx, "objects"; call +5
+    // 2. Overwritten anchor before call: lea rcx, "data/init/"; lea rcx, "Save"; call +5
     // 3. Pooled UI usage: lea rcx, "objects"; ret
-    const lea_prefix = x86.LEA_QWORD_PREFIX ++ "\x0d\x00\x00\x00\x00";
+    const lea_rcx = x86.LEA_QWORD_PREFIX ++ "\x0d\x00\x00\x00\x00";
+    const lea_rdx = x86.LEA_QWORD_PREFIX ++ "\x15\x00\x00\x00\x00";
     const code =
-        lea_prefix ++ // 0: lea rcx, [rip + disp32] -> "data/init/"
-        lea_prefix ++ // 7: lea rcx, [rip + disp32] -> "objects"
+        lea_rcx ++ // 0: lea rcx, [rip + disp32] -> "data/init/"
+        lea_rdx ++ // 7: lea rdx, [rip + disp32] -> "objects"
         "\xe8\x00\x00\x00\x00" ++ // 14: call next
-        lea_prefix ++ // 19: lea rcx, [rip + disp32] -> "Save" (unrelated UI call after call)
-        "\xc3" ++ // 26: ret
-        lea_prefix ++ // 27: lea rcx, [rip + disp32] -> "objects" (non-path UI usage)
-        "\xc3"; // 34: ret
+        lea_rcx ++ // 19: lea rcx, [rip + disp32] -> "data/init/"
+        lea_rcx ++ // 26: lea rcx, [rip + disp32] -> "Save" (overwrites rcx before call)
+        "\xe8\x00\x00\x00\x00" ++ // 33: call next
+        "\xc3" ++ // 38: ret
+        lea_rcx ++ // 39: lea rcx, [rip + disp32] -> "objects" (non-path UI usage)
+        "\xc3"; // 46: ret
 
     const rdata = "data/init/\x00objects\x00/bucker\x00Save\x00";
     var bytes: [1536]u8 = @splat(0);
@@ -391,8 +428,9 @@ test "path_protection: detects assembled path segments via forward trace and pre
 
     executable_layout_mod.writeFixture(i32, &bytes, text_offset + 3, @intCast(@as(i64, @intCast(prefix_rva)) - @as(i64, @intCast(text_address + 7))));
     executable_layout_mod.writeFixture(i32, &bytes, text_offset + 7 + 3, @intCast(@as(i64, @intCast(objects_rva)) - @as(i64, @intCast(text_address + 7 + 7))));
-    executable_layout_mod.writeFixture(i32, &bytes, text_offset + 19 + 3, @intCast(@as(i64, @intCast(save_rva)) - @as(i64, @intCast(text_address + 19 + 7))));
-    executable_layout_mod.writeFixture(i32, &bytes, text_offset + 27 + 3, @intCast(@as(i64, @intCast(objects_rva)) - @as(i64, @intCast(text_address + 27 + 7))));
+    executable_layout_mod.writeFixture(i32, &bytes, text_offset + 19 + 3, @intCast(@as(i64, @intCast(prefix_rva)) - @as(i64, @intCast(text_address + 19 + 7))));
+    executable_layout_mod.writeFixture(i32, &bytes, text_offset + 26 + 3, @intCast(@as(i64, @intCast(save_rva)) - @as(i64, @intCast(text_address + 26 + 7))));
+    executable_layout_mod.writeFixture(i32, &bytes, text_offset + 39 + 3, @intCast(@as(i64, @intCast(objects_rva)) - @as(i64, @intCast(text_address + 39 + 7))));
 
     const section = try pe.stringSection(&bytes);
     const refs = try padding_patch.collectReferences(std.testing.allocator, &bytes, section, false);
@@ -414,8 +452,8 @@ test "path_protection: detects assembled path segments via forward trace and pre
 
     try std.testing.expectEqual(true, protected.isPathCode(text_address));
     try std.testing.expectEqual(true, protected.isPathCode(text_address + 7));
-    try std.testing.expectEqual(false, protected.isPathCode(text_address + 19));
-    try std.testing.expectEqual(false, protected.isPathCode(text_address + 27));
+    try std.testing.expectEqual(false, protected.isPathCode(text_address + 26));
+    try std.testing.expectEqual(false, protected.isPathCode(text_address + 39));
 
     try std.testing.expectEqual(false, protected.hasNonPathCodeReference(refs, prefix_rva));
     try std.testing.expectEqual(true, protected.hasNonPathCodeReference(refs, objects_rva));
