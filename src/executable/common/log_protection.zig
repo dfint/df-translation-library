@@ -149,6 +149,24 @@ const SlotTable = struct {
         }
     }
 
+    fn invalidateWrittenRegisters(self: *SlotTable, written_mask: u16) void {
+        for (self.entries[0..self.count]) |*entry| {
+            const reg = entry.slot.register;
+            if (reg == 0 or reg == Gpr.rsp.slot() or reg == Gpr.rbp.slot()) continue;
+            if ((written_mask & registers.registerBit(@intCast(reg))) != 0) {
+                entry.len = 0;
+            }
+        }
+    }
+
+    fn invalidateCallerSaved(self: *SlotTable) void {
+        var mask: u16 = 0;
+        for (CALLER_SAVED_SLOTS) |slot| {
+            mask |= registers.registerBit(@intCast(slot));
+        }
+        self.invalidateWrittenRegisters(mask);
+    }
+
     fn appendFragment(self: *SlotTable, slot: decoder.BaseAddress, origin: RefOrigin) void {
         const idx = self.findOrCreate(slot) orelse return;
         appendUniqueFragment(&self.entries[idx].items, &self.entries[idx].len, origin);
@@ -545,6 +563,7 @@ fn traceLoggerCallSite(
             }
             clearCallerSaved(&reg_refs);
             clearCallerSavedSlots(&reg_slots);
+            slot_table.invalidateCallerSaved();
             if (builder_kind != .none) {
                 reg_slots[Gpr.rax.slot()] = rcx_slots;
             }
@@ -590,6 +609,10 @@ fn traceLoggerCallSite(
             }
         }
 
+        if (inst.effects.registers_written != 0) {
+            slot_table.invalidateWrittenRegisters(inst.effects.registers_written);
+        }
+
         if (inst.effects.destination_register != 0 and inst.effects.destination_register < 17) {
             if (inst.effects.base_address) |base| {
                 reg_slots[inst.effects.destination_register] = SlotSet.setSingle(base);
@@ -606,6 +629,10 @@ fn traceLoggerCallSite(
 
         if (inst.rip_relative_address) |target| {
             if (target >= section.address and target - section.address < section.size) {
+                if (inst.effects.registers_written != 0) {
+                    slot_table.invalidateWrittenRegisters(inst.effects.registers_written);
+                }
+
                 if (inst.effects.destination_register != 0 and inst.effects.destination_register < 17) {
                     reg_refs[inst.effects.destination_register] = OriginSet.setSingle(.{ .source = s.address, .target = target });
                 }
