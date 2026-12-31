@@ -47,7 +47,7 @@ pub const Candidates = struct {
         else
             null;
         if (address) |addr| {
-            if (text.len <= 3 and !hasReference(self.refs, addr)) return;
+            if (text.len <= 3 and !hasReference(self.refs, addr, text.len)) return;
             const lua_protected = self.lua.hasProtectedAddressInSpan(addr, text.len);
             const path_protected = self.path.hasProtectedAddressInSpan(addr, text.len) or path_protection.isExplicitPath(text);
             const import_protected = pe.hasImportAddressInSpan(self.import_addresses, addr, text.len);
@@ -93,10 +93,11 @@ fn isProtectedTarget(
     return lookup.isProtectedOnly();
 }
 
-/// Returns whether sorted `refs` contain at least one reference targeting `address`.
-fn hasReference(refs: []const padding_patch.Reference, address: u64) bool {
+/// Returns whether sorted `refs` contain at least one reference targeting `[address, address + length)`.
+fn hasReference(refs: []const padding_patch.Reference, address: u64, length: usize) bool {
+    const end = std.math.add(u64, address, length) catch std.math.maxInt(u64);
     const index = std.sort.lowerBound(padding_patch.Reference, refs, address, compareRefTarget);
-    return index < refs.len and refs[index].target == address;
+    return index < refs.len and refs[index].target < end;
 }
 
 /// Orders references by target address for binary search.
