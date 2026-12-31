@@ -4,6 +4,7 @@ const std = @import("std");
 const elf = @import("../elf/elf.zig");
 const pe = @import("../pe/pe.zig");
 const pe_fixture = @import("../pe/pe_fixture.zig");
+const code_ranges = @import("code_ranges.zig");
 const executable_layout = @import("executable_layout.zig");
 const padding_patch = @import("padding_patch.zig");
 
@@ -76,23 +77,12 @@ const lua_reg_anchors = [_][]const u8{
     "xpcall",
 };
 
-/// Half-open `[begin, end)` virtual address range of a verified Lua function.
-pub const CodeRange = struct {
-    begin: u64,
-    end: u64,
-
-    /// Orders code ranges by starting address for sorting and merging.
-    fn lessThan(_: void, left: CodeRange, right: CodeRange) bool {
-        return if (left.begin == right.begin) left.end < right.end else left.begin < right.begin;
-    }
-};
-
 /// Holds the detected Lua code ranges and protected string addresses.
 pub const Protected = struct {
     addresses: std.AutoHashMapUnmanaged(u64, void) = .empty,
     unresolved_sources: std.AutoHashMapUnmanaged(u64, void) = .empty,
     sorted_addresses: []u64 = &.{},
-    code_ranges: []CodeRange = &.{},
+    code_ranges: []code_ranges.CodeRange = &.{},
     has_lua: bool = false,
 
     /// Releases allocated address map, sorted address slice, and code-range memory.
@@ -118,13 +108,13 @@ pub const Protected = struct {
     pub fn hasProtectedAddressInSpan(self: *const Protected, start: u64, length: usize) bool {
         if (length == 0) return false;
         if (self.sorted_addresses.len == 0) return self.isProtectedAddress(start);
-        return hasAddressInSortedSpan(self.sorted_addresses, start, length);
+        return code_ranges.hasAddressInSortedSpan(self.sorted_addresses, start, length);
     }
 
     /// Returns whether `source` falls within a verified embedded Lua function range or anchor instruction.
     pub fn isLuaCode(self: *const Protected, source: u64) bool {
         if (!self.has_lua) return false;
-        return isAddressInCodeRanges(self.code_ranges, &self.unresolved_sources, source);
+        return code_ranges.isAddressInCodeRanges(self.code_ranges, &self.unresolved_sources, source);
     }
 
     /// Returns whether sorted `refs` contain at least one RIP-relative reference to `address` outside Lua code.
@@ -136,89 +126,6 @@ pub const Protected = struct {
         return false;
     }
 };
-
-/// Returns whether any address in sorted `sorted_addresses` falls within `[start, start + length)`.
-pub fn hasAddressInSortedSpan(sorted_addresses: []const u64, start: u64, length: usize) bool {
-    if (length == 0 or sorted_addresses.len == 0) return false;
-    const end = std.math.add(u64, start, length) catch std.math.maxInt(u64);
-    const index = std.sort.lowerBound(u64, sorted_addresses, start, compareAddress);
-    return index < sorted_addresses.len and sorted_addresses[index] < end;
-}
-
-/// Returns whether `source` falls within `code_ranges` or `unresolved_sources`.
-pub fn isAddressInCodeRanges(
-    code_ranges: []const CodeRange,
-    unresolved_sources: *const std.AutoHashMapUnmanaged(u64, void),
-    source: u64,
-) bool {
-    if (unresolved_sources.contains(source)) return true;
-    if (code_ranges.len == 0) return false;
-    var low: usize = 0;
-    var high: usize = code_ranges.len;
-    while (low < high) {
-        const mid = low + (high - low) / 2;
-        if (code_ranges[mid].begin <= source) {
-            low = mid + 1;
-        } else {
-            high = mid;
-        }
-    }
-    if (low == 0) return false;
-    return source < code_ranges[low - 1].end;
-}
-
-/// Appends the enclosing function bounds for `address` to `ranges`, or records an unresolved source.
-pub fn appendCodeRangeForAddress(
-    allocator: std.mem.Allocator,
-    executable: []const u8,
-    address: u64,
-    is_elf: bool,
-    is_entry: bool,
-    ranges: *std.ArrayList(CodeRange),
-    unresolved: *std.AutoHashMapUnmanaged(u64, void),
-) !void {
-    if (is_elf) {
-        if (elf.functionBoundsAt(executable, address, is_entry) catch null) |bounds| {
-            try ranges.append(allocator, .{ .begin = bounds.begin, .end = bounds.end });
-            return;
-        }
-    } else {
-        if (pe.runtimeFunctionBounds(executable, address) catch null) |bounds| {
-            try ranges.append(allocator, .{ .begin = bounds.begin, .end = bounds.end });
-            return;
-        }
-        if (is_entry) {
-            if (pe.leafFunctionBoundsAt(executable, address) catch null) |bounds| {
-                try ranges.append(allocator, .{ .begin = bounds.begin, .end = bounds.end });
-                return;
-            }
-        }
-    }
-    try unresolved.put(allocator, address, {});
-}
-
-/// Sorts and merges overlapping or adjacent verified function ranges.
-pub fn mergeCodeRanges(allocator: std.mem.Allocator, raw: []CodeRange) ![]CodeRange {
-    if (raw.len == 0) return &.{};
-    std.mem.sort(CodeRange, raw, {}, CodeRange.lessThan);
-    var merged: std.ArrayList(CodeRange) = .empty;
-    errdefer merged.deinit(allocator);
-    try merged.append(allocator, raw[0]);
-    for (raw[1..]) |range| {
-        const last = &merged.items[merged.items.len - 1];
-        if (range.begin <= last.end) {
-            last.end = @max(last.end, range.end);
-        } else {
-            try merged.append(allocator, range);
-        }
-    }
-    return merged.toOwnedSlice(allocator);
-}
-
-/// Orders addresses for binary search.
-fn compareAddress(address: u64, candidate: u64) std.math.Order {
-    return std.math.order(address, candidate);
-}
 
 /// Orders references by target address for binary search.
 fn compareRefTarget(address: u64, ref: padding_patch.Reference) std.math.Order {
@@ -488,7 +395,7 @@ fn protectLuaRegTable(
     seed_slot: u64,
     is_elf: bool,
     result: *Protected,
-    ranges: *std.ArrayList(CodeRange),
+    ranges: *std.ArrayList(code_ranges.CodeRange),
 ) !void {
     const entry_size = 2 * @sizeOf(u64);
     var start = seed_slot;
@@ -517,7 +424,7 @@ fn protectLuaRegTable(
         const name_addr = ptr_src.readAt(slot).?;
         try result.addresses.put(allocator, name_addr, {});
         if (ptr_src.readAt(slot + @sizeOf(u64))) |fn_addr| {
-            try appendCodeRangeForAddress(
+            try code_ranges.appendCodeRangeForAddress(
                 allocator,
                 executable,
                 fn_addr,
@@ -615,7 +522,7 @@ pub fn findProtected(
 
     var elf_pointers: []elf.DataPointer = &.{};
     defer if (elf_pointers.len != 0) allocator.free(elf_pointers);
-    var raw_ranges: std.ArrayList(CodeRange) = .empty;
+    var raw_ranges: std.ArrayList(code_ranges.CodeRange) = .empty;
     defer raw_ranges.deinit(allocator);
     var checked_runs: std.ArrayList(CheckedStringRun) = .empty;
     defer checked_runs.deinit(allocator);
@@ -721,7 +628,7 @@ pub fn findProtected(
         const text = literalPrefixInSection(data, section.address, ref.target, MAX_CODE_ANCHOR_LEN) orelse continue;
         if (matchesAny(text, &lua_code_anchors)) {
             try result.addresses.put(allocator, ref.target, {});
-            try appendCodeRangeForAddress(
+            try code_ranges.appendCodeRangeForAddress(
                 allocator,
                 executable,
                 ref.source,
@@ -733,7 +640,7 @@ pub fn findProtected(
         }
     }
 
-    result.code_ranges = try mergeCodeRanges(allocator, raw_ranges.items);
+    result.code_ranges = try code_ranges.mergeCodeRanges(allocator, raw_ranges.items);
     if (result.hasCodeRange()) {
         for (refs) |ref| {
             if (ref.kind == .rip_relative and result.isLuaCode(ref.source)) {

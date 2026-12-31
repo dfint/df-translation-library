@@ -3,8 +3,8 @@
 const std = @import("std");
 const pe = @import("../pe/pe.zig");
 const pe_fixture = @import("../pe/pe_fixture.zig");
+const code_ranges = @import("code_ranges.zig");
 const executable_layout = @import("executable_layout.zig");
-const lua_protection = @import("lua_protection.zig");
 const padding_patch = @import("padding_patch.zig");
 
 /// Holds detected XML-export function ranges and protected string addresses.
@@ -12,7 +12,7 @@ pub const Protected = struct {
     addresses: std.AutoHashMapUnmanaged(u64, void) = .empty,
     unresolved_sources: std.AutoHashMapUnmanaged(u64, void) = .empty,
     sorted_addresses: []u64 = &.{},
-    code_ranges: []lua_protection.CodeRange = &.{},
+    code_ranges: []code_ranges.CodeRange = &.{},
 
     /// Releases allocated address map, sorted address slice, and code-range memory.
     pub fn deinit(self: *Protected, allocator: std.mem.Allocator) void {
@@ -32,12 +32,12 @@ pub const Protected = struct {
     pub fn hasProtectedAddressInSpan(self: *const Protected, start: u64, length: usize) bool {
         if (length == 0) return false;
         if (self.sorted_addresses.len == 0) return self.isProtectedAddress(start);
-        return lua_protection.hasAddressInSortedSpan(self.sorted_addresses, start, length);
+        return code_ranges.hasAddressInSortedSpan(self.sorted_addresses, start, length);
     }
 
     /// Returns whether `source` falls within a detected XML-export function range or anchor instruction.
     pub fn isXmlCode(self: *const Protected, source: u64) bool {
-        return lua_protection.isAddressInCodeRanges(self.code_ranges, &self.unresolved_sources, source);
+        return code_ranges.isAddressInCodeRanges(self.code_ranges, &self.unresolved_sources, source);
     }
 };
 
@@ -126,7 +126,7 @@ pub fn findProtected(
     var result = Protected{};
     errdefer result.deinit(allocator);
 
-    var ranges: std.ArrayList(lua_protection.CodeRange) = .empty;
+    var ranges: std.ArrayList(code_ranges.CodeRange) = .empty;
     defer ranges.deinit(allocator);
     var seen_sources: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer seen_sources.deinit(allocator);
@@ -139,7 +139,7 @@ pub fn findProtected(
         try result.addresses.put(allocator, ref.target, {});
         const gop = try seen_sources.getOrPut(allocator, ref.source);
         if (!gop.found_existing) {
-            try lua_protection.appendCodeRangeForAddress(
+            try code_ranges.appendCodeRangeForAddress(
                 allocator,
                 executable,
                 ref.source,
@@ -151,7 +151,7 @@ pub fn findProtected(
         }
     }
 
-    result.code_ranges = try lua_protection.mergeCodeRanges(allocator, ranges.items);
+    result.code_ranges = try code_ranges.mergeCodeRanges(allocator, ranges.items);
 
     if (result.code_ranges.len != 0 or result.unresolved_sources.count() != 0) {
         for (refs) |ref| {
