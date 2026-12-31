@@ -323,6 +323,23 @@ fn clearWrittenRegisters(reg_refs: *[17]OriginSet, written_mask: u16) void {
     }
 }
 
+/// Returns whether `target` is a short leaf callee that only reads inputs and writes at most its own stack frame.
+fn isReadOnlyCallee(executable: []const u8, target: u64) !bool {
+    const body = (try pe.codeAt(executable, target)) orelse return false;
+    const limit = @min(body.len, 128);
+    var offset: usize = 0;
+    while (offset < limit) {
+        const inst = decoder.decode(body[offset..], target + offset) catch return false;
+        if (inst.flow == .ret) return true;
+        if (inst.flow != .next) return false;
+        if (inst.effects.writes_memory and inst.effects.memory_base != Gpr.rsp.slot() and inst.effects.memory_base != Gpr.rbp.slot()) {
+            return false;
+        }
+        offset += inst.length;
+    }
+    return false;
+}
+
 /// Clears caller-saved slot aliases after a `call` instruction.
 fn clearCallerSavedSlots(reg_slots: *[17]SlotSet) void {
     for (CALLER_SAVED_SLOTS) |slot| {
@@ -557,6 +574,17 @@ fn traceLoggerCallSite(
                                     slot_table.appendFragment(dst_slot, origin);
                                 }
                             }
+                        }
+                    }
+                }
+            } else {
+                const read_only = if (inst.branch_target) |target| try isReadOnlyCallee(executable, target) else false;
+                if (!read_only) {
+                    const arg_regs = [_]u8{ Gpr.rcx.slot(), Gpr.rdx.slot(), Gpr.r8.slot(), Gpr.r9.slot() };
+                    for (arg_regs) |arg_reg| {
+                        const arg_slots = reg_slots[arg_reg];
+                        for (arg_slots.items[0..arg_slots.len]) |arg_slot| {
+                            slot_table.clearSlot(arg_slot);
                         }
                     }
                 }
