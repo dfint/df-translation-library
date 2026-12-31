@@ -905,7 +905,10 @@ fn planLiteralEdits(
         pe_cache,
     );
     markTableEntries(section, is_elf, refs, entries);
-    markAmbiguousExternalRefs(
+    try markAmbiguousExternalRefs(
+        executable,
+        is_elf,
+        imports,
         data,
         section,
         lua_protected,
@@ -1717,6 +1720,41 @@ fn markXmlProtectedEntries(
     }
 }
 
+fn hasNonLookupIndependentCodeReference(
+    executable: []const u8,
+    is_elf: bool,
+    imports: CStringImports,
+    refs: []const padding_patch.Reference,
+    address: u64,
+    lua_protected: *const lua_protection.Protected,
+    path_protected: *const path_protection.Protected,
+    xml_protected: *const xml_protection.Protected,
+    log_protected: *const log_protection.Protected,
+) !bool {
+    if (!path_protected.hasIndependentCodeReference(
+        refs,
+        address,
+        lua_protected,
+        xml_protected,
+        log_protected,
+    )) return false;
+    var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
+    const matching = padding_patch.referencesFor(refs, &cursor, address, 1);
+    for (matching) |ref| {
+        if (ref.kind != .rip_relative) continue;
+        if (path_protected.isPathCode(ref.source) or lua_protected.isLuaCode(ref.source) or xml_protected.isXmlCode(ref.source) or log_protected.isLogCode(ref.source)) continue;
+        const lookup = try classifyLookupReferences(
+            executable,
+            is_elf,
+            imports,
+            (&ref)[0..1],
+            address,
+        );
+        if (!lookup.isProtectedOnly()) return true;
+    }
+    return false;
+}
+
 /// Marks dictionary literals referenced by log-writing calls (such as `errorlog_string`).
 fn markLogProtectedEntries(
     executable: []const u8,
@@ -1736,30 +1774,18 @@ fn markLogProtectedEntries(
         const address = section.address + entry.offset;
         if (log_protected.hasProtectedAddressInSpan(address, item.key_ptr.len)) {
             entry.protected_consumer = true;
-            if (path_protected.hasIndependentCodeReference(
+            if (try hasNonLookupIndependentCodeReference(
+                executable,
+                is_elf,
+                imports,
                 refs,
                 address,
                 lua_protected,
+                path_protected,
                 xml_protected,
                 log_protected,
             )) {
-                var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
-                const matching = padding_patch.referencesFor(refs, &cursor, address, 1);
-                for (matching) |ref| {
-                    if (ref.kind != .rip_relative) continue;
-                    if (path_protected.isPathCode(ref.source) or lua_protected.isLuaCode(ref.source) or xml_protected.isXmlCode(ref.source) or log_protected.isLogCode(ref.source)) continue;
-                    const lookup = try classifyLookupReferences(
-                        executable,
-                        is_elf,
-                        imports,
-                        (&ref)[0..1],
-                        address,
-                    );
-                    if (!lookup.isProtectedOnly()) {
-                        entry.protected_consumer_shared = true;
-                        break;
-                    }
-                }
+                entry.protected_consumer_shared = true;
             }
         }
     }
@@ -1816,6 +1842,9 @@ fn markTableEntries(
 
 /// Checks duplicate occurrences of ambiguous protected entries for external references.
 fn markAmbiguousExternalRefs(
+    executable: []const u8,
+    is_elf: bool,
+    imports: CStringImports,
     data: []const u8,
     section: executable_layout.Section,
     lua_protected: *const lua_protection.Protected,
@@ -1825,7 +1854,7 @@ fn markAmbiguousExternalRefs(
     import_addresses: []const u64,
     refs: []const padding_patch.Reference,
     entries: *Entries,
-) void {
+) !void {
     _ = import_addresses;
     var has_candidate = false;
     var check_iter = entries.valueIterator();
@@ -1870,7 +1899,19 @@ fn markAmbiguousExternalRefs(
                 entry.protected_import_shared = true;
             }
             if (entry.protected_consumer and has_independent) {
-                entry.protected_consumer_shared = true;
+                if (try hasNonLookupIndependentCodeReference(
+                    executable,
+                    is_elf,
+                    imports,
+                    refs,
+                    address,
+                    lua_protected,
+                    path_protected,
+                    xml_protected,
+                    log_protected,
+                )) {
+                    entry.protected_consumer_shared = true;
+                }
             }
         }
     }
@@ -2705,7 +2746,10 @@ test "patch_planning: markAmbiguousExternalRefs checks duplicate occurrences" {
     const path_protected: path_protection.Protected = .{};
     const xml_protected: xml_protection.Protected = .{};
     const log_protected: log_protection.Protected = .{};
-    markAmbiguousExternalRefs(
+    try markAmbiguousExternalRefs(
+        &.{},
+        false,
+        .{},
         data,
         section,
         &lua_protected,
