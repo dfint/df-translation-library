@@ -328,12 +328,18 @@ fn isReadOnlyCallee(executable: []const u8, target: u64) !bool {
     const body = (try pe.codeAt(executable, target)) orelse return false;
     const limit = @min(body.len, 128);
     var offset: usize = 0;
+    var rbp_is_frame: bool = false;
     while (offset < limit) {
         const inst = decoder.decode(body[offset..], target + offset) catch return false;
         if (inst.flow == .ret) return true;
         if (inst.flow != .next) return false;
-        if (inst.effects.writes_memory and inst.effects.memory_base != Gpr.rsp.slot() and inst.effects.memory_base != Gpr.rbp.slot()) {
+        if (inst.effects.writes_memory and inst.effects.memory_base != Gpr.rsp.slot() and !(rbp_is_frame and inst.effects.memory_base == Gpr.rbp.slot())) {
             return false;
+        }
+        if (inst.effects.destination_register == Gpr.rbp.slot()) {
+            rbp_is_frame = inst.effects.source_register == Gpr.rsp.slot() or (if (inst.effects.base_address) |base| base.register == Gpr.rsp.slot() else false);
+        } else if ((inst.effects.registers_written & Gpr.rbp.mask()) != 0) {
+            rbp_is_frame = false;
         }
         offset += inst.length;
     }
