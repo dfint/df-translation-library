@@ -11,6 +11,33 @@ const padding_patch = @import("padding_patch.zig");
 /// Literals that resemble paths by shape but must remain translatable.
 const allowlisted_literals = [_][]const u8{
     "/bucker",
+    "Abandon/",
+    "Abduction/",
+    "Artifact/",
+    "Attack/",
+    "Beast/",
+    "Death/",
+    "Escalation/",
+    "Flee/",
+    "Founded/",
+    "Founding/",
+    "Group/",
+    "Harass/",
+    "Invasion/",
+    "Leave/",
+    "NoPeace/",
+    "NoTribute/",
+    "Occupation/",
+    "Peace/",
+    "Performance/",
+    "Reclaimed/",
+    "Reclaiming/",
+    "RefusedID/",
+    "Reunion/",
+    "SelfID/",
+    "Sermon/",
+    "Tribute/",
+    "YieldDemand/",
 };
 
 /// File extensions commonly used by game resources and configuration files.
@@ -447,6 +474,13 @@ fn compareRefSourceKey(source: u64, ref: padding_patch.Reference) std.math.Order
 
 test "path_protection: classifies explicit paths without false positives on UI strings or /bucker" {
     try std.testing.expectEqual(true, isExplicitPath("data/init/"));
+    try std.testing.expectEqual(true, isExplicitPath("save/"));
+    try std.testing.expectEqual(true, isExplicitPath("Data/"));
+    try std.testing.expectEqual(true, isExplicitPath("C:/"));
+    try std.testing.expectEqual(true, isPathAnchor("Data/"));
+    try std.testing.expectEqual(true, isPathAnchor("C:/"));
+    try std.testing.expectEqual(false, isPathAnchor("Abduction/"));
+    try std.testing.expectEqual(false, isPathAnchor("Artifact/"));
     try std.testing.expectEqual(true, isExplicitPath("raw\\"));
     try std.testing.expectEqual(true, isExplicitPath("data/init/objects"));
     try std.testing.expectEqual(true, isExplicitPath("data/init/%s"));
@@ -463,6 +497,8 @@ test "path_protection: classifies explicit paths without false positives on UI s
     try std.testing.expectEqual(false, isExplicitPath("Fog/Rain/Snow"));
     try std.testing.expectEqual(false, isExplicitPath("YES/NO/CANCEL"));
     try std.testing.expectEqual(false, isExplicitPath("Save game?"));
+    try std.testing.expectEqual(false, isExplicitPath("Abduction/"));
+    try std.testing.expectEqual(false, isExplicitPath("Artifact/"));
     try std.testing.expectEqual(false, isExplicitPath("%d/%d"));
     try std.testing.expectEqual(false, isExplicitPath("%u/%u"));
     try std.testing.expectEqual(false, isExplicitPath("/"));
