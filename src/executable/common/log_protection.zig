@@ -323,27 +323,63 @@ fn clearWrittenRegisters(reg_refs: *[17]OriginSet, written_mask: u16) void {
     }
 }
 
+const ReadOnlyBranch = struct {
+    offset: usize,
+    rbp_is_frame: bool,
+};
+
 /// Returns whether `target` is a short leaf callee that only reads inputs and writes at most its own stack frame.
 fn isReadOnlyCallee(executable: []const u8, target: u64) !bool {
     const body = (try pe.codeAt(executable, target)) orelse return false;
     const limit = @min(body.len, 128);
-    var offset: usize = 0;
-    var rbp_is_frame: bool = false;
-    while (offset < limit) {
-        const inst = decoder.decode(body[offset..], target + offset) catch return false;
-        if (inst.flow == .ret) return true;
-        if (inst.flow != .next) return false;
-        if (inst.effects.writes_memory and inst.effects.memory_base != Gpr.rsp.slot() and !(rbp_is_frame and inst.effects.memory_base == Gpr.rbp.slot())) {
-            return false;
+    var queue: [16]ReadOnlyBranch = undefined;
+    queue[0] = .{ .offset = 0, .rbp_is_frame = false };
+    var queue_len: usize = 1;
+    var decoded_budget: usize = 0;
+
+    while (queue_len > 0) {
+        queue_len -= 1;
+        var current = queue[queue_len];
+        while (current.offset < limit) {
+            if (decoded_budget >= 64) return false;
+            decoded_budget += 1;
+            const inst = decoder.decode(body[current.offset..], target + current.offset) catch return false;
+            if (inst.flow == .ret) break;
+            if (inst.flow == .call or inst.flow == .stop) return false;
+            if (inst.effects.writes_memory and inst.effects.memory_base != Gpr.rsp.slot() and !(current.rbp_is_frame and inst.effects.memory_base == Gpr.rbp.slot())) {
+                return false;
+            }
+            if (inst.effects.destination_register == Gpr.rbp.slot()) {
+                current.rbp_is_frame = inst.effects.source_register == Gpr.rsp.slot() or (if (inst.effects.base_address) |base| base.register == Gpr.rsp.slot() else false);
+            } else if ((inst.effects.registers_written & Gpr.rbp.mask()) != 0) {
+                current.rbp_is_frame = false;
+            }
+            if (inst.flow == .jump) {
+                const branch_target = inst.branch_target orelse return false;
+                if (branch_target <= target + current.offset or branch_target >= target + limit) return false;
+                if (queue_len >= queue.len) return false;
+                queue[queue_len] = .{
+                    .offset = @intCast(branch_target - target),
+                    .rbp_is_frame = current.rbp_is_frame,
+                };
+                queue_len += 1;
+                break;
+            }
+            if (inst.flow == .conditional) {
+                const branch_target = inst.branch_target orelse return false;
+                if (branch_target <= target + current.offset or branch_target >= target + limit) return false;
+                if (queue_len >= queue.len) return false;
+                queue[queue_len] = .{
+                    .offset = @intCast(branch_target - target),
+                    .rbp_is_frame = current.rbp_is_frame,
+                };
+                queue_len += 1;
+            }
+            current.offset += inst.length;
         }
-        if (inst.effects.destination_register == Gpr.rbp.slot()) {
-            rbp_is_frame = inst.effects.source_register == Gpr.rsp.slot() or (if (inst.effects.base_address) |base| base.register == Gpr.rsp.slot() else false);
-        } else if ((inst.effects.registers_written & Gpr.rbp.mask()) != 0) {
-            rbp_is_frame = false;
-        }
-        offset += inst.length;
+        if (current.offset >= limit) return false;
     }
-    return false;
+    return true;
 }
 
 /// Clears caller-saved slot aliases after a `call` instruction.
@@ -455,10 +491,7 @@ fn traceLoggerCallSite(
             addr += 1;
             continue;
         };
-        if (inst.flow == .ret or inst.flow == .stop) {
-            // Only track within the linear/local-CFG window leading to the call after a return or trap.
-            step_count = 0;
-        } else if (inst.flow == .jump and (inst.branch_target == null or inst.branch_target.? <= addr or inst.branch_target.? > call_addr)) {
+        if (inst.flow == .jump and (inst.branch_target == null or inst.branch_target.? <= addr or inst.branch_target.? > call_addr)) {
             step_count = 0;
         } else {
             steps_buf[step_count] = .{ .address = addr, .instruction = inst };
@@ -496,6 +529,10 @@ fn traceLoggerCallSite(
                         snapshot_count += 1;
                     }
                 }
+                reg_refs = @splat(.{});
+                continue;
+            }
+            if (inst.flow == .ret or inst.flow == .stop) {
                 reg_refs = @splat(.{});
                 continue;
             }
@@ -566,7 +603,7 @@ fn traceLoggerCallSite(
             if (builder_kind != .none) {
                 const rdx_origins = reg_refs[Gpr.rdx.slot()];
                 for (rcx_slots.items[0..rcx_slots.len]) |dst_slot| {
-                    if (builder_kind == .assign or builder_kind == .concat) {
+                    if ((builder_kind == .assign or builder_kind == .concat) and rcx_slots.len == 1) {
                         slot_table.clearSlot(dst_slot);
                     }
                     for (rdx_origins.items[0..rdx_origins.len]) |origin| {
@@ -620,6 +657,12 @@ fn traceLoggerCallSite(
             slot_table = .{};
             continue;
         }
+        if (inst.flow == .ret or inst.flow == .stop) {
+            reg_refs = @splat(.{});
+            reg_slots = @splat(.{});
+            slot_table = .{};
+            continue;
+        }
         if (inst.flow == .conditional) {
             if (inst.branch_target) |target| {
                 if (target > s.address and target <= call_addr and snapshot_count < snapshots.len) {
@@ -647,26 +690,26 @@ fn traceLoggerCallSite(
             slot_table.invalidateWrittenRegisters(inst.effects.registers_written);
         }
 
-        if (inst.effects.destination_register != 0 and inst.effects.destination_register < 17) {
+        if (inst.effects.registers_written != 0 and inst.effects.registers_fully_written == 0) {
+            mergeConditionalMoveSlots(&reg_slots, inst.effects);
+        } else if (inst.effects.destination_register != 0 and inst.effects.destination_register < 17) {
             if (inst.effects.base_address) |base| {
-                reg_slots[inst.effects.destination_register] = SlotSet.setSingle(base);
+                if (base.displacement == 0 and base.register != 0 and reg_slots[base.register].len != 0) {
+                    reg_slots[inst.effects.destination_register] = reg_slots[base.register];
+                } else {
+                    reg_slots[inst.effects.destination_register] = SlotSet.setSingle(base);
+                }
             } else if (inst.effects.source_register != 0 and inst.effects.source_register < 17) {
                 reg_slots[inst.effects.destination_register] = reg_slots[inst.effects.source_register];
             } else {
                 reg_slots[inst.effects.destination_register] = .{};
             }
-        } else if (inst.effects.registers_written != 0 and inst.effects.registers_fully_written == 0) {
-            mergeConditionalMoveSlots(&reg_slots, inst.effects);
         } else if (inst.effects.registers_written != 0) {
             clearWrittenSlots(&reg_slots, inst.effects.registers_written);
         }
 
         if (inst.rip_relative_address) |target| {
             if (target >= section.address and target - section.address < section.size) {
-                if (inst.effects.registers_written != 0) {
-                    slot_table.invalidateWrittenRegisters(inst.effects.registers_written);
-                }
-
                 if (inst.effects.destination_register != 0 and inst.effects.destination_register < 17) {
                     reg_refs[inst.effects.destination_register] = OriginSet.setSingle(.{ .source = s.address, .target = target });
                 }
