@@ -11,6 +11,33 @@ const padding_patch = @import("padding_patch.zig");
 /// Literals that resemble paths by shape but must remain translatable.
 const allowlisted_literals = [_][]const u8{
     "/bucker",
+    "Abandon/",
+    "Abduction/",
+    "Artifact/",
+    "Attack/",
+    "Beast/",
+    "Death/",
+    "Escalation/",
+    "Flee/",
+    "Founded/",
+    "Founding/",
+    "Group/",
+    "Harass/",
+    "Invasion/",
+    "Leave/",
+    "NoPeace/",
+    "NoTribute/",
+    "Occupation/",
+    "Peace/",
+    "Performance/",
+    "Reclaimed/",
+    "Reclaiming/",
+    "RefusedID/",
+    "Reunion/",
+    "SelfID/",
+    "Sermon/",
+    "Tribute/",
+    "YieldDemand/",
 };
 
 /// File extensions commonly used by game resources and configuration files.
@@ -109,19 +136,11 @@ pub fn isExplicitPath(text: []const u8) bool {
     }
     if (!has_alnum) return false;
 
-    if (isDirectoryPrefix(text, sep_count)) return true;
+    const last = text[text.len - 1];
+    if (last == '/' or last == '\\') return true;
     if (sep_count >= 2 and !isUiSlashList(text)) return true;
     if (sep_count >= 1 and containsPathFormatSpecifier(text)) return true;
     return hasResourceExtension(text);
-}
-
-/// Returns whether `text` is a directory prefix ending with `/` or `\`, excluding capitalized UI labels like `"Abduction/"`.
-fn isDirectoryPrefix(text: []const u8, sep_count: usize) bool {
-    const last = text[text.len - 1];
-    if (last == '\\') return true;
-    if (last != '/') return false;
-    if (text.len >= 3 and std.ascii.isAlphabetic(text[0]) and text[1] == ':') return true;
-    return sep_count >= 2 or !std.ascii.isUpper(text[0]);
 }
 
 /// Returns whether `text` is a `/`-separated list of Title-Case or ALL-CAPS words (e.g. `"Cups/Mugs/Goblets"`, `"YES/NO/CANCEL"`).
@@ -146,15 +165,16 @@ fn isUiSlashList(text: []const u8) bool {
 pub fn isPathAnchor(text: []const u8) bool {
     if (isPathSeparator(text)) return true;
     if (text.len < 2 or isAllowlisted(text)) return false;
-    var sep_count: usize = 0;
+    var has_sep = false;
     var has_alnum = false;
     for (text) |byte| {
         if (byte <= ' ' or byte > '~') return false;
-        if (byte == '/' or byte == '\\') sep_count += 1;
+        if (byte == '/' or byte == '\\') has_sep = true;
         if (std.ascii.isAlphanumeric(byte)) has_alnum = true;
     }
-    if (sep_count == 0 or !has_alnum) return false;
-    return isDirectoryPrefix(text, sep_count) or containsPathFormatSpecifier(text);
+    if (!has_sep or !has_alnum) return false;
+    const last = text[text.len - 1];
+    return last == '/' or last == '\\' or containsPathFormatSpecifier(text);
 }
 
 /// Returns whether `text` looks like a short identifier-like folder or file name segment.
@@ -455,7 +475,9 @@ fn compareRefSourceKey(source: u64, ref: padding_patch.Reference) std.math.Order
 test "path_protection: classifies explicit paths without false positives on UI strings or /bucker" {
     try std.testing.expectEqual(true, isExplicitPath("data/init/"));
     try std.testing.expectEqual(true, isExplicitPath("save/"));
+    try std.testing.expectEqual(true, isExplicitPath("Data/"));
     try std.testing.expectEqual(true, isExplicitPath("C:/"));
+    try std.testing.expectEqual(true, isPathAnchor("Data/"));
     try std.testing.expectEqual(true, isPathAnchor("C:/"));
     try std.testing.expectEqual(false, isPathAnchor("Abduction/"));
     try std.testing.expectEqual(false, isPathAnchor("Artifact/"));
