@@ -753,7 +753,7 @@ pub const Plan = struct {
         if (self.pe_layout) |layout| {
             const target = try std.math.add(u64, layout.address, offset);
             if (encoder.ripLeaDisplacement(ref.source, target) == null) return null;
-            const assessment = try assessPeTargetCached(
+            const assessment = try assessPeTargetCachedWithLengthPolicy(
                 &self.pe_cstring_cache,
                 self.allocator,
                 executable,
@@ -763,6 +763,7 @@ pub const Plan = struct {
                 address,
                 old_length,
                 self.branches,
+                new_length == old_length,
             );
             if (assessment != .supported) return null;
             return assessment.supported;
@@ -1621,6 +1622,32 @@ pub fn assessPeTargetCached(
     old_length: usize,
     branches: []const branch_index.DirectBranch,
 ) !PeReferenceAssessment {
+    return assessPeTargetCachedWithLengthPolicy(
+        cache,
+        allocator,
+        executable,
+        ref,
+        index,
+        owner,
+        target,
+        old_length,
+        branches,
+        false,
+    );
+}
+
+fn assessPeTargetCachedWithLengthPolicy(
+    cache: ?*pe.CStringClassificationCache,
+    allocator: ?std.mem.Allocator,
+    executable: []const u8,
+    ref: padding.Reference,
+    index: *const intersections.Index,
+    owner: u64,
+    target: u64,
+    old_length: usize,
+    branches: []const branch_index.DirectBranch,
+    allow_equal_length_consumer: bool,
+) !PeReferenceAssessment {
     if (ref.pointer_table) return .pointer_table;
     if (ref.kind != .rip_relative) return .absolute_pointer;
     if (ref.target != target) return .interior_reference;
@@ -1663,6 +1690,7 @@ pub fn assessPeTargetCached(
         code,
     )) {
         .recognized => .{ .supported = .{} },
+        .length_consumer => if (allow_equal_length_consumer) .{ .supported = .{} } else .unsupported_consumer,
         .unsupported_pointer => .unsupported_pointer,
         .lua_field_lookup,
         .comparison_lookup,
@@ -1787,4 +1815,62 @@ test "relocation_patch: maps a translation and rewrites a validated reference" {
     try std.testing.expectEqual(@as(?u64, 0x4070), instruction.rip_relative_address);
     try std.testing.expectEqualSlices(u8, "New text\x00", result[0x1070..][0..9]);
     try std.testing.expectEqualSlices(u8, original[512..518], result[512..518]);
+}
+
+test "relocation_patch: relocates equal-length PE length-consumer reference without modifying length operand" {
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [768]u8 = undefined;
+    try pe_fixture.buildPairedLengthCall(&bytes, pe.STRING_APPEND_PREFIX);
+    const append_offset = std.mem.indexOf(u8, bytes[640..], pe.STRING_APPEND_PREFIX).? + 640;
+    const append_addr: u64 = 0x1000 + (append_offset - 640);
+
+    // Replace caller with: mov r8, r15 (3); lea rdx, [rip -> 0x2000] (7); mov rcx, rbx (3); call append (5)
+    @memset(bytes[640..append_offset], x86_constants.NOP_OPCODE);
+    var disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &disp, @intCast(@as(i64, 0x2000) - @as(i64, 0x100a)), .little);
+    var call_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &call_disp, @intCast(@as(i64, @intCast(append_addr)) - @as(i64, 0x1012)), .little);
+    const caller =
+        "\x4d\x8b\xc7" ++ // mov r8, r15
+        encoder.leaRipPrefix(.rdx) ++ disp ++
+        "\x48\x8b\xcb" ++ // mov rcx, rbx
+        "\xe8" ++ call_disp;
+    @memcpy(bytes[640..][0..caller.len], caller);
+
+    const section = try pe.stringSection(&bytes);
+    const refs = try padding.collectReferences(allocator, &bytes, section, false);
+    defer allocator.free(refs);
+    try std.testing.expectEqual(@as(usize, 1), refs.len);
+
+    var index: intersections.Index = .{};
+    defer index.deinit(allocator);
+    var plan: Plan = .{
+        .allocator = allocator,
+        .pe_layout = try pe.translationLayout(&bytes),
+    };
+    defer plan.deinit();
+
+    try std.testing.expect(!try plan.recordIndependentCodeReferences(
+        &bytes,
+        refs,
+        &index,
+        0x2000,
+        5,
+        "Hello!",
+        null,
+        null,
+        null,
+    ));
+    try std.testing.expect(try plan.recordIndependentCodeReferences(
+        &bytes,
+        refs,
+        &index,
+        0x2000,
+        5,
+        "World",
+        null,
+        null,
+        null,
+    ));
 }

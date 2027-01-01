@@ -913,6 +913,7 @@ pub const CALLEE_SAVED_MASK: u16 = Gpr.maskOf(&.{ .rbx, .rbp, .rsi, .rdi, .r12, 
 /// Classification of a PE C-string reference site for relocation eligibility or rejection.
 pub const CStringPath = enum {
     recognized,
+    length_consumer,
     lua_field_lookup,
     comparison_lookup,
     protected_consumer,
@@ -1198,6 +1199,10 @@ fn stepCStringCallOrJump(
         )) {
             if (state.alt_register & CALLEE_SAVED_MASK != 0) return .{ .terminal = .unsupported_pointer };
             return .{ .terminal = .recognized };
+        }
+        if (std.mem.startsWith(u8, body, STRING_ASSIGN_PREFIX) or std.mem.startsWith(u8, body, STRING_APPEND_PREFIX)) {
+            if (state.alt_register & CALLEE_SAVED_MASK != 0) return .{ .terminal = .unsupported_pointer };
+            return .{ .terminal = .length_consumer };
         }
     }
     if (step.flow != .jump) return .{ .terminal = .unsupported_consumer };
