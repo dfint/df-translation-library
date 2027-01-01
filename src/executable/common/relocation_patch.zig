@@ -121,6 +121,15 @@ const PeBranchMutation = struct {
     stub_offset: usize,
 };
 
+const PeRipCopyRedirect = struct {
+    source: u64,
+    file_offset: usize,
+    length: u8,
+    disp_offset: u8,
+    payload_offset: usize,
+    target_delta: u8,
+};
+
 /// Recorded rejection reason for an uncovered dictionary entry.
 pub const Rejection = struct {
     original: []const u8,
@@ -173,6 +182,7 @@ pub const Plan = struct {
     }) = .empty,
     pe_pair_stubs: std.ArrayList(PePairStub) = .empty,
     pe_branch_mutations: std.ArrayList(PeBranchMutation) = .empty,
+    pe_rip_copy_redirects: std.ArrayList(PeRipCopyRedirect) = .empty,
     inline_code_size: usize = 0,
     stub_count: usize = 0,
     checked_appends: std.AutoHashMapUnmanaged(u64, usize) = .empty,
@@ -209,6 +219,7 @@ pub const Plan = struct {
         for (self.replacements.items) |replacement| self.allocator.free(replacement.edits);
         self.replacements.deinit(self.allocator);
         self.pe_branch_mutations.deinit(self.allocator);
+        self.pe_rip_copy_redirects.deinit(self.allocator);
         self.payload.deinit(self.allocator);
         self.inline_copies.deinit(self.allocator);
         self.allocated_copies.deinit(self.allocator);
@@ -653,6 +664,138 @@ pub const Plan = struct {
         return true;
     }
 
+    /// Stages `.dfcp` branch-mutation stubs for remaining unpatched PE references using an existing payload offset.
+    pub fn recordRemainingPeBranchMutations(
+        self: *Plan,
+        executable: []const u8,
+        refs: []const padding.Reference,
+        index: *const intersections.Index,
+        owner: u64,
+        old_length: usize,
+        payload_offset: usize,
+        new_length: usize,
+    ) !bool {
+        if (refs.len == 0 or new_length > std.math.maxInt(u32)) return false;
+        var mutated = false;
+        for (refs) |ref| {
+            if (try self.referenceLengths(
+                executable,
+                ref,
+                index,
+                owner,
+                owner,
+                old_length,
+                new_length,
+                payload_offset,
+                refs.len == 1,
+                .all,
+            ) != null) continue;
+            if (try self.tryRecordPeBranchMutation(
+                executable,
+                ref,
+                index,
+                owner,
+                old_length,
+                new_length,
+                payload_offset,
+            )) {
+                mutated = true;
+            }
+        }
+        return mutated;
+    }
+
+    /// Relocates PE 3-byte scalar RIP-relative `mov` + `movzx` copies when `translation.len == old_length`.
+    pub fn recordPeEqualLengthScalarCopies(
+        self: *Plan,
+        executable: []const u8,
+        refs: []const padding.Reference,
+        index: *const intersections.Index,
+        owner: u64,
+        old_length: usize,
+        translation: []const u8,
+        existing_payload_offset: ?usize,
+        lua_protected: ?*const lua_protection.Protected,
+        path_protected: ?*const path_protection.Protected,
+        xml_protected: ?*const xml_protection.Protected,
+    ) !bool {
+        const layout = self.pe_layout orelse return false;
+        if (old_length != 3 or translation.len != 3 or std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+
+        var payload_offset = existing_payload_offset;
+        var added = false;
+        for (refs) |ref| {
+            if (ref.target != owner or ref.kind != .rip_relative or ref.instruction_length != 6 or ref.code_remaining < 6) continue;
+            if (lua_protected) |lp| if (lp.isLuaCode(ref.source)) continue;
+            if (path_protected) |pp| if (pp.isPathCode(ref.source)) continue;
+            if (xml_protected) |xp| if (xp.isXmlCode(ref.source)) continue;
+
+            const code = executable[ref.file_offset..][0..ref.code_remaining];
+            const step0 = decoder.decode(code, ref.source) catch continue;
+            if (step0.flow != .next or step0.length != 6 or step0.rip_relative_address != owner) continue;
+            if (code[0] != 0x8b or (code[1] & 0xc7) != 0x05) continue;
+            const reg0 = step0.effects.destination_register;
+            if (reg0 == 0) continue;
+
+            var off: usize = step0.length;
+            if (off >= code.len) continue;
+            const step1 = decoder.decode(code[off..], ref.source + off) catch continue;
+            if (step1.flow != .next or !step1.effects.writes_memory or step1.effects.reads_memory or step1.effects.memory_width != 2 or step1.effects.source_register != reg0) continue;
+            off += step1.length;
+            if (off >= code.len) continue;
+
+            const step2_addr = ref.source + off;
+            const step2_file_off = ref.file_offset + off;
+            const step2 = decoder.decode(code[off..], step2_addr) catch continue;
+            if (step2.flow != .next or step2.length < 6 or step2.rip_relative_address != owner + 2) continue;
+            const op_idx: usize = if ((code[off] & 0xf0) == 0x40) 1 else 0;
+            if (off + op_idx + 2 >= code.len) continue;
+            if (code[off + op_idx] != 0x0f or code[off + op_idx + 1] != 0xb6 or (code[off + op_idx + 2] & 0xc7) != 0x05) continue;
+            const reg2 = step2.effects.destination_register;
+            if (reg2 == 0) continue;
+            off += step2.length;
+            if (off >= code.len) continue;
+
+            const step3 = decoder.decode(code[off..], ref.source + off) catch continue;
+            if (step3.flow != .next or !step3.effects.writes_memory or step3.effects.reads_memory or step3.effects.memory_width != 1 or step3.effects.source_register != reg2) continue;
+            if (step3.effects.memory_base != step1.effects.memory_base or step3.effects.displacement != step1.effects.displacement + 2) continue;
+
+            if (index.touchesOtherOwner(ref.source, step0.length, owner)) continue;
+            if (index.touchesOtherOwner(step2_addr, step2.length, owner)) continue;
+            if (branch_index.hasInteriorEntry(self.branches, ref.source, step2_addr + step2.length)) continue;
+
+            const target_off = payload_offset orelse self.payload.items.len;
+            const base_target = try std.math.add(u64, layout.address, target_off);
+            if (encoder.rel32(ref.source, base_target, step0.length) == null) continue;
+            if (encoder.rel32(step2_addr, base_target + 2, step2.length) == null) continue;
+            if (payload_offset == null) {
+                try self.payload.ensureUnusedCapacity(self.allocator, translation.len + 1);
+                self.payload.appendSliceAssumeCapacity(translation);
+                self.payload.appendAssumeCapacity(0);
+                payload_offset = target_off;
+            }
+
+            try self.pe_rip_copy_redirects.append(self.allocator, .{
+                .source = ref.source,
+                .file_offset = ref.file_offset,
+                .length = @intCast(step0.length),
+                .disp_offset = @intCast(step0.length - 4),
+                .payload_offset = target_off,
+                .target_delta = 0,
+            });
+            try self.pe_rip_copy_redirects.append(self.allocator, .{
+                .source = step2_addr,
+                .file_offset = step2_file_off,
+                .length = @intCast(step2.length),
+                .disp_offset = @intCast(step2.length - 4),
+                .payload_offset = target_off,
+                .target_delta = 2,
+            });
+            added = true;
+        }
+        return added;
+    }
+
     /// Attempts to stage a `.dfcp` branch-mutation stub for a merged PE `lea` reference.
     fn tryRecordPeBranchMutation(
         self: *Plan,
@@ -712,7 +855,7 @@ pub const Plan = struct {
         if (self.pe_layout) |layout| {
             const target = try std.math.add(u64, layout.address, offset);
             if (encoder.ripLeaDisplacement(ref.source, target) == null) return null;
-            const assessment = try assessPeTargetCached(
+            const assessment = try assessPeTargetCachedWithLengthPolicy(
                 &self.pe_cstring_cache,
                 self.allocator,
                 executable,
@@ -722,6 +865,7 @@ pub const Plan = struct {
                 address,
                 old_length,
                 self.branches,
+                new_length == old_length,
             );
             if (assessment != .supported) return null;
             return assessment.supported;
@@ -1252,6 +1396,12 @@ pub const Plan = struct {
                 edit.lengths.apply(out_bytes, replacement.length);
             }
         }
+        for (self.pe_rip_copy_redirects.items) |redirect| {
+            const target = try std.math.add(u64, base_address, redirect.payload_offset + redirect.target_delta);
+            const disp = encoder.rel32(redirect.source, target, redirect.length) orelse
+                return error.StringReferenceOutOfRange;
+            std.mem.writeInt(i32, out_bytes[redirect.file_offset + redirect.disp_offset ..][0..4], disp, .little);
+        }
         for (self.inline_copies.items) |copy| {
             const address = try std.math.add(u64, base_address, copy.payload_offset);
             if (copy.stub_offset) |offset| {
@@ -1499,6 +1649,7 @@ pub const Plan = struct {
         }
         for (self.switch_arms.items) |arm| try redirects.put(arm.candidate.ref.source, {});
         for (self.pe_branch_mutations.items) |entry| try redirects.put(entry.candidate.source, {});
+        for (self.pe_rip_copy_redirects.items) |redirect| try redirects.put(redirect.source, {});
         for (self.pe_pair_stubs.items) |pair| {
             switch (pair.selection) {
                 .branch => |candidate| {
@@ -1580,6 +1731,32 @@ pub fn assessPeTargetCached(
     old_length: usize,
     branches: []const branch_index.DirectBranch,
 ) !PeReferenceAssessment {
+    return assessPeTargetCachedWithLengthPolicy(
+        cache,
+        allocator,
+        executable,
+        ref,
+        index,
+        owner,
+        target,
+        old_length,
+        branches,
+        false,
+    );
+}
+
+fn assessPeTargetCachedWithLengthPolicy(
+    cache: ?*pe.CStringClassificationCache,
+    allocator: ?std.mem.Allocator,
+    executable: []const u8,
+    ref: padding.Reference,
+    index: *const intersections.Index,
+    owner: u64,
+    target: u64,
+    old_length: usize,
+    branches: []const branch_index.DirectBranch,
+    allow_equal_length_consumer: bool,
+) !PeReferenceAssessment {
     if (ref.pointer_table) return .pointer_table;
     if (ref.kind != .rip_relative) return .absolute_pointer;
     if (ref.target != target) return .interior_reference;
@@ -1596,8 +1773,12 @@ pub fn assessPeTargetCached(
                     return .{ .supported = .{ .argument = operand.file_offset } };
             }
         } else if (try padding.peLengthOperand(executable, ref, old_length)) |operand| {
-            if (operand.address >= ref.source + x86_constants.RIP_LEA_SIZE and !index.touchesDifferentInstruction(ref.source, x86_constants.RIP_LEA_SIZE) and !branch_index.hasInteriorEntry(branches, ref.source, ref.source + x86_constants.RIP_LEA_SIZE) and !index.touchesOtherOwner(operand.address, 4, owner) and !branch_index.hasInteriorEntry(branches, ref.source, operand.address + 4))
-                return .{ .supported = .{ .argument = operand.file_offset } };
+            if (operand.address >= ref.source + x86_constants.RIP_LEA_SIZE and !index.touchesDifferentInstruction(ref.source, x86_constants.RIP_LEA_SIZE) and !branch_index.hasInteriorEntry(branches, ref.source, ref.source + x86_constants.RIP_LEA_SIZE) and !branch_index.hasInteriorEntry(branches, ref.source, operand.address + 4)) {
+                if (!index.touchesOtherOwner(operand.address, 4, owner))
+                    return .{ .supported = .{ .argument = operand.file_offset } };
+                if (allow_equal_length_consumer)
+                    return .{ .supported = .{} };
+            }
         }
         return switch (try pe.classifyCStringPathCached(
             cache,
@@ -1611,7 +1792,9 @@ pub fn assessPeTargetCached(
         };
     }
     if (try padding.peLengthOperand(executable, ref, old_length)) |operand| {
-        if (index.touchesOtherOwner(operand.address, 4, owner)) return .shared_length_operand;
+        if (index.touchesOtherOwner(operand.address, 4, owner)) {
+            return if (allow_equal_length_consumer) .{ .supported = .{} } else .shared_length_operand;
+        }
         return .{ .supported = .{ .argument = operand.file_offset } };
     }
     return switch (try pe.classifyCStringPathCached(
@@ -1629,6 +1812,7 @@ pub fn assessPeTargetCached(
         .mixed_lua_field_lookup,
         .mixed_comparison_lookup,
         .mixed_protected_consumer,
+        .length_consumer,
         .unsupported_consumer,
         => .unsupported_consumer,
         .rdx_access => .rdx_access,
@@ -1746,4 +1930,186 @@ test "relocation_patch: maps a translation and rewrites a validated reference" {
     try std.testing.expectEqual(@as(?u64, 0x4070), instruction.rip_relative_address);
     try std.testing.expectEqualSlices(u8, "New text\x00", result[0x1070..][0..9]);
     try std.testing.expectEqualSlices(u8, original[512..518], result[512..518]);
+}
+
+test "relocation_patch: relocates equal-length PE length-consumer reference without modifying length operand" {
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [768]u8 = undefined;
+    try pe_fixture.buildPairedLengthCall(&bytes, pe.STRING_APPEND_PREFIX);
+    const append_offset = std.mem.indexOf(u8, bytes[640..], pe.STRING_APPEND_PREFIX).? + 640;
+    const append_addr: u64 = 0x1000 + (append_offset - 640);
+
+    // Replace caller with: mov r8, r15 (3); lea rdx, [rip -> 0x2000] (7); mov rcx, rbx (3); call append (5)
+    @memset(bytes[640..append_offset], x86_constants.NOP_OPCODE);
+    var disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &disp, @intCast(@as(i64, 0x2000) - @as(i64, 0x100a)), .little);
+    var call_disp: [4]u8 = undefined;
+    std.mem.writeInt(i32, &call_disp, @intCast(@as(i64, @intCast(append_addr)) - @as(i64, 0x1012)), .little);
+    const caller =
+        "\x4d\x8b\xc7" ++ // mov r8, r15
+        encoder.leaRipPrefix(.rdx) ++ disp ++
+        "\x48\x8b\xcb" ++ // mov rcx, rbx
+        "\xe8" ++ call_disp;
+    @memcpy(bytes[640..][0..caller.len], caller);
+
+    const section = try pe.stringSection(&bytes);
+    const refs = try padding.collectReferences(allocator, &bytes, section, false);
+    defer allocator.free(refs);
+    try std.testing.expectEqual(@as(usize, 1), refs.len);
+
+    var index: intersections.Index = .{};
+    defer index.deinit(allocator);
+    var plan: Plan = .{
+        .allocator = allocator,
+        .pe_layout = try pe.translationLayout(&bytes),
+    };
+    defer plan.deinit();
+
+    // Unbounded register length (`mov r8, r15`) must be rejected even for equal-length translations.
+    try std.testing.expect(!try plan.recordIndependentCodeReferences(
+        &bytes,
+        refs,
+        &index,
+        0x2000,
+        5,
+        "Hello!",
+        null,
+        null,
+        null,
+    ));
+    try std.testing.expect(!try plan.recordIndependentCodeReferences(
+        &bytes,
+        refs,
+        &index,
+        0x2000,
+        5,
+        "World",
+        null,
+        null,
+        null,
+    ));
+
+    // Bounded `mov r8d, 5` with shared trace on the length operand is accepted for equal-length translations.
+    @memset(bytes[640..append_offset], x86_constants.NOP_OPCODE);
+    std.mem.writeInt(i32, &disp, @intCast(@as(i64, 0x2000) - @as(i64, 0x1007)), .little);
+    std.mem.writeInt(i32, &call_disp, @intCast(@as(i64, @intCast(append_addr)) - @as(i64, 0x1015)), .little);
+    const bounded =
+        encoder.leaRipPrefix(.rdx) ++ disp ++
+        "\x41\xb8\x05\x00\x00\x00" ++ // mov r8d, 5
+        "\x48\x8b\xcb" ++ // mov rcx, rbx
+        "\xe8" ++ call_disp;
+    @memcpy(bytes[640..][0..bounded.len], bounded);
+    const bounded_refs = try padding.collectReferences(allocator, &bytes, section, false);
+    defer allocator.free(bounded_refs);
+    try index.spans.append(allocator, .{
+        .start = 0x1007,
+        .end = 0x100d,
+        .owner = .{ .address = 0x2008, .text = "Other" },
+    });
+    index.max_span_length = 6;
+
+    try std.testing.expect(!try plan.recordIndependentCodeReferences(
+        &bytes,
+        bounded_refs,
+        &index,
+        0x2000,
+        5,
+        "Hello!",
+        null,
+        null,
+        null,
+    ));
+    try std.testing.expect(try plan.recordIndependentCodeReferences(
+        &bytes,
+        bounded_refs,
+        &index,
+        0x2000,
+        5,
+        "World",
+        null,
+        null,
+        null,
+    ));
+}
+
+test "relocation_patch: relocates 3-byte PE scalar mov and movzx copy for equal-length translation" {
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [768]u8 = undefined;
+    _ = try pe_fixture.buildPaddingCandidate(&bytes, pe.STRING_APPEND_PREFIX, false);
+    try pe_fixture.setImageAlignments(&bytes);
+    @memcpy(bytes[512..516], "she\x00");
+
+    // mov eax, DWORD PTR [rip -> 0x2000] (6); mov WORD PTR [r15], ax (4);
+    // movzx eax, BYTE PTR [rip -> 0x2002] (7); mov BYTE PTR [r15+2], al (4)
+    var disp0: [4]u8 = undefined;
+    std.mem.writeInt(i32, &disp0, @intCast(@as(i64, 0x2000) - @as(i64, 0x1006)), .little);
+    var disp2: [4]u8 = undefined;
+    std.mem.writeInt(i32, &disp2, @intCast(@as(i64, 0x2002) - @as(i64, 0x1011)), .little);
+    const code =
+        "\x8b\x05" ++ disp0 ++
+        "\x66\x41\x89\x07" ++
+        "\x0f\xb6\x05" ++ disp2 ++
+        "\x41\x88\x47\x02";
+    @memset(bytes[640..768], x86_constants.NOP_OPCODE);
+    @memcpy(bytes[640..][0..code.len], code);
+
+    const section = try pe.stringSection(&bytes);
+    const refs = try padding.collectReferences(allocator, &bytes, section, false);
+    defer allocator.free(refs);
+    try std.testing.expectEqual(@as(usize, 2), refs.len);
+
+    var index: intersections.Index = .{};
+    defer index.deinit(allocator);
+    const pe_layout = try pe.translationLayout(&bytes);
+    var plan: Plan = .{
+        .allocator = allocator,
+        .pe_layout = pe_layout,
+    };
+    defer plan.deinit();
+
+    // Read-modify-write arithmetic (`add WORD PTR [r15], ax`) must not be recognized as a copy.
+    var rmw = bytes;
+    rmw[646] = 0x66;
+    rmw[647] = 0x41;
+    rmw[648] = 0x01;
+    rmw[649] = 0x07;
+    try std.testing.expect(!try plan.recordPeEqualLengthScalarCopies(
+        &rmw,
+        refs,
+        &index,
+        0x2000,
+        3,
+        "ona",
+        null,
+        null,
+        null,
+        null,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), plan.payload.items.len);
+
+    try std.testing.expect(try plan.recordPeEqualLengthScalarCopies(
+        &bytes,
+        refs,
+        &index,
+        0x2000,
+        3,
+        "ona",
+        null,
+        null,
+        null,
+        null,
+    ));
+    const output = (try plan.apply(&bytes)).?;
+    defer allocator.free(output);
+
+    const d0 = std.mem.readInt(i32, output[642..646], .little);
+    const d2 = std.mem.readInt(i32, output[653..657], .little);
+    const target0: u64 = @intCast(@as(i64, 0x1006) + d0);
+    const target2: u64 = @intCast(@as(i64, 0x1011) + d2);
+    try std.testing.expectEqual(pe_layout.?.address, target0);
+    try std.testing.expectEqual(target0 + 2, target2);
+    try std.testing.expect(std.mem.indexOf(u8, output[bytes.len..], "ona\x00") != null);
+    try std.testing.expectEqualSlices(u8, "she\x00", output[512..516]);
 }

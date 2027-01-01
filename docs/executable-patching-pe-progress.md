@@ -5,9 +5,12 @@ blockers. See [PE32+ patching](executable-patching-pe.md) for the stable archite
 
 ## Current coverage (DF 53.18 win64)
 
-Measured on DF 53.18 win64 with `df_53_17_win/dfint-data/dictionary.csv` (`25,763` matched strings): **`24,959`**
-patched (**96.88%**, `12,282` relocated, `404` padded, `261` inline copies, `146` out-of-line copies), **`539`**
-`too_long`.
+- Measured on DF 53.18 win64 with `df_53_17_win/dfint-data/dictionary.csv` (`25,763` matched strings): **`24,400`**
+  patched (**94.71%**, `12,022` relocated, `404` padded, `261` inline copies, `146` out-of-line copies), **`539`**
+  `too_long` (with XML/comparison/consumer protection filters: `561` `xml`, `122` `comparison`, `62` `consumer`, `66` `lua`).
+- Measured on DF 53.18 win64 with `df_53_18_win/dfint-data/hardcoded.csv` (`24,981` matched strings): **`24,423`**
+  patched (**97.77%**, `12,041` relocated, `403` padded, `278` inline copies, `147` out-of-line copies), **`541`**
+  `too_long` (**+4** literals over `24,419` from equal-length `.length_consumer` / 3-byte `mov`+`movzx` relocation, plus additional references patched on partially relocated literals such as `ring`, `slab`, `remains`, and `she`).
 
 ## Approaches tested without coverage gain
 
