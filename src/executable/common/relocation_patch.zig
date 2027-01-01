@@ -1773,8 +1773,12 @@ fn assessPeTargetCachedWithLengthPolicy(
                     return .{ .supported = .{ .argument = operand.file_offset } };
             }
         } else if (try padding.peLengthOperand(executable, ref, old_length)) |operand| {
-            if (operand.address >= ref.source + x86_constants.RIP_LEA_SIZE and !index.touchesDifferentInstruction(ref.source, x86_constants.RIP_LEA_SIZE) and !branch_index.hasInteriorEntry(branches, ref.source, ref.source + x86_constants.RIP_LEA_SIZE) and !index.touchesOtherOwner(operand.address, 4, owner) and !branch_index.hasInteriorEntry(branches, ref.source, operand.address + 4))
-                return .{ .supported = .{ .argument = operand.file_offset } };
+            if (operand.address >= ref.source + x86_constants.RIP_LEA_SIZE and !index.touchesDifferentInstruction(ref.source, x86_constants.RIP_LEA_SIZE) and !branch_index.hasInteriorEntry(branches, ref.source, ref.source + x86_constants.RIP_LEA_SIZE) and !branch_index.hasInteriorEntry(branches, ref.source, operand.address + 4)) {
+                if (!index.touchesOtherOwner(operand.address, 4, owner))
+                    return .{ .supported = .{ .argument = operand.file_offset } };
+                if (allow_equal_length_consumer)
+                    return .{ .supported = .{} };
+            }
         }
         return switch (try pe.classifyCStringPathCached(
             cache,
@@ -1784,12 +1788,13 @@ fn assessPeTargetCachedWithLengthPolicy(
             code,
         )) {
             .recognized => .{ .supported = .{} },
-            .length_consumer => if (allow_equal_length_consumer) .{ .supported = .{} } else .shared_pointer_instruction,
             else => .shared_pointer_instruction,
         };
     }
     if (try padding.peLengthOperand(executable, ref, old_length)) |operand| {
-        if (index.touchesOtherOwner(operand.address, 4, owner)) return .shared_length_operand;
+        if (index.touchesOtherOwner(operand.address, 4, owner)) {
+            return if (allow_equal_length_consumer) .{ .supported = .{} } else .shared_length_operand;
+        }
         return .{ .supported = .{ .argument = operand.file_offset } };
     }
     return switch (try pe.classifyCStringPathCached(
@@ -1800,7 +1805,6 @@ fn assessPeTargetCachedWithLengthPolicy(
         code,
     )) {
         .recognized => .{ .supported = .{} },
-        .length_consumer => if (allow_equal_length_consumer) .{ .supported = .{} } else .unsupported_consumer,
         .unsupported_pointer => .unsupported_pointer,
         .lua_field_lookup,
         .comparison_lookup,
@@ -1808,6 +1812,7 @@ fn assessPeTargetCachedWithLengthPolicy(
         .mixed_lua_field_lookup,
         .mixed_comparison_lookup,
         .mixed_protected_consumer,
+        .length_consumer,
         .unsupported_consumer,
         => .unsupported_consumer,
         .rdx_access => .rdx_access,
@@ -1961,6 +1966,7 @@ test "relocation_patch: relocates equal-length PE length-consumer reference with
     };
     defer plan.deinit();
 
+    // Unbounded register length (`mov r8, r15`) must be rejected even for equal-length translations.
     try std.testing.expect(!try plan.recordIndependentCodeReferences(
         &bytes,
         refs,
@@ -1972,9 +1978,51 @@ test "relocation_patch: relocates equal-length PE length-consumer reference with
         null,
         null,
     ));
-    try std.testing.expect(try plan.recordIndependentCodeReferences(
+    try std.testing.expect(!try plan.recordIndependentCodeReferences(
         &bytes,
         refs,
+        &index,
+        0x2000,
+        5,
+        "World",
+        null,
+        null,
+        null,
+    ));
+
+    // Bounded `mov r8d, 5` with shared trace on the length operand is accepted for equal-length translations.
+    @memset(bytes[640..append_offset], x86_constants.NOP_OPCODE);
+    std.mem.writeInt(i32, &disp, @intCast(@as(i64, 0x2000) - @as(i64, 0x1007)), .little);
+    std.mem.writeInt(i32, &call_disp, @intCast(@as(i64, @intCast(append_addr)) - @as(i64, 0x1015)), .little);
+    const bounded =
+        encoder.leaRipPrefix(.rdx) ++ disp ++
+        "\x41\xb8\x05\x00\x00\x00" ++ // mov r8d, 5
+        "\x48\x8b\xcb" ++ // mov rcx, rbx
+        "\xe8" ++ call_disp;
+    @memcpy(bytes[640..][0..bounded.len], bounded);
+    const bounded_refs = try padding.collectReferences(allocator, &bytes, section, false);
+    defer allocator.free(bounded_refs);
+    try index.spans.append(allocator, .{
+        .start = 0x1007,
+        .end = 0x100d,
+        .owner = .{ .address = 0x2008, .text = "Other" },
+    });
+    index.max_span_length = 6;
+
+    try std.testing.expect(!try plan.recordIndependentCodeReferences(
+        &bytes,
+        bounded_refs,
+        &index,
+        0x2000,
+        5,
+        "Hello!",
+        null,
+        null,
+        null,
+    ));
+    try std.testing.expect(try plan.recordIndependentCodeReferences(
+        &bytes,
+        bounded_refs,
         &index,
         0x2000,
         5,
