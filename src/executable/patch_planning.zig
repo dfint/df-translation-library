@@ -24,6 +24,7 @@ const pe = @import("pe/pe.zig");
 const pe_append = @import("pe/pe_append_copy.zig");
 const pe_cmov = @import("pe/pe_cmov_length.zig");
 const pe_heap = @import("pe/pe_heap_copy.zig");
+const pe_immediate = @import("pe/pe_immediate_strings.zig");
 const pe_inline = @import("pe/pe_inline_copy.zig");
 const pe_menu = @import("pe/pe_menu_copy.zig");
 const pe_pair = @import("pe/pe_paired_length.zig");
@@ -197,6 +198,7 @@ fn planEdits(
     allow_relocation: bool,
     timings: ?*Timings,
     short_edits: *std.ArrayList(ShorteningEdit),
+    immediate_edits: *std.ArrayList(pe_immediate.Edit),
     analysis_data: ?*AnalysisData,
 ) !PlannedEdits {
     const is_elf = std.mem.startsWith(u8, context.executable, std.elf.MAGIC);
@@ -227,6 +229,7 @@ fn planEdits(
         &xml_protected,
         timings,
         short_edits,
+        immediate_edits,
         analysis_data,
     );
     const extra_started = timestamp(timings);
@@ -397,6 +400,7 @@ pub const PreparedPlan = struct {
     relocation_plan: relocation.Plan,
     branches: BranchIndex,
     short_edits: std.ArrayList(ShorteningEdit) = .empty,
+    immediate_edits: std.ArrayList(pe_immediate.Edit) = .empty,
     edits: PlannedEdits = .{ .extra_relocations = 0, .append_edits = &.{} },
 
     /// Plans against the original image; borrowed image and dictionary data must outlive the plan.
@@ -459,6 +463,7 @@ pub const PreparedPlan = struct {
             allow_relocation,
             timings,
             &result.short_edits,
+            &result.immediate_edits,
             analysis_data,
         );
         return result;
@@ -483,6 +488,7 @@ pub const PreparedPlan = struct {
         const allocator = self.relocation_plan.allocator;
         allocator.free(self.edits.append_edits);
         self.short_edits.deinit(allocator);
+        self.immediate_edits.deinit(allocator);
         self.relocation_plan.deinit();
         self.branches.deinit(allocator);
         self.entries.deinit();
@@ -827,6 +833,7 @@ fn planLiteralEdits(
     xml_protected: *xml_protection.Protected,
     timings: ?*Timings,
     short_edits: *std.ArrayList(ShorteningEdit),
+    immediate_edits: *std.ArrayList(pe_immediate.Edit),
     analysis_data: ?*AnalysisData,
 ) !usize {
     const branches = context.branches;
@@ -1062,6 +1069,19 @@ fn planLiteralEdits(
         )
     else
         0;
+
+    if (!is_elf) {
+        const imm_edits = try pe_immediate.findEqualLengthEdits(
+            allocator,
+            executable,
+            context.dictionary,
+            lua_protected,
+            path_protected,
+            xml_protected,
+        );
+        defer allocator.free(imm_edits);
+        try immediate_edits.appendSlice(allocator, imm_edits);
+    }
 
     if (analysis_data) |out| {
         out.refs = refs;

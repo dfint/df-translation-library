@@ -1,0 +1,212 @@
+//! Recognizes and patches 2-byte immediate string constants in Win64 PE code sections.
+
+const std = @import("std");
+const Dictionary = @import("../../dictionary/Dictionary.zig");
+const executable_layout = @import("../common/executable_layout.zig");
+const lua_protection = @import("../common/lua_protection.zig");
+const path_protection = @import("../common/path_protection.zig");
+const xml_protection = @import("../common/xml_protection.zig");
+const decoder = @import("../x86/x86_decoder.zig");
+const registers = @import("../x86/x86_registers.zig");
+const pe = @import("pe.zig");
+
+const MAX_SCAN_STEPS = 8;
+
+/// Planned in-place 2-byte immediate replacement in a PE code section.
+pub const Edit = struct {
+    file_offset: usize,
+    address: u64,
+    bytes: [2]u8,
+};
+
+fn isPrintableAsciiLetterPair(b0: u8, b1: u8) bool {
+    const p0 = b0 >= 0x20 and b0 <= 0x7e;
+    const p1 = b1 >= 0x20 and b1 <= 0x7e;
+    const a0 = (b0 >= 'a' and b0 <= 'z') or (b0 >= 'A' and b0 <= 'Z');
+    const a1 = (b1 >= 'a' and b1 <= 'z') or (b1 >= 'A' and b1 <= 'Z');
+    return p0 and p1 and (a0 or a1);
+}
+
+/// Checks whether a `mov reg32, imm16` at `address` writes a 2-byte NUL-terminated string to a buffer.
+fn matchesTwoByteStore(
+    executable: []const u8,
+    start_code: []const u8,
+    start_address: u64,
+    reg_slot: u8,
+) !bool {
+    var code = start_code;
+    var pc = start_address;
+    var followed_jump = false;
+    const reg_mask = registers.registerBit(reg_slot);
+
+    var word_base: ?u8 = null;
+    var word_disp: i64 = 0;
+    var nul_base: ?u8 = null;
+    var nul_disp: i64 = 0;
+    var base_mask: u16 = 0;
+
+    for (0..MAX_SCAN_STEPS) |_| {
+        if (code.len == 0) return false;
+        const step = decoder.decode(code, pc) catch return false;
+        if (step.flow == .jump) {
+            if (followed_jump) return false;
+            const target = step.branch_target orelse return false;
+            code = (try pe.codeAt(executable, target)) orelse return false;
+            pc = target;
+            followed_jump = true;
+            continue;
+        }
+        if (step.flow != .next) return false;
+
+        if (word_base == null and step.effects.writes_memory and !step.effects.reads_memory and step.effects.memory_width == 2 and step.effects.memory_base != 0 and step.effects.source_register == reg_slot) {
+            word_base = step.effects.memory_base;
+            word_disp = step.effects.displacement;
+            base_mask = registers.registerBit(word_base.?);
+            if (nul_base) |nb| {
+                if (nb == word_base.? and nul_disp == word_disp + 2) return true;
+                return false;
+            }
+            code = code[step.length..];
+            pc += step.length;
+            continue;
+        }
+
+        if (nul_base == null and step.effects.writes_memory and !step.effects.reads_memory and step.effects.memory_width == 1 and step.effects.memory_base != 0 and step.effects.immediate_source and step.immediates[0] != null and step.immediates[0].?.value == 0) {
+            nul_base = step.effects.memory_base;
+            nul_disp = step.effects.displacement;
+            base_mask = registers.registerBit(nul_base.?);
+            if (word_base) |wb| {
+                if (wb == nul_base.? and nul_disp == word_disp + 2) return true;
+                return false;
+            }
+            code = code[step.length..];
+            pc += step.length;
+            continue;
+        }
+
+        if (word_base == null and (step.effects.registers_accessed & reg_mask) != 0) return false;
+        if (base_mask != 0 and (step.effects.registers_written & base_mask) != 0) return false;
+        code = code[step.length..];
+        pc += step.length;
+    }
+    return false;
+}
+
+/// Scans PE executable sections for equal-length 2-byte immediate string initializers.
+pub fn findEqualLengthEdits(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    dictionary: *const Dictionary,
+    lua_protected: ?*const lua_protection.Protected,
+    path_protected: ?*const path_protection.Protected,
+    xml_protected: ?*const xml_protection.Protected,
+) ![]Edit {
+    var edits: std.ArrayList(Edit) = .empty;
+    errdefer edits.deinit(allocator);
+
+    const image = pe.readImage(executable) catch return edits.toOwnedSlice(allocator);
+    const stride = @sizeOf(std.coff.SectionHeader);
+    for (0..image.sections.len / stride) |sec_index| {
+        const entry = try executable_layout.read(std.coff.SectionHeader, image.sections, sec_index * stride);
+        const size = @min(entry.virtual_size, entry.size_of_raw_data);
+        if (!entry.flags.MEM_EXECUTE or size == 0) continue;
+        const bytes = try executable_layout.region(executable, entry.pointer_to_raw_data, size);
+        const section: executable_layout.Section = .{
+            .offset = entry.pointer_to_raw_data,
+            .size = bytes.len,
+            .address = entry.virtual_address,
+        };
+        var i: usize = 0;
+        while (i + 5 <= bytes.len) : (i += 1) {
+            const has_rex = bytes[i] == 0x41;
+            const op_idx: usize = if (has_rex) i + 1 else i;
+            if (op_idx + 5 > bytes.len) break;
+            if (bytes[op_idx] < 0xb8 or bytes[op_idx] > 0xbf) continue;
+            const imm_off = op_idx + 1;
+            if (bytes[imm_off + 2] != 0 or bytes[imm_off + 3] != 0) continue;
+            const b0 = bytes[imm_off];
+            const b1 = bytes[imm_off + 1];
+            if (!isPrintableAsciiLetterPair(b0, b1)) continue;
+
+            const original = [_]u8{ b0, b1 };
+            const translation = (try dictionary.get(.{ .original_string = &original })) orelse continue;
+            if (translation.len != 2 or std.mem.indexOfScalar(u8, translation, 0) != null) continue;
+
+            const va = section.address + i;
+            if (lua_protected) |lp| if (lp.isLuaCode(va)) continue;
+            if (path_protected) |pp| if (pp.isPathCode(va)) continue;
+            if (xml_protected) |xp| if (xp.isXmlCode(va)) continue;
+
+            const instr_len: usize = if (has_rex) 6 else 5;
+            const step0 = decoder.decode(bytes[i..], va) catch continue;
+            if (step0.flow != .next or step0.length != instr_len or step0.effects.destination_register == 0) continue;
+
+            if (try matchesTwoByteStore(executable, bytes[i + instr_len ..], va + instr_len, step0.effects.destination_register)) {
+                try edits.append(allocator, .{
+                    .file_offset = section.offset + imm_off,
+                    .address = va + (imm_off - i),
+                    .bytes = translation[0..2].*,
+                });
+                i += instr_len - 1;
+            }
+        }
+    }
+    return edits.toOwnedSlice(allocator);
+}
+
+test "pe_immediate_strings: matches direct and jump-merged 2-byte SSO stores and rejects plain arithmetic" {
+    const load_csv_dictionary = @import("../../dictionary/load_csv_dictionary.zig");
+    const pe_fixture = @import("pe_fixture.zig");
+    const allocator = std.testing.allocator;
+
+    var bytes: [1024]u8 = undefined;
+    try pe_fixture.buildPairedLengthCall(&bytes, pe.STRING_APPEND_PREFIX);
+    const coff = std.coff;
+    const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
+    const text_offset = optional_offset + @sizeOf(coff.OptionalHeader.@"PE32+") + 6 *
+        @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
+    var text = try executable_layout.read(coff.SectionHeader, &bytes, text_offset);
+    text.virtual_size = @intCast(bytes.len - text.pointer_to_raw_data);
+    text.size_of_raw_data = text.virtual_size;
+    executable_layout.writeFixture(coff.SectionHeader, &bytes, text_offset, text);
+
+    @memset(bytes[640..], 0x90);
+    // 1) Direct store: mov eax, 0x6568; mov WORD PTR [rbp-0x18], ax; mov BYTE PTR [rbp-0x16], 0
+    const direct =
+        "\xb8\x68\x65\x00\x00" ++
+        "\x66\x89\x45\xe8" ++
+        "\xc6\x45\xea\x00";
+    @memcpy(bytes[640..][0..direct.len], direct);
+
+    // 2) Jump-merged store: mov eax, 0x7469; jmp +4; <4 nops>; mov BYTE PTR [rbp-0x27], 0; mov WORD PTR [rbp-0x29], ax
+    const merged =
+        "\xb8\x69\x74\x00\x00" ++
+        "\xeb\x04" ++
+        "\x90\x90\x90\x90" ++
+        "\xc6\x45\xd9\x00" ++
+        "\x66\x89\x45\xd7";
+    @memcpy(bytes[672..][0..merged.len], merged);
+
+    // 3) Unrelated constant without matching WORD+NUL stores: mov eax, 0x6568; add eax, 1; ret
+    const arithmetic = "\xb8\x68\x65\x00\x00\x83\xc0\x01\xc3";
+    @memcpy(bytes[720..][0..arithmetic.len], arithmetic);
+
+    var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "he,on\nit,to\n", .context_free);
+    defer dictionary.deinit();
+
+    const edits = try findEqualLengthEdits(
+        allocator,
+        &bytes,
+        &dictionary,
+        null,
+        null,
+        null,
+    );
+    defer allocator.free(edits);
+
+    try std.testing.expectEqual(@as(usize, 2), edits.len);
+    try std.testing.expectEqual(@as(usize, 641), edits[0].file_offset);
+    try std.testing.expectEqualSlices(u8, "on", &edits[0].bytes);
+    try std.testing.expectEqual(@as(usize, 673), edits[1].file_offset);
+    try std.testing.expectEqualSlices(u8, "to", &edits[1].bytes);
+}
