@@ -740,7 +740,7 @@ pub const Plan = struct {
             var off: usize = step0.length;
             if (off >= code.len) continue;
             const step1 = decoder.decode(code[off..], ref.source + off) catch continue;
-            if (step1.flow != .next or !step1.effects.writes_memory or step1.effects.memory_width != 2 or step1.effects.source_register != reg0) continue;
+            if (step1.flow != .next or !step1.effects.writes_memory or step1.effects.reads_memory or step1.effects.memory_width != 2 or step1.effects.source_register != reg0) continue;
             off += step1.length;
             if (off >= code.len) continue;
 
@@ -757,24 +757,23 @@ pub const Plan = struct {
             if (off >= code.len) continue;
 
             const step3 = decoder.decode(code[off..], ref.source + off) catch continue;
-            if (step3.flow != .next or !step3.effects.writes_memory or step3.effects.memory_width != 1 or step3.effects.source_register != reg2) continue;
+            if (step3.flow != .next or !step3.effects.writes_memory or step3.effects.reads_memory or step3.effects.memory_width != 1 or step3.effects.source_register != reg2) continue;
             if (step3.effects.memory_base != step1.effects.memory_base or step3.effects.displacement != step1.effects.displacement + 2) continue;
 
             if (index.touchesOtherOwner(ref.source, step0.length, owner)) continue;
             if (index.touchesOtherOwner(step2_addr, step2.length, owner)) continue;
             if (branch_index.hasInteriorEntry(self.branches, ref.source, step2_addr + step2.length)) continue;
 
-            const target_off = payload_offset orelse blk: {
-                const off_new = self.payload.items.len;
-                try self.payload.ensureUnusedCapacity(self.allocator, translation.len + 1);
-                self.payload.appendSliceAssumeCapacity(translation);
-                self.payload.appendAssumeCapacity(0);
-                payload_offset = off_new;
-                break :blk off_new;
-            };
+            const target_off = payload_offset orelse self.payload.items.len;
             const base_target = try std.math.add(u64, layout.address, target_off);
             if (encoder.rel32(ref.source, base_target, step0.length) == null) continue;
             if (encoder.rel32(step2_addr, base_target + 2, step2.length) == null) continue;
+            if (payload_offset == null) {
+                try self.payload.ensureUnusedCapacity(self.allocator, translation.len + 1);
+                self.payload.appendSliceAssumeCapacity(translation);
+                self.payload.appendAssumeCapacity(0);
+                payload_offset = target_off;
+            }
 
             try self.pe_rip_copy_redirects.append(self.allocator, .{
                 .source = ref.source,
@@ -2015,11 +2014,32 @@ test "relocation_patch: relocates 3-byte PE scalar mov and movzx copy for equal-
 
     var index: intersections.Index = .{};
     defer index.deinit(allocator);
+    const pe_layout = try pe.translationLayout(&bytes);
     var plan: Plan = .{
         .allocator = allocator,
-        .pe_layout = try pe.translationLayout(&bytes),
+        .pe_layout = pe_layout,
     };
     defer plan.deinit();
+
+    // Read-modify-write arithmetic (`add WORD PTR [r15], ax`) must not be recognized as a copy.
+    var rmw = bytes;
+    rmw[646] = 0x66;
+    rmw[647] = 0x41;
+    rmw[648] = 0x01;
+    rmw[649] = 0x07;
+    try std.testing.expect(!try plan.recordPeEqualLengthScalarCopies(
+        &rmw,
+        refs,
+        &index,
+        0x2000,
+        3,
+        "ona",
+        null,
+        null,
+        null,
+        null,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), plan.payload.items.len);
 
     try std.testing.expect(try plan.recordPeEqualLengthScalarCopies(
         &bytes,
@@ -2040,6 +2060,8 @@ test "relocation_patch: relocates 3-byte PE scalar mov and movzx copy for equal-
     const d2 = std.mem.readInt(i32, output[653..657], .little);
     const target0: u64 = @intCast(@as(i64, 0x1006) + d0);
     const target2: u64 = @intCast(@as(i64, 0x1011) + d2);
+    try std.testing.expectEqual(pe_layout.?.address, target0);
     try std.testing.expectEqual(target0 + 2, target2);
+    try std.testing.expect(std.mem.indexOf(u8, output[bytes.len..], "ona\x00") != null);
     try std.testing.expectEqualSlices(u8, "she\x00", output[512..516]);
 }

@@ -1094,6 +1094,14 @@ fn combineBranchOutcomes(left: CStringOutcome, right: CStringOutcome) CStringOut
                         break :blk .{ .terminal = .protected_consumer };
                     break :blk .{ .terminal = .mixed_protected_consumer };
                 }
+                if (left_path == .length_consumer) {
+                    if (!isSuccessPath(right_path)) break :blk right;
+                    break :blk .{ .terminal = .unsupported_consumer };
+                }
+                if (right_path == .length_consumer) {
+                    if (!isSuccessPath(left_path)) break :blk left;
+                    break :blk .{ .terminal = .unsupported_consumer };
+                }
                 if (!isSuccessPath(left_path)) break :blk left;
                 if (!isSuccessPath(right_path)) break :blk right;
                 break :blk .{ .terminal = .unsupported_consumer };
@@ -1487,6 +1495,17 @@ test "pe: bounded choice analysis handles two-way and multi-way C-string selecti
         "\xe8" ++ disp ++ "\xc3";
     @memcpy(bytes[lea_offset..][0..pre_transfer_choice.len], pre_transfer_choice);
     try std.testing.expectEqual(CStringPath.recognized, try classifyCStringPath(&bytes, lea_rva, bytes[lea_offset..][0..pre_transfer_choice.len]));
+}
+
+test "pe: combineBranchOutcomes preserves failures when paired with length_consumer" {
+    const len_outcome: CStringOutcome = .{ .terminal = .length_consumer };
+    const rdx_fail: CStringOutcome = .{ .terminal = .rdx_access };
+    const recognized: CStringOutcome = .{ .terminal = .recognized };
+
+    try std.testing.expectEqual(rdx_fail, combineBranchOutcomes(len_outcome, rdx_fail));
+    try std.testing.expectEqual(rdx_fail, combineBranchOutcomes(rdx_fail, len_outcome));
+    try std.testing.expectEqual(CStringOutcome{ .terminal = .unsupported_consumer }, combineBranchOutcomes(len_outcome, recognized));
+    try std.testing.expectEqual(len_outcome, combineBranchOutcomes(len_outcome, len_outcome));
 }
 
 /// Checks the NUL scan and the constructor that consumes its measured length.
