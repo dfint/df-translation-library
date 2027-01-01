@@ -1785,6 +1785,7 @@ fn assessPeTargetCachedWithLengthPolicy(
             code,
         )) {
             .recognized => .{ .supported = .{} },
+            .length_consumer => if (allow_equal_length_consumer) .{ .supported = .{} } else .shared_pointer_instruction,
             else => .shared_pointer_instruction,
         };
     }
