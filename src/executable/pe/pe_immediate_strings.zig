@@ -17,6 +17,7 @@ pub const Edit = struct {
     file_offset: usize,
     address: u64,
     bytes: [2]u8,
+    original_key: []const u8,
 };
 
 fn isPrintableAsciiLetterPair(b0: u8, b1: u8) bool {
@@ -84,7 +85,8 @@ fn matchesTwoByteStore(
             continue;
         }
 
-        if (word_base == null and (step.effects.registers_accessed & reg_mask) != 0) return false;
+        if ((step.effects.registers_read & reg_mask) != 0) return false;
+        if (word_base == null and (step.effects.registers_written & reg_mask) != 0) return false;
         if (base_mask != 0 and (step.effects.registers_written & base_mask) != 0) return false;
         code = code[step.length..];
         pc += step.length;
@@ -117,10 +119,23 @@ pub fn findEqualLengthEdits(
             .address = entry.virtual_address,
         };
         var i: usize = 0;
-        while (i + 5 <= bytes.len) : (i += 1) {
-            const has_rex = bytes[i] == 0x41;
+        while (i < bytes.len) {
+            const va = section.address + i;
+            const step0 = decoder.decode(bytes[i..], va) catch {
+                i += 1;
+                continue;
+            };
+            const instr_len: usize = step0.length;
+            if (instr_len == 0 or i + instr_len > bytes.len) {
+                i += 1;
+                continue;
+            }
+            defer i += instr_len;
+
+            if (step0.flow != .next or (instr_len != 5 and instr_len != 6) or step0.effects.destination_register == 0) continue;
+            const has_rex = instr_len == 6 and bytes[i] == 0x41;
+            if (instr_len == 6 and !has_rex) continue;
             const op_idx: usize = if (has_rex) i + 1 else i;
-            if (op_idx + 5 > bytes.len) break;
             if (bytes[op_idx] < 0xb8 or bytes[op_idx] > 0xbf) continue;
             const imm_off = op_idx + 1;
             if (bytes[imm_off + 2] != 0 or bytes[imm_off + 3] != 0) continue;
@@ -129,25 +144,21 @@ pub fn findEqualLengthEdits(
             if (!isPrintableAsciiLetterPair(b0, b1)) continue;
 
             const original = [_]u8{ b0, b1 };
-            const translation = (try dictionary.get(.{ .original_string = &original })) orelse continue;
+            const dict_entry = dictionary.entries.getEntry(.{ .original_string = &original }) orelse continue;
+            const translation = dict_entry.value_ptr.*;
             if (translation.len != 2 or std.mem.indexOfScalar(u8, translation, 0) != null) continue;
 
-            const va = section.address + i;
             if (lua_protected) |lp| if (lp.isLuaCode(va)) continue;
             if (path_protected) |pp| if (pp.isPathCode(va)) continue;
             if (xml_protected) |xp| if (xp.isXmlCode(va)) continue;
-
-            const instr_len: usize = if (has_rex) 6 else 5;
-            const step0 = decoder.decode(bytes[i..], va) catch continue;
-            if (step0.flow != .next or step0.length != instr_len or step0.effects.destination_register == 0) continue;
 
             if (try matchesTwoByteStore(executable, bytes[i + instr_len ..], va + instr_len, step0.effects.destination_register)) {
                 try edits.append(allocator, .{
                     .file_offset = section.offset + imm_off,
                     .address = va + (imm_off - i),
                     .bytes = translation[0..2].*,
+                    .original_key = dict_entry.key_ptr.original_string,
                 });
-                i += instr_len - 1;
             }
         }
     }
@@ -190,6 +201,14 @@ test "pe_immediate_strings: matches direct and jump-merged 2-byte SSO stores and
     // 3) Unrelated constant without matching WORD+NUL stores: mov eax, 0x6568; add eax, 1; ret
     const arithmetic = "\xb8\x68\x65\x00\x00\x83\xc0\x01\xc3";
     @memcpy(bytes[720..][0..arithmetic.len], arithmetic);
+
+    // 4) Independent read of EAX after word store must be rejected: mov eax, 0x6568; mov WORD PTR [rbp-0x18], ax; cmp eax, 0x6568; mov BYTE PTR [rbp-0x16], 0
+    const cmp_after_word = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\x3d\x68\x65\x00\x00\xc6\x45\xea\x00";
+    @memcpy(bytes[736..][0..cmp_after_word.len], cmp_after_word);
+
+    // 5) REX.B mov r8d, 0x6568 followed by AX store must not retry at interior byte B8
+    const rex_mismatch = "\x41\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00";
+    @memcpy(bytes[760..][0..rex_mismatch.len], rex_mismatch);
 
     var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "he,on\nit,to\n", .context_free);
     defer dictionary.deinit();

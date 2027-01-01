@@ -478,7 +478,7 @@ pub const PreparedPlan = struct {
         const copied = plan.inline_copies.items.len + plan.allocated_copies.items.len +
             plan.pe_inline_copies.items.len + plan.pe_menu_copies.items.len + plan.pe_heap_copies.items.len;
         result.inline_copies = copied + plan.mutation_copies.items.len + edits.append_edits.len - result.out_of_line_copies;
-        result.patched += edits.extra_relocations + copied + edits.append_edits.len;
+        result.patched += edits.extra_relocations + copied + edits.append_edits.len + self.immediate_edits.items.len;
         result.relocated += edits.extra_relocations + copied;
         return result;
     }
@@ -843,7 +843,8 @@ fn planLiteralEdits(
     const data = executable[section.offset..][0..section.size];
     const is_elf = std.mem.startsWith(u8, executable, std.elf.MAGIC);
     const needs_resize = relocation_plan != null or hasResizeCandidates(data, entries);
-    if (relocation_plan == null and entries.count() == 0 and !needs_lua_protection and analysis_data == null) return 0;
+    const may_have_pe_immediate = !is_elf and dictionary.entries.count() != 0;
+    if (relocation_plan == null and entries.count() == 0 and !needs_lua_protection and !may_have_pe_immediate and analysis_data == null) return 0;
 
     var started = timestamp(timings);
     var direct_branches: std.ArrayList(branch_index.DirectBranch) = .empty;
@@ -954,6 +955,18 @@ fn planLiteralEdits(
     );
     if (timings) |profile| profile.protection = started.durationTo(timestamp(timings));
     if (!needs_resize) {
+        if (!is_elf) {
+            try collectPeImmediateEdits(
+                allocator,
+                executable,
+                context.dictionary,
+                relocation_plan,
+                lua_protected,
+                path_protected,
+                xml_protected,
+                immediate_edits,
+            );
+        }
         try populateAnalysisOnlyData(
             allocator,
             executable,
@@ -1071,16 +1084,16 @@ fn planLiteralEdits(
         0;
 
     if (!is_elf) {
-        const imm_edits = try pe_immediate.findEqualLengthEdits(
+        try collectPeImmediateEdits(
             allocator,
             executable,
             context.dictionary,
+            relocation_plan,
             lua_protected,
             path_protected,
             xml_protected,
+            immediate_edits,
         );
-        defer allocator.free(imm_edits);
-        try immediate_edits.appendSlice(allocator, imm_edits);
     }
 
     if (analysis_data) |out| {
@@ -1091,6 +1104,34 @@ fn planLiteralEdits(
         keep_index = true;
     }
     return extra_relocations;
+}
+
+/// Discovers equal-length 2-byte PE immediate edits and records their dictionary keys for coverage.
+fn collectPeImmediateEdits(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    dictionary: *const Dictionary,
+    relocation_plan: ?*relocation.Plan,
+    lua_protected: *const lua_protection.Protected,
+    path_protected: *const path_protection.Protected,
+    xml_protected: *const xml_protection.Protected,
+    immediate_edits: *std.ArrayList(pe_immediate.Edit),
+) !void {
+    const imm_edits = try pe_immediate.findEqualLengthEdits(
+        allocator,
+        executable,
+        dictionary,
+        lua_protected,
+        path_protected,
+        xml_protected,
+    );
+    defer allocator.free(imm_edits);
+    try immediate_edits.appendSlice(allocator, imm_edits);
+    if (relocation_plan) |plan| {
+        for (imm_edits) |edit| {
+            try plan.recordKey(edit.original_key);
+        }
+    }
 }
 
 const LiteralAnalysis = struct {

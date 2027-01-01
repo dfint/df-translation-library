@@ -782,6 +782,7 @@ pub const Plan = struct {
                     break;
                 }
                 if ((step3.effects.registers_written & (reg2_mask | base1_mask)) != 0) break;
+                if ((step3.effects.registers_read & reg2_mask) != 0) break;
                 if (step3.effects.writes_memory and step3.effects.memory_base == step1.effects.memory_base and step3.effects.displacement == step1.effects.displacement + 2) break;
                 step3_code = step3_code[step3.length..];
                 step3_addr += step3.length;
