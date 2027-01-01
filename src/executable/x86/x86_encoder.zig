@@ -298,7 +298,7 @@ pub fn writeRipLea(
 }
 
 /// Returns the signed rel32 from the end of the instruction to the target.
-fn rel32(source: u64, target: u64, instruction_length: usize) ?i32 {
+pub fn rel32(source: u64, target: u64, instruction_length: usize) ?i32 {
     return std.math.cast(i32, @as(i128, target) - source - instruction_length);
 }
 

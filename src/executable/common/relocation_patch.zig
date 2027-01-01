@@ -121,6 +121,15 @@ const PeBranchMutation = struct {
     stub_offset: usize,
 };
 
+const PeRipCopyRedirect = struct {
+    source: u64,
+    file_offset: usize,
+    length: u8,
+    disp_offset: u8,
+    payload_offset: usize,
+    target_delta: u8,
+};
+
 /// Recorded rejection reason for an uncovered dictionary entry.
 pub const Rejection = struct {
     original: []const u8,
@@ -173,6 +182,7 @@ pub const Plan = struct {
     }) = .empty,
     pe_pair_stubs: std.ArrayList(PePairStub) = .empty,
     pe_branch_mutations: std.ArrayList(PeBranchMutation) = .empty,
+    pe_rip_copy_redirects: std.ArrayList(PeRipCopyRedirect) = .empty,
     inline_code_size: usize = 0,
     stub_count: usize = 0,
     checked_appends: std.AutoHashMapUnmanaged(u64, usize) = .empty,
@@ -209,6 +219,7 @@ pub const Plan = struct {
         for (self.replacements.items) |replacement| self.allocator.free(replacement.edits);
         self.replacements.deinit(self.allocator);
         self.pe_branch_mutations.deinit(self.allocator);
+        self.pe_rip_copy_redirects.deinit(self.allocator);
         self.payload.deinit(self.allocator);
         self.inline_copies.deinit(self.allocator);
         self.allocated_copies.deinit(self.allocator);
@@ -692,6 +703,98 @@ pub const Plan = struct {
             }
         }
         return mutated;
+    }
+
+    /// Relocates PE 3-byte scalar RIP-relative `mov` + `movzx` copies when `translation.len == old_length`.
+    pub fn recordPeEqualLengthScalarCopies(
+        self: *Plan,
+        executable: []const u8,
+        refs: []const padding.Reference,
+        index: *const intersections.Index,
+        owner: u64,
+        old_length: usize,
+        translation: []const u8,
+        existing_payload_offset: ?usize,
+        lua_protected: ?*const lua_protection.Protected,
+        path_protected: ?*const path_protection.Protected,
+        xml_protected: ?*const xml_protection.Protected,
+    ) !bool {
+        const layout = self.pe_layout orelse return false;
+        if (old_length != 3 or translation.len != 3 or std.mem.indexOfScalar(u8, translation, 0) != null) return false;
+
+        var payload_offset = existing_payload_offset;
+        var added = false;
+        for (refs) |ref| {
+            if (ref.target != owner or ref.kind != .rip_relative or ref.instruction_length != 6 or ref.code_remaining < 6) continue;
+            if (lua_protected) |lp| if (lp.isLuaCode(ref.source)) continue;
+            if (path_protected) |pp| if (pp.isPathCode(ref.source)) continue;
+            if (xml_protected) |xp| if (xp.isXmlCode(ref.source)) continue;
+
+            const code = executable[ref.file_offset..][0..ref.code_remaining];
+            const step0 = decoder.decode(code, ref.source) catch continue;
+            if (step0.flow != .next or step0.length != 6 or step0.rip_relative_address != owner) continue;
+            if (code[0] != 0x8b or (code[1] & 0xc7) != 0x05) continue;
+            const reg0 = step0.effects.destination_register;
+            if (reg0 == 0) continue;
+
+            var off: usize = step0.length;
+            if (off >= code.len) continue;
+            const step1 = decoder.decode(code[off..], ref.source + off) catch continue;
+            if (step1.flow != .next or !step1.effects.writes_memory or step1.effects.memory_width != 2 or step1.effects.source_register != reg0) continue;
+            off += step1.length;
+            if (off >= code.len) continue;
+
+            const step2_addr = ref.source + off;
+            const step2_file_off = ref.file_offset + off;
+            const step2 = decoder.decode(code[off..], step2_addr) catch continue;
+            if (step2.flow != .next or step2.length < 6 or step2.rip_relative_address != owner + 2) continue;
+            const op_idx: usize = if ((code[off] & 0xf0) == 0x40) 1 else 0;
+            if (off + op_idx + 2 >= code.len) continue;
+            if (code[off + op_idx] != 0x0f or code[off + op_idx + 1] != 0xb6 or (code[off + op_idx + 2] & 0xc7) != 0x05) continue;
+            const reg2 = step2.effects.destination_register;
+            if (reg2 == 0) continue;
+            off += step2.length;
+            if (off >= code.len) continue;
+
+            const step3 = decoder.decode(code[off..], ref.source + off) catch continue;
+            if (step3.flow != .next or !step3.effects.writes_memory or step3.effects.memory_width != 1 or step3.effects.source_register != reg2) continue;
+            if (step3.effects.memory_base != step1.effects.memory_base or step3.effects.displacement != step1.effects.displacement + 2) continue;
+
+            if (index.touchesOtherOwner(ref.source, step0.length, owner)) continue;
+            if (index.touchesOtherOwner(step2_addr, step2.length, owner)) continue;
+            if (branch_index.hasInteriorEntry(self.branches, ref.source, step2_addr + step2.length)) continue;
+
+            const target_off = payload_offset orelse blk: {
+                const off_new = self.payload.items.len;
+                try self.payload.ensureUnusedCapacity(self.allocator, translation.len + 1);
+                self.payload.appendSliceAssumeCapacity(translation);
+                self.payload.appendAssumeCapacity(0);
+                payload_offset = off_new;
+                break :blk off_new;
+            };
+            const base_target = try std.math.add(u64, layout.address, target_off);
+            if (encoder.rel32(ref.source, base_target, step0.length) == null) continue;
+            if (encoder.rel32(step2_addr, base_target + 2, step2.length) == null) continue;
+
+            try self.pe_rip_copy_redirects.append(self.allocator, .{
+                .source = ref.source,
+                .file_offset = ref.file_offset,
+                .length = @intCast(step0.length),
+                .disp_offset = @intCast(step0.length - 4),
+                .payload_offset = target_off,
+                .target_delta = 0,
+            });
+            try self.pe_rip_copy_redirects.append(self.allocator, .{
+                .source = step2_addr,
+                .file_offset = step2_file_off,
+                .length = @intCast(step2.length),
+                .disp_offset = @intCast(step2.length - 4),
+                .payload_offset = target_off,
+                .target_delta = 2,
+            });
+            added = true;
+        }
+        return added;
     }
 
     /// Attempts to stage a `.dfcp` branch-mutation stub for a merged PE `lea` reference.
@@ -1294,6 +1397,12 @@ pub const Plan = struct {
                 edit.lengths.apply(out_bytes, replacement.length);
             }
         }
+        for (self.pe_rip_copy_redirects.items) |redirect| {
+            const target = try std.math.add(u64, base_address, redirect.payload_offset + redirect.target_delta);
+            const disp = encoder.rel32(redirect.source, target, redirect.length) orelse
+                return error.StringReferenceOutOfRange;
+            std.mem.writeInt(i32, out_bytes[redirect.file_offset + redirect.disp_offset ..][0..4], disp, .little);
+        }
         for (self.inline_copies.items) |copy| {
             const address = try std.math.add(u64, base_address, copy.payload_offset);
             if (copy.stub_offset) |offset| {
@@ -1541,6 +1650,7 @@ pub const Plan = struct {
         }
         for (self.switch_arms.items) |arm| try redirects.put(arm.candidate.ref.source, {});
         for (self.pe_branch_mutations.items) |entry| try redirects.put(entry.candidate.source, {});
+        for (self.pe_rip_copy_redirects.items) |redirect| try redirects.put(redirect.source, {});
         for (self.pe_pair_stubs.items) |pair| {
             switch (pair.selection) {
                 .branch => |candidate| {
@@ -1873,4 +1983,62 @@ test "relocation_patch: relocates equal-length PE length-consumer reference with
         null,
         null,
     ));
+}
+
+test "relocation_patch: relocates 3-byte PE scalar mov and movzx copy for equal-length translation" {
+    const pe_fixture = @import("../pe/pe_fixture.zig");
+    const allocator = std.testing.allocator;
+    var bytes: [768]u8 = undefined;
+    _ = try pe_fixture.buildPaddingCandidate(&bytes, pe.STRING_APPEND_PREFIX, false);
+    try pe_fixture.setImageAlignments(&bytes);
+    @memcpy(bytes[512..516], "she\x00");
+
+    // mov eax, DWORD PTR [rip -> 0x2000] (6); mov WORD PTR [r15], ax (4);
+    // movzx eax, BYTE PTR [rip -> 0x2002] (7); mov BYTE PTR [r15+2], al (4)
+    var disp0: [4]u8 = undefined;
+    std.mem.writeInt(i32, &disp0, @intCast(@as(i64, 0x2000) - @as(i64, 0x1006)), .little);
+    var disp2: [4]u8 = undefined;
+    std.mem.writeInt(i32, &disp2, @intCast(@as(i64, 0x2002) - @as(i64, 0x1011)), .little);
+    const code =
+        "\x8b\x05" ++ disp0 ++
+        "\x66\x41\x89\x07" ++
+        "\x0f\xb6\x05" ++ disp2 ++
+        "\x41\x88\x47\x02";
+    @memset(bytes[640..768], x86_constants.NOP_OPCODE);
+    @memcpy(bytes[640..][0..code.len], code);
+
+    const section = try pe.stringSection(&bytes);
+    const refs = try padding.collectReferences(allocator, &bytes, section, false);
+    defer allocator.free(refs);
+    try std.testing.expectEqual(@as(usize, 2), refs.len);
+
+    var index: intersections.Index = .{};
+    defer index.deinit(allocator);
+    var plan: Plan = .{
+        .allocator = allocator,
+        .pe_layout = try pe.translationLayout(&bytes),
+    };
+    defer plan.deinit();
+
+    try std.testing.expect(try plan.recordPeEqualLengthScalarCopies(
+        &bytes,
+        refs,
+        &index,
+        0x2000,
+        3,
+        "ona",
+        null,
+        null,
+        null,
+        null,
+    ));
+    const output = (try plan.apply(&bytes)).?;
+    defer allocator.free(output);
+
+    const d0 = std.mem.readInt(i32, output[642..646], .little);
+    const d2 = std.mem.readInt(i32, output[653..657], .little);
+    const target0: u64 = @intCast(@as(i64, 0x1006) + d0);
+    const target2: u64 = @intCast(@as(i64, 0x1011) + d2);
+    try std.testing.expectEqual(target0 + 2, target2);
+    try std.testing.expectEqualSlices(u8, "she\x00", output[512..516]);
 }
