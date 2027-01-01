@@ -28,9 +28,7 @@ fn isPrintableAsciiLetterPair(b0: u8, b1: u8) bool {
     return p0 and p1 and (a0 or a1);
 }
 
-const WIN64_NON_ARG_VOLATILE_MASK: u16 = registers.Gpr.maskOf(&.{ .rax, .r10, .r11 });
-
-/// Verifies that `reg_mask` is overwritten (or clobbered without being read) on all paths after both stores.
+/// Verifies that `reg_mask` is overwritten without being read (and without memory reads) on all paths after both stores.
 fn isRegisterDeadAfter(
     executable: []const u8,
     start_code: []const u8,
@@ -47,6 +45,7 @@ fn isRegisterDeadAfter(
         const step = decoder.decode(code, pc) catch return false;
         if (!step.effects.zero_source and (step.effects.registers_read & reg_mask) != 0) return false;
         if ((step.effects.registers_fully_written & reg_mask) != 0) return true;
+        if (step.effects.reads_memory) return false;
 
         if (step.flow == .jump) {
             const target = step.branch_target orelse return false;
@@ -76,9 +75,6 @@ fn isRegisterDeadAfter(
                 remaining - 1,
                 choices_left - 1,
             );
-        }
-        if (step.flow == .call) {
-            return (reg_mask & WIN64_NON_ARG_VOLATILE_MASK) != 0;
         }
         if (step.flow != .next) return false;
         code = code[step.length..];
@@ -301,6 +297,14 @@ test "pe_immediate_strings: matches direct and jump-merged 2-byte SSO stores and
     // 8) Indexed word store [rbp+rcx-0x18] paired with [rbp-0x16] must be rejected
     const indexed_store = "\xb8\x68\x65\x00\x00\x66\x89\x44\x0d\xe8\xc6\x45\xea\x00\x31\xc0";
     @memcpy(bytes[836..][0..indexed_store.len], indexed_store);
+
+    // 9) Memory comparison after both stores before register overwrite must be rejected
+    const mem_cmp_after_both = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x66\x81\x7d\xe8\x68\x65\x31\xc0";
+    @memcpy(bytes[860..][0..mem_cmp_after_both.len], mem_cmp_after_both);
+
+    // 10) Direct call before register overwrite must be rejected (e.g. __chkstk reading RAX)
+    const call_before_overwrite = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\xe8\x00\x00\x00\x00\x31\xc0";
+    @memcpy(bytes[888..][0..call_before_overwrite.len], call_before_overwrite);
 
     var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "he,on\nit,to\n", .context_free);
     defer dictionary.deinit();

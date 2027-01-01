@@ -233,6 +233,10 @@ fn planEdits(
         analysis_data,
     );
     const extra_started = timestamp(timings);
+    for (immediate_edits.items) |edit| {
+        try plan.recordKey(edit.original_key);
+        markCopiedInText(entries, edit.original_key);
+    }
     if (is_elf and relocation_plan != null) {
         try planInlineCopies(
             allocator,
@@ -960,7 +964,6 @@ fn planLiteralEdits(
                 allocator,
                 executable,
                 context.dictionary,
-                relocation_plan,
                 lua_protected,
                 path_protected,
                 xml_protected,
@@ -1088,7 +1091,6 @@ fn planLiteralEdits(
             allocator,
             executable,
             context.dictionary,
-            relocation_plan,
             lua_protected,
             path_protected,
             xml_protected,
@@ -1106,12 +1108,11 @@ fn planLiteralEdits(
     return extra_relocations;
 }
 
-/// Discovers equal-length 2-byte PE immediate edits and records their dictionary keys for coverage.
+/// Discovers equal-length 2-byte PE immediate edits.
 fn collectPeImmediateEdits(
     allocator: std.mem.Allocator,
     executable: []const u8,
     dictionary: *const Dictionary,
-    relocation_plan: ?*relocation.Plan,
     lua_protected: *const lua_protection.Protected,
     path_protected: *const path_protection.Protected,
     xml_protected: *const xml_protection.Protected,
@@ -1127,11 +1128,6 @@ fn collectPeImmediateEdits(
     );
     defer allocator.free(imm_edits);
     try immediate_edits.appendSlice(allocator, imm_edits);
-    if (relocation_plan) |plan| {
-        for (imm_edits) |edit| {
-            try plan.recordKey(edit.original_key);
-        }
-    }
 }
 
 const LiteralAnalysis = struct {
