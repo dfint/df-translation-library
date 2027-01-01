@@ -20,6 +20,7 @@ const switch_length = @import("../pe/pe_switch_length.zig");
 const x86_constants = @import("../x86/x86_constants.zig");
 const decoder = @import("../x86/x86_decoder.zig");
 const encoder = @import("../x86/x86_encoder.zig");
+const registers = @import("../x86/x86_registers.zig");
 const branch_index = @import("branch_index.zig");
 const executable_layout = @import("executable_layout.zig");
 const lua_protection = @import("lua_protection.zig");
@@ -756,9 +757,36 @@ pub const Plan = struct {
             off += step2.length;
             if (off >= code.len) continue;
 
-            const step3 = decoder.decode(code[off..], ref.source + off) catch continue;
-            if (step3.flow != .next or !step3.effects.writes_memory or step3.effects.reads_memory or step3.effects.memory_width != 1 or step3.effects.source_register != reg2) continue;
-            if (step3.effects.memory_base != step1.effects.memory_base or step3.effects.displacement != step1.effects.displacement + 2) continue;
+            var step3_code = code[off..];
+            var step3_addr = ref.source + off;
+            var step3_found = false;
+            var followed_jump = false;
+            const reg2_mask = registers.registerBit(reg2);
+            const base1_mask = registers.registerBit(step1.effects.memory_base);
+            for (0..4) |_| {
+                if (step3_code.len == 0) break;
+                const step3 = decoder.decode(step3_code, step3_addr) catch break;
+                if (step3.flow == .jump) {
+                    if (followed_jump) break;
+                    const jmp_target = step3.branch_target orelse break;
+                    step3_code = (try pe.codeAt(executable, jmp_target)) orelse break;
+                    step3_addr = jmp_target;
+                    followed_jump = true;
+                    continue;
+                }
+                if (step3.flow != .next) break;
+                if (step3.effects.writes_memory and !step3.effects.reads_memory and step3.effects.memory_width == 1 and step3.effects.source_register == reg2) {
+                    if (step3.effects.memory_base == step1.effects.memory_base and step3.effects.displacement == step1.effects.displacement + 2) {
+                        step3_found = true;
+                    }
+                    break;
+                }
+                if ((step3.effects.registers_written & (reg2_mask | base1_mask)) != 0) break;
+                if (step3.effects.writes_memory and step3.effects.memory_base == step1.effects.memory_base and step3.effects.displacement == step1.effects.displacement + 2) break;
+                step3_code = step3_code[step3.length..];
+                step3_addr += step3.length;
+            }
+            if (!step3_found) continue;
 
             if (index.touchesOtherOwner(ref.source, step0.length, owner)) continue;
             if (index.touchesOtherOwner(step2_addr, step2.length, owner)) continue;
@@ -1796,6 +1824,11 @@ fn assessPeTargetCachedWithLengthPolicy(
             return if (allow_equal_length_consumer) .{ .supported = .{} } else .shared_length_operand;
         }
         return .{ .supported = .{ .argument = operand.file_offset } };
+    }
+    if (allow_equal_length_consumer) {
+        if (try padding.peLengthOperandWithMemcpy(executable, ref, old_length, true)) |_| {
+            return .{ .supported = .{} };
+        }
     }
     return switch (try pe.classifyCStringPathCached(
         cache,

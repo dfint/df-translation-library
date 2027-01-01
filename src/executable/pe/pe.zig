@@ -1534,7 +1534,7 @@ fn isCStringConcat(bytes: []const u8, address: u64, body: []const u8) !bool {
 }
 
 /// Checks that a direct thunk resolves to the runtime memcpy import.
-fn isMemcpyThunk(bytes: []const u8, address: u64) !bool {
+pub fn isMemcpyThunk(bytes: []const u8, address: u64) !bool {
     const thunk = (try codeAt(bytes, address)) orelse return false;
     if (!std.mem.startsWith(u8, thunk, x86_constants.JMP_INDIRECT_RIP_PREFIX)) return false;
     const jump = decoder.decode(thunk, address) catch return false;

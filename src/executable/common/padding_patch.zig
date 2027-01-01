@@ -617,6 +617,11 @@ fn peStackStringViewOperand(
 
 /// Finds an R8D immediate load whose value reaches a recognized Win64 consumer.
 pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?Edit {
+    return peLengthOperandWithMemcpy(bytes, ref, old_length, false);
+}
+
+/// Identifies a verified length operand for PE length consumers, optionally admitting `memcpy` thunks.
+pub fn peLengthOperandWithMemcpy(bytes: []const u8, ref: Reference, old_length: usize, allow_memcpy: bool) !?Edit {
     const lea_size = x86_constants.RIP_LEA_SIZE;
     if (ref.code_remaining < lea_size) return null;
     var code = bytes[ref.file_offset..][0..ref.code_remaining];
@@ -651,7 +656,8 @@ pub fn peLengthOperand(bytes: []const u8, ref: Reference, old_length: usize) !?E
         if (step.flow == .call or step.flow == .jump) {
             const target = step.branch_target orelse return null;
             const body = (try pe.codeAt(bytes, target)) orelse return null;
-            if (ptr_slot == Gpr.rdx.slot() and isPeLengthConsumer(body)) {
+            const is_consumer = isPeLengthConsumer(body) or (allow_memcpy and !forwarded_rax and try pe.isMemcpyThunk(bytes, target));
+            if (ptr_slot == Gpr.rdx.slot() and is_consumer) {
                 if (forwarded_rax) {
                     // MSVC append overwrites RAX before its first use.
                     if (!std.mem.startsWith(u8, body, PE_APPEND_CONSUMER)) return null;
