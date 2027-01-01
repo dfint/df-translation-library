@@ -601,4 +601,54 @@ test "pe_branch_mutation: splits remaining merged branch when another reference 
     try plan.relocation_plan.collectAnalysisRedirects(&bytes, &redirects, &allocated_originals);
     try std.testing.expect(redirects.contains(0x1000));
     try std.testing.expect(redirects.contains(0x100c));
+
+    const output = (try plan.relocation_plan.apply(&bytes)).?;
+    defer allocator.free(output);
+    const arm1_lea = try decoder.decode(output[640..], 0x1000);
+    const target0 = arm1_lea.rip_relative_address.?;
+    const arm2_jmp = try decoder.decode(output[652..], 0x100c);
+    const stub_addr = arm2_jmp.branch_target.?;
+    const stub_code = (try pe.codeAt(output, stub_addr)).?;
+    const stub_lea = try decoder.decode(stub_code, stub_addr);
+    try std.testing.expectEqual(target0, stub_lea.rip_relative_address.?);
+    try std.testing.expectEqual(
+        @as(u32, @intCast("Hello much longer".len)),
+        std.mem.readInt(u32, stub_code[x86.RIP_LEA_SIZE + pe.R8D_LOAD_PREFIX.len ..][0..4], .little),
+    );
+
+    // Also verify nonzero payload_offset reuse in recordRemainingPeBranchMutations.
+    const padding_patch = @import("../common/padding_patch.zig");
+    const relocation_patch = @import("../common/relocation_patch.zig");
+    const trace_intersections = @import("../common/trace_intersections.zig");
+    const refs = try padding_patch.collectReferences(allocator, &bytes, section, false);
+    defer allocator.free(refs);
+    var trace_index: trace_intersections.Index = .{};
+    defer trace_index.deinit(allocator);
+    const pe_layout = try pe.translationLayout(&bytes);
+    var nonzero_plan: relocation_patch.Plan = .{
+        .allocator = allocator,
+        .pe_layout = pe_layout,
+    };
+    defer nonzero_plan.deinit();
+    try nonzero_plan.payload.appendSlice(allocator, "Seed!\x00Hello much longer\x00");
+    try std.testing.expect(try nonzero_plan.recordRemainingPeBranchMutations(
+        &bytes,
+        refs,
+        &trace_index,
+        0x2000,
+        5,
+        6,
+        "Hello much longer".len,
+    ));
+    const nonzero_out = (try nonzero_plan.apply(&bytes)).?;
+    defer allocator.free(nonzero_out);
+    const nz_jmp = try decoder.decode(nonzero_out[652..], 0x100c);
+    const nz_stub_addr = nz_jmp.branch_target.?;
+    const nz_stub_code = (try pe.codeAt(nonzero_out, nz_stub_addr)).?;
+    const nz_stub_lea = try decoder.decode(nz_stub_code, nz_stub_addr);
+    try std.testing.expectEqual(pe_layout.?.address + 6, nz_stub_lea.rip_relative_address.?);
+    try std.testing.expectEqual(
+        @as(u32, @intCast("Hello much longer".len)),
+        std.mem.readInt(u32, nz_stub_code[x86.RIP_LEA_SIZE + pe.R8D_LOAD_PREFIX.len ..][0..4], .little),
+    );
 }
