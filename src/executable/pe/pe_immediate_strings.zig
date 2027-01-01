@@ -28,6 +28,65 @@ fn isPrintableAsciiLetterPair(b0: u8, b1: u8) bool {
     return p0 and p1 and (a0 or a1);
 }
 
+const WIN64_NON_ARG_VOLATILE_MASK: u16 = registers.Gpr.maskOf(&.{ .rax, .r10, .r11 });
+
+/// Verifies that `reg_mask` is overwritten (or clobbered without being read) on all paths after both stores.
+fn isRegisterDeadAfter(
+    executable: []const u8,
+    start_code: []const u8,
+    start_address: u64,
+    reg_mask: u16,
+    steps_left: u8,
+    choices_left: u8,
+) !bool {
+    var code = start_code;
+    var pc = start_address;
+    var remaining = steps_left;
+    while (remaining > 0) : (remaining -= 1) {
+        if (code.len == 0) return false;
+        const step = decoder.decode(code, pc) catch return false;
+        if (!step.effects.zero_source and (step.effects.registers_read & reg_mask) != 0) return false;
+        if ((step.effects.registers_fully_written & reg_mask) != 0) return true;
+
+        if (step.flow == .jump) {
+            const target = step.branch_target orelse return false;
+            code = (try pe.codeAt(executable, target)) orelse return false;
+            pc = target;
+            continue;
+        }
+        if (step.flow == .conditional) {
+            if (choices_left == 0) return false;
+            const target = step.branch_target orelse return false;
+            if (!try isRegisterDeadAfter(
+                executable,
+                code[step.length..],
+                pc + step.length,
+                reg_mask,
+                remaining - 1,
+                choices_left - 1,
+            )) {
+                return false;
+            }
+            const taken_code = (try pe.codeAt(executable, target)) orelse return false;
+            return isRegisterDeadAfter(
+                executable,
+                taken_code,
+                target,
+                reg_mask,
+                remaining - 1,
+                choices_left - 1,
+            );
+        }
+        if (step.flow == .call) {
+            return (reg_mask & WIN64_NON_ARG_VOLATILE_MASK) != 0;
+        }
+        if (step.flow != .next) return false;
+        code = code[step.length..];
+        pc += step.length;
+    }
+    return false;
+}
+
 /// Checks whether a `mov reg32, imm16` at `address` writes a 2-byte NUL-terminated string to a buffer.
 fn matchesTwoByteStore(
     executable: []const u8,
@@ -59,12 +118,21 @@ fn matchesTwoByteStore(
         }
         if (step.flow != .next) return false;
 
-        if (word_base == null and step.effects.writes_memory and !step.effects.reads_memory and step.effects.memory_width == 2 and step.effects.memory_base != 0 and step.effects.source_register == reg_slot) {
+        if (word_base == null and step.effects.writes_memory and step.effects.indexed_write == null and !step.effects.reads_memory and step.effects.memory_width == 2 and step.effects.memory_base != 0 and step.effects.source_register == reg_slot) {
             word_base = step.effects.memory_base;
             word_disp = step.effects.displacement;
             base_mask = registers.registerBit(word_base.?);
             if (nul_base) |nb| {
-                if (nb == word_base.? and nul_disp == word_disp + 2) return true;
+                if (nb == word_base.? and nul_disp == word_disp + 2) {
+                    return isRegisterDeadAfter(
+                        executable,
+                        code[step.length..],
+                        pc + step.length,
+                        reg_mask,
+                        24,
+                        4,
+                    );
+                }
                 return false;
             }
             code = code[step.length..];
@@ -72,12 +140,21 @@ fn matchesTwoByteStore(
             continue;
         }
 
-        if (nul_base == null and step.effects.writes_memory and !step.effects.reads_memory and step.effects.memory_width == 1 and step.effects.memory_base != 0 and step.effects.immediate_source and step.immediates[0] != null and step.immediates[0].?.value == 0) {
+        if (nul_base == null and step.effects.writes_memory and step.effects.indexed_write == null and !step.effects.reads_memory and step.effects.memory_width == 1 and step.effects.memory_base != 0 and step.effects.immediate_source and step.immediates[0] != null and step.immediates[0].?.value == 0) {
             nul_base = step.effects.memory_base;
             nul_disp = step.effects.displacement;
             base_mask = registers.registerBit(nul_base.?);
             if (word_base) |wb| {
-                if (wb == nul_base.? and nul_disp == word_disp + 2) return true;
+                if (wb == nul_base.? and nul_disp == word_disp + 2) {
+                    return isRegisterDeadAfter(
+                        executable,
+                        code[step.length..],
+                        pc + step.length,
+                        reg_mask,
+                        24,
+                        4,
+                    );
+                }
                 return false;
             }
             code = code[step.length..];
@@ -87,6 +164,7 @@ fn matchesTwoByteStore(
 
         if ((step.effects.registers_read & reg_mask) != 0) return false;
         if (word_base == null and (step.effects.registers_written & reg_mask) != 0) return false;
+        if ((word_base != null or nul_base != null) and step.effects.reads_memory) return false;
         if (base_mask != 0 and (step.effects.registers_written & base_mask) != 0) return false;
         code = code[step.length..];
         pc += step.length;
@@ -182,20 +260,22 @@ test "pe_immediate_strings: matches direct and jump-merged 2-byte SSO stores and
     executable_layout.writeFixture(coff.SectionHeader, &bytes, text_offset, text);
 
     @memset(bytes[640..], 0x90);
-    // 1) Direct store: mov eax, 0x6568; mov WORD PTR [rbp-0x18], ax; mov BYTE PTR [rbp-0x16], 0
+    // 1) Direct store: mov eax, 0x6568; mov WORD PTR [rbp-0x18], ax; mov BYTE PTR [rbp-0x16], 0; xor eax, eax
     const direct =
         "\xb8\x68\x65\x00\x00" ++
         "\x66\x89\x45\xe8" ++
-        "\xc6\x45\xea\x00";
+        "\xc6\x45\xea\x00" ++
+        "\x31\xc0";
     @memcpy(bytes[640..][0..direct.len], direct);
 
-    // 2) Jump-merged store: mov eax, 0x7469; jmp +4; <4 nops>; mov BYTE PTR [rbp-0x27], 0; mov WORD PTR [rbp-0x29], ax
+    // 2) Jump-merged store: mov eax, 0x7469; jmp +4; <4 nops>; mov BYTE PTR [rbp-0x27], 0; mov WORD PTR [rbp-0x29], ax; xor eax, eax
     const merged =
         "\xb8\x69\x74\x00\x00" ++
         "\xeb\x04" ++
         "\x90\x90\x90\x90" ++
         "\xc6\x45\xd9\x00" ++
-        "\x66\x89\x45\xd7";
+        "\x66\x89\x45\xd7" ++
+        "\x31\xc0";
     @memcpy(bytes[672..][0..merged.len], merged);
 
     // 3) Unrelated constant without matching WORD+NUL stores: mov eax, 0x6568; add eax, 1; ret
@@ -207,8 +287,20 @@ test "pe_immediate_strings: matches direct and jump-merged 2-byte SSO stores and
     @memcpy(bytes[736..][0..cmp_after_word.len], cmp_after_word);
 
     // 5) REX.B mov r8d, 0x6568 followed by AX store must not retry at interior byte B8
-    const rex_mismatch = "\x41\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00";
+    const rex_mismatch = "\x41\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x31\xc0";
     @memcpy(bytes[760..][0..rex_mismatch.len], rex_mismatch);
+
+    // 6) Comparison after both stores must be rejected: mov eax, 0x6568; mov WORD PTR [rbp-0x18], ax; mov BYTE PTR [rbp-0x16], 0; cmp eax, 0x6568
+    const cmp_after_both = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x3d\x68\x65\x00\x00";
+    @memcpy(bytes[784..][0..cmp_after_both.len], cmp_after_both);
+
+    // 7) Memory comparison between stores must be rejected: mov eax, 0x6568; mov WORD PTR [rbp-0x18], ax; cmp WORD PTR [rbp-0x18], 0x6568; mov BYTE PTR [rbp-0x16], 0; xor eax, eax
+    const mem_cmp_between = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\x66\x81\x7d\xe8\x68\x65\xc6\x45\xea\x00\x31\xc0";
+    @memcpy(bytes[808..][0..mem_cmp_between.len], mem_cmp_between);
+
+    // 8) Indexed word store [rbp+rcx-0x18] paired with [rbp-0x16] must be rejected
+    const indexed_store = "\xb8\x68\x65\x00\x00\x66\x89\x44\x0d\xe8\xc6\x45\xea\x00\x31\xc0";
+    @memcpy(bytes[836..][0..indexed_store.len], indexed_store);
 
     var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "he,on\nit,to\n", .context_free);
     defer dictionary.deinit();

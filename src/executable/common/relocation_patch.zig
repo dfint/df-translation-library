@@ -761,8 +761,10 @@ pub const Plan = struct {
             var step3_addr = ref.source + off;
             var step3_found = false;
             var followed_jump = false;
+            const reg0_mask = registers.registerBit(reg0);
             const reg2_mask = registers.registerBit(reg2);
             const base1_mask = registers.registerBit(step1.effects.memory_base);
+            var reg0_live = reg0 != reg2;
             for (0..4) |_| {
                 if (step3_code.len == 0) break;
                 const step3 = decoder.decode(step3_code, step3_addr) catch break;
@@ -783,6 +785,10 @@ pub const Plan = struct {
                 }
                 if ((step3.effects.registers_written & (reg2_mask | base1_mask)) != 0) break;
                 if ((step3.effects.registers_read & reg2_mask) != 0) break;
+                if (reg0_live) {
+                    if ((step3.effects.registers_read & reg0_mask) != 0) break;
+                    if ((step3.effects.registers_fully_written & reg0_mask) != 0) reg0_live = false;
+                }
                 if (step3.effects.writes_memory and step3.effects.memory_base == step1.effects.memory_base and step3.effects.displacement == step1.effects.displacement + 2) break;
                 step3_code = step3_code[step3.length..];
                 step3_addr += step3.length;
