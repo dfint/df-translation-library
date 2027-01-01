@@ -653,6 +653,47 @@ pub const Plan = struct {
         return true;
     }
 
+    /// Stages `.dfcp` branch-mutation stubs for remaining unpatched PE references using an existing payload offset.
+    pub fn recordRemainingPeBranchMutations(
+        self: *Plan,
+        executable: []const u8,
+        refs: []const padding.Reference,
+        index: *const intersections.Index,
+        owner: u64,
+        old_length: usize,
+        payload_offset: usize,
+        new_length: usize,
+    ) !bool {
+        if (refs.len == 0 or new_length > std.math.maxInt(u32)) return false;
+        var mutated = false;
+        for (refs) |ref| {
+            if (try self.referenceLengths(
+                executable,
+                ref,
+                index,
+                owner,
+                owner,
+                old_length,
+                new_length,
+                payload_offset,
+                refs.len == 1,
+                .all,
+            ) != null) continue;
+            if (try self.tryRecordPeBranchMutation(
+                executable,
+                ref,
+                index,
+                owner,
+                old_length,
+                new_length,
+                payload_offset,
+            )) {
+                mutated = true;
+            }
+        }
+        return mutated;
+    }
+
     /// Attempts to stage a `.dfcp` branch-mutation stub for a merged PE `lea` reference.
     fn tryRecordPeBranchMutation(
         self: *Plan,

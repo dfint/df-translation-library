@@ -389,7 +389,7 @@ pub fn codeOffsetToRva(bytes: []const u8, file_offset: usize) executable_layout.
 }
 
 // MSVC wrappers that compute the byte count from RDX before passing it in R8.
-const C_STRING_LENGTH_LOOP =
+pub const C_STRING_LENGTH_LOOP =
     "\x49\xc7\xc0\xff\xff\xff\xff" ++ // mov r8, 0xffffffffffffffff
     "\x66" ++ x86_constants.NOP_8_BYTES ++ // nop WORD PTR [rax+rax*1+0x0]
     "\x49\xff\xc0" ++ // inc r8

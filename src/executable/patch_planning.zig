@@ -70,6 +70,7 @@ const Entry = struct {
     protected_import_shared: bool = false,
     length_operand: ?usize = null,
     relocated: bool = false,
+    partial_payload_offset: ?usize = null,
     copied_in_text: bool = false,
     shorten_at_nul: bool = false,
     padding_operand_shared: bool = false,
@@ -499,12 +500,23 @@ fn planPeBranchMutations(
     var iterator = entries.iterator();
     while (iterator.next()) |item| {
         const entry = item.value_ptr;
-        if (entry.relocated or entry.isProtected() or entry.ambiguous or entry.pointer_table) continue;
+        if (entry.isProtected() or entry.ambiguous or entry.pointer_table) continue;
+        if (entry.relocated and entry.partial_payload_offset == null) continue;
         if (entry.translation.len <= item.key_ptr.len) continue;
         const address = context.section.address + entry.offset;
         var cursor = std.sort.lowerBound(padding_patch.Reference, refs, address, compareTarget);
         const full = padding_patch.referencesFor(refs, &cursor, address, item.key_ptr.len);
-        if (try plan.recordPeBranchMutations(
+        if (entry.partial_payload_offset) |payload_offset| {
+            _ = try plan.recordRemainingPeBranchMutations(
+                context.executable,
+                full,
+                index,
+                address,
+                item.key_ptr.len,
+                payload_offset,
+                entry.translation.len,
+            );
+        } else if (try plan.recordPeBranchMutations(
             context.executable,
             full,
             index,
@@ -1139,6 +1151,10 @@ fn planLiteralEdit(
                 old_length,
                 entry.translation,
             );
+            if (entry.relocated) {
+                const last = plan.replacements.items[plan.replacements.items.len - 1];
+                if (last.edits.len < full.len) entry.partial_payload_offset = last.payload_offset;
+            }
             if (is_elf or entry.relocated) return;
         }
     }
@@ -1184,6 +1200,10 @@ fn planLiteralEdit(
                 old_length,
                 entry.translation,
             );
+            if (entry.relocated) {
+                const last = plan.replacements.items[plan.replacements.items.len - 1];
+                if (last.edits.len < full.len) entry.partial_payload_offset = last.payload_offset;
+            }
             if (!entry.relocated and !is_elf and plan.coverage != null) {
                 const original = executable[section.offset + entry.offset ..][0..old_length];
                 for (matching) |ref| {

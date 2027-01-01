@@ -516,3 +516,89 @@ test "pe_branch_mutation: PreparedPlan and analysis report record the split redi
     try plan.relocation_plan.collectAnalysisRedirects(&bytes, &redirects, &allocated_originals);
     try std.testing.expect(redirects.contains(0x1000));
 }
+
+test "pe_branch_mutation: splits remaining merged branch when another reference was already relocated" {
+    const load_csv_dictionary = @import("../../dictionary/load_csv_dictionary.zig");
+    const patch_planning = @import("../patch_planning.zig");
+    const pe_fixture = @import("pe_fixture.zig");
+    const allocator = std.testing.allocator;
+
+    var bytes: [1024]u8 = undefined;
+    try pe_fixture.buildPairedLengthCall(&bytes, pe.STRING_APPEND_PREFIX);
+    const coff = std.coff;
+    const executable_layout = @import("../common/executable_layout.zig");
+    const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
+    const text_offset = optional_offset + @sizeOf(coff.OptionalHeader.@"PE32+") + 6 *
+        @sizeOf(coff.ImageDataDirectory) + @sizeOf(coff.SectionHeader);
+    var text = try executable_layout.read(coff.SectionHeader, &bytes, text_offset);
+    text.virtual_size = @intCast(bytes.len - text.pointer_to_raw_data);
+    text.size_of_raw_data = text.virtual_size;
+    executable_layout.writeFixture(coff.SectionHeader, &bytes, text_offset, text);
+
+    const append_offset: usize = 700;
+    const append_addr: u64 = 0x1000 + (append_offset - 640);
+    @memcpy(bytes[append_offset..][0..pe.STRING_APPEND_PREFIX.len], pe.STRING_APPEND_PREFIX);
+
+    const cstring_offset = append_offset + pe.STRING_APPEND_PREFIX.len + 16;
+    const cstring_addr: u64 = 0x1000 + (cstring_offset - 640);
+    const cstring_body = pe.C_STRING_LENGTH_LOOP ++ "\x00\x00\x00\x00" ++ pe.STRING_ASSIGN_PREFIX;
+    @memcpy(bytes[cstring_offset..][0..cstring_body.len], cstring_body);
+
+    // Arm 1 at 0x1000 (offset 640): lea rdx, [rip -> 0x2000] (7); call cstring_addr (5)
+    // Arm 2 at 0x100c (offset 652): lea rdx, [rip -> 0x2000] (7); jmp 0x1018 (2)
+    // Tail  at 0x1018 (offset 664): mov r8d, 5 (6); mov rcx, rbx (3); call append_addr (5)
+    @memset(bytes[640..append_offset], x86.NOP_OPCODE);
+    var disp1: [4]u8 = undefined;
+    std.mem.writeInt(i32, &disp1, @intCast(@as(i64, 0x2000) - @as(i64, 0x1007)), .little);
+    var cstring_call: [4]u8 = undefined;
+    std.mem.writeInt(i32, &cstring_call, @intCast(@as(i64, @intCast(cstring_addr)) - @as(i64, 0x100c)), .little);
+    const arm1 =
+        encoder.leaRipPrefix(.rdx) ++ disp1 ++
+        "\xe8" ++ cstring_call;
+    @memcpy(bytes[640..][0..arm1.len], arm1);
+
+    var disp2: [4]u8 = undefined;
+    std.mem.writeInt(i32, &disp2, @intCast(@as(i64, 0x2000) - @as(i64, 0x1013)), .little);
+    const arm2 =
+        encoder.leaRipPrefix(.rdx) ++ disp2 ++
+        "\xeb\x03"; // jmp 0x1018
+    @memcpy(bytes[652..][0..arm2.len], arm2);
+
+    var append_call: [4]u8 = undefined;
+    std.mem.writeInt(i32, &append_call, @intCast(@as(i64, @intCast(append_addr)) - @as(i64, 0x1026)), .little);
+    const tail =
+        "\x41\xb8\x05\x00\x00\x00" ++ // mov r8d, 5
+        "\x48\x8b\xcb" ++ // mov rcx, rbx
+        "\xe8" ++ append_call;
+    @memcpy(bytes[664..][0..tail.len], tail);
+
+    var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "Hello,Hello much longer\n", .context_free);
+    defer dictionary.deinit();
+
+    const section = try pe.stringSection(&bytes);
+    var analysis = patch_planning.AnalysisData{};
+    defer analysis.deinit(allocator);
+    var plan = try patch_planning.PreparedPlan.initWithAnalysis(
+        allocator,
+        &bytes,
+        section,
+        &dictionary,
+        true,
+        null,
+        null,
+        &analysis,
+    );
+    defer plan.deinit();
+
+    const stats = plan.stats();
+    try std.testing.expectEqual(@as(usize, 1), stats.patched);
+    try std.testing.expectEqual(@as(usize, 1), stats.relocated);
+
+    var redirects: std.AutoHashMap(u64, void) = .init(allocator);
+    defer redirects.deinit();
+    var allocated_originals: std.AutoHashMap(u64, []const u8) = .init(allocator);
+    defer allocated_originals.deinit();
+    try plan.relocation_plan.collectAnalysisRedirects(&bytes, &redirects, &allocated_originals);
+    try std.testing.expect(redirects.contains(0x1000));
+    try std.testing.expect(redirects.contains(0x100c));
+}
