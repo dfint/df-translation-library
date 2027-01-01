@@ -788,8 +788,8 @@ pub const Plan = struct {
             }
             if (!step3_found) continue;
 
-            if (index.touchesOtherOwner(ref.source, step0.length, owner)) continue;
-            if (index.touchesOtherOwner(step2_addr, step2.length, owner)) continue;
+            if (index.touchesDifferentInstruction(ref.source, step0.length)) continue;
+            if (index.touchesDifferentInstruction(step2_addr, step2.length)) continue;
             if (branch_index.hasInteriorEntry(self.branches, ref.source, step2_addr + step2.length)) continue;
 
             const target_off = payload_offset orelse self.payload.items.len;
