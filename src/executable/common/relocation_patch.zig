@@ -794,6 +794,7 @@ pub const Plan = struct {
                     break;
                 }
                 if (step3.effects.writes_memory) break;
+                if (step3.effects.reads_memory and step3.rip_relative_address == null) break;
                 if ((step3.effects.registers_written & (reg2_mask | base1_mask)) != 0) break;
                 if ((step3.effects.registers_read & reg2_mask) != 0) break;
                 if (reg0_live) {

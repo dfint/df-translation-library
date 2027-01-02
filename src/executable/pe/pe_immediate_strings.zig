@@ -29,14 +29,13 @@ fn isPrintableAsciiLetterPair(b0: u8, b1: u8) bool {
 }
 
 /// Verifies that `reg_mask` is overwritten without being read, without non-RIP memory reads/reloads,
-/// and reaches `ret` or a non-protected `call` without hitting a protected callee on all paths after both stores.
+/// and reaches `ret` without hitting a protected callee on all paths after both stores.
 fn isRegisterDeadAfter(
     executable: []const u8,
     start_code: []const u8,
     start_address: u64,
     reg_mask: u16,
     initial_reg_live: bool,
-    initial_saw_call: bool,
     steps_left: u8,
     choices_left: u8,
 ) !bool {
@@ -44,10 +43,9 @@ fn isRegisterDeadAfter(
     var pc = start_address;
     var remaining = steps_left;
     var reg_live = initial_reg_live;
-    var saw_call = initial_saw_call;
     while (remaining > 0) : (remaining -= 1) {
-        if (code.len == 0) return saw_call and !reg_live;
-        const step = decoder.decode(code, pc) catch return saw_call and !reg_live;
+        if (code.len == 0) return false;
+        const step = decoder.decode(code, pc) catch return false;
         if (step.flow == .ret) return !reg_live;
         if (step.effects.reads_memory) {
             const is_rip_overwrite = reg_live and step.rip_relative_address != null and (step.effects.registers_fully_written & reg_mask) != 0 and (step.effects.zero_source or (step.effects.registers_read & reg_mask) == 0);
@@ -76,7 +74,6 @@ fn isRegisterDeadAfter(
                 pc + step.length,
                 reg_mask,
                 reg_live,
-                saw_call,
                 remaining - 1,
                 choices_left - 1,
             )) {
@@ -89,7 +86,6 @@ fn isRegisterDeadAfter(
                 target,
                 reg_mask,
                 reg_live,
-                saw_call,
                 remaining - 1,
                 choices_left - 1,
             );
@@ -99,7 +95,6 @@ fn isRegisterDeadAfter(
             if (step.branch_target) |target| {
                 if (try pe.isProtectedImmediateCallee(executable, target)) return false;
             }
-            saw_call = true;
             code = code[step.length..];
             pc += step.length;
             continue;
@@ -108,7 +103,7 @@ fn isRegisterDeadAfter(
         code = code[step.length..];
         pc += step.length;
     }
-    return saw_call and !reg_live;
+    return false;
 }
 
 fn isStackBaseSlot(slot: u8) bool {
@@ -158,7 +153,6 @@ fn matchesTwoByteStore(
                         pc + step.length,
                         reg_mask,
                         true,
-                        false,
                         24,
                         4,
                     );
@@ -182,7 +176,6 @@ fn matchesTwoByteStore(
                         pc + step.length,
                         reg_mask,
                         true,
-                        false,
                         24,
                         4,
                     );
