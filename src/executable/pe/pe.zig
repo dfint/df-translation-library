@@ -21,7 +21,7 @@ const Image = struct {
 };
 
 /// Reads the AMD64 image headers and the file-backed section table.
-fn readImage(bytes: []const u8) executable_layout.FormatError!Image {
+pub fn readImage(bytes: []const u8) executable_layout.FormatError!Image {
     if (!std.mem.startsWith(u8, bytes, spec.DOS_MAGIC)) return error.InvalidExecutable;
     const pe_offset = try executable_layout.read(u32, bytes, coff.pe_pointer_offset);
     const pe = try executable_layout.region(bytes, pe_offset, bytes.len -| pe_offset);
@@ -1534,7 +1534,7 @@ fn isCStringConcat(bytes: []const u8, address: u64, body: []const u8) !bool {
 }
 
 /// Checks that a direct thunk resolves to the runtime memcpy import.
-fn isMemcpyThunk(bytes: []const u8, address: u64) !bool {
+pub fn isMemcpyThunk(bytes: []const u8, address: u64) !bool {
     const thunk = (try codeAt(bytes, address)) orelse return false;
     if (!std.mem.startsWith(u8, thunk, x86_constants.JMP_INDIRECT_RIP_PREFIX)) return false;
     const jump = decoder.decode(thunk, address) catch return false;

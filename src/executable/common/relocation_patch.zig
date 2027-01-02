@@ -20,6 +20,7 @@ const switch_length = @import("../pe/pe_switch_length.zig");
 const x86_constants = @import("../x86/x86_constants.zig");
 const decoder = @import("../x86/x86_decoder.zig");
 const encoder = @import("../x86/x86_encoder.zig");
+const registers = @import("../x86/x86_registers.zig");
 const branch_index = @import("branch_index.zig");
 const executable_layout = @import("executable_layout.zig");
 const lua_protection = @import("lua_protection.zig");
@@ -740,7 +741,7 @@ pub const Plan = struct {
             var off: usize = step0.length;
             if (off >= code.len) continue;
             const step1 = decoder.decode(code[off..], ref.source + off) catch continue;
-            if (step1.flow != .next or !step1.effects.writes_memory or step1.effects.reads_memory or step1.effects.memory_width != 2 or step1.effects.source_register != reg0) continue;
+            if (step1.flow != .next or !step1.effects.writes_memory or step1.effects.indexed_write != null or step1.effects.reads_memory or step1.effects.memory_width != 2 or step1.effects.source_register != reg0) continue;
             off += step1.length;
             if (off >= code.len) continue;
 
@@ -756,12 +757,59 @@ pub const Plan = struct {
             off += step2.length;
             if (off >= code.len) continue;
 
-            const step3 = decoder.decode(code[off..], ref.source + off) catch continue;
-            if (step3.flow != .next or !step3.effects.writes_memory or step3.effects.reads_memory or step3.effects.memory_width != 1 or step3.effects.source_register != reg2) continue;
-            if (step3.effects.memory_base != step1.effects.memory_base or step3.effects.displacement != step1.effects.displacement + 2) continue;
+            var step3_code = code[off..];
+            var step3_addr = ref.source + off;
+            var step3_found = false;
+            var followed_jump = false;
+            var step3_steps: usize = 0;
+            const reg0_mask = registers.registerBit(reg0);
+            const reg2_mask = registers.registerBit(reg2);
+            const base1_mask = registers.registerBit(step1.effects.memory_base);
+            var reg0_live = reg0 != reg2;
+            while (step3_steps <= 4) {
+                if (step3_code.len == 0) break;
+                const step3 = decoder.decode(step3_code, step3_addr) catch break;
+                if (step3.flow == .jump) {
+                    if (followed_jump) break;
+                    const jmp_target = step3.branch_target orelse break;
+                    step3_code = (try pe.codeAt(executable, jmp_target)) orelse break;
+                    step3_addr = jmp_target;
+                    followed_jump = true;
+                    continue;
+                }
+                if (step3.flow != .next) break;
+                if (step3.effects.writes_memory and step3.effects.indexed_write == null and !step3.effects.reads_memory and step3.effects.memory_width == 1 and step3.effects.source_register == reg2) {
+                    if (step3.effects.memory_base == step1.effects.memory_base and step3.effects.displacement == step1.effects.displacement + 2) {
+                        const needs_liveness = followed_jump or step3_steps > 0 or index.touchesOtherOwner(ref.source, step0.length, owner) or index.touchesOtherOwner(step2_addr, step2.length, owner);
+                        if (!needs_liveness or try isScalarRegsDeadAfter(
+                            executable,
+                            step3_code[step3.length..],
+                            step3_addr + step3.length,
+                            reg2_mask | (if (reg0_live) reg0_mask else 0),
+                            24,
+                            4,
+                        )) {
+                            step3_found = true;
+                        }
+                    }
+                    break;
+                }
+                if (step3.effects.writes_memory) break;
+                if (step3.effects.reads_memory) break;
+                if ((step3.effects.registers_written & (reg2_mask | base1_mask)) != 0) break;
+                if ((step3.effects.registers_read & reg2_mask) != 0) break;
+                if (reg0_live) {
+                    if ((step3.effects.registers_read & reg0_mask) != 0) break;
+                    if ((step3.effects.registers_fully_written & reg0_mask) != 0) reg0_live = false;
+                }
+                step3_code = step3_code[step3.length..];
+                step3_addr += step3.length;
+                step3_steps += 1;
+            }
+            if (!step3_found) continue;
 
-            if (index.touchesOtherOwner(ref.source, step0.length, owner)) continue;
-            if (index.touchesOtherOwner(step2_addr, step2.length, owner)) continue;
+            if (index.touchesDifferentInstruction(ref.source, step0.length)) continue;
+            if (index.touchesDifferentInstruction(step2_addr, step2.length)) continue;
             if (branch_index.hasInteriorEntry(self.branches, ref.source, step2_addr + step2.length)) continue;
 
             const target_off = payload_offset orelse self.payload.items.len;
@@ -1663,6 +1711,21 @@ pub const Plan = struct {
             }
         }
     }
+
+    /// Returns true if `file_offset` (2-byte immediate) overlaps any planned PE in-place code rewrite span.
+    pub fn overlapsPeCopySpan(self: *const Plan, file_offset: usize) bool {
+        const end = file_offset + 2;
+        for (self.pe_heap_copies.items) |copy| {
+            if (end > copy.candidate.file_offset and file_offset < copy.candidate.file_offset + copy.candidate.span) return true;
+        }
+        for (self.pe_inline_copies.items) |copy| {
+            if (end > copy.candidate.file_offset and file_offset < copy.candidate.file_offset + copy.candidate.span) return true;
+        }
+        for (self.pe_menu_copies.items) |copy| {
+            if (end > copy.candidate.file_offset and file_offset < copy.candidate.file_offset + copy.candidate.span) return true;
+        }
+        return false;
+    }
 };
 
 /// Marks RIP-relative instructions inside a replaced PE copy span as redirected for analysis reporting.
@@ -1797,6 +1860,11 @@ fn assessPeTargetCachedWithLengthPolicy(
         }
         return .{ .supported = .{ .argument = operand.file_offset } };
     }
+    if (allow_equal_length_consumer) {
+        if (try padding.peLengthOperandWithMemcpy(executable, ref, old_length, true)) |_| {
+            return .{ .supported = .{} };
+        }
+    }
     return switch (try pe.classifyCStringPathCached(
         cache,
         allocator,
@@ -1819,6 +1887,71 @@ fn assessPeTargetCachedWithLengthPolicy(
         .r8_access => .r8_access,
         .control_flow => .control_flow,
     };
+}
+
+/// Verifies that `reg_mask` is overwritten without being read (and without non-RIP memory reads) after `step3`.
+fn isScalarRegsDeadAfter(
+    executable: []const u8,
+    start_code: []const u8,
+    start_address: u64,
+    reg_mask: u16,
+    steps_left: u8,
+    choices_left: u8,
+) !bool {
+    var code = start_code;
+    var pc = start_address;
+    var remaining = steps_left;
+    while (remaining > 0) : (remaining -= 1) {
+        if (code.len == 0) return false;
+        const step = decoder.decode(code, pc) catch return false;
+        if (step.effects.reads_memory and step.rip_relative_address == null) return false;
+        if (!step.effects.zero_source and (step.effects.registers_read & reg_mask) != 0) return false;
+        if ((step.effects.registers_fully_written & reg_mask) != 0) {
+            const next_mask = reg_mask & ~step.effects.registers_fully_written;
+            if (next_mask == 0) return true;
+            return isScalarRegsDeadAfter(
+                executable,
+                code[step.length..],
+                pc + step.length,
+                next_mask,
+                remaining - 1,
+                choices_left,
+            );
+        }
+        if (step.flow == .jump) {
+            const target = step.branch_target orelse return false;
+            code = (try pe.codeAt(executable, target)) orelse return false;
+            pc = target;
+            continue;
+        }
+        if (step.flow == .conditional) {
+            if (choices_left == 0) return false;
+            const target = step.branch_target orelse return false;
+            if (!try isScalarRegsDeadAfter(
+                executable,
+                code[step.length..],
+                pc + step.length,
+                reg_mask,
+                remaining - 1,
+                choices_left - 1,
+            )) {
+                return false;
+            }
+            const taken_code = (try pe.codeAt(executable, target)) orelse return false;
+            return isScalarRegsDeadAfter(
+                executable,
+                taken_code,
+                target,
+                reg_mask,
+                remaining - 1,
+                choices_left - 1,
+            );
+        }
+        if (step.flow != .next) return false;
+        code = code[step.length..];
+        pc += step.length;
+    }
+    return false;
 }
 
 /// Evaluates whether a PE reference to `target` can be relocated without shared-code conflicts.

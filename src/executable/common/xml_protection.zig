@@ -60,9 +60,18 @@ fn isValidXmlIdentifier(name: []const u8) bool {
     return true;
 }
 
+const XML_PLACEHOLDER_EXCLUSIONS = [_][]const u8{
+    "<pro_obj>",
+    "<pro_pos>",
+    "<pro_sub>",
+};
+
 /// Returns whether `text` is an XML opening/closing/self-closing tag or matching `<tag>...</tag>` pair.
 pub fn isXmlTag(text: []const u8) bool {
     if (text.len < 3 or text[0] != '<' or text[text.len - 1] != '>') return false;
+    for (XML_PLACEHOLDER_EXCLUSIONS) |excluded| {
+        if (std.mem.eql(u8, text, excluded)) return false;
+    }
     if (text.len >= 4 and text[1] == '/') {
         return isValidXmlIdentifier(text[2 .. text.len - 1]);
     }
@@ -196,6 +205,9 @@ test "xml_protection: isXmlTag matches XML tags and rejects non-XML UI or Lua st
     try std.testing.expect(!isXmlTag("<123>"));
     try std.testing.expect(!isXmlTag("<>"));
     try std.testing.expect(!isXmlTag("<open>text</other>"));
+    try std.testing.expect(!isXmlTag("<pro_pos>"));
+    try std.testing.expect(!isXmlTag("<pro_obj>"));
+    try std.testing.expect(!isXmlTag("<pro_sub>"));
 }
 
 test "xml_protection: findProtected marks XML-only strings and preserves pooled non-XML strings" {

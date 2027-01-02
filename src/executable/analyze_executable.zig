@@ -232,6 +232,24 @@ pub fn writeReport(
         &seen,
         &totals,
     );
+    if (!is_elf) {
+        for (prepared.immediate_edits.items) |edit| {
+            if (dictionary.entries.getEntry(.{ .original_string = edit.original_key })) |found| {
+                try seen.put(found.key_ptr.original_string, {});
+            }
+            totals.statuses.getPtr(.patchable).* += 1;
+            try emit(writer, .{
+                .kind = "immediate_string",
+                .text = edit.original_key,
+                .status = Status.patchable,
+                .shared_code = shared.contains(edit.address),
+                .translation_bytes = edit.bytes.len,
+                .code_address = edit.address,
+                .code_file_offset = edit.file_offset,
+                .code_size = 2,
+            });
+        }
+    }
     if (is_elf) try reportAssembledStrings(
         allocator,
         writer,

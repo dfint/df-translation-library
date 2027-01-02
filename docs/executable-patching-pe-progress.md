@@ -11,6 +11,7 @@ blockers. See [PE32+ patching](executable-patching-pe.md) for the stable archite
 - Measured on DF 53.18 win64 with `df_53_18_win/dfint-data/hardcoded.csv` (`24,981` matched strings): **`24,423`**
   patched (**97.77%**, `12,041` relocated, `403` padded, `278` inline copies, `147` out-of-line copies), **`541`**
   `too_long` (**+4** literals over `24,419` from equal-length `.length_consumer` / 3-byte `mov`+`movzx` relocation, plus additional references patched on partially relocated literals such as `ring`, `slab`, `remains`, and `she`).
+- Additional equal-length fixes on DF 53.18 win64 (`pe_immediate_strings.zig`, `relocation_patch.zig`, `xml_protection.zig`): patched 2-byte immediate initializers (`he` and `it`, `15` sites), `his` 3-byte scalar copies jumping before the third-byte store (`0xe3aa7b`), and excluded `<pro_pos>` / `<pro_obj>` / `<pro_sub>` from XML tag protection.
 
 ## Approaches tested without coverage gain
 

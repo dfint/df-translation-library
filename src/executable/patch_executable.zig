@@ -229,6 +229,9 @@ fn patchImage(
     for (prepared.short_edits.items) |edit|
         edit.fields.apply(destination, edit.length);
 
+    for (prepared.immediate_edits.items) |edit|
+        @memcpy(destination[edit.file_offset..][0..2], &edit.bytes);
+
     applyTranslations(destination, destination[section.offset..][0..section.size], &prepared.entries);
     if (timings) |profile| profile.apply = apply_started.durationTo(patch_planning.timestamp(timings));
     return .{ .stats = stats, .expanded_image = expanded };
