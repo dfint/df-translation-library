@@ -43,9 +43,9 @@ fn isRegisterDeadAfter(
     while (remaining > 0) : (remaining -= 1) {
         if (code.len == 0) return false;
         const step = decoder.decode(code, pc) catch return false;
+        if (step.effects.reads_memory and step.rip_relative_address == null) return false;
         if (!step.effects.zero_source and (step.effects.registers_read & reg_mask) != 0) return false;
         if ((step.effects.registers_fully_written & reg_mask) != 0) return true;
-        if (step.effects.reads_memory) return false;
 
         if (step.flow == .jump) {
             const target = step.branch_target orelse return false;
@@ -160,7 +160,7 @@ fn matchesTwoByteStore(
 
         if ((step.effects.registers_read & reg_mask) != 0) return false;
         if (word_base == null and (step.effects.registers_written & reg_mask) != 0) return false;
-        if ((word_base != null or nul_base != null) and step.effects.reads_memory) return false;
+        if ((word_base != null or nul_base != null) and (step.effects.reads_memory or step.effects.writes_memory)) return false;
         if (base_mask != 0 and (step.effects.registers_written & base_mask) != 0) return false;
         code = code[step.length..];
         pc += step.length;
@@ -305,6 +305,14 @@ test "pe_immediate_strings: matches direct and jump-merged 2-byte SSO stores and
     // 10) Direct call before register overwrite must be rejected (e.g. __chkstk reading RAX)
     const call_before_overwrite = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\xe8\x00\x00\x00\x00\x31\xc0";
     @memcpy(bytes[888..][0..call_before_overwrite.len], call_before_overwrite);
+
+    // 11) Reloading stored buffer into EAX (`movzx eax, WORD PTR [rbp-0x18]`) after both stores must be rejected
+    const reload_after_both = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x0f\xb7\x45\xe8";
+    @memcpy(bytes[916..][0..reload_after_both.len], reload_after_both);
+
+    // 12) Intervening write to destination byte (`mov BYTE PTR [rbp-0x18], 0x62`) between stores must be rejected
+    const overwrite_between = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xe8\x62\xc6\x45\xea\x00\x31\xc0";
+    @memcpy(bytes[940..][0..overwrite_between.len], overwrite_between);
 
     var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "he,on\nit,to\n", .context_free);
     defer dictionary.deinit();

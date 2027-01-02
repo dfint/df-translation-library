@@ -233,10 +233,6 @@ fn planEdits(
         analysis_data,
     );
     const extra_started = timestamp(timings);
-    for (immediate_edits.items) |edit| {
-        try plan.recordKey(edit.original_key);
-        markCopiedInText(entries, edit.original_key);
-    }
     if (is_elf and relocation_plan != null) {
         try planInlineCopies(
             allocator,
@@ -320,6 +316,15 @@ fn planEdits(
         try plan.recordKey(original);
         markCopiedInText(entries, original);
     }
+    var kept_immediate: usize = 0;
+    for (immediate_edits.items) |edit| {
+        if (plan.overlapsPeCopySpan(edit.file_offset)) continue;
+        immediate_edits.items[kept_immediate] = edit;
+        kept_immediate += 1;
+        try plan.recordKey(edit.original_key);
+        markCopiedInText(entries, edit.original_key);
+    }
+    immediate_edits.shrinkRetainingCapacity(kept_immediate);
     if (timings) |profile| profile.extra_copies = extra_started.durationTo(timestamp(timings));
     return .{
         .extra_relocations = extra_relocations,
@@ -882,6 +887,17 @@ fn planLiteralEdits(
         refs,
     );
     if (relocation_plan == null and entries.count() == 0) {
+        if (!is_elf and context.dictionary.entries.count() != 0) {
+            try collectPeImmediateEdits(
+                allocator,
+                executable,
+                context.dictionary,
+                lua_protected,
+                path_protected,
+                xml_protected,
+                immediate_edits,
+            );
+        }
         if (analysis_data != null) {
             try populateAnalysisOnlyData(
                 allocator,
