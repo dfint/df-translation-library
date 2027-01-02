@@ -2017,6 +2017,12 @@ fn isR8StringTreeLabelWrapper(bytes: []const u8, address: u64, body: []const u8)
     return false;
 }
 
+/// Returns whether `target` is a comparison or protected consumer callee (`memcmp`, `std::string::operator==`, zlib).
+pub fn isProtectedImmediateCallee(bytes: []const u8, target: u64) !bool {
+    const body = (try codeAt(bytes, target)) orelse return false;
+    return isRdxMemcmpThunk(bytes, target, body) or isRdxStringEquals(bytes, target, body) or isRdxZlibErrorHandler(body);
+}
+
 /// Recognizes a `jmp QWORD PTR [rip+disp32]` IAT thunk to `VCRUNTIME140.dll!memcmp`.
 fn isRdxMemcmpThunk(bytes: []const u8, address: u64, body: []const u8) bool {
     if (body.len < 6 or body[0] != 0xff or body[1] != 0x25) return false;
