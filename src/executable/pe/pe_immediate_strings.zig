@@ -47,6 +47,7 @@ fn isRegisterDeadAfter(
     start_code: []const u8,
     start_address: u64,
     reg_mask: u16,
+    base_mask: u16,
     initial_reg_live: bool,
     steps_left: u8,
     choices_left: u8,
@@ -62,6 +63,8 @@ fn isRegisterDeadAfter(
         if (code.len == 0) return false;
         const step = decoder.decode(code, pc) catch return false;
         if (step.flow == .ret) return !reg_live;
+        if (step.effects.writes_memory) return false;
+        if ((step.effects.registers_written & base_mask) != 0) return false;
         if (step.effects.reads_memory) {
             const is_rip_overwrite = reg_live and step.rip_relative_address != null and (step.effects.registers_fully_written & reg_mask) != 0 and (step.effects.zero_source or (step.effects.registers_read & reg_mask) == 0);
             if (!is_rip_overwrite) return false;
@@ -90,6 +93,7 @@ fn isRegisterDeadAfter(
                 code[step.length..],
                 pc + step.length,
                 reg_mask,
+                base_mask,
                 reg_live,
                 remaining - 1,
                 choices_left - 1,
@@ -105,6 +109,7 @@ fn isRegisterDeadAfter(
                 taken_code,
                 target,
                 reg_mask,
+                base_mask,
                 reg_live,
                 remaining - 1,
                 choices_left - 1,
@@ -159,7 +164,7 @@ fn matchesTwoByteStore(
         }
         if (step.flow != .next) return false;
 
-        if (word_base == null and step.effects.writes_memory and step.effects.indexed_write == null and !step.effects.reads_memory and step.effects.memory_width == 2 and isStackBaseSlot(step.effects.memory_base) and step.effects.source_register == reg_slot) {
+        if (word_base == null and step.effects.writes_memory and step.effects.indexed_write == null and !step.effects.reads_memory and step.effects.memory_width == 2 and isStackBaseSlot(step.effects.memory_base) and step.effects.displacement != 0 and step.effects.source_register == reg_slot) {
             word_base = step.effects.memory_base;
             word_disp = step.effects.displacement;
             base_mask = registers.registerBit(word_base.?);
@@ -170,6 +175,7 @@ fn matchesTwoByteStore(
                         code[step.length..],
                         pc + step.length,
                         reg_mask,
+                        base_mask,
                         true,
                         24,
                         4,
@@ -196,6 +202,7 @@ fn matchesTwoByteStore(
                         code[step.length..],
                         pc + step.length,
                         reg_mask,
+                        base_mask,
                         true,
                         24,
                         4,
@@ -303,7 +310,7 @@ test "pe_immediate_strings: matches direct and jump-merged 2-byte SSO stores and
     const pe_fixture = @import("pe_fixture.zig");
     const allocator = std.testing.allocator;
 
-    var bytes: [1024]u8 = undefined;
+    var bytes: [1152]u8 = undefined;
     try pe_fixture.buildPairedLengthCall(&bytes, pe.STRING_APPEND_PREFIX);
     const coff = std.coff;
     const optional_offset = 64 + coff.pe_signature.len + @sizeOf(coff.Header);
@@ -380,6 +387,10 @@ test "pe_immediate_strings: matches direct and jump-merged 2-byte SSO stores and
     // 14) Destination buffer reload into another register (`movzx ecx, WORD PTR [rbp-0x18]`) after `xor eax, eax` must be rejected
     const reload_ecx_after_xor = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x31\xc0\x0f\xb7\x4d\xe8\xc3";
     @memcpy(bytes[992..][0..reload_ecx_after_xor.len], reload_ecx_after_xor);
+
+    // 15) Post-store overwrite of destination byte (`mov BYTE PTR [rbp-0x18], 0x62`) after `xor eax, eax` must be rejected
+    const overwrite_after_xor = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x31\xc0\xc6\x45\xe8\x62\xc3";
+    @memcpy(bytes[1020..][0..overwrite_after_xor.len], overwrite_after_xor);
 
     var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "he,on\nit,to\n", .context_free);
     defer dictionary.deinit();

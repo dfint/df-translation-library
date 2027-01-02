@@ -780,7 +780,8 @@ pub const Plan = struct {
                 if (step3.flow != .next) break;
                 if (step3.effects.writes_memory and step3.effects.indexed_write == null and !step3.effects.reads_memory and step3.effects.memory_width == 1 and step3.effects.source_register == reg2) {
                     if (step3.effects.memory_base == step1.effects.memory_base and step3.effects.displacement == step1.effects.displacement + 2) {
-                        if (!(followed_jump or step3_steps > 0) or try isScalarRegsDeadAfter(
+                        const needs_liveness = followed_jump or step3_steps > 0 or index.touchesOtherOwner(ref.source, step0.length, owner) or index.touchesOtherOwner(step2_addr, step2.length, owner);
+                        if (!needs_liveness or try isScalarRegsDeadAfter(
                             executable,
                             step3_code[step3.length..],
                             step3_addr + step3.length,
