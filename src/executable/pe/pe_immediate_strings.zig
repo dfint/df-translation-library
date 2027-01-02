@@ -28,32 +28,52 @@ fn isPrintableAsciiLetterPair(b0: u8, b1: u8) bool {
     return p0 and p1 and (a0 or a1);
 }
 
-/// Verifies that `reg_mask` is overwritten without being read (and without memory reads) on all paths after both stores.
+/// Returns true if `step` reads from `[word_base + word_disp .. word_base + word_disp + 3)` without writing a register (e.g. `cmp`).
+fn isDestinationComparison(step: decoder.Instruction, word_base: u8, word_disp: i64) bool {
+    if (!step.effects.reads_memory or step.effects.registers_written != 0) return false;
+    const read = step.effects.memory_read orelse return true;
+    if (read.base != word_base) return false;
+    const read_end = read.displacement + @as(i64, @intCast(@max(read.width, 1)));
+    return read.displacement < word_disp + 3 and read_end > word_disp;
+}
+
+/// Verifies that `reg_mask` is overwritten without being read and without destination comparisons on all paths after both stores.
 fn isRegisterDeadAfter(
     executable: []const u8,
     start_code: []const u8,
     start_address: u64,
     reg_mask: u16,
+    word_base: u8,
+    word_disp: i64,
     steps_left: u8,
     choices_left: u8,
 ) !bool {
     var code = start_code;
     var pc = start_address;
     var remaining = steps_left;
+    var reg_live = true;
     while (remaining > 0) : (remaining -= 1) {
-        if (code.len == 0) return false;
-        const step = decoder.decode(code, pc) catch return false;
-        if (step.effects.reads_memory and step.rip_relative_address == null) return false;
-        if (!step.effects.zero_source and (step.effects.registers_read & reg_mask) != 0) return false;
-        if ((step.effects.registers_fully_written & reg_mask) != 0) return true;
+        if (code.len == 0) return !reg_live;
+        const step = decoder.decode(code, pc) catch return !reg_live;
+        if (isDestinationComparison(step, word_base, word_disp)) return false;
+        if (reg_live) {
+            if (step.effects.reads_memory) {
+                if (step.rip_relative_address == null or (step.effects.registers_fully_written & reg_mask) == 0) return false;
+            }
+            if (!step.effects.zero_source and (step.effects.registers_read & reg_mask) != 0) return false;
+            if ((step.effects.registers_fully_written & reg_mask) != 0) {
+                reg_live = false;
+            }
+        }
 
         if (step.flow == .jump) {
-            const target = step.branch_target orelse return false;
-            code = (try pe.codeAt(executable, target)) orelse return false;
+            const target = step.branch_target orelse return !reg_live;
+            code = (try pe.codeAt(executable, target)) orelse return !reg_live;
             pc = target;
             continue;
         }
         if (step.flow == .conditional) {
+            if (!reg_live) return true;
             if (choices_left == 0) return false;
             const target = step.branch_target orelse return false;
             if (!try isRegisterDeadAfter(
@@ -61,6 +81,8 @@ fn isRegisterDeadAfter(
                 code[step.length..],
                 pc + step.length,
                 reg_mask,
+                word_base,
+                word_disp,
                 remaining - 1,
                 choices_left - 1,
             )) {
@@ -72,15 +94,17 @@ fn isRegisterDeadAfter(
                 taken_code,
                 target,
                 reg_mask,
+                word_base,
+                word_disp,
                 remaining - 1,
                 choices_left - 1,
             );
         }
-        if (step.flow != .next) return false;
+        if (step.flow != .next) return !reg_live;
         code = code[step.length..];
         pc += step.length;
     }
-    return false;
+    return !reg_live;
 }
 
 /// Checks whether a `mov reg32, imm16` at `address` writes a 2-byte NUL-terminated string to a buffer.
@@ -125,6 +149,8 @@ fn matchesTwoByteStore(
                         code[step.length..],
                         pc + step.length,
                         reg_mask,
+                        word_base.?,
+                        word_disp,
                         24,
                         4,
                     );
@@ -147,6 +173,8 @@ fn matchesTwoByteStore(
                         code[step.length..],
                         pc + step.length,
                         reg_mask,
+                        wb,
+                        word_disp,
                         24,
                         4,
                     );
@@ -313,6 +341,10 @@ test "pe_immediate_strings: matches direct and jump-merged 2-byte SSO stores and
     // 12) Intervening write to destination byte (`mov BYTE PTR [rbp-0x18], 0x62`) between stores must be rejected
     const overwrite_between = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xe8\x62\xc6\x45\xea\x00\x31\xc0";
     @memcpy(bytes[940..][0..overwrite_between.len], overwrite_between);
+
+    // 13) Destination buffer comparison after `xor eax, eax` must be rejected
+    const cmp_after_xor = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x31\xc0\x66\x81\x7d\xe8\x68\x65";
+    @memcpy(bytes[964..][0..cmp_after_xor.len], cmp_after_xor);
 
     var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "he,on\nit,to\n", .context_free);
     defer dictionary.deinit();

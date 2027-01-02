@@ -741,7 +741,7 @@ pub const Plan = struct {
             var off: usize = step0.length;
             if (off >= code.len) continue;
             const step1 = decoder.decode(code[off..], ref.source + off) catch continue;
-            if (step1.flow != .next or !step1.effects.writes_memory or step1.effects.reads_memory or step1.effects.memory_width != 2 or step1.effects.source_register != reg0) continue;
+            if (step1.flow != .next or !step1.effects.writes_memory or step1.effects.indexed_write != null or step1.effects.reads_memory or step1.effects.memory_width != 2 or step1.effects.source_register != reg0) continue;
             off += step1.length;
             if (off >= code.len) continue;
 
@@ -778,7 +778,7 @@ pub const Plan = struct {
                     continue;
                 }
                 if (step3.flow != .next) break;
-                if (step3.effects.writes_memory and !step3.effects.reads_memory and step3.effects.memory_width == 1 and step3.effects.source_register == reg2) {
+                if (step3.effects.writes_memory and step3.effects.indexed_write == null and !step3.effects.reads_memory and step3.effects.memory_width == 1 and step3.effects.source_register == reg2) {
                     if (step3.effects.memory_base == step1.effects.memory_base and step3.effects.displacement == step1.effects.displacement + 2) {
                         if (!(followed_jump or step3_steps > 0) or try isScalarRegsDeadAfter(
                             executable,
