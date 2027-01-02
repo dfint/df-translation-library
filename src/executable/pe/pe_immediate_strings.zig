@@ -11,6 +11,29 @@ const registers = @import("../x86/x86_registers.zig");
 const pe = @import("pe.zig");
 
 const MAX_SCAN_STEPS = 8;
+const RECENT_HEADER_WINDOW = 32;
+
+const RecentInstruction = struct {
+    step: decoder.Instruction,
+};
+
+/// Returns true if `recent` contains MSVC inline `std::string` header stores (length `2` at `+0x10` and capacity `15` at `+0x18`).
+fn hasInlineStringHeaderBefore(recent: []const RecentInstruction, word_base: u8, word_disp: i64) bool {
+    var has_len = false;
+    var has_cap = false;
+    for (recent) |entry| {
+        const eff = entry.step.effects;
+        if (!eff.writes_memory or eff.indexed_write != null or eff.memory_base != word_base or eff.memory_width != 8) continue;
+        if (!eff.immediate_source or entry.step.immediates[0] == null) continue;
+        const val = entry.step.immediates[0].?.value;
+        if (eff.displacement == word_disp + 0x10 and val == 2) {
+            has_len = true;
+        } else if (eff.displacement == word_disp + 0x18 and val == 15) {
+            has_cap = true;
+        }
+    }
+    return has_len and has_cap;
+}
 
 /// Planned in-place 2-byte immediate replacement in a PE code section.
 pub const Edit = struct {
@@ -135,6 +158,7 @@ fn matchesTwoByteStore(
     start_code: []const u8,
     start_address: u64,
     reg_slot: u8,
+    recent: []const RecentInstruction,
     lua_protected: ?*const lua_protection.Protected,
     path_protected: ?*const path_protection.Protected,
     xml_protected: ?*const xml_protection.Protected,
@@ -170,6 +194,7 @@ fn matchesTwoByteStore(
             base_mask = registers.registerBit(word_base.?);
             if (nul_base) |nb| {
                 if (nb == word_base.? and nul_disp == word_disp + 2) {
+                    if (!hasInlineStringHeaderBefore(recent, word_base.?, word_disp)) return false;
                     return isRegisterDeadAfter(
                         executable,
                         code[step.length..],
@@ -197,6 +222,7 @@ fn matchesTwoByteStore(
             base_mask = registers.registerBit(nul_base.?);
             if (word_base) |wb| {
                 if (wb == nul_base.? and nul_disp == word_disp + 2) {
+                    if (!hasInlineStringHeaderBefore(recent, wb, word_disp)) return false;
                     return isRegisterDeadAfter(
                         executable,
                         code[step.length..],
@@ -252,19 +278,32 @@ pub fn findEqualLengthEdits(
             .size = bytes.len,
             .address = entry.virtual_address,
         };
+        var recent: [RECENT_HEADER_WINDOW]RecentInstruction = undefined;
+        var recent_count: usize = 0;
         var i: usize = 0;
         while (i < bytes.len) {
             const va = section.address + i;
             const step0 = decoder.decode(bytes[i..], va) catch {
                 i += 1;
+                recent_count = 0;
                 continue;
             };
             const instr_len: usize = step0.length;
             if (instr_len == 0 or i + instr_len > bytes.len) {
                 i += 1;
+                recent_count = 0;
                 continue;
             }
-            defer i += instr_len;
+            defer {
+                if (recent_count < RECENT_HEADER_WINDOW) {
+                    recent[recent_count] = .{ .step = step0 };
+                    recent_count += 1;
+                } else {
+                    std.mem.copyForwards(RecentInstruction, recent[0 .. RECENT_HEADER_WINDOW - 1], recent[1..RECENT_HEADER_WINDOW]);
+                    recent[RECENT_HEADER_WINDOW - 1] = .{ .step = step0 };
+                }
+                i += instr_len;
+            }
 
             if (step0.flow != .next or (instr_len != 5 and instr_len != 6) or step0.effects.destination_register == 0) continue;
             const has_rex = instr_len == 6 and bytes[i] == 0x41;
@@ -289,6 +328,7 @@ pub fn findEqualLengthEdits(
                 bytes[i + instr_len ..],
                 va + instr_len,
                 step0.effects.destination_register,
+                recent[0..recent_count],
                 lua_protected,
                 path_protected,
                 xml_protected,
@@ -322,16 +362,20 @@ test "pe_immediate_strings: matches direct and jump-merged 2-byte SSO stores and
     executable_layout.writeFixture(coff.SectionHeader, &bytes, text_offset, text);
 
     @memset(bytes[640..], 0x90);
-    // 1) Direct store: mov eax, 0x6568; mov WORD PTR [rbp-0x18], ax; mov BYTE PTR [rbp-0x16], 0; xor eax, eax; ret
+    // 1) Direct store with inline std::string header (cap=15 at +0x18, len=2 at +0x10)
     const direct =
+        "\x48\xc7\x45\x00\x0f\x00\x00\x00" ++ // mov QWORD PTR [rbp+0x0], 15
+        "\x48\xc7\x45\xf8\x02\x00\x00\x00" ++ // mov QWORD PTR [rbp-0x8], 2
         "\xb8\x68\x65\x00\x00" ++
         "\x66\x89\x45\xe8" ++
         "\xc6\x45\xea\x00" ++
         "\x31\xc0\xc3";
     @memcpy(bytes[640..][0..direct.len], direct);
 
-    // 2) Jump-merged store: mov eax, 0x7469; jmp +4; <4 nops>; mov BYTE PTR [rbp-0x27], 0; mov WORD PTR [rbp-0x29], ax; xor eax, eax; ret
+    // 2) Jump-merged store with inline std::string header (cap=15 at +0x18, len=2 at +0x10)
     const merged =
+        "\x48\xc7\x45\xef\x0f\x00\x00\x00" ++ // mov QWORD PTR [rbp-0x11], 15
+        "\x48\xc7\x45\xe7\x02\x00\x00\x00" ++ // mov QWORD PTR [rbp-0x19], 2
         "\xb8\x69\x74\x00\x00" ++
         "\xeb\x04" ++
         "\x90\x90\x90\x90" ++
@@ -392,6 +436,10 @@ test "pe_immediate_strings: matches direct and jump-merged 2-byte SSO stores and
     const overwrite_after_xor = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x31\xc0\xc6\x45\xe8\x62\xc3";
     @memcpy(bytes[1020..][0..overwrite_after_xor.len], overwrite_after_xor);
 
+    // 16) Paired store without inline std::string header (`[rbp-0x38]`) must be rejected
+    const missing_header = "\xb8\x68\x65\x00\x00\x66\x89\x45\xc8\xc6\x45\xca\x00\x31\xc0\xc3";
+    @memcpy(bytes[1044..][0..missing_header.len], missing_header);
+
     var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "he,on\nit,to\n", .context_free);
     defer dictionary.deinit();
 
@@ -406,8 +454,8 @@ test "pe_immediate_strings: matches direct and jump-merged 2-byte SSO stores and
     defer allocator.free(edits);
 
     try std.testing.expectEqual(@as(usize, 2), edits.len);
-    try std.testing.expectEqual(@as(usize, 641), edits[0].file_offset);
+    try std.testing.expectEqual(@as(usize, 657), edits[0].file_offset);
     try std.testing.expectEqualSlices(u8, "on", &edits[0].bytes);
-    try std.testing.expectEqual(@as(usize, 673), edits[1].file_offset);
+    try std.testing.expectEqual(@as(usize, 689), edits[1].file_offset);
     try std.testing.expectEqualSlices(u8, "to", &edits[1].bytes);
 }
