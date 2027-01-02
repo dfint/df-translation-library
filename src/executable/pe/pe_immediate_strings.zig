@@ -28,8 +28,20 @@ fn isPrintableAsciiLetterPair(b0: u8, b1: u8) bool {
     return p0 and p1 and (a0 or a1);
 }
 
+fn isProtectedCode(
+    va: u64,
+    lua_protected: ?*const lua_protection.Protected,
+    path_protected: ?*const path_protection.Protected,
+    xml_protected: ?*const xml_protection.Protected,
+) bool {
+    if (lua_protected) |lp| if (lp.isLuaCode(va)) return true;
+    if (path_protected) |pp| if (pp.isPathCode(va)) return true;
+    if (xml_protected) |xp| if (xp.isXmlCode(va)) return true;
+    return false;
+}
+
 /// Verifies that `reg_mask` is overwritten without being read, without non-RIP memory reads/reloads,
-/// and reaches `ret` without hitting a protected callee on all paths after both stores.
+/// and reaches `ret` on all paths after both stores.
 fn isRegisterDeadAfter(
     executable: []const u8,
     start_code: []const u8,
@@ -38,6 +50,9 @@ fn isRegisterDeadAfter(
     initial_reg_live: bool,
     steps_left: u8,
     choices_left: u8,
+    lua_protected: ?*const lua_protection.Protected,
+    path_protected: ?*const path_protection.Protected,
+    xml_protected: ?*const xml_protection.Protected,
 ) !bool {
     var code = start_code;
     var pc = start_address;
@@ -61,6 +76,7 @@ fn isRegisterDeadAfter(
 
         if (step.flow == .jump) {
             const target = step.branch_target orelse return false;
+            if (isProtectedCode(target, lua_protected, path_protected, xml_protected)) return false;
             code = (try pe.codeAt(executable, target)) orelse return false;
             pc = target;
             continue;
@@ -68,6 +84,7 @@ fn isRegisterDeadAfter(
         if (step.flow == .conditional) {
             if (choices_left == 0) return false;
             const target = step.branch_target orelse return false;
+            if (isProtectedCode(target, lua_protected, path_protected, xml_protected)) return false;
             if (!try isRegisterDeadAfter(
                 executable,
                 code[step.length..],
@@ -76,6 +93,9 @@ fn isRegisterDeadAfter(
                 reg_live,
                 remaining - 1,
                 choices_left - 1,
+                lua_protected,
+                path_protected,
+                xml_protected,
             )) {
                 return false;
             }
@@ -88,16 +108,10 @@ fn isRegisterDeadAfter(
                 reg_live,
                 remaining - 1,
                 choices_left - 1,
+                lua_protected,
+                path_protected,
+                xml_protected,
             );
-        }
-        if (step.flow == .call) {
-            if (reg_live) return false;
-            if (step.branch_target) |target| {
-                if (try pe.isProtectedImmediateCallee(executable, target)) return false;
-            }
-            code = code[step.length..];
-            pc += step.length;
-            continue;
         }
         if (step.flow != .next) return false;
         code = code[step.length..];
@@ -116,6 +130,9 @@ fn matchesTwoByteStore(
     start_code: []const u8,
     start_address: u64,
     reg_slot: u8,
+    lua_protected: ?*const lua_protection.Protected,
+    path_protected: ?*const path_protection.Protected,
+    xml_protected: ?*const xml_protection.Protected,
 ) !bool {
     var code = start_code;
     var pc = start_address;
@@ -134,6 +151,7 @@ fn matchesTwoByteStore(
         if (step.flow == .jump) {
             if (followed_jump) return false;
             const target = step.branch_target orelse return false;
+            if (isProtectedCode(target, lua_protected, path_protected, xml_protected)) return false;
             code = (try pe.codeAt(executable, target)) orelse return false;
             pc = target;
             followed_jump = true;
@@ -155,6 +173,9 @@ fn matchesTwoByteStore(
                         true,
                         24,
                         4,
+                        lua_protected,
+                        path_protected,
+                        xml_protected,
                     );
                 }
                 return false;
@@ -178,6 +199,9 @@ fn matchesTwoByteStore(
                         true,
                         24,
                         4,
+                        lua_protected,
+                        path_protected,
+                        xml_protected,
                     );
                 }
                 return false;
@@ -251,11 +275,17 @@ pub fn findEqualLengthEdits(
             const translation = dict_entry.value_ptr.*;
             if (translation.len != 2 or std.mem.indexOfScalar(u8, translation, 0) != null) continue;
 
-            if (lua_protected) |lp| if (lp.isLuaCode(va)) continue;
-            if (path_protected) |pp| if (pp.isPathCode(va)) continue;
-            if (xml_protected) |xp| if (xp.isXmlCode(va)) continue;
+            if (isProtectedCode(va, lua_protected, path_protected, xml_protected)) continue;
 
-            if (try matchesTwoByteStore(executable, bytes[i + instr_len ..], va + instr_len, step0.effects.destination_register)) {
+            if (try matchesTwoByteStore(
+                executable,
+                bytes[i + instr_len ..],
+                va + instr_len,
+                step0.effects.destination_register,
+                lua_protected,
+                path_protected,
+                xml_protected,
+            )) {
                 try edits.append(allocator, .{
                     .file_offset = section.offset + imm_off,
                     .address = va + (imm_off - i),
@@ -307,48 +337,48 @@ test "pe_immediate_strings: matches direct and jump-merged 2-byte SSO stores and
     const arithmetic = "\xb8\x68\x65\x00\x00\x83\xc0\x01\xc3";
     @memcpy(bytes[720..][0..arithmetic.len], arithmetic);
 
-    // 4) Independent read of EAX after word store must be rejected: mov eax, 0x6568; mov WORD PTR [rbp-0x18], ax; cmp eax, 0x6568; mov BYTE PTR [rbp-0x16], 0
-    const cmp_after_word = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\x3d\x68\x65\x00\x00\xc6\x45\xea\x00";
+    // 4) Independent read of EAX after word store must be rejected: mov eax, 0x6568; mov WORD PTR [rbp-0x18], ax; cmp eax, 0x6568; mov BYTE PTR [rbp-0x16], 0; xor eax, eax; ret
+    const cmp_after_word = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\x3d\x68\x65\x00\x00\xc6\x45\xea\x00\x31\xc0\xc3";
     @memcpy(bytes[736..][0..cmp_after_word.len], cmp_after_word);
 
     // 5) REX.B mov r8d, 0x6568 followed by AX store must not retry at interior byte B8
-    const rex_mismatch = "\x41\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x31\xc0";
+    const rex_mismatch = "\x41\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x31\xc0\xc3";
     @memcpy(bytes[760..][0..rex_mismatch.len], rex_mismatch);
 
-    // 6) Comparison after both stores must be rejected: mov eax, 0x6568; mov WORD PTR [rbp-0x18], ax; mov BYTE PTR [rbp-0x16], 0; cmp eax, 0x6568
-    const cmp_after_both = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x3d\x68\x65\x00\x00";
+    // 6) Comparison after both stores must be rejected: mov eax, 0x6568; mov WORD PTR [rbp-0x18], ax; mov BYTE PTR [rbp-0x16], 0; cmp eax, 0x6568; xor eax, eax; ret
+    const cmp_after_both = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x3d\x68\x65\x00\x00\x31\xc0\xc3";
     @memcpy(bytes[784..][0..cmp_after_both.len], cmp_after_both);
 
-    // 7) Memory comparison between stores must be rejected: mov eax, 0x6568; mov WORD PTR [rbp-0x18], ax; cmp WORD PTR [rbp-0x18], 0x6568; mov BYTE PTR [rbp-0x16], 0; xor eax, eax
-    const mem_cmp_between = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\x66\x81\x7d\xe8\x68\x65\xc6\x45\xea\x00\x31\xc0";
+    // 7) Memory comparison between stores must be rejected: mov eax, 0x6568; mov WORD PTR [rbp-0x18], ax; cmp WORD PTR [rbp-0x18], 0x6568; mov BYTE PTR [rbp-0x16], 0; xor eax, eax; ret
+    const mem_cmp_between = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\x66\x81\x7d\xe8\x68\x65\xc6\x45\xea\x00\x31\xc0\xc3";
     @memcpy(bytes[808..][0..mem_cmp_between.len], mem_cmp_between);
 
     // 8) Indexed word store [rbp+rcx-0x18] paired with [rbp-0x16] must be rejected
-    const indexed_store = "\xb8\x68\x65\x00\x00\x66\x89\x44\x0d\xe8\xc6\x45\xea\x00\x31\xc0";
+    const indexed_store = "\xb8\x68\x65\x00\x00\x66\x89\x44\x0d\xe8\xc6\x45\xea\x00\x31\xc0\xc3";
     @memcpy(bytes[836..][0..indexed_store.len], indexed_store);
 
     // 9) Memory comparison after both stores before register overwrite must be rejected
-    const mem_cmp_after_both = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x66\x81\x7d\xe8\x68\x65\x31\xc0";
+    const mem_cmp_after_both = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x66\x81\x7d\xe8\x68\x65\x31\xc0\xc3";
     @memcpy(bytes[860..][0..mem_cmp_after_both.len], mem_cmp_after_both);
 
     // 10) Direct call before register overwrite must be rejected (e.g. __chkstk reading RAX)
-    const call_before_overwrite = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\xe8\x00\x00\x00\x00\x31\xc0";
+    const call_before_overwrite = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\xe8\x00\x00\x00\x00\x31\xc0\xc3";
     @memcpy(bytes[888..][0..call_before_overwrite.len], call_before_overwrite);
 
     // 11) Reloading stored buffer into EAX (`movzx eax, WORD PTR [rbp-0x18]`) after both stores must be rejected
-    const reload_after_both = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x0f\xb7\x45\xe8";
+    const reload_after_both = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x0f\xb7\x45\xe8\x31\xc0\xc3";
     @memcpy(bytes[916..][0..reload_after_both.len], reload_after_both);
 
     // 12) Intervening write to destination byte (`mov BYTE PTR [rbp-0x18], 0x62`) between stores must be rejected
-    const overwrite_between = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xe8\x62\xc6\x45\xea\x00\x31\xc0";
+    const overwrite_between = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xe8\x62\xc6\x45\xea\x00\x31\xc0\xc3";
     @memcpy(bytes[940..][0..overwrite_between.len], overwrite_between);
 
     // 13) Destination buffer comparison after `xor eax, eax` must be rejected
-    const cmp_after_xor = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x31\xc0\x66\x81\x7d\xe8\x68\x65";
+    const cmp_after_xor = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x31\xc0\x66\x81\x7d\xe8\x68\x65\xc3";
     @memcpy(bytes[964..][0..cmp_after_xor.len], cmp_after_xor);
 
     // 14) Destination buffer reload into another register (`movzx ecx, WORD PTR [rbp-0x18]`) after `xor eax, eax` must be rejected
-    const reload_ecx_after_xor = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x31\xc0\x0f\xb7\x4d\xe8";
+    const reload_ecx_after_xor = "\xb8\x68\x65\x00\x00\x66\x89\x45\xe8\xc6\x45\xea\x00\x31\xc0\x0f\xb7\x4d\xe8\xc3";
     @memcpy(bytes[992..][0..reload_ecx_after_xor.len], reload_ecx_after_xor);
 
     var dictionary = try load_csv_dictionary.loadFromBytes(allocator, "he,on\nit,to\n", .context_free);

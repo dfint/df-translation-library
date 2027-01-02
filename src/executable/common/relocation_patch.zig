@@ -766,7 +766,7 @@ pub const Plan = struct {
             const reg2_mask = registers.registerBit(reg2);
             const base1_mask = registers.registerBit(step1.effects.memory_base);
             var reg0_live = reg0 != reg2;
-            for (0..4) |_| {
+            while (step3_steps <= 4) {
                 if (step3_code.len == 0) break;
                 const step3 = decoder.decode(step3_code, step3_addr) catch break;
                 if (step3.flow == .jump) {
