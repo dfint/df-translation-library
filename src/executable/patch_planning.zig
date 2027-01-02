@@ -319,6 +319,14 @@ fn planEdits(
     var kept_immediate: usize = 0;
     for (immediate_edits.items) |edit| {
         if (plan.overlapsPeCopySpan(edit.file_offset)) continue;
+        var overlaps_append = false;
+        for (append_edits[0..accepted]) |ae| {
+            if (edit.file_offset + 2 > ae.offset and edit.file_offset < ae.offset + ae.span) {
+                overlaps_append = true;
+                break;
+            }
+        }
+        if (overlaps_append) continue;
         immediate_edits.items[kept_immediate] = edit;
         kept_immediate += 1;
         try plan.recordKey(edit.original_key);

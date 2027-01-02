@@ -29,13 +29,14 @@ fn isPrintableAsciiLetterPair(b0: u8, b1: u8) bool {
 }
 
 /// Verifies that `reg_mask` is overwritten without being read, without non-RIP memory reads/reloads,
-/// and without reaching a comparison/protected callee on all paths after both stores.
+/// and reaches `ret` or a non-protected `call` without hitting a protected callee on all paths after both stores.
 fn isRegisterDeadAfter(
     executable: []const u8,
     start_code: []const u8,
     start_address: u64,
     reg_mask: u16,
     initial_reg_live: bool,
+    initial_saw_call: bool,
     steps_left: u8,
     choices_left: u8,
 ) !bool {
@@ -43,9 +44,11 @@ fn isRegisterDeadAfter(
     var pc = start_address;
     var remaining = steps_left;
     var reg_live = initial_reg_live;
+    var saw_call = initial_saw_call;
     while (remaining > 0) : (remaining -= 1) {
-        if (code.len == 0) return !reg_live;
-        const step = decoder.decode(code, pc) catch return !reg_live;
+        if (code.len == 0) return saw_call and !reg_live;
+        const step = decoder.decode(code, pc) catch return saw_call and !reg_live;
+        if (step.flow == .ret) return !reg_live;
         if (step.effects.reads_memory) {
             const is_rip_overwrite = reg_live and step.rip_relative_address != null and (step.effects.registers_fully_written & reg_mask) != 0 and (step.effects.zero_source or (step.effects.registers_read & reg_mask) == 0);
             if (!is_rip_overwrite) return false;
@@ -59,13 +62,13 @@ fn isRegisterDeadAfter(
         }
 
         if (step.flow == .jump) {
-            const target = step.branch_target orelse return !reg_live;
-            code = (try pe.codeAt(executable, target)) orelse return !reg_live;
+            const target = step.branch_target orelse return false;
+            code = (try pe.codeAt(executable, target)) orelse return false;
             pc = target;
             continue;
         }
         if (step.flow == .conditional) {
-            if (choices_left == 0) return !reg_live;
+            if (choices_left == 0) return false;
             const target = step.branch_target orelse return false;
             if (!try isRegisterDeadAfter(
                 executable,
@@ -73,6 +76,7 @@ fn isRegisterDeadAfter(
                 pc + step.length,
                 reg_mask,
                 reg_live,
+                saw_call,
                 remaining - 1,
                 choices_left - 1,
             )) {
@@ -85,6 +89,7 @@ fn isRegisterDeadAfter(
                 target,
                 reg_mask,
                 reg_live,
+                saw_call,
                 remaining - 1,
                 choices_left - 1,
             );
@@ -94,13 +99,20 @@ fn isRegisterDeadAfter(
             if (step.branch_target) |target| {
                 if (try pe.isProtectedImmediateCallee(executable, target)) return false;
             }
-            return true;
+            saw_call = true;
+            code = code[step.length..];
+            pc += step.length;
+            continue;
         }
-        if (step.flow != .next) return !reg_live;
+        if (step.flow != .next) return false;
         code = code[step.length..];
         pc += step.length;
     }
-    return !reg_live;
+    return saw_call and !reg_live;
+}
+
+fn isStackBaseSlot(slot: u8) bool {
+    return slot == registers.Gpr.rbp.slot() or slot == registers.Gpr.rsp.slot();
 }
 
 /// Checks whether a `mov reg32, imm16` at `address` writes a 2-byte NUL-terminated string to a buffer.
@@ -134,7 +146,7 @@ fn matchesTwoByteStore(
         }
         if (step.flow != .next) return false;
 
-        if (word_base == null and step.effects.writes_memory and step.effects.indexed_write == null and !step.effects.reads_memory and step.effects.memory_width == 2 and step.effects.memory_base != 0 and step.effects.source_register == reg_slot) {
+        if (word_base == null and step.effects.writes_memory and step.effects.indexed_write == null and !step.effects.reads_memory and step.effects.memory_width == 2 and isStackBaseSlot(step.effects.memory_base) and step.effects.source_register == reg_slot) {
             word_base = step.effects.memory_base;
             word_disp = step.effects.displacement;
             base_mask = registers.registerBit(word_base.?);
@@ -146,6 +158,7 @@ fn matchesTwoByteStore(
                         pc + step.length,
                         reg_mask,
                         true,
+                        false,
                         24,
                         4,
                     );
@@ -157,7 +170,7 @@ fn matchesTwoByteStore(
             continue;
         }
 
-        if (nul_base == null and step.effects.writes_memory and step.effects.indexed_write == null and !step.effects.reads_memory and step.effects.memory_width == 1 and step.effects.memory_base != 0 and step.effects.immediate_source and step.immediates[0] != null and step.immediates[0].?.value == 0) {
+        if (nul_base == null and step.effects.writes_memory and step.effects.indexed_write == null and !step.effects.reads_memory and step.effects.memory_width == 1 and isStackBaseSlot(step.effects.memory_base) and step.effects.immediate_source and step.immediates[0] != null and step.immediates[0].?.value == 0) {
             nul_base = step.effects.memory_base;
             nul_disp = step.effects.displacement;
             base_mask = registers.registerBit(nul_base.?);
@@ -169,6 +182,7 @@ fn matchesTwoByteStore(
                         pc + step.length,
                         reg_mask,
                         true,
+                        false,
                         24,
                         4,
                     );
@@ -278,22 +292,22 @@ test "pe_immediate_strings: matches direct and jump-merged 2-byte SSO stores and
     executable_layout.writeFixture(coff.SectionHeader, &bytes, text_offset, text);
 
     @memset(bytes[640..], 0x90);
-    // 1) Direct store: mov eax, 0x6568; mov WORD PTR [rbp-0x18], ax; mov BYTE PTR [rbp-0x16], 0; xor eax, eax
+    // 1) Direct store: mov eax, 0x6568; mov WORD PTR [rbp-0x18], ax; mov BYTE PTR [rbp-0x16], 0; xor eax, eax; ret
     const direct =
         "\xb8\x68\x65\x00\x00" ++
         "\x66\x89\x45\xe8" ++
         "\xc6\x45\xea\x00" ++
-        "\x31\xc0";
+        "\x31\xc0\xc3";
     @memcpy(bytes[640..][0..direct.len], direct);
 
-    // 2) Jump-merged store: mov eax, 0x7469; jmp +4; <4 nops>; mov BYTE PTR [rbp-0x27], 0; mov WORD PTR [rbp-0x29], ax; xor eax, eax
+    // 2) Jump-merged store: mov eax, 0x7469; jmp +4; <4 nops>; mov BYTE PTR [rbp-0x27], 0; mov WORD PTR [rbp-0x29], ax; xor eax, eax; ret
     const merged =
         "\xb8\x69\x74\x00\x00" ++
         "\xeb\x04" ++
         "\x90\x90\x90\x90" ++
         "\xc6\x45\xd9\x00" ++
         "\x66\x89\x45\xd7" ++
-        "\x31\xc0";
+        "\x31\xc0\xc3";
     @memcpy(bytes[672..][0..merged.len], merged);
 
     // 3) Unrelated constant without matching WORD+NUL stores: mov eax, 0x6568; add eax, 1; ret

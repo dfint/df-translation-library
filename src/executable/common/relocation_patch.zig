@@ -1710,16 +1710,17 @@ pub const Plan = struct {
         }
     }
 
-    /// Returns true if `file_offset` falls inside any planned PE in-place code rewrite span.
+    /// Returns true if `file_offset` (2-byte immediate) overlaps any planned PE in-place code rewrite span.
     pub fn overlapsPeCopySpan(self: *const Plan, file_offset: usize) bool {
+        const end = file_offset + 2;
         for (self.pe_heap_copies.items) |copy| {
-            if (file_offset >= copy.candidate.file_offset and file_offset < copy.candidate.file_offset + copy.candidate.span) return true;
+            if (end > copy.candidate.file_offset and file_offset < copy.candidate.file_offset + copy.candidate.span) return true;
         }
         for (self.pe_inline_copies.items) |copy| {
-            if (file_offset >= copy.candidate.file_offset and file_offset < copy.candidate.file_offset + copy.candidate.span) return true;
+            if (end > copy.candidate.file_offset and file_offset < copy.candidate.file_offset + copy.candidate.span) return true;
         }
         for (self.pe_menu_copies.items) |copy| {
-            if (file_offset >= copy.candidate.file_offset and file_offset < copy.candidate.file_offset + copy.candidate.span) return true;
+            if (end > copy.candidate.file_offset and file_offset < copy.candidate.file_offset + copy.candidate.span) return true;
         }
         return false;
     }
